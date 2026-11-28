@@ -1077,11 +1077,15 @@ pub struct Film {
     pub vary: bool,
     /// At most [`MAX_FILM_LAYERS`], bottom to top.
     pub layers: Vec<FilmLayer>,
+    /// What is written or drawn on an instant frame's bottom strip. Per photo: Copy Settings and presets leave it out
+    /// ([`FilmCaption`]). Not written while there is none, so a photo without one saves as it always did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<FilmCaption>,
 }
 
 impl Default for Film {
     fn default() -> Self {
-        Film { frame: FilmFrame::None, frame_tone: FrameTone::Dark, border: 30.0, markings: true, vary: true, layers: Vec::new() }
+        Film { frame: FilmFrame::None, frame_tone: FrameTone::Dark, border: 30.0, markings: true, vary: true, layers: Vec::new(), caption: None }
     }
 }
 
@@ -1094,6 +1098,118 @@ impl Film {
     /// The id a new layer takes.
     pub fn next_id(&self) -> u32 {
         self.layers.iter().map(|l| l.id).max().map_or(1, |m| m.saturating_add(1))
+    }
+}
+
+/// The longest caption an instant frame keeps, in characters (a longer one is cut).
+pub const MAX_CAPTION_TEXT: usize = 120;
+/// The most strokes a caption's sketch keeps.
+pub const MAX_CAPTION_STROKES: usize = 200;
+/// The most points one stroke keeps, and the most the whole sketch keeps.
+pub const MAX_STROKE_POINTS: usize = 2_000;
+pub const MAX_CAPTION_POINTS: usize = 20_000;
+/// The longest font id a caption keeps (a frontend maps the id to a font it has; one it does not know draws its default).
+pub const MAX_CAPTION_FONT: usize = 24;
+
+/// One pen stroke of an instant frame's sketch: points in the bottom strip's own space, `x` and `y` 0..1 from its top left
+/// (so the sketch is the same at any size), the third number the pen's pressure, 0..1.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptionStroke {
+    /// The ink, sRGB 0..1; none: the caption's automatic ink (dark on a white frame, light on a black one).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<[f64; 3]>,
+    /// The pen's width at full pressure, as a fraction of the strip's height, 0.002..0.2.
+    pub width: f64,
+    pub points: Vec<[f64; 3]>,
+}
+
+impl Default for CaptionStroke {
+    fn default() -> Self {
+        CaptionStroke { color: None, width: 0.03, points: Vec::new() }
+    }
+}
+
+/// What is written or drawn on the bottom strip of an instant frame (card: write or sketch on the Instant frame): a few words in a
+/// handwriting-style face and a freehand sketch, both placed in the strip's own units so they look the same in the loupe, a thumbnail and
+/// an export. A native frontend draws it (fonts are the device's); this core keeps and bounds it ([`FilmCaption::sane`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilmCaption {
+    /// At most [`MAX_CAPTION_TEXT`] characters; `\n` starts a line (about three fit the strip).
+    pub text: String,
+    pub show_text: bool,
+    /// A font the frontend knows by id (`hand` is a handwriting face); a name it does not know draws as `hand`.
+    pub font: String,
+    /// The type's size as a percent of the strip's height, 5..100; 0: as large as fits.
+    pub size: f64,
+    /// sRGB 0..1; none: the automatic ink.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<[f64; 3]>,
+    /// `left`, `center` or `right`.
+    pub align: String,
+    /// The writing's tilt in degrees, −15..15, clockwise on the screen as a view's rotation is (the default −1.5 rises a little to the right, as writing does).
+    pub tilt: f64,
+    pub bold: bool,
+    pub show_sketch: bool,
+    /// At most [`MAX_CAPTION_STROKES`], bottom to top.
+    pub strokes: Vec<CaptionStroke>,
+}
+
+impl Default for FilmCaption {
+    fn default() -> Self {
+        FilmCaption {
+            text: String::new(),
+            show_text: true,
+            font: "hand".into(),
+            size: 0.0,
+            color: None,
+            align: "center".into(),
+            tilt: -1.5,
+            bold: false,
+            show_sketch: true,
+            strokes: Vec::new(),
+        }
+    }
+}
+
+impl FilmCaption {
+    pub const ALIGNS: [&'static str; 3] = ["left", "center", "right"];
+
+    /// Nothing to draw (no words and no strokes).
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.strokes.is_empty()
+    }
+
+    /// `self` brought into range (from a file, another device or an agent any value can arrive): text, font id, strokes and points
+    /// capped, numbers finite and in range, points inside the strip.
+    pub fn sane(&self) -> FilmCaption {
+        let unit = |v: f64, or: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { or };
+        let rgb = |c: Option<[f64; 3]>| c.map(|c| [unit(c[0], 0.0), unit(c[1], 0.0), unit(c[2], 0.0)]);
+        let font: String = self.font.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(MAX_CAPTION_FONT).collect();
+        let mut budget = MAX_CAPTION_POINTS;
+        let mut strokes = Vec::new();
+        for s in self.strokes.iter().take(MAX_CAPTION_STROKES) {
+            let n = s.points.len().min(MAX_STROKE_POINTS).min(budget);
+            if n == 0 {
+                continue;
+            }
+            budget -= n;
+            let points = s.points.iter().take(n).map(|p| [unit(p[0], 0.5), unit(p[1], 0.5), unit(p[2], 1.0)]).collect();
+            strokes.push(CaptionStroke { color: rgb(s.color), width: if s.width.is_finite() { s.width.clamp(0.002, 0.2) } else { 0.03 }, points });
+        }
+        FilmCaption {
+            text: self.text.chars().filter(|c| !c.is_control() || *c == '\n').take(MAX_CAPTION_TEXT).collect(),
+            show_text: self.show_text,
+            font: if font.is_empty() { "hand".into() } else { font },
+            size: if self.size.is_finite() && self.size > 0.0 { self.size.clamp(5.0, 100.0) } else { 0.0 },
+            color: rgb(self.color),
+            align: if Self::ALIGNS.contains(&self.align.as_str()) { self.align.clone() } else { "center".into() },
+            tilt: if self.tilt.is_finite() { self.tilt.clamp(-15.0, 15.0) } else { 0.0 },
+            bold: self.bold,
+            show_sketch: self.show_sketch,
+            strokes,
+        }
     }
 }
 

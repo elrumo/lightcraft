@@ -198,12 +198,43 @@ little tone. `presets::tests::film_effects_presets_draw_film`.
 - **A native (non-Rust) frontend** draws the same with its own kernel; the numbers above are its specification, and
   `film::tests` its reference.
 
+## Caption: writing and drawing on the instant frame
+
+An Instant frame's bottom strip takes words and a freehand sketch, as the white strip of a real print does. `film.caption` is
+optional (left out of the saved settings while there is none, so a photo without one keeps its JSON and hash):
+
+| Field | Values | Default | |
+|---|---|---|---|
+| `text` | at most 120 characters, `\n` starts a line (about three fit) | empty | the words |
+| `show_text`, `show_sketch` | bool | true | each part can be hidden without losing it |
+| `font` | an id the frontend knows (`hand`, `note`, `script`, `marker`, `sans`, `type`); a name it does not know draws as `hand` | `hand` | the core keeps the id only: fonts are the device's |
+| `size` | 0 (as large as fits) or 5..100, percent of the strip's height a line | 0 | the type never overflows the strip |
+| `color` | sRGB 0..1, or none | none | none: dark ink on a white frame, light on a black one |
+| `align`, `bold` | `left`, `center`, `right`; bool | `center`, false | |
+| `tilt` | −15..15 degrees, clockwise on the screen | −1.5 | the natural lift of handwriting |
+| `strokes` | at most 200 strokes of at most 2,000 points (20,000 in all) | none | `{color?, width, points: [[x, y, pressure]]}` |
+
+Everything is in the strip's own units, so a caption looks the same in a loupe, a thumbnail and an export at any size: a
+point's `x` and `y` are 0..1 across and down the strip (the window's width, from the window's bottom edge to just above the
+print's bottom edge), a stroke's `width` a fraction of the strip's height, the pressure 0..1 (a finger is 1). Strokes are
+vector: a renderer smooths them with a curve through the points. `FilmCaption::sane` brings every value into range when settings
+are merged or read, so a hostile file cannot make a renderer allocate or loop without bound.
+
+It is **per photo**: Copy Settings, Film presets and preset creation take the frame and leave the caption out
+(`extract_groups`), and the photo they land on keeps its own. The commands are `film.captionStroke` (one stroke, one undo step)
+and `film.captionErase` (one stroke by index, or the whole sketch); the words and options are `develop.merge {film:
+{caption: {...}}}`.
+
+**This core's renderer draws the frame and not the caption** (it needs the device's fonts): a native frontend draws the
+caption over the strip after the frame, from the numbers above. A frontend that cannot should treat a photo with a caption as
+one it does not render.
+
 ## Tests
 
 `film::tests` (each kind marks where it should and leaves the rest; a negative inverts what is under it; dust and scratches follow their tone; hairs come with
 fibres; the same marks at any size; a window is cut from the whole; seeds, salts and Same on Every Photo; the strip's
 window and hole pitch, the negative's amber; filed and instant borders; hostile numbers and one-pixel pictures; 8-bit and
-deep alike), `lightcraft_develop` (`default_film_is_not_serialized_so_existing_hashes_stay`,
+deep alike), `lightcraft_develop` (`default_film_is_not_serialized_so_existing_hashes_stay`, `an_instant_frames_caption_is_bounded_and_leaves_no_trace_without_one`,
 `amount_scales_groups_the_photo_leaves_out`), and the engine's `tests/film.rs` (the commands as undo steps, Copy and
 Paste carrying or clearing the group).
 
@@ -217,6 +248,7 @@ Paste carrying or clearing the group).
 
 | Date | Change |
 |---|---|
+| 2026-11-28 | Instant frame caption: `film.caption` (words and a vector sketch on the bottom strip), `film.captionStroke`, `film.captionErase`; per photo, left out of copies and presets. |
 | 2026-11-26 | Gallery effects: layer kind `shader` with a `shader` id, `film.setShader`, an `unknown` fallback for kinds from newer builds. |
 | 2026-11-19 | The Super 8 frame (`film.frame: super8`). |
 | 2026-11-15 | Header in the revision-history form upstream's `cargo xtask parity` asks for (upstream v0.21.1 merged). |

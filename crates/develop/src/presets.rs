@@ -167,6 +167,11 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     {
         out.insert("film".into(), v);
     }
+    // (what is written or drawn on an instant frame is that photo's own: a copy or preset takes the frame and leaves the words and sketch behind,
+    // and the photo it lands on keeps its own, as the merge leaves what it does not name)
+    if let Some(film) = out.get_mut("film").and_then(Value::as_object_mut) {
+        film.remove("caption");
+    }
     // (and film's grain, left out while it is the style, replaces the noise of the photo it lands on)
     if let Some(grain) = out.get_mut("grain").and_then(Value::as_object_mut) {
         grain.entry("style").or_insert(Value::from("film"));

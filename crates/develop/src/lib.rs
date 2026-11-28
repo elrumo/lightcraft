@@ -127,6 +127,8 @@ impl DevelopSettings {
                 controls::set(self, c.id, v);
             }
         }
+        // (an instant frame's words and sketch from a file or another device: bounded)
+        self.film.caption = self.film.caption.take().map(|c| c.sane());
         let c = &mut self.curve;
         for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().flatten() {
             *p = lightcraft_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
@@ -580,6 +582,49 @@ mod tests {
         assert_eq!(m.light.contrast, 20.0);
         assert_eq!(m.effects.clarity, 10.0);
         assert_eq!(m.light.exposure, 0.0);
+    }
+
+    #[test]
+    fn an_instant_frames_caption_is_bounded_and_leaves_no_trace_without_one() {
+        use serde_json::json;
+        let plain = DevelopSettings::default();
+        assert!(plain.to_json_full()["film"].get("caption").is_none(), "no caption, no key: old edits keep their JSON and hash");
+        let s = plain
+            .merged(&json!({"film": {"frame": "instant", "caption": {"text": "Summer 1999", "font": "note", "size": 40.0, "tilt": -3.0}}}))
+            .unwrap();
+        let c = s.film.caption.clone().unwrap();
+        assert_eq!((c.text.as_str(), c.font.as_str(), c.size, c.tilt), ("Summer 1999", "note", 40.0, -3.0));
+        assert!(c.show_text && c.show_sketch && c.color.is_none() && c.align == "center", "the rest starts as the defaults say");
+        // round trip through JSON
+        assert_eq!(DevelopSettings::from_json(&s.to_json_full()).unwrap().film.caption, s.film.caption);
+        // hostile values: long text, NaN-ish and huge numbers, a stroke past the caps, a font that is not an id
+        let many: Vec<_> = (0..300)
+            .map(|_| json!({"width": 99.0, "points": (0..3000).map(|i| json!([f64::from(i) * 1e9, -5.0, 7.0])).collect::<Vec<_>>()}))
+            .collect();
+        let hostile = plain
+            .merged(&json!({"film": {"caption": {"text": "x".repeat(10_000), "font": "../../etc/passwd and a very long name", "size": 1e300, "tilt": 1e9, "align": "diagonal", "color": [9.0, -1.0, 0.5], "strokes": many}}}))
+            .unwrap()
+            .film
+            .caption
+            .unwrap();
+        assert_eq!(hostile.text.chars().count(), MAX_CAPTION_TEXT);
+        assert!(hostile.font.len() <= MAX_CAPTION_FONT && hostile.font.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert_eq!((hostile.size, hostile.tilt, hostile.align.as_str()), (100.0, 15.0, "center"));
+        assert_eq!(hostile.color, Some([1.0, 0.0, 0.5]));
+        assert!(hostile.strokes.len() <= MAX_CAPTION_STROKES);
+        assert!(hostile.strokes.iter().map(|s| s.points.len()).sum::<usize>() <= MAX_CAPTION_POINTS);
+        assert!(hostile.strokes.iter().all(|s| s.width <= 0.2 && s.points.len() <= MAX_STROKE_POINTS));
+        assert!(hostile.strokes.iter().flat_map(|s| &s.points).all(|p| p.iter().all(|v| (0.0..=1.0).contains(v))));
+        // a copy or a preset takes the frame, never the words
+        let partial = presets::extract_groups(&s, &[SettingsGroup::Film]);
+        assert_eq!(partial["film"]["frame"], "instant");
+        assert!(partial["film"].get("caption").is_none());
+        // and the photo it lands on keeps its own
+        let mut other = plain.clone();
+        other.film.caption = Some(FilmCaption { text: "mine".into(), ..FilmCaption::default() });
+        let landed = other.merged(&partial).unwrap();
+        assert_eq!(landed.film.frame, FilmFrame::Instant);
+        assert_eq!(landed.film.caption.map(|c| c.text), Some("mine".into()));
     }
 
     #[test]

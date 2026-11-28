@@ -138,3 +138,41 @@ fn gallery_effects_stack_in_order_and_change_in_place() {
     assert!(s.execute("film.add", &json!({"kind": "smudge"})).is_err(), "a kind this build does not know is not offered");
     assert!(s.execute("film.setShader", &json!({"id": 3, "shader": "popart"})).is_err(), "a mark is not a gallery effect");
 }
+
+#[test]
+fn a_caption_is_drawn_stroke_by_stroke_and_stays_with_its_photo() {
+    let mut s = Session::with_demo();
+    let photos: Vec<PhotoId> = s.visible_cloned().into_iter().take(2).collect();
+    let (src, target) = (photos[0], photos[1]);
+    select(&mut s, &[src]);
+    s.execute("develop.merge", &json!({"settings": {"film": {"frame": "instant", "caption": {"text": "Lisbon", "font": "marker"}}}})).unwrap();
+    s.execute("film.captionStroke", &json!({"points": [[0.1, 0.5, 0.3], [0.2, 0.4], [0.3, 0.6, 1.0]], "width": 0.05})).unwrap();
+    s.execute("film.captionStroke", &json!({"points": [[0.5, 0.5]], "color": [1.0, 0.0, 0.0]})).unwrap();
+    let cap = film(&s).caption.unwrap();
+    assert_eq!((cap.text.as_str(), cap.strokes.len()), ("Lisbon", 2));
+    assert_eq!(cap.strokes[0].points[1], [0.2, 0.4, 1.0], "a point without pressure is at full pressure");
+    assert_eq!(cap.strokes[1].color, Some([1.0, 0.0, 0.0]));
+    // each stroke is one undo step; erasing one is one too
+    s.execute("film.captionErase", &json!({"index": 0})).unwrap();
+    assert_eq!(film(&s).caption.unwrap().strokes.len(), 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(film(&s).caption.unwrap().strokes.len(), 2);
+    s.execute("film.captionErase", &json!({})).unwrap();
+    assert!(film(&s).caption.unwrap().strokes.is_empty());
+    assert_eq!(film(&s).caption.unwrap().text, "Lisbon", "clearing the sketch leaves the words");
+    // bad requests are errors, not panics
+    assert!(s.execute("film.captionStroke", &json!({"points": []})).is_err());
+    assert!(s.execute("film.captionStroke", &json!({"points": [[0.1]]})).is_err());
+    assert!(s.execute("film.captionStroke", &json!({"points": [[0.1, 0.1]], "color": "red"})).is_err());
+    assert!(s.execute("film.captionErase", &json!({"index": 9})).is_err());
+
+    // Copy and Paste carry the frame and leave the words and the sketch with their photo
+    s.execute("film.captionStroke", &json!({"points": [[0.1, 0.1], [0.9, 0.9]]})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["film"]})).unwrap();
+    select(&mut s, &[target]);
+    s.execute("develop.merge", &json!({"settings": {"film": {"caption": {"text": "Porto"}}}})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    let pasted = film(&s);
+    assert_eq!(pasted.frame, lightcraft_develop::FilmFrame::Instant);
+    assert_eq!(pasted.caption.map(|c| c.text), Some("Porto".into()));
+}

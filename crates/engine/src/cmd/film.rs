@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lightcraft_develop::{Film, FilmKind, FilmLayer, MAX_FILM_LAYERS, controls};
+use lightcraft_develop::{CaptionStroke, Film, FilmCaption, FilmKind, FilmLayer, MAX_CAPTION_STROKES, MAX_FILM_LAYERS, controls};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, bool_or, cmd, has_active};
@@ -222,11 +222,75 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         }),
         cmd!(
+            "film.captionStroke",
+            "Draw on the Instant Frame",
+            [],
+            None,
+            "{points: [[x, y, pressure?]] (the bottom strip's own space, 0..1 from its top left), width?: fraction of the strip's height (default 0.03), color?: [r, g, b] 0..1 (default: the automatic ink)} — one pen stroke on the instant frame's bottom strip, one undo step",
+            has_active,
+            |s, p| {
+                let c = "film.captionStroke";
+                let points = p.get("points").and_then(Value::as_array).ok_or_else(|| bad(c, "missing `points`"))?;
+                let points: Vec<[f64; 3]> = points
+                    .iter()
+                    .map(|v| {
+                        let a = v.as_array().filter(|a| a.len() >= 2).ok_or_else(|| bad(c, "each point is [x, y, pressure?]"))?;
+                        let n = |i: usize, or: f64| a.get(i).and_then(Value::as_f64).unwrap_or(or);
+                        Ok([n(0, 0.5), n(1, 0.5), n(2, 1.0)])
+                    })
+                    .collect::<Result<_>>()?;
+                if points.is_empty() {
+                    return Err(bad(c, "`points` is empty"));
+                }
+                let color = match p.get("color").filter(|v| !v.is_null()) {
+                    Some(v) => Some(serde_json::from_value::<[f64; 3]>(v.clone()).map_err(|_| bad(c, "`color` must be [r, g, b]"))?),
+                    None => None,
+                };
+                let width = p.get("width").and_then(Value::as_f64).unwrap_or(CaptionStroke::default().width);
+                film_edit(s, c, "Draw on the Instant Frame", |film| {
+                    let cap = film.caption.get_or_insert_with(FilmCaption::default);
+                    if cap.strokes.len() >= MAX_CAPTION_STROKES {
+                        return Err(bad(c, format!("a sketch holds at most {MAX_CAPTION_STROKES} strokes")));
+                    }
+                    cap.strokes.push(CaptionStroke { color, width, points });
+                    *cap = cap.sane();
+                    Ok(None)
+                })
+            }
+        ),
+        cmd!(
+            "film.captionErase",
+            "Erase from the Instant Frame",
+            [],
+            None,
+            "{index?: stroke index (0 = first drawn)} — takes one stroke off the sketch, or the whole sketch when `index` is left out",
+            has_active,
+            |s, p| {
+                let c = "film.captionErase";
+                let index = p
+                    .get("index")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(c, "`index` must be a stroke's index")))
+                    .transpose()?;
+                film_edit(s, c, "Erase from the Instant Frame", |film| {
+                    let Some(cap) = film.caption.as_mut() else { return Ok(None) };
+                    match index {
+                        Some(i) if i < cap.strokes.len() => {
+                            cap.strokes.remove(i);
+                        }
+                        Some(_) => return Err(bad(c, "no such stroke")),
+                        None => cap.strokes.clear(),
+                    }
+                    Ok(None)
+                })
+            }
+        ),
+        cmd!(
             "film.list",
             "List Film Effects",
             [],
             None,
-            "{} — the active photo's film settings: {frame, frame_tone, border, markings, vary, layers}",
+            "{} — the active photo's film settings: {frame, frame_tone, border, markings, vary, layers, caption?}",
             has_active,
             |s, _| {
                 let id = s.active().ok_or_else(|| bad("film.list", "no active photo"))?;
