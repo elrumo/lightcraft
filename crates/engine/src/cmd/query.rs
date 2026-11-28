@@ -647,8 +647,8 @@ pub fn specs() -> Vec<CommandSpec> {
             // (an app pack's presets are never hidden: what a server or another device hides doesn't reach them)
             let hidden = |id: &String| s.hidden_presets.presets.contains(id) && !s.is_pack_preset(id);
             Ok(Value::Array(
-                s.presets
-                    .iter()
+                s.ordered_presets()
+                    .into_iter()
                     .map(|p| {
                         let mut v = json!({"id": p.id, "name": p.name, "group": p.group, "favorite": p.favorite, "builtin": p.builtin, "hidden": hidden(&p.id)});
                         // (the pack look a preset sets: a frontend fetches an absent one's table before it applies the preset)
@@ -706,7 +706,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 v
             });
-            Ok(Value::Array(builtin.chain(packs).chain(imported).collect()))
+            let mut all: Vec<Value> = builtin.chain(packs).chain(imported).collect();
+            crate::presets::sort_by_order(&mut all, s.item_order.profiles.as_deref(), |p| p["id"].as_str().unwrap_or_default());
+            Ok(Value::Array(all))
         }),
         cmd!(query "profiles.menu", "Profile Menu", [], None, "{} — favourites, recent (newest first) and groups", always, |s, _| Ok(s.profile_menu())),
         cmd!(query "history.list", "List History", [], None, "{id?} — returns {history: labels oldest first, cursor: index of the step the settings are at (later steps can be returned to), versions}", has_active, |s, p| {

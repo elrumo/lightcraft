@@ -21,6 +21,29 @@ fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettin
     ok()
 }
 
+/// `preset.reorder` and `profile.reorder`.
+fn reorder_cmd(s: &mut Session, p: &Value, c: &str, profiles: bool) -> Result<Value> {
+    let ids: Vec<String> = match p.get("ids") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => v
+            .as_array()
+            .ok_or_else(|| bad(c, "`ids` is a list of ids"))?
+            .iter()
+            .map(|i| i.as_str().map(str::to_string).ok_or_else(|| bad(c, "`ids` is a list of ids")))
+            .collect::<Result<_>>()?,
+    };
+    if ids.len() > crate::presets::ORDER_MAX {
+        return Err(bad(c, "too many ids"));
+    }
+    if ids.is_empty() && !bool_or(p, "reset", false) {
+        return Err(bad(c, "give `ids` or `reset: true`"));
+    }
+    s.reorder_items(profiles, &ids);
+    s.save_prefs()?;
+    let shown: Vec<String> = if profiles { s.ordered_profile_ids() } else { s.ordered_presets().iter().map(|p| p.id.clone()).collect() };
+    Ok(json!({"ids": shown}))
+}
+
 fn section_param(p: &Value, c: &str) -> Result<Section> {
     let v = p.get("section").cloned().ok_or_else(|| bad(c, "missing `section`"))?;
     serde_json::from_value(v).map_err(|e| bad(c, e.to_string()))
@@ -1871,6 +1894,24 @@ pub fn specs() -> Vec<CommandSpec> {
                 s.save_prefs()?;
                 Ok(json!({"deleted": deleted}))
             }
+        ),
+        cmd!(
+            "preset.reorder",
+            "Reorder Presets",
+            [],
+            None,
+            "{ids: [id] (the presets that moved, in the order they now have; they take the places they hold, the rest stay) | reset: true (the default order)} (synced) → {ids: every preset id in the order shown}",
+            always,
+            |s, p| reorder_cmd(s, p, "preset.reorder", false)
+        ),
+        cmd!(
+            "profile.reorder",
+            "Reorder Profiles",
+            [],
+            None,
+            "{ids: [id] (the profiles that moved, in the order they now have; they take the places they hold, the rest stay) | reset: true (the default order)} (synced) → {ids: every profile id in the order shown}",
+            always,
+            |s, p| reorder_cmd(s, p, "profile.reorder", true)
         ),
         cmd!(
             "preset.moveGroup",

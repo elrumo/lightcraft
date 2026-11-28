@@ -425,6 +425,9 @@ pub struct Session {
     /// The order the user dragged the preset groups into (`preset.moveGroup`; groups not listed follow
     /// by name, see [`Session::preset_groups`]). Persisted in prefs.json and synced.
     pub preset_group_order: Vec<String>,
+    /// The order the user dragged presets and profiles into (`preset.reorder`, `profile.reorder`). Persisted in
+    /// prefs.json and synced inside the `preset-groups` document.
+    pub item_order: presets::ItemOrder,
     /// The presets and preset groups the user hid (`preset.hide`, `preset.hideGroup`): the Presets panels leave
     /// them out unless asked to show hidden ones. Persisted in prefs.json and synced.
     pub hidden_presets: presets::Hidden,
@@ -683,6 +686,7 @@ impl Session {
             copy_groups: lightcraft_develop::SettingsGroup::default_copy(),
             presets: presets::PresetList::new(presets::builtin()),
             preset_group_order: Vec::new(),
+            item_order: presets::ItemOrder::default(),
             hidden_presets: presets::Hidden::default(),
             server_hidden: presets::Hidden::default(),
             packs: Vec::new(),

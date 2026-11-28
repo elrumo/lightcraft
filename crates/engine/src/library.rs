@@ -391,6 +391,8 @@ struct PrefsFile {
     lut_profiles: Vec<crate::cmd::lut_profiles::LutProfile>,
     /// The order of the preset groups (`preset.moveGroup`).
     preset_group_order: Vec<String>,
+    /// The order of presets and profiles (`preset.reorder`, `profile.reorder`).
+    item_order: crate::presets::ItemOrder,
     /// The presets and groups the user hid (`preset.hide`, `preset.hideGroup`).
     hidden_presets: crate::presets::Hidden,
     /// Imported camera profiles (`.dcp`).
@@ -798,6 +800,7 @@ impl Session {
         self.lut_profiles = prefs.lut_profiles;
         crate::cmd::lut_profiles::register_all(self);
         self.preset_group_order = prefs.preset_group_order;
+        self.item_order = prefs.item_order;
         self.hidden_presets = prefs.hidden_presets;
         self.dcp_profiles = prefs.dcp_profiles;
         crate::cmd::dcp_profiles::register_all(self, on_disk.then(|| dir.join("Profiles")).as_deref());
@@ -1397,6 +1400,7 @@ impl Session {
             label_sets: self.label_sets.clone(),
             lut_profiles: self.lut_profiles.clone(),
             preset_group_order: self.preset_group_order.clone(),
+            item_order: self.item_order.clone(),
             hidden_presets: self.hidden_presets.clone(),
             dcp_profiles: self.dcp_profiles.clone(),
             keyword_sets: self.keyword_sets.clone(),

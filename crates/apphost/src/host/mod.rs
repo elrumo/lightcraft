@@ -2049,6 +2049,7 @@ fn presets_generation(s: &Session) -> u64 {
     s.presets.generation().hash(&mut h);
     s.hidden_presets.hash(&mut h);
     s.preset_group_order.hash(&mut h);
+    s.item_order.hash(&mut h);
     for p in &s.lut_profiles {
         (&p.id, &p.name, &p.group, &p.file).hash(&mut h);
     }

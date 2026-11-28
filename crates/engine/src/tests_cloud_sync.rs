@@ -2382,6 +2382,41 @@ fn the_order_of_the_preset_groups_follows_the_user() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The order of the presets and profiles follows the user to the other devices (a reset too), and is kept when the
+/// library is reopened.
+#[test]
+fn the_order_of_presets_and_profiles_follows_the_user() {
+    let mut f = Fake::new();
+    let (mut a, mut b, root) = two_devices("preset-order", &mut f);
+    let group = a.presets[0].group.clone();
+    let ids = |s: &Session| -> Vec<String> { s.ordered_presets().iter().filter(|p| p.group == group).map(|p| p.id.clone()).collect() };
+    let before = ids(&a);
+    a.execute("preset.reorder", &json!({"ids": [before[1].clone(), before[0].clone()]})).unwrap();
+    let profiles = a.ordered_profile_ids();
+    a.execute("profile.reorder", &json!({"ids": [profiles[1].clone(), profiles[0].clone()]})).unwrap();
+    sync(&mut a, &mut f);
+    sync(&mut b, &mut f);
+    assert_eq!(ids(&b), ids(&a));
+    assert_ne!(ids(&b), before);
+    assert_eq!(b.ordered_profile_ids()[..2], [profiles[1].clone(), profiles[0].clone()]);
+    // the groups' order, in the same document, is not touched
+    assert!(b.preset_group_order.is_empty());
+    // B resets: A follows
+    b.execute("preset.reorder", &json!({"reset": true})).unwrap();
+    sync(&mut b, &mut f);
+    sync(&mut a, &mut f);
+    assert_eq!(ids(&a), before);
+    assert_eq!(a.ordered_profile_ids()[..2], [profiles[1].clone(), profiles[0].clone()], "the profiles' order stays");
+    drop(a);
+    let mut a = open(&root.join("a"));
+    assert_eq!(ids(&a), before);
+    assert_eq!(a.ordered_profile_ids()[..2], [profiles[1].clone(), profiles[0].clone()]);
+    let n = f.requests.len();
+    sync(&mut a, &mut f);
+    assert!(!f.requests[n..].iter().any(|r| r.starts_with("PUT /api/docs/")), "nothing new to send: {:?}", &f.requests[n..]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Presets and groups hidden on one device are hidden on the other; one shown again there is shown here.
 #[test]
 fn hidden_presets_follow_the_user() {

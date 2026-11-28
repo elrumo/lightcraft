@@ -229,6 +229,55 @@ pub fn is_server_preset(p: &Preset) -> bool {
     p.builtin && p.id.starts_with(SERVER_PREFIX)
 }
 
+/// The most ids of one order kept (what a library of thousands of presets can reach, and what a sync item may hold).
+pub const ORDER_MAX: usize = 5000;
+/// The longest id kept in an order.
+const ORDER_ID_MAX: usize = 200;
+
+/// The order the user dragged presets and profiles into: every id once, as the panels show them. `None` has never been
+/// touched (the default order); `Some(empty)` is a reset (a device that is told so follows). Ids that name nothing
+/// here are kept and skipped (a pack that is not on this device yet); what is not listed follows the listed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItemOrder {
+    pub presets: Option<Vec<String>>,
+    pub profiles: Option<Vec<String>>,
+}
+
+/// `ids` once each, without blanks and over-long ones, at most [`ORDER_MAX`] (untrusted input).
+pub fn clean_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter()
+        .filter(|id| !id.is_empty() && id.chars().count() <= ORDER_ID_MAX && seen.insert(*id))
+        .take(ORDER_MAX)
+        .map(str::to_string)
+        .collect()
+}
+
+/// `items` in the order `order` lists their ids; the ones it doesn't list follow, as they were.
+pub fn sort_by_order<T>(items: &mut [T], order: Option<&[String]>, id: impl Fn(&T) -> &str) {
+    let Some(order) = order.filter(|o| !o.is_empty()) else { return };
+    let mut at = std::collections::HashMap::new();
+    for (i, o) in order.iter().enumerate() {
+        at.entry(o.as_str()).or_insert(i);
+    }
+    items.sort_by_key(|t| at.get(id(t)).copied().unwrap_or(usize::MAX));
+}
+
+/// The order after moving: the ids of `current` (as shown now) with the places `wanted` ids hold given to them in
+/// `wanted`'s order, so what is not in `wanted` doesn't move. Ids of `wanted` that are not in `current` are skipped.
+/// `stored` ids that `current` doesn't have follow (see [`ItemOrder`]).
+pub fn reordered(current: &[String], wanted: &[String], stored: &[String]) -> Vec<String> {
+    let have: std::collections::HashSet<&str> = current.iter().map(String::as_str).collect();
+    let wanted = clean_ids(wanted.iter().map(String::as_str).filter(|w| have.contains(w)));
+    let mine: std::collections::HashSet<&str> = wanted.iter().map(String::as_str).collect();
+    let mut next = wanted.iter();
+    let mut out: Vec<String> =
+        current.iter().map(|c| if mine.contains(c.as_str()) { next.next().cloned().unwrap_or_else(|| c.clone()) } else { c.clone() }).collect();
+    out.extend(stored.iter().filter(|s| !have.contains(s.as_str())).cloned());
+    clean_ids(out.iter().map(String::as_str))
+}
+
 /// Presets and preset groups left out of the Presets panels: the ones the user hid (`preset.hide`,
 /// `preset.hideGroup`, synced), or the built-in ones a sync server's admin hid for all its users.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -334,6 +383,30 @@ impl Session {
         order.insert(to.min(order.len()), g);
         self.preset_group_order = order.clone();
         Ok(order)
+    }
+
+    /// The presets in the order the panels show them: the list's own, with the user's order ([`ItemOrder`]) over it.
+    pub fn ordered_presets(&self) -> Vec<&Preset> {
+        let mut list: Vec<&Preset> = self.presets.iter().collect();
+        sort_by_order(&mut list, self.item_order.presets.as_deref(), |p| p.id.as_str());
+        list
+    }
+
+    /// Every profile's id in the order the panels show them (built-in, the app's packs, imported).
+    pub fn ordered_profile_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = PROFILES.iter().map(|p| p.id.to_string()).collect();
+        ids.extend(self.pack_profiles().map(|p| p.id.clone()));
+        ids.extend(self.imported_profiles().into_iter().map(|p| p.0));
+        sort_by_order(&mut ids, self.item_order.profiles.as_deref(), |i| i.as_str());
+        ids
+    }
+
+    /// `preset.reorder` / `profile.reorder`: the ids in `wanted` take the places they hold, in that order; `wanted`
+    /// empty is the default order again.
+    pub fn reorder_items(&mut self, profiles: bool, wanted: &[String]) {
+        let current: Vec<String> = if profiles { self.ordered_profile_ids() } else { self.ordered_presets().iter().map(|p| p.id.clone()).collect() };
+        let slot = if profiles { &mut self.item_order.profiles } else { &mut self.item_order.presets };
+        *slot = Some(if wanted.is_empty() { Vec::new() } else { reordered(&current, wanted, slot.as_deref().unwrap_or_default()) });
     }
 
     /// Whether a preset with the same name, group and settings is already here (what
@@ -868,9 +941,15 @@ impl Session {
         };
         let lut_item = |id: &str| imported.iter().find(|p| p.0 == id).map(imported_item).or_else(|| pack_item(id));
         let list = |ids: &[String]| ids.iter().filter_map(|id| profile(id).map(item).or_else(|| lut_item(id))).collect::<Vec<_>>();
+        // (the user's order over every group's profiles, and the favourites)
+        let order = self.item_order.profiles.as_deref();
+        let by_order = |mut v: Vec<Value>| {
+            sort_by_order(&mut v, order, |p| p["id"].as_str().unwrap_or_default());
+            v
+        };
         let mut groups: Vec<Value> = profile_groups()
             .into_iter()
-            .map(|g| json!({"name": g, "profiles": PROFILES.iter().filter(|p| p.group == g).map(item).collect::<Vec<_>>()}))
+            .map(|g| json!({"name": g, "profiles": by_order(PROFILES.iter().filter(|p| p.group == g).map(item).collect::<Vec<_>>())}))
             .collect();
         // the app's own packs' profiles (can't be deleted), by their groups, after the built-in ones
         let mut pack_groups: Vec<&str> = Vec::new();
@@ -880,7 +959,7 @@ impl Session {
             }
         }
         for g in pack_groups {
-            let profiles: Vec<Value> = self.pack_profiles().filter(|p| p.group == g).map(pack_value).collect();
+            let profiles = by_order(self.pack_profiles().filter(|p| p.group == g).map(pack_value).collect());
             groups.push(json!({"name": g, "profiles": profiles}));
         }
         // imported LUT profiles by their groups, then camera profiles
@@ -893,11 +972,11 @@ impl Session {
             lut_groups.push(crate::cmd::dcp_profiles::DCP_GROUP);
         }
         for g in lut_groups {
-            let profiles: Vec<Value> = imported.iter().filter(|p| p.2 == g).map(imported_item).collect();
+            let profiles = by_order(imported.iter().filter(|p| p.2 == g).map(imported_item).collect());
             groups.push(json!({"name": g, "profiles": profiles, "imported": true}));
         }
         json!({
-            "favorites": list(&self.profile_favorites),
+            "favorites": by_order(list(&self.profile_favorites)),
             "recent": list(&self.profile_recent),
             "groups": groups,
         })
@@ -979,6 +1058,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Moving takes the places the moved ids hold; what is not named stays, stale and doubled ids can't hurt.
+    #[test]
+    fn reordering_moves_only_what_was_named() {
+        let cur = ids(&["a", "b", "c", "d", "e"]);
+        assert_eq!(reordered(&cur, &ids(&["d", "b"]), &[]), ids(&["a", "d", "c", "b", "e"]));
+        // unknown and doubled ids are skipped; a stored id the list doesn't have yet follows
+        assert_eq!(reordered(&cur, &ids(&["e", "zz", "e", "a"]), &ids(&["x", "a"])), ids(&["e", "b", "c", "d", "a", "x"]));
+        assert_eq!(reordered(&cur, &[], &[]), cur);
+        // a sort by an order leaves the unlisted after the listed, as they were
+        let mut v = ids(&["a", "b", "c", "d"]);
+        sort_by_order(&mut v, Some(&ids(&["c", "gone", "a"])), |s| s.as_str());
+        assert_eq!(v, ids(&["c", "a", "b", "d"]));
+        let mut v = ids(&["a", "b"]);
+        sort_by_order(&mut v, Some(&[]), |s| s.as_str());
+        assert_eq!(v, ids(&["a", "b"]));
+        assert_eq!(clean_ids(["a", "", "a", "b"]), ids(&["a", "b"]));
+    }
+
+    /// A user's drag of presets and profiles is what the lists show next, survives a reload, a new preset goes
+    /// last of its group, and reset brings the default back.
+    #[test]
+    fn preset_and_profile_order_commands() {
+        let mut s = Session::new();
+        let group = s.presets[0].group.clone();
+        let in_group = |s: &mut Session| -> Vec<String> {
+            s.execute("presets.list", &json!({}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|p| p["group"] == json!(group))
+                .map(|p| p["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let before = in_group(&mut s);
+        assert!(before.len() >= 3, "{before:?}");
+        let (a, b) = (before[0].clone(), before[2].clone());
+        s.execute("preset.reorder", &json!({"ids": [b, a]})).unwrap();
+        let after = in_group(&mut s);
+        assert_eq!((&after[0], &after[2]), (&before[2], &before[0]));
+        assert_eq!(after[1], before[1], "what was not named stays");
+        // a preset made later goes last of its group, the order stays
+        s.presets.push(Preset { id: "u.new".into(), name: "New".into(), group: group.clone(), settings: json!({}), favorite: false, builtin: false });
+        let now = in_group(&mut s);
+        assert_eq!(now.last().map(String::as_str), Some("u.new"));
+        assert_eq!(now[..after.len()], after[..]);
+        // bad input is an error, not a panic
+        assert!(s.execute("preset.reorder", &json!({})).is_err());
+        assert!(s.execute("preset.reorder", &json!({"ids": [1, 2]})).is_err());
+        assert!(s.execute("preset.reorder", &json!({"ids": "x"})).is_err());
+        s.execute("preset.reorder", &json!({"reset": true})).unwrap();
+        assert_eq!(in_group(&mut s)[..before.len()], before[..]);
+
+        // profiles: the menu's group, the list and the favourites follow the order
+        let menu = s.execute("profiles.menu", &json!({})).unwrap();
+        let first = menu["groups"][0]["profiles"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert!(first.len() >= 2);
+        s.execute("profile.reorder", &json!({"ids": [first[1], first[0]]})).unwrap();
+        let menu = s.execute("profiles.menu", &json!({})).unwrap();
+        assert_eq!((&menu["groups"][0]["profiles"][0]["id"], &menu["groups"][0]["profiles"][1]["id"]), (&json!(first[1]), &json!(first[0])));
+        let list = s.execute("profiles.list", &json!({})).unwrap();
+        let pos = |id: &str| list.as_array().unwrap().iter().position(|p| p["id"] == json!(id)).unwrap();
+        assert!(pos(&first[1]) < pos(&first[0]));
+        s.execute("profile.reorder", &json!({"reset": true})).unwrap();
+        let menu = s.execute("profiles.menu", &json!({})).unwrap();
+        assert_eq!(menu["groups"][0]["profiles"][0]["id"], json!(first[0]));
     }
 
     /// Groups dragged into an order keep it; groups it doesn't name follow by name, names of groups that

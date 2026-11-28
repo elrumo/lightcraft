@@ -89,6 +89,9 @@ const BLUR_ITEM: &str = "blurSensitive";
 const MARK_PREFIX: &str = "mark:";
 /// The id of the one item of the `preset-groups` document (its `groups`: the order of the preset groups).
 const GROUPS_ITEM: &str = "order";
+/// The items of `preset-groups` that hold the order of the presets and of the profiles (their `ids`).
+const PRESET_ORDER_ITEM: &str = "presets";
+const PROFILE_ORDER_ITEM: &str = "profiles";
 /// The import defaults that name a place on one computer: not shared.
 const LOCAL_IMPORT: [&str; 3] = ["autoFolder", "autoCopy", "autoAlbum"];
 
@@ -205,8 +208,21 @@ impl Session {
                 items
             }
             // (nothing until the user reorders: a device that never did doesn't send a default)
-            "preset-groups" if self.preset_group_order.is_empty() => Vec::new(),
-            "preset-groups" => vec![json!({"id": GROUPS_ITEM, "groups": self.preset_group_order})],
+            // (the groups' order, and the order of the presets and of the profiles: one item each)
+            "preset-groups" => {
+                let mut items = Vec::new();
+                if !self.preset_group_order.is_empty() {
+                    items.push(json!({"id": GROUPS_ITEM, "groups": self.preset_group_order}));
+                }
+                // (`ids: []` is "back to the default order": the other devices follow a reset too)
+                if let Some(ids) = &self.item_order.presets {
+                    items.push(json!({"id": PRESET_ORDER_ITEM, "ids": ids}));
+                }
+                if let Some(ids) = &self.item_order.profiles {
+                    items.push(json!({"id": PROFILE_ORDER_ITEM, "ids": ids}));
+                }
+                items
+            }
             // (one item each, so what two devices hid is all kept and one shown again stays shown)
             "hidden-presets" => (self.hidden_presets.presets.iter().map(|id| json!({"id": format!("preset:{id}")})))
                 .chain(self.hidden_presets.groups.iter().map(|g| json!({"id": format!("group:{g}")})))
@@ -240,7 +256,10 @@ impl Session {
                 self.set_import_defaults(items);
                 self.keep_prefs_items(items);
             }
-            "preset-groups" => self.set_preset_group_order(items),
+            "preset-groups" => {
+                self.set_preset_group_order(items);
+                self.set_item_order(items);
+            }
             "hidden-presets" => self.set_hidden_presets(items),
             SERVER_PRESETS => self.take_server_presets(items),
             "privacy" => self.set_privacy_items(items),
@@ -328,6 +347,22 @@ impl Session {
             .filter(|g| !g.trim().is_empty() && g.chars().count() <= NAME_MAX && seen.insert(*g))
             .map(str::to_string)
             .collect();
+    }
+
+    /// The order of the presets and of the profiles the other device shares (ids it doesn't know are kept: a pack
+    /// that is not on this device yet). An item that is not there leaves this device's order alone.
+    fn set_item_order(&mut self, items: &[Value]) {
+        let ids_of = |item: &str| {
+            let v = items.iter().find(|v| v.get("id").and_then(Value::as_str) == Some(item))?;
+            let ids = v.get("ids")?.as_array()?;
+            Some(crate::presets::clean_ids(ids.iter().filter_map(Value::as_str)))
+        };
+        if let Some(ids) = ids_of(PRESET_ORDER_ITEM) {
+            self.item_order.presets = Some(ids);
+        }
+        if let Some(ids) = ids_of(PROFILE_ORDER_ITEM) {
+            self.item_order.profiles = Some(ids);
+        }
     }
 
     /// The presets and groups the user hid on another device.
@@ -498,6 +533,7 @@ impl Session {
             }
         }
         self.preset_group_order.clear();
+        self.item_order = crate::presets::ItemOrder::default();
         // (the import defaults go back to the defaults, but the three that name a place on this computer stay)
         let mut fresh = serde_json::to_value(crate::import::ImportDefaults::default()).unwrap_or(Value::Null);
         let mine = serde_json::to_value(&self.import_defaults).unwrap_or(Value::Null);
