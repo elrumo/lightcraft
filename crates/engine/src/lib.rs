@@ -109,6 +109,7 @@ pub mod rename;
 pub mod render_dng;
 pub mod scene_level;
 pub mod segment;
+pub mod share;
 pub mod sidecar;
 pub mod slide;
 pub mod slide_overlay;

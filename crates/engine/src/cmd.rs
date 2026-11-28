@@ -55,6 +55,7 @@ mod query;
 pub mod recheck;
 mod relight;
 pub mod reload;
+mod share;
 pub mod similar;
 mod slideshow;
 pub(crate) mod stand_in;
@@ -177,6 +178,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(layers::specs());
         v.extend(lensblur::specs());
         v.extend(relight::specs());
+        v.extend(share::specs());
         v.extend(flash::specs());
         v.extend(colorize::specs());
         v.extend(enhance::specs());
