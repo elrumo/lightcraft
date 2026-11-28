@@ -431,3 +431,54 @@ fn a_phone_without_the_room_refuses_a_diffusion_model_instead_of_being_ended() {
     assert!(room_error(ExpandModel::Sd15, None).is_none());
     assert!(room_error(ExpandModel::Lama, Some(0)).is_none());
 }
+
+/// Where a frontend runs Stable Diffusion 1.5 (Core ML, 6-bit, the neural accelerator), a phone that may use 2 GB is offered it
+/// for a download of about 0.95 GB, and once it is downloaded it paints in place of the engine's own copy. (One test: the
+/// runner is process-wide.)
+#[cfg(feature = "enhance")]
+#[test]
+fn a_frontends_stable_diffusion_is_offered_downloaded_and_used_first() {
+    use lightcraft_vision::host::{Request, set_runner};
+    let _runner = crate::expand::HOST_RUNNER_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = "sd15-inpaint-coreml";
+    let root = std::env::temp_dir().join(format!("lc-sd15-host-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let phone = |gb: u64| DeviceProfile { class: DeviceClass::Phone, memory_bytes: Some(gb * GB), gpu: true, cores: 6 };
+    let mut s = Session::with_demo();
+    s.enhancer.dir = Some(root.clone());
+    s.set_device(phone(3));
+    let choice = |s: &Session| s.expand_choices().into_iter().find(|c| c.label == ExpandModel::Sd15.label()).unwrap();
+    // no frontend runs models: the engine's own copy needs 4 GB, which this phone may not use
+    set_runner(None);
+    assert!(!s.expand_available(ExpandModel::Sd15) && !choice(&s).available);
+    set_runner(Some(std::sync::Arc::new(|_: &Request<'_>| Err("not run here".to_string()))));
+    // (the app's `hostModels` offers it)
+    s.enhancer.host_models.insert(id.into(), Vec::new());
+    assert!(s.expand_available(ExpandModel::Sd15), "the accelerator's copy needs 2 GB, not 4");
+    s.set_device(phone(1));
+    assert!(!s.expand_available(ExpandModel::Sd15), "1 GB is too little even for it");
+    s.set_device(phone(3));
+    let c = choice(&s);
+    assert!(c.available && !c.ready);
+    assert_eq!(c.download_id, id);
+    assert!((900_000_000..1_000_000_000).contains(&c.download_bytes), "{}", c.download_bytes);
+    assert!(c.restricted, "the licence lists uses that aren't allowed");
+    s.execute("crop.expand", &json!({"on": true})).unwrap();
+    let e = s.expand_job(s.active().unwrap(), Some(ExpandModel::Sd15)).map(|_| ()).unwrap_err();
+    assert!(e.contains(id) && e.contains("1.0 GB"), "the download that is asked for is the conversion: {e}");
+    // downloaded (every file in place): ready, and the engine's own loader isn't used
+    let dir = root.join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in lightcraft_enhance::models::SD15_COREML.files {
+        std::fs::write(dir.join(f.name), b"x").unwrap();
+    }
+    assert!(s.expand_ready(ExpandModel::Sd15) && choice(&s).ready);
+    assert_eq!(s.sd15_host_dir(), Some(dir.clone()));
+    let load = crate::expand::load_diffusion_for_test(ExpandModel::Sd15, &dir);
+    assert!(load.contains("CLIP vocabulary"), "it went to the frontend's painter (these tokenizer files are not real): {load}");
+    // turned off: not ready (the engine's copy isn't here)
+    s.execute("models.setEnabled", &json!({"id": id, "enabled": false})).unwrap();
+    assert!(!s.expand_ready(ExpandModel::Sd15));
+    set_runner(None);
+    let _ = std::fs::remove_dir_all(&root);
+}

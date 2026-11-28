@@ -42,7 +42,7 @@ every model with its size, licence and folder.
 |---|---|---|---|---|
 | **MI-GAN** | ~30 MB (the AI Remove model) | MIT | every device, the browser too | skies, water, foliage, walls; fast |
 | **LaMa** | 208 MB | Apache-2.0 | computers; phones that may use 2 GB | long structures across a wide strip (horizons, shorelines, rows of trees) |
-| **Stable Diffusion 1.5** | 2.1 GB | CreativeML OpenRAIL-M ¹ | computers with 8 GB; phones with a GPU that may use 4 GB (recent iPhones and iPads) | draws new detail at 512 pixels: clouds, waves, grass, more of the scene |
+| **Stable Diffusion 1.5** | 2.1 GB (a native frontend that runs it itself: 0.95 GB, see below) | CreativeML OpenRAIL-M ¹ | computers with 8 GB; phones with a GPU that may use 4 GB (recent iPhones and iPads), or 2 GB where the frontend runs it | draws new detail at 512 pixels: clouds, waves, grass, more of the scene |
 | **Kandinsky 2.2** | 9.0 GB | Apache-2.0 | computers with 16 GB | draws new detail at 768 pixels, guided by the photo itself (its image embedding) |
 | **SDXL** | 6.9 GB | CreativeML Open RAIL++-M ¹ | computers with a GPU and 16 GB, or 32 GB | the most detail, at 1024 pixels |
 | **Classic** | none | (LightCraft's own) | everywhere | plain areas: the photo's edge colours carried outward with its texture; it can't invent shapes |
@@ -90,6 +90,23 @@ Settings and the crop tool make), and `crop.expandModels` (each model with `avai
 `device` profile; `ultra`, the diffusion model Remove's Ultra quality paints with here, or null). The models download with `models.download {"id": …, "acknowledged": true}`,
 only after the user agreed. `crop.drag`, `crop.set`, `crop.straighten` and `crop.aspect` all honour
 Expand.
+
+## Stable Diffusion 1.5 run by a native frontend (Core ML)
+
+On Apple's systems the LightBites app runs Stable Diffusion 1.5 itself (`lightcraft_diffuse::coreml`, the model id
+`sd15-inpaint-coreml`) instead of candle's Metal copy, which holds about 2 GB of GPU buffers on a phone and was ended by iOS
+for it. The frontend runs the four networks (text encoder, VAE encoder, UNet, VAE decoder) on the Neural Engine from a
+conversion with 6-bit weights (0.95 GB of files, about 50 MB of the app's footprint); the engine keeps the tokens, the
+DPM-Solver++ steps, the guidance and the seam, as for candle. The networks are fixed in shape (a 512 × 512 canvas, a batch of
+two), so the canvas is the square frame MI-GAN uses, letterboxed. It is offered where the frontend lists the model in its open
+options (`hostModels`), to a phone that may use 2 GB; `crop.expandModels` says which id to download (`downloadId`) and its
+size. When it is downloaded it paints in place of candle's copy, also for AI Remove's Ultra quality.
+
+Checked 2026-11-27 on an M1 Max: the UNet within 1 to 5 % of candle's 32-bit answer (1.6 % at the middle timesteps), 0.9 s a
+step on the Neural Engine (0.27 s on the GPU, which expands the weights: 3.8 GB of footprint), 20 steps about 19 s; a photo
+with its right 40 % painted looks as candle's does (colour, texture and seam measured, the two pictures sent to the
+maintainer). The first run on a device specializes the UNet for the Neural Engine, which took 8 to 9 minutes on a Mac under a
+load average of 250 and is cached after (0.3 s): not yet shown to the person, and not measured on an iPhone.
 
 ## A painter outside the engine (native frontends)
 

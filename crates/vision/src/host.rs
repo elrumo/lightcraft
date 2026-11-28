@@ -14,6 +14,9 @@ pub enum Units {
     All,
     /// The CPU and the GPU only (a model whose answers are wrong at the accelerator's precision).
     CpuAndGpu,
+    /// The CPU and the neural accelerator only, never the GPU: a model whose weights the GPU expands to 16-bit in
+    /// memory (Stable Diffusion's 6-bit UNet: 3.8 GB of footprint on the GPU against about 50 MB there).
+    NeuralEngine,
 }
 
 impl Units {
@@ -21,6 +24,7 @@ impl Units {
         match self {
             Units::All => "all",
             Units::CpuAndGpu => "cpuAndGPU",
+            Units::NeuralEngine => "cpuAndNeuralEngine",
         }
     }
 }

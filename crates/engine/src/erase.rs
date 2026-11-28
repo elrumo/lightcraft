@@ -275,7 +275,11 @@ impl Session {
 
     /// The diffusion model Ultra paints with now: downloaded, on, and run by this device.
     pub fn ultra_model(&self) -> Option<ExpandModel> {
-        self.ultra_candidates().into_iter().find(|m| !self.enhancer.disabled.contains(m.id()) && self.enhancer.installed(m.id()))
+        // (Stable Diffusion 1.5 also by the frontend's own copy, which a phone can run)
+        self.ultra_candidates().into_iter().find(|m| {
+            (*m == ExpandModel::Sd15 && self.sd15_host_dir().is_some())
+                || (!self.enhancer.disabled.contains(m.id()) && self.enhancer.installed(m.id()))
+        })
     }
 
     /// The diffusion model Ultra asks for: the one that paints now, else the one to download first (`None`: this
@@ -303,12 +307,13 @@ impl Session {
                     return Err(format!(
                         "{NOT_INSTALLED} ({}). Download it (about {:.1} GB, {} licence) when LightCraft offers it, or with `models.download {{\"id\": \"{}\", \"acknowledged\": true}}`.",
                         m.label(),
-                        m.download_bytes() as f64 / 1e9,
+                        self.expand_download_bytes(m) as f64 / 1e9,
                         m.licence().0,
-                        m.id()
+                        self.expand_download_id(m)
                     ));
                 };
-                let dir = self.enhancer.model_dir(model.id()).ok_or("the models folder is not set")?;
+                let host = if model == ExpandModel::Sd15 { self.sd15_host_dir() } else { None };
+                let dir = host.or_else(|| self.enhancer.model_dir(model.id())).ok_or("the models folder is not set")?;
                 Ok(Brush::Diffusion { model, dir })
             }
         }

@@ -672,6 +672,61 @@ pub const DMS46_COREML: ModelSpec = ModelSpec {
     restricted: false,
 };
 
+/// A pinned file of a frontend's model.
+const fn pin(name: &'static str, size: u64, sha256: &'static str) -> FileSpec<'static> {
+    FileSpec { name, size: Some(size), sha256: Some(sha256), max: size }
+}
+
+/// The files of [`SD15_COREML`], flat: each network's compiled Core ML package (`<Network>.mlmodelc/…`) as
+/// `<Network>.coremldata.bin`, `.metadata.json`, `.model.mil`, `.weight.bin` and `.analytics.bin` (the frontend puts the
+/// package's folders back), and CLIP's tokenizer.
+const SD15_COREML_FILES: &[FileSpec<'static>] = &[
+    pin("TextEncoder.analytics.bin", 243, "75be201a7c29994d9fbc1bf1b6956dfa758893193386958dee104bc01b86999d"),
+    pin("TextEncoder.coremldata.bin", 1157, "589ce269ce4e76206d0ea68ee136996889f7a11289bbf4b28aff381e7e89202c"),
+    pin("TextEncoder.metadata.json", 3314, "b0db039bd663d2498fdf129ece4f30a870053d4a82f12fe733a1d651b4682fa5"),
+    pin("TextEncoder.model.mil", 178467, "2d126a2f5c427d93bc4caa39739b483f5291f8aa5d5428693c9923e4929ef012"),
+    pin("TextEncoder.weight.bin", 139910080, "01d5eaa15466582ca00314a1996d16674f7aded5cae78204958ef916ea10ec10"),
+    pin("Unet.analytics.bin", 243, "d065612e065b4cb2cc7171a15361b9fc8a6e1429a6f1d1b30e5227f554a87cf6"),
+    pin("Unet.coremldata.bin", 1590, "3fe341b8d2b04fe4d5343648527cbd81ed8dcd9893d56c4d778cf3a32a8de642"),
+    pin("Unet.metadata.json", 4274, "ecb0060a1e5dd3177b8f29ddee4a17cb1804f1f4cf04a4edf08e17de04619f27"),
+    pin("Unet.model.mil", 977214, "3a9f9bb57aa144a4d8ad64871ec9bcbf1e4b47b89595e5a8ddeaca9b64bb1962"),
+    pin("Unet.weight.bin", 645336256, "95359a651d5c24e0c60d0d11d82170cc1b8fd324c5b19c72047e18b3542f766b"),
+    pin("VAEDecoder.analytics.bin", 243, "9e3e988ff3835543fdc617b62682b7981555ddb8f222012ccf00d4461c11ebf1"),
+    pin("VAEDecoder.coremldata.bin", 1084, "c48321e41175bcbd5ef4c902ff015e09cd0e121bdb096bf5351c5e520861d18d"),
+    pin("VAEDecoder.metadata.json", 3011, "4cc851b0757ff7162baae1195215bd4d39d5daca7bf366b20df2fe25937cfcaa"),
+    pin("VAEDecoder.model.mil", 194902, "f3c0c085f25e3379c8010ceb7e7dbae54bf5d188e75495894216fe825382e282"),
+    pin("VAEDecoder.weight.bin", 98993280, "ca45a093443d3a9719c5f7c61010315e94ffc8019eff27a0eeb52075a05ac752"),
+    pin("VAEEncoder.analytics.bin", 243, "fe1bfeb9218de6f1c9c5519b66ddeb7b9c542910feacd525cc724856a9874069"),
+    pin("VAEEncoder.coremldata.bin", 1088, "fae86f6c074c721ce3bac292ffef82e75668f6b058ebbc7beb3ccfdd9cee694c"),
+    pin("VAEEncoder.metadata.json", 2995, "f9a42537b74d6bd7ad2c39a419b6119ee5e06697074a4e1c911407029d1dc0a4"),
+    pin("VAEEncoder.model.mil", 149285, "0776b04f59518869f41a44f753c5bb89cad121bf5248b2650ddef178289146de"),
+    pin("VAEEncoder.weight.bin", 68338112, "71bf826e5ee1b455462aff0b34e3a469f5f58955ae715708962b1d81db92dc64"),
+    pin("merges.txt", 524619, "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a"),
+    pin("vocab.json", 1059962, "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349"),
+];
+
+/// Stable Diffusion 1.5 Inpainting converted to Core ML, for a frontend that runs it itself on its neural accelerator
+/// (`lightcraft_diffuse::coreml`, which keeps the tokens, the steps and the seam): the UNet and the text encoder palettized
+/// to 6 bits, the VAE in 16 bits, 512 × 512 (about 0.95 GB against the 2.1 GB of [`SD15`], and about 50 MB of the app's
+/// footprint on the Neural Engine, where candle's Metal buffers hold about 2 GB). It is
+/// `mBencheb/ai-offline-photo-tools-sd15-inpaint-coreml` (unofficial; made with Apple's `ml-stable-diffusion` converter from
+/// Runway's weights, CreativeML OpenRAIL-M, read 2026-11-27), mirrored on the maintainer's own S3 with every file pinned
+/// (the licence text travels with the files: `LICENSE.txt`). Its UNet answers within 1 to 5 % of candle's 32-bit answer.
+pub const SD15_COREML: ModelSpec = ModelSpec {
+    id: lightcraft_diffuse::coreml::ID,
+    label: "Stable Diffusion 1.5 Inpainting (Core ML)",
+    purpose: "Generative Expand (Crop ▸ Expand): draws new detail at 512 pixels, run by this device's neural accelerator in a half of the download and almost none of the memory",
+    files: SD15_COREML_FILES,
+    mirrors_env: "LIGHTCRAFT_SD15_COREML_MIRRORS",
+    default_mirrors: &[],
+    licence: "CreativeML OpenRAIL-M",
+    licence_url: "https://huggingface.co/spaces/CompVis/stable-diffusion-license",
+    credit: "Stable Diffusion Inpainting by Robin Rombach and Patrick Esser (Runway, CompVis LMU Munich, Stability AI); Core ML conversion by mBencheb",
+    home_url: "https://huggingface.co/mBencheb/ai-offline-photo-tools-sd15-inpaint-coreml",
+    diffusion: None,
+    restricted: true,
+};
+
 /// Models the engine downloads but never runs: a frontend runs them (Core ML) and lists them in its open options
 /// (`hostModels`), with where to download them. Elsewhere they are not offered.
 pub const HOST_RUN: &[&str] = &[
@@ -687,6 +742,7 @@ pub const HOST_RUN: &[&str] = &[
     YUNET_COREML.id,
     SFACE_COREML.id,
     DMS46_COREML.id,
+    SD15_COREML.id,
 ];
 
 /// Every enhancement model, for listings (the GPU weights only where there is a GPU to run them: Apple's, as are the
@@ -715,6 +771,7 @@ pub const ALL: &[&ModelSpec] = &[
     &YUNET_COREML,
     &SFACE_COREML,
     &DMS46_COREML,
+    &SD15_COREML,
 ];
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub const ALL: &[&ModelSpec] = &[&NOMOS_SPAN_2X, &MIGAN, &LAMA, &DEPTH_SMALL, &DEPTH_BASE, &SURFACE, &SD15, &KANDINSKY, &SDXL];

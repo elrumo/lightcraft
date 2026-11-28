@@ -4934,6 +4934,7 @@ dependencies = [
  "lightcraft-fetch",
  "lightcraft-inpaint",
  "lightcraft-raster",
+ "lightcraft-vision",
  "serde_json",
  "sha2",
  "thiserror 2.0.21",

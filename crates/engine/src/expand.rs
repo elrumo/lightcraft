@@ -83,6 +83,13 @@ fn expand_key(id: PhotoId, d: &lightcraft_develop::DevelopSettings) -> u64 {
 /// Largest picture file taken from a painter outside the engine (bytes).
 const MAX_PICTURE_BYTES: u64 = 64 << 20;
 
+/// Taken by a test that sets the process-wide frontend runner (`lightcraft_vision::host::set_runner`), so two don't race.
+#[cfg(test)]
+pub(crate) static HOST_RUNNER_TEST: Mutex<()> = Mutex::new(());
+
+/// The id of the frontend's Core ML Stable Diffusion 1.5 among the downloads.
+const SD15_HOST_ID: &str = "sd15-inpaint-coreml";
+
 /// Whether this build runs in a browser (one pass at 512, on the page's thread).
 const WEB: bool = cfg!(target_arch = "wasm32");
 
@@ -238,6 +245,9 @@ pub struct ExpandChoice {
     /// The user turned its model off in Settings → AI Models.
     pub disabled: bool,
     pub download_bytes: u64,
+    /// The id `models.download` takes for it on this device: its own, or a conversion this device's frontend runs
+    /// ([`lightcraft_diffuse::coreml::ID`] for Stable Diffusion 1.5).
+    pub download_id: &'static str,
     pub licence: &'static str,
     pub credit: &'static str,
     /// Its licence restricts how it may be used (OpenRAIL): the download says so.
@@ -362,6 +372,13 @@ fn load_diffusion(model: ExpandModel, dir: &std::path::Path, mon: &Monitor<'_>) 
 #[cfg(feature = "enhance")]
 pub(crate) fn load_diffusion_for(model: ExpandModel, dir: &std::path::Path, mon: &Monitor<'_>, removal: bool) -> Result<Box<dyn Painter>, String> {
     use lightcraft_diffuse::{Target, kandinsky, sd};
+    // the frontend's Core ML copy: its networks are the frontend's, which holds almost no memory of the app's
+    if model == ExpandModel::Sd15 && lightcraft_diffuse::coreml::is_host_dir(dir) {
+        let r = if removal { sd::Recipe::for_removal(sd::Kind::Sd15, true) } else { sd::Recipe::for_kind(sd::Kind::Sd15, true) };
+        return lightcraft_diffuse::coreml::HostStableDiffusion::load(dir, r)
+            .map(|m| Box::new(m) as Box<dyn Painter>)
+            .map_err(|e| e.into_erase(model.label()).to_string());
+    }
     // (on a phone iOS ends an app that goes over its limit: ask what is left now, after giving back what the allocator keeps)
     crate::memory::release();
     if let Some(e) = room_error(model, lightcraft_sysmem::available_memory()) {
@@ -381,6 +398,12 @@ pub(crate) fn load_diffusion_for(model: ExpandModel, dir: &std::path::Path, mon:
         _ => return Err(format!("{} isn't a diffusion model", model.label())),
     };
     r.map_err(|e| e.into_erase(model.label()).to_string())
+}
+
+/// What [`load_diffusion_for`] says of the folder `dir` (for a test of which painter it went to).
+#[cfg(all(test, feature = "enhance"))]
+pub(crate) fn load_diffusion_for_test(model: ExpandModel, dir: &std::path::Path) -> String {
+    load_diffusion_for(model, dir, &Monitor::NONE, false).err().unwrap_or_default()
 }
 
 #[cfg(not(feature = "enhance"))]
@@ -460,9 +483,39 @@ impl Session {
         }
     }
 
-    /// Whether `model` runs on this device.
+    /// Whether `model` runs on this device. Stable Diffusion 1.5 also runs on a phone with a neural accelerator for it
+    /// (its frontend runs it from 6-bit weights, about 50 MB of the app's footprint) that may use 2 GB, where the engine's
+    /// own copy wants 4 GB.
     pub fn expand_available(&self, model: ExpandModel) -> bool {
         model.fits(&self.device)
+            || (model == ExpandModel::Sd15
+                && self.sd15_host_offered()
+                && self.device.class == DeviceClass::Phone
+                && self.device.has_memory(2 * GB, false))
+    }
+
+    /// Whether a frontend runs Stable Diffusion 1.5 here (Core ML) and says where to download it.
+    pub fn sd15_host_offered(&self) -> bool {
+        cfg!(feature = "enhance") && lightcraft_vision::host::available() && self.enhancer.host_models.contains_key(SD15_HOST_ID)
+    }
+
+    /// The folder of the frontend's Stable Diffusion 1.5 when it runs models, it is downloaded and it is on.
+    pub(crate) fn sd15_host_dir(&self) -> Option<std::path::PathBuf> {
+        self.enhancer.host_dir(SD15_HOST_ID)
+    }
+
+    /// What downloading `model` here costs: Stable Diffusion 1.5's conversion where a frontend runs it, else its own files.
+    pub fn expand_download_bytes(&self, model: ExpandModel) -> u64 {
+        #[cfg(feature = "enhance")]
+        if model == ExpandModel::Sd15 && self.sd15_host_offered() {
+            return lightcraft_enhance::models::SD15_COREML.bytes();
+        }
+        model.download_bytes()
+    }
+
+    /// The id `models.download` takes for `model` here.
+    pub fn expand_download_id(&self, model: ExpandModel) -> &'static str {
+        if model == ExpandModel::Sd15 && self.sd15_host_offered() { SD15_HOST_ID } else { model.id() }
     }
 
     /// Whether LaMa's file is in place and the user hasn't turned it off.
@@ -501,6 +554,7 @@ impl Session {
             ExpandModel::Classic => true,
             ExpandModel::MiGan => self.expand_available(model) && self.eraser_ready(),
             ExpandModel::Lama => self.lama_ready(),
+            ExpandModel::Sd15 if self.sd15_host_dir().is_some() => self.expand_available(model),
             m => self.expand_available(m) && !self.enhancer.disabled.contains(m.id()) && self.enhancer.installed(m.id()),
         }
     }
@@ -554,7 +608,8 @@ impl Session {
                     available: self.expand_available(m),
                     ready: self.expand_ready(m),
                     disabled: m != ExpandModel::Classic && self.enhancer.disabled.contains(m.id()),
-                    download_bytes: m.download_bytes(),
+                    download_bytes: self.expand_download_bytes(m),
+                    download_id: self.expand_download_id(m),
                     licence,
                     credit,
                     restricted: m.restricted(),
@@ -571,9 +626,9 @@ impl Session {
         format!(
             "{NOT_INSTALLED} ({}). Download it (about {:.1} GB, {} licence) when LightCraft offers it, or with `models.download {{\"id\": \"{}\", \"acknowledged\": true}}`.",
             model.label(),
-            model.download_bytes() as f64 / 1e9,
+            self.expand_download_bytes(model) as f64 / 1e9,
             model.licence().0,
-            model.id()
+            self.expand_download_id(model)
         )
     }
 
@@ -606,6 +661,10 @@ impl Session {
                     None if self.lama_ready() => Brush::LamaFile { file: self.lama_file().ok_or_else(lama_missing)?, slot: self.expand.lama.clone() },
                     None => return Err(lama_missing()),
                 }
+            }
+            // the frontend's copy of Stable Diffusion 1.5 (the neural accelerator, almost no memory) first
+            ExpandModel::Sd15 if self.sd15_host_dir().is_some() => {
+                Brush::Diffusion(self.sd15_host_dir().ok_or("Stable Diffusion 1.5 isn't downloaded")?)
             }
             m => {
                 if self.enhancer.disabled.contains(m.id()) {

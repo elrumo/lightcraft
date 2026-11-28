@@ -799,6 +799,7 @@ mod backend_tests {
     fn a_frontends_conversion_checks_photos_with_the_models_own_scores() {
         use lightcraft_vision::host::{Request, set_runner};
         use lightcraft_vision::nsfw::HOST_ID;
+        let _runner = crate::expand::HOST_RUNNER_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = std::env::temp_dir().join(format!("lc-sensitive-host-{}", std::process::id()));
         std::fs::create_dir_all(root.join(HOST_ID)).unwrap();
         for f in ["Manifest.json", "model.mlmodel", "weight.bin"] {

@@ -13,6 +13,7 @@ workspace = true
 lightcraft-raster = { workspace = true }
 lightcraft-inpaint = { workspace = true }
 lightcraft-erase = { workspace = true }
+lightcraft-vision = { workspace = true }
 lightcraft-fetch = { workspace = true }
 candle-core = { workspace = true }
 candle-nn = { workspace = true }
