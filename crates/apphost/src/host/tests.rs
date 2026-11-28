@@ -635,6 +635,12 @@ fn presets_profiles_and_versions_preview() {
     assert!(h.reply_to(5)["result"]["slot"].as_str().unwrap().starts_with("variant:"));
     h.submit(&req(6, "render.variant", json!({"edge": 96}))).unwrap();
     assert!(h.reply_to(6)["error"].is_object(), "nothing to preview");
+    // settings someone shared, over the photo as it is: a picture of their own, and a value that is no object is no preview
+    h.submit(&req(7, "render.variant", json!({"merge": {"light": {"exposure": 1.0}}, "edge": 96}))).unwrap();
+    let shared = h.reply_to(7)["result"]["slot"].as_str().unwrap().to_string();
+    assert!(shared.starts_with("variant:") && shared != slot, "{shared}");
+    h.submit(&req(8, "render.variant", json!({"merge": 5, "edge": 96}))).unwrap();
+    assert!(h.reply_to(8)["error"].is_object(), "a merge is an object");
 }
 
 // A preset's preview is of the original photo: applying presets (a B&W one) leaves every preset's picture as it was.

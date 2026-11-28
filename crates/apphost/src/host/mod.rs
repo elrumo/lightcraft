@@ -1107,6 +1107,9 @@ impl Engine {
                     let photo = self.session.catalog.photo(id).ok_or_else(|| bad("no such photo"))?;
                     let step = usize::try_from(h).ok().and_then(|h| photo.history.get(h)).ok_or_else(|| bad("no such history step"))?;
                     (*step.settings).clone()
+                } else if let Some(m) = p.get("merge").filter(|m| m.is_object()) {
+                    // settings someone shared, over the photo as it is (the import sheet's preview of a link)
+                    d.merged(m).map_err(|e| bad(&e.to_string()))?
                 } else if p.get("original").and_then(Value::as_bool) == Some(true) {
                     // as imported, before any edit (the Before of a before/after)
                     self.session.catalog.photo(id).ok_or_else(|| bad("no such photo"))?.import_defaults()
@@ -1114,7 +1117,7 @@ impl Engine {
                     // the photo as it is (Compare, Survey, the filmstrip: several photos large at once)
                     (*d).clone()
                 } else {
-                    return Err(bad("give `preset`, `profile`, `version`, `history`, `original: true` or `edited: true`"));
+                    return Err(bad("give `preset`, `profile`, `version`, `history`, `merge`, `original: true` or `edited: true`"));
                 };
                 // `level: "preview"` draws from the preview-level source (up to 2560 px) when `edge` is past a thumbnail's 512
                 // (a video of the edit); the default is the thumbnail level, as the browsers' pictures are
