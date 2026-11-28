@@ -324,7 +324,9 @@ fn set_pack(s: &mut Session, p: &Value) -> Result<Value> {
         let redraw: Vec<PhotoId> = s
             .catalog
             .photos()
-            .filter(|p| is_pack_profile(&p.develop.profile.id) && (arrived.contains(&p.develop.profile.id) || changed.contains(&p.develop.profile.id)))
+            .filter(|p| {
+                is_pack_profile(&p.develop.profile.id) && (arrived.contains(&p.develop.profile.id) || changed.contains(&p.develop.profile.id))
+            })
             .map(|p| p.id)
             .collect();
         for photo in redraw {
