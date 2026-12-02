@@ -98,6 +98,7 @@ pub mod preset_import;
 pub mod preset_luminar;
 pub mod preset_review;
 pub mod presets;
+mod process_update;
 pub mod print;
 pub mod print_color;
 pub mod print_pdf;
@@ -321,6 +322,9 @@ pub struct Session {
     pub hidden: hidden::HiddenLock,
     /// Blur the photos the sensitive-content model flagged in the grid (`library.setBlurSensitive`; synced).
     pub blur_sensitive: bool,
+    /// Photos a developer pinned to an older rendering process (`develop.setProcess`), which the automatic update to the
+    /// latest one leaves where they are ([`process_update`]). Saved with the library's preferences.
+    pub(crate) process_pins: std::collections::BTreeMap<PhotoId, lightcraft_develop::ProcessVersion>,
     /// The view last worked out, the catalog's revision then, and the photos in it before stacks are arranged.
     /// A small edit is followed from it: only the photos the edit touched are asked about again and put at their
     /// place in the order ([`Session::visible`]). It is also what a held view holds ([`Session::hold_view`]).
@@ -637,6 +641,7 @@ impl Session {
             hold_view: false,
             hidden: Default::default(),
             blur_sensitive: true,
+            process_pins: Default::default(),
             base: None,
             view_followed: 0,
             view_worked_out: 0,

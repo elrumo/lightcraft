@@ -5,7 +5,9 @@
 Every photo's develop settings record the **rendering process** they are interpreted by
 (`DevelopSettings::process`, a `ProcessVersion` in `crates/develop/src/settings.rs`). Lightroom calls
 this the process version. It lets the look of LightCraft improve (a new default tone curve, issue #146;
-stronger Light sliders, issue #196) without changing a single photo someone has already edited.
+stronger Light sliders, issue #196) with a record of which rendering each photo's settings were made for. Every
+photo is moved to the latest process automatically ([Automatic update](#automatic-update)); a developer can pin
+one photo to an older process to compare them (`develop.setProcess`).
 
 | Process | What it changes |
 |---|---|
@@ -28,8 +30,9 @@ The restored legacy branch points cover tone-base filtering, sharpening and deha
 **A change that alters how existing settings render ships as a new process. V1 is frozen.**
 
 - A deliberate change of look (tone model, slider response, default curve, how a stage interprets a
-  value) goes into a new process. Photos stay on the process they have until someone runs Update to
-  Current Process (or Reset).
+  value) goes into a new process. The older processes stay implemented, so a pinned photo, a library
+  opened by an older build and a History step keep drawing as they did; the photos of a library move to
+  the new process the next time it is opened ([Automatic update](#automatic-update)).
 - Bug fixes that make output correct where it was broken (a crash, NaN or black output, a decoder
   error, CPU and GPU disagreeing) are not looks and can land in place, as before.
 - Changes to how a file is decoded or which camera colour it gets change the source, not how settings
@@ -85,6 +88,8 @@ are released and keep the blocks (`tests_legacy` locks V1 and V2); Update to Cur
 | An explicit but damaged process value | V1 |
 | Reset (`develop.reset`) | the latest |
 | Reset of a section or a slider | unchanged |
+| Opening a library, another device's changes arriving (sync) | the latest, for every photo on an older one but those pinned ([Automatic update](#automatic-update)) |
+| `develop.setProcess` (a developer's tool) | the one chosen, as one undo step; pinned there unless it is the latest |
 | Update to Current Process (`develop.updateProcess`) | the latest, for photos on an older one; one undo step. The menu item follows the selection; a call with `ids` / `id` acts on those photos whatever is selected |
 | Virtual copy, duplicate | the source's |
 | Copy / paste / sync / Auto Sync / presets | unchanged (see below) |
@@ -110,6 +115,31 @@ and costs nothing else: the rest of the settings load from the catalog, a
 snapshot, the op log or an `lc:settings` sidecar as usual. The damaged value isn't kept: the photo is
 saved as V1.
 
+## Automatic update
+
+Every photo renders with the latest process. When a library opens, and when another device's changes
+arrive through sync (once the server's library has been read, never during a slider drag), each photo on
+an older process than this build's latest is moved to it (`Session::update_outdated_processes`,
+`crates/engine/src/process_update.rs`). It is LightCraft's own bookkeeping, like a decode filling in a
+raw's as-shot white: saved and synced, but not an undo step, no History entry, and the photo's edit time
+is kept (the process is not an edit). Its sliders keep their values; its look can change, as with Update to
+Current Process. A large library is moved in pieces of 1,000 photos, each written to the log before the
+next, then the log is folded into a snapshot. Cached thumbnails and previews of the moved photos are
+keyed by process and are drawn again as they are needed.
+
+Why: a photo left on an older process drew the newer sliders' fixes the old way. Highlights and Shadows on
+V5, on a dark frame, barely moved the photo, while photos of the same camera imported later on V9 answered
+as expected; nothing in the editor said why.
+
+**Pins.** `develop.setProcess {id?, process}` (any process from V1 to the latest) puts a photo on that
+process as one undo step and, unless it is the latest, pins it there: the automatic update leaves it. The
+pins are saved with the library's preferences (`prefs.json`, `processPins`: photo id to process). A pin is
+dropped when its photo is gone or no longer on the pinned process (Reset, Update to Current Process, an
+undo, `develop.setProcess` with the latest), and then the photo moves with the others. A frontend offers it
+only to developers.
+
+A number above this build's latest (a newer LightCraft's) is never moved down.
+
 ## Storage
 
 The process is always saved as `"process": <number>` in settings JSON, including V1 and the
@@ -120,6 +150,7 @@ changes settings hashes; cached previews may be regenerated after migration.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-02 | minor | Every photo moves to the latest process automatically, when the library opens and after sync brings changes in; `develop.setProcess` pins a photo to any process for comparisons |
 | 2026-11-15 | minor | Upstream v0.21.1 merged: upstream's V5 to V8 become V6 to V9 here (raw highlight roll-off, joint colour noise reduction, crystal grain, Highlights / Shadows lettering); V9 is the latest. Upstream's V3 (pixel-scale sharpening) and V4 (calibrated Contrast and Blacks) are not adopted: V3 and V4 keep this fork's meanings. Upstream's AI mask edge and first-Intersect fixes landed in place |
 | 2026-11-08 | minor | V9 (upstream's V8): the Highlights/Shadows base keeps the gaps in dark lettering (#3460) |
 | 2026-11-07 | minor | V8 (upstream's V7): film grain from crystal layers ([grain.md](grain.md)); V1 to V7 keep their grain |

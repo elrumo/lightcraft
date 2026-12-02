@@ -264,6 +264,30 @@ fn set_aspect(d: &mut DevelopSettings, w: f64, h: f64, aspect: Option<(u32, u32)
     d.crop.geometry = if d.crop.expand { crop_cover_angle(w, h, angle, a) } else { crop_fit_angle(w, h, angle, a) };
 }
 
+/// `develop.setProcess`.
+fn set_process(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "develop.setProcess";
+    let process = p
+        .get("process")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .map(ProcessVersion)
+        .filter(|v| v.is_known())
+        .ok_or_else(|| bad(C, format!("`process` is one of 1 to {}", ProcessVersion::LATEST.0)))?;
+    let id = match named_photos(s, p, C)? {
+        Some(ids) => *ids.first().ok_or_else(|| bad(C, "no photo"))?,
+        None => active(s, C)?,
+    };
+    let d = s.develop_of(id).ok_or_else(|| bad(C, format!("no such photo {}", id.0)))?;
+    if d.process != process {
+        let label = format!("Process Version {}", process.0);
+        let op = s.develop_op(id, DevelopSettings { process, ..(*d).clone() }, &label).ok_or_else(|| bad(C, format!("no such photo {}", id.0)))?;
+        s.commit(&label, op)?;
+    }
+    s.pin_process(id, process);
+    Ok(json!({"id": id.0, "process": process, "pinned": process != ProcessVersion::LATEST}))
+}
+
 /// Photo `id` is on an older rendering process than [`ProcessVersion::LATEST`].
 fn outdated(s: &Session, id: PhotoId) -> bool {
     s.catalog.photo(id).is_some_and(|p| p.develop.process.is_outdated())
@@ -530,6 +554,18 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     Ok(json!({"changed": n, "process": ProcessVersion::LATEST}))
                 }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "develop.setProcess",
+                "Set Rendering Process",
+                [],
+                None,
+                "{id?, process} — a developer's tool for comparing processes: puts photo `id` (else the active photo) on rendering process `process` (1 to the latest) as one undo step, and pins it there: the automatic update to the latest process (docs/process-versions.md) leaves it until it is set to the latest again, Reset or Update to Current Process → {id, process, pinned}",
+                has_active,
+                set_process
             )
         },
         cmd!(

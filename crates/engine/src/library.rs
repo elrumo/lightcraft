@@ -450,6 +450,9 @@ struct PrefsFile {
     search_helper_usage: Option<String>,
     /// Blur the possibly sensitive photos in the grid (`library.setBlurSensitive`; missing = on).
     blur_sensitive: Option<bool>,
+    /// Photos pinned to an older rendering process, by id (`develop.setProcess`): the automatic update leaves them.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    process_pins: std::collections::BTreeMap<u64, lightcraft_develop::ProcessVersion>,
     /// Photos the person marked sensitive (`true`) or not (`false`), by content hash (`photo.markSensitive`).
     sensitive_marks: std::collections::BTreeMap<String, bool>,
     /// Slideshow playback settings.
@@ -832,6 +835,7 @@ impl Session {
         let _ = self.set_depth_backend(prefs.depth_backend.as_deref().unwrap_or("auto"));
         let _ = self.set_depth_size(prefs.depth_size.as_deref().unwrap_or("small"));
         self.blur_sensitive = prefs.blur_sensitive.unwrap_or(true);
+        self.process_pins = prefs.process_pins.into_iter().map(|(id, v)| (lightcraft_catalog::PhotoId(id), v)).collect();
         self.vision.set_sensitive_marks(prefs.sensitive_marks);
         // (locked, whatever the last library was)
         self.hidden = crate::hidden::HiddenLock::for_library(prefs.hidden_password.filter(|h| h.starts_with("$argon2")));
@@ -1020,6 +1024,12 @@ impl Session {
         // stand-ins made before their DNG said the host's decoder corrected the lens lose a lens profile that corrected it twice
         if on_disk {
             crate::cmd::stand_in::drop_second_lens_corrections(self);
+        }
+        // every photo renders with the latest process, but for those a developer pinned (docs/process-versions.md)
+        if self.update_outdated_processes() > 0
+            && let Err(e) = self.persist()
+        {
+            log::error!("library: {e}");
         }
         // smart previews written by an older camera-look fit are brought up to date in the background
         #[cfg(not(target_arch = "wasm32"))]
@@ -1428,6 +1438,7 @@ impl Session {
             search_helper_once: self.vision.helper_once.clone(),
             search_helper_usage: Some(self.vision.helper_usage.key().to_string()),
             blur_sensitive: Some(self.blur_sensitive),
+            process_pins: self.process_pins.iter().map(|(id, v)| (id.0, *v)).collect(),
             sensitive_marks: self.vision.sensitive_marks.clone(),
             slideshow: self.slideshow.clone(),
             slide_layout: self.slide_layout.clone(),

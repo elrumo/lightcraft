@@ -278,3 +278,73 @@ fn update_to_current_process_checks_named_photos_not_the_selection() {
     // `ids: null` names nothing: the selection decides (and there is none)
     assert!(matches!(s.execute("develop.updateProcess", &json!({"ids": null})), Err(EngineError::Disabled(..))));
 }
+
+/// Photos on an older process move to the latest when the library opens (a V5 photo drew Highlights and Shadows by the
+/// old window, which barely moved a dark frame), but for one a developer pinned with `develop.setProcess`.
+#[test]
+fn opening_a_library_moves_older_photos_to_the_latest_process_but_pinned_ones() {
+    let dir = std::env::temp_dir().join(format!("lc-process-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new();
+    s.open_library(&dir, true).unwrap();
+    let ids: Vec<PhotoId> = s.visible_cloned().into_iter().take(3).collect();
+    let (old, pinned, newer) = (ids[0], ids[1], ids[2]);
+    put(&mut s, old, ProcessVersion(5), 0.4);
+    put(&mut s, newer, NEWER, 0.2);
+    let edited = s.catalog.photo(old).unwrap().edited.clone();
+    let history = s.catalog.photo(old).unwrap().history.len();
+    // the developer's pick: one undo step, pinned
+    let r = s.execute("develop.setProcess", &json!({"id": pinned.0, "process": 5})).unwrap();
+    assert_eq!((r["process"].as_u64(), r["pinned"].as_bool()), (Some(5), Some(true)));
+    assert_eq!(process(&s, pinned), ProcessVersion(5));
+    s.persist().unwrap();
+    drop(s);
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    assert_eq!(process(&s, old), ProcessVersion::LATEST, "moved to the latest");
+    assert_eq!(s.develop_of(old).unwrap().light.exposure, 0.4, "the sliders keep their values");
+    let p = s.catalog.photo(old).unwrap();
+    assert_eq!((p.edited.clone(), p.history.len()), (edited, history), "not an edit: no History step, the edit time kept");
+    assert!(s.undo.is_empty());
+    assert_eq!(process(&s, pinned), ProcessVersion(5), "a pinned photo stays");
+    assert_eq!(process(&s, newer), NEWER, "never moved down");
+    // it is saved: the next open finds them so
+    s.persist().unwrap();
+    drop(s);
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    assert_eq!((process(&s, old), process(&s, pinned)), (ProcessVersion::LATEST, ProcessVersion(5)));
+    // set to the latest again, the pin goes, and the next open moves it no more
+    let r = s.execute("develop.setProcess", &json!({"id": pinned.0, "process": ProcessVersion::LATEST.0})).unwrap();
+    assert_eq!(r["pinned"].as_bool(), Some(false));
+    assert!(s.process_pins.is_empty());
+    // a pinned photo moved off its process another way (Update to Current Process) loses its pin
+    s.execute("develop.setProcess", &json!({"id": pinned.0, "process": 3})).unwrap();
+    s.execute("develop.updateProcess", &json!({"ids": [pinned.0]})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(process(&s, pinned), ProcessVersion::LATEST);
+    s.persist().unwrap();
+    drop(s);
+    let mut s = Session::new();
+    s.open_library(&dir, false).unwrap();
+    assert!(s.process_pins.is_empty(), "{:?}", s.process_pins);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_process_takes_only_known_processes() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    select(&mut s, &[id]);
+    for bad in [json!(0), json!(ProcessVersion::LATEST.0 + 1), json!("5"), json!(null)] {
+        assert!(matches!(s.execute("develop.setProcess", &json!({"process": bad})), Err(EngineError::BadParams { .. })), "{bad}");
+    }
+    let undo = s.undo.len();
+    s.execute("develop.setProcess", &json!({"process": 2})).unwrap();
+    assert_eq!((process(&s, id), s.undo.len()), (ProcessVersion(2), undo + 1));
+    assert!(!s.catalog.photo(id).unwrap().is_edited(), "the process is not an edit");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(process(&s, id), ProcessVersion::LATEST);
+}

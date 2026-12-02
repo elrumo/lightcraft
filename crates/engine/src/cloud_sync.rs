@@ -1779,6 +1779,7 @@ impl Session {
             return Vec::new();
         }
         let Some(mut st) = self.sync.take() else { return Vec::new() };
+        let revision = self.catalog.revision;
         self.media.thumb_tick = self.media.thumb_tick.wrapping_add(1);
         if self.interaction.is_none() {
             if let Some(page) = st.held_snapshot.take() {
@@ -1900,7 +1901,18 @@ impl Session {
             return self.finish_leaving(st, tasks);
         }
         self.sync = Some(st);
+        self.processes_after_sync(revision);
         tasks
+    }
+
+    /// Photos another device's changes brought in (or put back) on an older rendering process move to the latest, as
+    /// they do when the library opens ([`Session::update_outdated_processes`]). Not while the server's library is still
+    /// being read or waits for a choice, nor during a slider drag.
+    fn processes_after_sync(&mut self, revision: u64) {
+        let settled = self.sync.as_ref().is_some_and(|st| st.config.filling.is_none() && st.conflict.is_none() && !st.config.leaving && !st.config.wiping);
+        if self.catalog.revision != revision && settled && self.interaction.is_none() {
+            self.update_outdated_processes();
+        }
     }
 
     /// Plan photo file transfers (when the library or what to keep changed) and start some: the
@@ -2319,6 +2331,7 @@ impl Session {
     /// A finished task.
     pub fn sync_done(&mut self, done: Done) {
         let Some(mut st) = self.sync.take() else { return };
+        let revision = self.catalog.revision;
         if st.control.as_ref().is_some_and(|(id, _)| *id == done.id) {
             if let Some((_, c)) = st.control.take() {
                 self.control_done(&mut st, c, &done);
@@ -2341,6 +2354,7 @@ impl Session {
             self.job_done(&mut st, job, &done);
         }
         self.sync = Some(st);
+        self.processes_after_sync(revision);
         if let Err(e) = self.persist() {
             log::error!("sync: {e}");
         }
