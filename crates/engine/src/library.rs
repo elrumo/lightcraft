@@ -1025,8 +1025,12 @@ impl Session {
         if on_disk {
             crate::cmd::stand_in::drop_second_lens_corrections(self);
         }
-        // every photo renders with the latest process, but for those a developer pinned (docs/process-versions.md)
-        if self.update_outdated_processes() > 0
+        // every photo renders with the latest process, but for those a developer pinned (docs/process-versions.md). A
+        // synced library's move a piece at a time once it is open: each photo moved is its whole settings queued for the
+        // server, and moving 200,000 while it opened kept a phone on "Opening your library…" (0.8.5)
+        if self.sync.as_ref().is_some_and(|st| !st.config.library.is_empty()) {
+            self.process_update_due = true;
+        } else if self.update_outdated_processes() > 0
             && let Err(e) = self.persist()
         {
             log::error!("library: {e}");

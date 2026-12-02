@@ -1905,13 +1905,25 @@ impl Session {
         tasks
     }
 
-    /// Photos another device's changes brought in (or put back) on an older rendering process move to the latest, as
-    /// they do when the library opens ([`Session::update_outdated_processes`]). Not while the server's library is still
-    /// being read or waits for a choice, nor during a slider drag.
+    /// Photos on an older rendering process move to the latest ([`Session::update_outdated_processes`]): those the library
+    /// opened with and those another device's changes bring in (or put back). A piece of `process_update::CHUNK` at a
+    /// time, once the outbox has room: each photo moved queues its whole settings for the server, so a library of 200,000
+    /// moved at once queued a gigabyte, written again with every save until it was sent. Not while the server's library is
+    /// still being read or waits for a choice, nor during a slider drag.
     fn processes_after_sync(&mut self, revision: u64) {
-        let settled = self.sync.as_ref().is_some_and(|st| st.config.filling.is_none() && st.conflict.is_none() && !st.config.leaving && !st.config.wiping);
-        if self.catalog.revision != revision && settled && self.interaction.is_none() {
-            self.update_outdated_processes();
+        if self.catalog.revision != revision {
+            self.process_update_due = true;
+        }
+        let Some(st) = self.sync.as_ref() else { return };
+        let settled = st.config.filling.is_none() && st.conflict.is_none() && !st.config.leaving && !st.config.wiping;
+        let room = st.outbox.len() < crate::process_update::CHUNK;
+        if self.process_update_due
+            && settled
+            && room
+            && self.interaction.is_none()
+            && self.update_outdated_processes_upto(crate::process_update::CHUNK) == 0
+        {
+            self.process_update_due = false;
         }
     }
 

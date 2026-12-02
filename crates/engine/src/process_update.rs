@@ -10,8 +10,8 @@ use lightcraft_develop::{DevelopSettings, ProcessVersion};
 
 use crate::Session;
 
-/// Photos moved per op written to the log.
-const CHUNK: usize = 1000;
+/// Photos moved per op written to the log, and per piece a synced library sends.
+pub(crate) const CHUNK: usize = 1000;
 
 impl Session {
     /// Moves every photo on an older rendering process than [`ProcessVersion::LATEST`] to it, as LightCraft's own
@@ -19,6 +19,12 @@ impl Session {
     /// edit). Photos pinned to the process they are on (`develop.setProcess`) stay; a pin whose photo is gone or has
     /// moved off it since (Reset, Update to Current Process, an undo) is dropped. Returns how many photos moved.
     pub(crate) fn update_outdated_processes(&mut self) -> usize {
+        self.update_outdated_processes_upto(usize::MAX)
+    }
+
+    /// [`Session::update_outdated_processes`] for at most `limit` photos: a synced library's piece
+    /// ([`Session::processes_after_sync`]).
+    pub(crate) fn update_outdated_processes_upto(&mut self, limit: usize) -> usize {
         let before = self.process_pins.len();
         let catalog = &self.catalog;
         self.process_pins.retain(|id, v| catalog.photo(*id).is_some_and(|p| p.develop.process == *v));
@@ -29,7 +35,7 @@ impl Session {
         }
         let pins = &self.process_pins;
         let ids: Vec<PhotoId> =
-            self.catalog.photos().filter(|p| p.develop.process.is_outdated() && !pins.contains_key(&p.id)).map(|p| p.id).collect();
+            self.catalog.photos().filter(|p| p.develop.process.is_outdated() && !pins.contains_key(&p.id)).map(|p| p.id).take(limit).collect();
         let mut moved = 0;
         // (in pieces, each written to the log before the next: a library of 200,000 photos on V1 is one op per photo, and
         // as one batch the copies of every photo's settings it holds until written cost hundreds of MB, too much on a phone)

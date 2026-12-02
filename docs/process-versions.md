@@ -124,7 +124,11 @@ an older process than this build's latest is moved to it (`Session::update_outda
 raw's as-shot white: saved and synced, but not an undo step, no History entry, and the photo's edit time
 is kept (the process is not an edit). Its sliders keep their values; its look can change, as with Update to
 Current Process. A large library is moved in pieces of 1,000 photos, each written to the log before the
-next, then the log is folded into a snapshot. Cached thumbnails and previews of the moved photos are
+next, then the log is folded into a snapshot. A synced library is not moved while it opens: each photo moved
+queues its whole settings for the server (about 5.5 KB), and the queue is written again with every save until
+it is sent, so moving a library of 200,000 at once kept a phone on "Opening your library…" (0.8.5). Its photos
+move a piece of 1,000 at a time once it is open, each piece when the queue has room for it, that is when the
+server has taken the last (`Session::processes_after_sync`). Cached thumbnails and previews of the moved photos are
 keyed by process and are drawn again as they are needed.
 
 Why: a photo left on an older process drew the newer sliders' fixes the old way. Highlights and Shadows on

@@ -98,10 +98,10 @@ pub mod preset_import;
 pub mod preset_luminar;
 pub mod preset_review;
 pub mod presets;
-mod process_update;
 pub mod print;
 pub mod print_color;
 pub mod print_pdf;
+mod process_update;
 pub mod profile_db;
 pub mod profile_refs;
 pub mod proof;
@@ -325,6 +325,9 @@ pub struct Session {
     /// Photos a developer pinned to an older rendering process (`develop.setProcess`), which the automatic update to the
     /// latest one leaves where they are ([`process_update`]). Saved with the library's preferences.
     pub(crate) process_pins: std::collections::BTreeMap<PhotoId, lightcraft_develop::ProcessVersion>,
+    /// A synced library may have photos on an older process left to move: they go a piece at a time, as the server
+    /// takes them ([`Session::processes_after_sync`]).
+    pub(crate) process_update_due: bool,
     /// The view last worked out, the catalog's revision then, and the photos in it before stacks are arranged.
     /// A small edit is followed from it: only the photos the edit touched are asked about again and put at their
     /// place in the order ([`Session::visible`]). It is also what a held view holds ([`Session::hold_view`]).
@@ -642,6 +645,7 @@ impl Session {
             hidden: Default::default(),
             blur_sensitive: true,
             process_pins: Default::default(),
+            process_update_due: false,
             base: None,
             view_followed: 0,
             view_worked_out: 0,

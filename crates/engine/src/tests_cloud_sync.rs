@@ -3315,3 +3315,41 @@ fn originals_asked_by_id_need_a_synced_library() {
     let e = s.execute("sync.downloadOriginals", &json!({"ids": [id.0]})).unwrap_err().to_string();
     assert!(e.contains("isn't synced"), "{e}");
 }
+
+/// Photos of a synced library on an older rendering process (HB-621) are not moved while it opens: each one moved queues
+/// its whole settings for the server, and 0.8.5 moving a whole server library at once kept a phone on "Opening your
+/// library…". They move a piece at a time, each once the server has taken the last, and all of them get there.
+#[test]
+fn a_synced_librarys_older_photos_move_in_pieces_after_it_opens() {
+    use crate::process_update::CHUNK;
+    use lightcraft_develop::{DevelopSettings, ProcessVersion};
+    let mut f = Fake::new();
+    let (mut a, root, ids) = first_device("process-pieces", &mut f);
+    let base = (**a.catalog.photo(ids[0]).unwrap()).clone();
+    for _ in 0..2 * CHUNK + 500 {
+        let mut p = base.clone();
+        p.id = a.catalog.alloc_photo_id();
+        p.develop = std::sync::Arc::new(DevelopSettings { process: ProcessVersion(5), ..(*p.develop).clone() });
+        a.apply_system(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    a.persist().unwrap();
+    let outdated = |s: &Session| s.catalog.photos().filter(|p| p.develop.process.is_outdated()).count();
+    assert_eq!(outdated(&a), 2 * CHUNK + 500);
+    a.close_library().unwrap();
+    drop(a);
+
+    let mut a = open(&root.join("a"));
+    assert_eq!(outdated(&a), 2 * CHUNK + 500, "nothing moves while the library opens");
+    // a piece waits until the outbox has room (here, the photos added are still to be sent)
+    f.down = true;
+    let st = sync(&mut a, &mut f);
+    assert_eq!(st["state"], "error");
+    assert_eq!(outdated(&a), 2 * CHUNK + 500, "nothing moves while the outbox is full");
+    f.down = false;
+    let st = sync(&mut a, &mut f);
+    assert_eq!(st["state"], "idle", "{st}");
+    assert_eq!(outdated(&a), 0);
+    assert!(a.sync.as_ref().unwrap().outbox.is_empty());
+    assert!(!a.process_update_due);
+    let _ = std::fs::remove_dir_all(&root);
+}
