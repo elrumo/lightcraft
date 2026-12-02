@@ -144,15 +144,14 @@ fn phone_expand_tile_generate_and_fill_with() {
     assert!(has(&h, "button:cropGenerate") && has(&h, "button:cropFillWith"));
     // the bar names what paints; a tap chooses it
     click(&mut h, "button:cropFillWith");
-    // a recent phone gets the larger models too: LaMa, and Stable Diffusion 1.5 (its default)
+    // a recent phone gets LaMa too (its default); not Stable Diffusion 1.5, whose copy here (fp16 on the GPU) went past an
+    // iPhone's memory limit (card #616: only a phone that may use 8 GB runs it)
     for m in ["auto", "migan", "lama", "classic"] {
         assert!(has(&h, &format!("button:cropFillWith-{m}")), "{m} is offered on this phone");
     }
     assert!(!has(&h, "button:cropFillWith-sdxl-inpaint") && !has(&h, "button:cropFillWith-kandinsky22-inpaint"), "computers only");
-    if lightcraft_engine::enhance::Enhancer::AVAILABLE {
-        assert!(has(&h, "button:cropFillWith-sd15-inpaint"));
-        assert_eq!(crate::expand::chosen(&h.app), ExpandModel::Sd15);
-    }
+    assert!(!has(&h, "button:cropFillWith-sd15-inpaint"));
+    assert_eq!(crate::expand::chosen(&h.app), ExpandModel::Lama);
     click(&mut h, "button:cropFillWith-classic");
     assert_eq!(h.app.ui.expand_model, "classic");
     // a square from a landscape photo: canvas above and below the whole photo

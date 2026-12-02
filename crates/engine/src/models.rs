@@ -490,9 +490,10 @@ impl Session {
                     licence_url: m.licence_url,
                     restricted: m.restricted,
                     download_bytes: m.bytes(),
-                    // (Generative Expand's models are offered by the device's profile)
+                    // (Generative Expand's models are offered by the device's profile: the engine's own copy where it
+                    // runs, so a phone is never offered Stable Diffusion 1.5's that it can't load, card #616)
                     available: Enhancer::AVAILABLE
-                        && crate::expand::ExpandModel::from_id(m.id).is_none_or(|x| self.expand_available(x))
+                        && crate::expand::ExpandModel::from_id(m.id).is_none_or(|x| x.fits(&self.device))
                         && (m.id != crate::depth::GPU_ID || self.depth_gpu_available())
                         // (a model the frontend runs, only where it says so)
                         && (!lightcraft_enhance::models::HOST_RUN.contains(&m.id) || e.host_models.contains_key(m.id)),

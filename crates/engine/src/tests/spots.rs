@@ -277,7 +277,7 @@ fn ai_remove_says_what_is_missing_and_adds_nothing() {
 }
 
 /// An app's Ultra switch asks `crop.expandModels` which diffusion model it would paint with: Stable Diffusion 1.5 on a
-/// phone with a GPU that may use 4 GB, none on one that may not.
+/// phone with a GPU that may use 8 GB, none on one that may not (where no frontend runs its own copy).
 #[test]
 fn ultra_names_the_diffusion_model_this_device_runs() {
     use crate::hardware::{DeviceClass, DeviceProfile, GB};
@@ -287,8 +287,10 @@ fn ultra_names_the_diffusion_model_this_device_runs() {
         s.execute("crop.expandModels", &json!({})).unwrap()["ultra"].clone()
     };
     assert!(ultra(2 * GB).is_null(), "a phone that may use 2 GB runs no diffusion model");
+    // (an iPhone that may use 6 GB was ended by the system loading the engine's Stable Diffusion 1.5: card #616)
+    assert!(ultra(6 * GB).is_null(), "a phone that may use 6 GB doesn't run the engine's copy");
     if crate::enhance::Enhancer::AVAILABLE {
-        assert_eq!(ultra(5 * GB), "sd15-inpaint");
+        assert_eq!(ultra(8 * GB), "sd15-inpaint");
     }
 }
 

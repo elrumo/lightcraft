@@ -144,9 +144,10 @@ impl ExpandModel {
         matches!(self, ExpandModel::Sd15 | ExpandModel::Kandinsky | ExpandModel::Sdxl)
     }
 
-    /// Whether a device with profile `p` can run it (downloading it is another matter: builds
-    /// without the model downloader take files put in the models folder by hand, and the browser
-    /// fetches MI-GAN itself, `Session::install_eraser`).
+    /// Whether a device with profile `p` can run the engine's own copy of it (downloading it is another matter: builds
+    /// without the model downloader take files put in the models folder by hand, and the browser fetches MI-GAN itself,
+    /// `Session::install_eraser`). A phone whose frontend runs Stable Diffusion 1.5 on its neural accelerator is offered
+    /// that copy instead ([`Session::expand_available`]).
     pub fn fits(self, p: &DeviceProfile) -> bool {
         let computer = p.class == DeviceClass::Computer;
         let phone = p.class == DeviceClass::Phone;
@@ -155,15 +156,18 @@ impl ExpandModel {
         match self {
             ExpandModel::Classic | ExpandModel::MiGan => true,
             ExpandModel::Lama => !WEB && (computer || (phone && p.has_memory(2 * GB, false))),
-            ExpandModel::Sd15 => diffusion && ((computer && p.has_memory(8 * GB, true)) || (phone && p.gpu && p.has_memory(4 * GB, false))),
+            // (on a phone the engine's copy, fp16 on the GPU, went past 6.6 GB of an iPhone 17 Pro's limit and was ended by
+            // the system before it finished, card #616: only a phone that may use 8 GB runs it)
+            ExpandModel::Sd15 => diffusion && ((computer && p.has_memory(8 * GB, true)) || (phone && p.gpu && p.has_memory(8 * GB, false))),
             ExpandModel::Kandinsky => diffusion && computer && p.has_memory(16 * GB, true),
             ExpandModel::Sdxl => diffusion && computer && ((p.gpu && p.has_memory(16 * GB, true)) || p.has_memory(32 * GB, true)),
         }
     }
 
     /// The model Automatic picks on a device with profile `p`: the most capable one that runs
-    /// there in reasonable time. A phone: Stable Diffusion 1.5 when it fits (a recent iPhone or
-    /// iPad), else LaMa, else MI-GAN. A computer with a GPU: SDXL with 32 GB or more, else Stable
+    /// there in reasonable time. A phone: Stable Diffusion 1.5 when the engine's copy fits (an iPad
+    /// that may use 8 GB; a phone whose frontend runs it gets it from [`Session::recommended_expand_model`]),
+    /// else LaMa, else MI-GAN. A computer with a GPU: SDXL with 32 GB or more, else Stable
     /// Diffusion 1.5. A computer without one: Stable Diffusion 1.5 with 12 threads and 16 GB or
     /// more (a few minutes a Generate), else LaMa. The browser: MI-GAN.
     pub fn recommended(p: &DeviceProfile) -> ExpandModel {
@@ -411,12 +415,13 @@ pub(crate) fn load_diffusion_for(model: ExpandModel, _dir: &std::path::Path, _mo
     Err(format!("{} isn't available in this build", model.label()))
 }
 
-/// What a diffusion model needs free at the moment it loads on a device that limits the app (a phone): its weights held
-/// on the GPU plus the peak of a pass. Estimates from the fp16 file sizes (Stable Diffusion 1.5: UNet 1.7 GB, VAE 0.2 GB)
-/// and a 512 pixel canvas; not measured on an iPhone yet. `None`: the model only runs on computers.
+/// What a diffusion model needs free at the moment it loads on a device that limits the app (a phone or tablet): its
+/// weights held on the GPU plus the peak of a pass. Stable Diffusion 1.5 (fp16, 512 pixels), measured on an iPhone 17 Pro
+/// (card #616): 4.6 GB of GPU memory and still growing when iOS ended the app at its 6.6 GB limit (about 6 GB of it free
+/// at launch), so 7 GB. `None`: the model only runs on computers.
 fn room_needed(model: ExpandModel) -> Option<u64> {
     match model {
-        ExpandModel::Sd15 => Some(2800 << 20),
+        ExpandModel::Sd15 => Some(7 * GB),
         _ => None,
     }
 }
@@ -555,13 +560,19 @@ impl Session {
             ExpandModel::MiGan => self.expand_available(model) && self.eraser_ready(),
             ExpandModel::Lama => self.lama_ready(),
             ExpandModel::Sd15 if self.sd15_host_dir().is_some() => self.expand_available(model),
-            m => self.expand_available(m) && !self.enhancer.disabled.contains(m.id()) && self.enhancer.installed(m.id()),
+            // (the engine's own copy only where it fits: a phone that is offered the frontend's copy may still hold the
+            // engine's files from an older version, and loading them there gets the app ended)
+            m => m.fits(&self.device) && !self.enhancer.disabled.contains(m.id()) && self.enhancer.installed(m.id()),
         }
     }
 
-    /// What Automatic picks on this device (it may still need its download).
+    /// What Automatic picks on this device (it may still need its download): on a phone whose frontend runs Stable
+    /// Diffusion 1.5, that.
     pub fn recommended_expand_model(&self) -> ExpandModel {
-        ExpandModel::recommended(&self.device)
+        let pick = ExpandModel::recommended(&self.device);
+        // (from 4 GB, as the engine's copy was before card #616; the frontend's holds little of the app's memory)
+        let host = self.device.class == DeviceClass::Phone && self.device.has_memory(4 * GB, false) && self.expand_available(ExpandModel::Sd15);
+        if host { ExpandModel::Sd15 } else { pick }
     }
 
     /// What the pickers show as chosen: the user's choice when this device runs it, else
@@ -666,6 +677,8 @@ impl Session {
             ExpandModel::Sd15 if self.sd15_host_dir().is_some() => {
                 Brush::Diffusion(self.sd15_host_dir().ok_or("Stable Diffusion 1.5 isn't downloaded")?)
             }
+            // only the frontend's copy runs here (a phone): the engine's, even when its files are here, would be ended
+            m if !m.fits(&self.device) => return Err(self.diffusion_missing(m)),
             m => {
                 if self.enhancer.disabled.contains(m.id()) {
                     return Err(format!("{} is turned off: turn it on in Settings → AI Models.", m.label()));

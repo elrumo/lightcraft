@@ -275,10 +275,10 @@ impl Session {
 
     /// The diffusion model Ultra paints with now: downloaded, on, and run by this device.
     pub fn ultra_model(&self) -> Option<ExpandModel> {
-        // (Stable Diffusion 1.5 also by the frontend's own copy, which a phone can run)
+        // (Stable Diffusion 1.5 also by the frontend's own copy, which a phone can run; the engine's only where it fits)
         self.ultra_candidates().into_iter().find(|m| {
             (*m == ExpandModel::Sd15 && self.sd15_host_dir().is_some())
-                || (!self.enhancer.disabled.contains(m.id()) && self.enhancer.installed(m.id()))
+                || (m.fits(&self.device) && !self.enhancer.disabled.contains(m.id()) && self.enhancer.installed(m.id()))
         })
     }
 

@@ -229,14 +229,17 @@ fn the_device_profile_decides_what_is_offered_and_picked() {
     let with = |ids: &[&'static str], diffusion: &[&'static str]| -> Vec<&'static str> {
         ExpandModel::ALL.into_iter().map(|m| m.id()).filter(|i| ids.contains(i) || (d && diffusion.contains(i))).collect()
     };
-    // a phone: MI-GAN always, LaMa with 2 GB, Stable Diffusion 1.5 with a GPU and 4 GB
+    // a phone: MI-GAN always, LaMa with 2 GB, the engine's Stable Diffusion 1.5 with a GPU and 8 GB (an iPhone 17 Pro, 6 GB
+    // for the app, was ended by the system loading it: card #616)
     assert_eq!(offered(&phone(1, true)), with(&["migan", "classic"], &[]));
     assert_eq!(offered(&phone(3, true)), with(&["migan", "lama", "classic"], &[]));
-    assert_eq!(offered(&phone(5, false)), with(&["migan", "lama", "classic"], &[]));
-    assert_eq!(offered(&phone(5, true)), with(&["migan", "lama", "classic"], &["sd15-inpaint"]));
+    assert_eq!(offered(&phone(6, true)), with(&["migan", "lama", "classic"], &[]));
+    assert_eq!(offered(&phone(8, false)), with(&["migan", "lama", "classic"], &[]));
+    assert_eq!(offered(&phone(8, true)), with(&["migan", "lama", "classic"], &["sd15-inpaint"]));
     assert_eq!(ExpandModel::recommended(&phone(1, true)), ExpandModel::MiGan);
     assert_eq!(ExpandModel::recommended(&phone(3, true)), ExpandModel::Lama);
-    assert_eq!(ExpandModel::recommended(&phone(5, true)), if d { ExpandModel::Sd15 } else { ExpandModel::Lama });
+    assert_eq!(ExpandModel::recommended(&phone(6, true)), ExpandModel::Lama);
+    assert_eq!(ExpandModel::recommended(&phone(8, true)), if d { ExpandModel::Sd15 } else { ExpandModel::Lama });
     // an unknown phone memory offers no more than MI-GAN
     assert_eq!(offered(&DeviceProfile { memory_bytes: None, ..phone(5, true) }), with(&["migan", "classic"], &[]));
     // computers
@@ -426,7 +429,10 @@ fn a_phone_without_the_room_refuses_a_diffusion_model_instead_of_being_ended() {
     // 1.5 GB left on a phone: Stable Diffusion 1.5 would be ended by the system, so it says why
     let e = room_error(ExpandModel::Sd15, Some(3 * GB as usize / 2)).expect("too little room");
     assert!(e.contains("Not enough memory") && e.contains("Stable Diffusion 1.5") && e.contains("1.5 GB free"), "{e}");
-    assert!(room_error(ExpandModel::Sd15, Some(4 * GB as usize)).is_none());
+    // what an iPhone 17 Pro has free at launch: the system ended it at its limit (card #616)
+    let e = room_error(ExpandModel::Sd15, Some(6_000 << 20)).expect("an iPhone's 6 GB is too little");
+    assert!(e.contains("7.0 GB needed"), "{e}");
+    assert!(room_error(ExpandModel::Sd15, Some(8 * GB as usize)).is_none());
     // no limit (a computer), and models that need no room check
     assert!(room_error(ExpandModel::Sd15, None).is_none());
     assert!(room_error(ExpandModel::Lama, Some(0)).is_none());
@@ -479,6 +485,67 @@ fn a_frontends_stable_diffusion_is_offered_downloaded_and_used_first() {
     // turned off: not ready (the engine's copy isn't here)
     s.execute("models.setEnabled", &json!({"id": id, "enabled": false})).unwrap();
     assert!(!s.expand_ready(ExpandModel::Sd15));
+    set_runner(None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Card #616: a phone whose frontend runs Stable Diffusion 1.5 (Core ML) but that still holds the engine's own copy (fp16 on
+/// the GPU, downloaded by an older version or from Settings) never loads the engine's: on an iPhone 17 Pro that went past the
+/// app's 6.6 GB limit and iOS ended the app. Generate, Ready, Remove's Ultra and Settings all ask for the frontend's copy.
+#[cfg(feature = "enhance")]
+#[test]
+fn a_phone_never_loads_the_engines_own_stable_diffusion() {
+    use lightcraft_vision::host::{Request, set_runner};
+    let _runner = crate::expand::HOST_RUNNER_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let host_id = "sd15-inpaint-coreml";
+    let root = std::env::temp_dir().join(format!("lc-sd15-phone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut s = Session::with_demo();
+    s.enhancer.dir = Some(root.clone());
+    // an iPhone 17 Pro: 6 GB for the app, a GPU
+    s.set_device(DeviceProfile { class: DeviceClass::Phone, memory_bytes: Some(6 * GB), gpu: true, cores: 6 });
+    // the engine's own copy, every file in place
+    let own = root.join(ExpandModel::Sd15.id());
+    for part in lightcraft_diffuse::models::SD15.parts {
+        std::fs::create_dir_all(own.join(part.dir)).unwrap();
+        for f in part.files {
+            std::fs::write(own.join(part.dir).join(f.name), b"x").unwrap();
+        }
+    }
+    assert!(s.enhancer.installed(ExpandModel::Sd15.id()), "the engine's files are in place");
+    // no frontend runs models (the egui app): Stable Diffusion 1.5 isn't offered here at all
+    set_runner(None);
+    assert!(!s.expand_available(ExpandModel::Sd15) && !s.expand_ready(ExpandModel::Sd15));
+    assert_eq!(s.recommended_expand_model(), ExpandModel::Lama);
+    // the native app runs it on the neural accelerator, not downloaded yet
+    set_runner(Some(std::sync::Arc::new(|_: &Request<'_>| Err("not run here".to_string()))));
+    s.enhancer.host_models.insert(host_id.into(), Vec::new());
+    assert!(s.expand_available(ExpandModel::Sd15));
+    assert_eq!(s.recommended_expand_model(), ExpandModel::Sd15, "Automatic still picks it on the phone");
+    assert!(!s.expand_ready(ExpandModel::Sd15), "the engine's files don't make it ready here");
+    s.execute("crop.expand", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [-0.2, 0.0, 1.0, 1.0]})).unwrap();
+    let e = s.expand_job(s.active().unwrap(), Some(ExpandModel::Sd15)).map(|_| ()).unwrap_err();
+    assert!(e.contains(crate::expand::NOT_INSTALLED) && e.contains(host_id), "Generate asks for the frontend's copy: {e}");
+    let e = s.execute("crop.generate", &json!({"model": "sd15-inpaint"})).unwrap_err().to_string();
+    assert!(e.contains(host_id), "{e}");
+    // Remove's Ultra doesn't paint with it either
+    assert_eq!(s.ultra_model(), None);
+    assert_eq!(s.ultra_pick(), Some(ExpandModel::Sd15));
+    // Settings → AI Models doesn't offer the engine's copy on the phone
+    let models = s.models();
+    let find = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+    assert!(!find(ExpandModel::Sd15.id()).available, "the engine's copy isn't offered");
+    assert!(find(host_id).available, "the frontend's is");
+    // once the frontend's copy is downloaded, that one is used
+    let dir = root.join(host_id);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in lightcraft_enhance::models::SD15_COREML.files {
+        std::fs::write(dir.join(f.name), b"x").unwrap();
+    }
+    assert!(s.expand_ready(ExpandModel::Sd15));
+    assert_eq!(s.ultra_model(), Some(ExpandModel::Sd15));
+    assert!(s.expand_job(s.active().unwrap(), Some(ExpandModel::Sd15)).is_ok());
     set_runner(None);
     let _ = std::fs::remove_dir_all(&root);
 }
