@@ -1778,6 +1778,8 @@ impl Session {
         if self.sync.as_ref().is_none_or(|st| st.config.paused) {
             return Vec::new();
         }
+        // (first: the piece moved goes out with this tick's push)
+        self.process_update_step();
         let Some(mut st) = self.sync.take() else { return Vec::new() };
         let revision = self.catalog.revision;
         self.media.thumb_tick = self.media.thumb_tick.wrapping_add(1);
@@ -1905,18 +1907,26 @@ impl Session {
         tasks
     }
 
-    /// Photos on an older rendering process move to the latest ([`Session::update_outdated_processes`]): those the library
-    /// opened with and those another device's changes bring in (or put back). A piece of `process_update::PIECE` at a
-    /// time, once the outbox has room: each photo moved queues its whole settings for the server, so a library of 200,000
-    /// moved at once queued a gigabyte, written again with every save until it was sent. Not while the server's library is
-    /// still being read or waits for a choice, nor during a slider drag.
+    /// Photos another device's changes brought in (or put back) on an older rendering process are due to move to the
+    /// latest, as those the library opened with are ([`Session::process_update_step`]). Only noted here: this runs after
+    /// every request that ends, dozens a tick while previews download, and the move itself runs once a tick.
     fn processes_after_sync(&mut self, revision: u64) {
         if self.catalog.revision != revision {
             self.process_update_due = true;
         }
+    }
+
+    /// Move a piece of `process_update::PIECE` photos on an older rendering process to the latest
+    /// ([`Session::update_outdated_processes`]), once a sync tick, while some are due and the outbox holds fewer than a
+    /// piece of changes, that is once the server took the last. Each photo moved queues its whole settings for the
+    /// server (about 5.5 KB) and the outbox is written whole at every save: kept to a piece, a save stays small. A
+    /// piece run after every request that ended, with the outbox up to 1,000 changes, kept the engine thread writing
+    /// megabytes while a phone's previews downloaded, and the loupe and the info panel waited (0.8.5, HB-626). Not
+    /// while the server's library is still being read or waits for a choice, nor during a slider drag.
+    fn process_update_step(&mut self) {
         let Some(st) = self.sync.as_ref() else { return };
         let settled = st.config.filling.is_none() && st.conflict.is_none() && !st.config.leaving && !st.config.wiping;
-        let room = st.outbox.len() < crate::process_update::CHUNK;
+        let room = st.outbox.len() < crate::process_update::PIECE;
         if self.process_update_due
             && settled
             && room

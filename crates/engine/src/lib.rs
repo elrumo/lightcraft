@@ -326,7 +326,7 @@ pub struct Session {
     /// latest one leaves where they are ([`process_update`]). Saved with the library's preferences.
     pub(crate) process_pins: std::collections::BTreeMap<PhotoId, lightcraft_develop::ProcessVersion>,
     /// A synced library may have photos on an older process left to move: they go a piece at a time, as the server
-    /// takes them ([`Session::processes_after_sync`]).
+    /// takes them ([`Session::process_update_step`]).
     pub(crate) process_update_due: bool,
     /// The view last worked out, the catalog's revision then, and the photos in it before stacks are arranged.
     /// A small edit is followed from it: only the photos the edit touched are asked about again and put at their

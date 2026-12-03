@@ -10,11 +10,11 @@ use lightcraft_develop::{DevelopSettings, ProcessVersion};
 
 use crate::Session;
 
-/// Photos moved per op written to the log, and how many changes a synced library's outbox holds before its next piece
-/// waits for the server.
+/// Photos moved per op written to the log.
 pub(crate) const CHUNK: usize = 1000;
-/// Photos a synced library moves per sync tick: small, as the tick runs on the thread that answers the app's commands
-/// (a piece of 1,000 kept a tap on a photo waiting a second or two on a phone, 0.8.5).
+/// Photos a synced library moves per sync tick, and how many changes its outbox may hold before the next piece waits for
+/// the server: small, as the tick runs on the thread that answers the app's commands and every save writes the outbox
+/// whole (pieces of 1,000 held a tap on a photo, then the loupe and the info panel, on a phone, 0.8.5).
 pub(crate) const PIECE: usize = 100;
 
 impl Session {
@@ -27,7 +27,7 @@ impl Session {
     }
 
     /// [`Session::update_outdated_processes`] for at most `limit` photos: a synced library's piece
-    /// ([`Session::processes_after_sync`]).
+    /// ([`Session::process_update_step`]).
     pub(crate) fn update_outdated_processes_upto(&mut self, limit: usize) -> usize {
         let before = self.process_pins.len();
         let catalog = &self.catalog;

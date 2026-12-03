@@ -3316,6 +3316,56 @@ fn originals_asked_by_id_need_a_synced_library() {
     assert!(e.contains("isn't synced"), "{e}");
 }
 
+/// The older photos of a synced library move once a sync tick, never when a request ends: run after each of the dozens
+/// of previews a phone downloads in one tick, the pieces kept the engine thread writing the outbox (megabytes, as each
+/// photo queued its whole settings) and the loupe and the info panel waited for it (HB-626). Each piece also waits until
+/// the outbox holds fewer than a piece of changes.
+#[test]
+fn older_photos_move_once_a_tick_and_never_when_a_request_ends() {
+    use crate::process_update::PIECE;
+    use lightcraft_develop::{DevelopSettings, ProcessVersion};
+    let mut f = Fake::new();
+    let (mut a, root, ids) = first_device("process-tick", &mut f);
+    let base = (**a.catalog.photo(ids[0]).unwrap()).clone();
+    for _ in 0..3 * PIECE + 50 {
+        let mut p = base.clone();
+        p.id = a.catalog.alloc_photo_id();
+        p.develop = std::sync::Arc::new(DevelopSettings { process: ProcessVersion(5), ..(*p.develop).clone() });
+        let id = p.id;
+        a.apply_system(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        // (pinned while they reach the server as they are, older process and all)
+        a.pin_process(id, ProcessVersion(5));
+    }
+    let st = sync(&mut a, &mut f);
+    assert_eq!(st["state"], "idle", "{st}");
+    let outdated = |s: &Session| s.catalog.photos().filter(|p| p.develop.process.is_outdated()).count();
+    assert_eq!(outdated(&a), 3 * PIECE + 50);
+    let pinned: Vec<PhotoId> = a.process_pins.keys().copied().collect();
+    for id in pinned {
+        a.pin_process(id, ProcessVersion::LATEST);
+    }
+    a.close_library().unwrap();
+    drop(a);
+
+    let mut a = open(&root.join("a"));
+    a.sync_soon();
+    for _ in 0..10_000 {
+        let tasks = a.sync_tasks();
+        assert!(a.sync.as_ref().unwrap().outbox.len() <= PIECE, "a piece at most waits to be sent");
+        if tasks.is_empty() {
+            break;
+        }
+        for t in tasks {
+            let d = f.handle(&t);
+            let before = outdated(&a);
+            a.sync_done(d);
+            assert_eq!(outdated(&a), before, "a request that ends moves nothing");
+        }
+    }
+    assert_eq!(outdated(&a), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Photos of a synced library on an older rendering process (HB-621) are not moved while it opens: each one moved queues
 /// its whole settings for the server, and 0.8.5 moving a whole server library at once kept a phone on "Opening your
 /// library…". They move a piece at a time, each once the server has taken the last, and all of them get there.
