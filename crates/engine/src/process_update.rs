@@ -10,8 +10,12 @@ use lightcraft_develop::{DevelopSettings, ProcessVersion};
 
 use crate::Session;
 
-/// Photos moved per op written to the log, and per piece a synced library sends.
+/// Photos moved per op written to the log, and how many changes a synced library's outbox holds before its next piece
+/// waits for the server.
 pub(crate) const CHUNK: usize = 1000;
+/// Photos a synced library moves per sync tick: small, as the tick runs on the thread that answers the app's commands
+/// (a piece of 1,000 kept a tap on a photo waiting a second or two on a phone, 0.8.5).
+pub(crate) const PIECE: usize = 100;
 
 impl Session {
     /// Moves every photo on an older rendering process than [`ProcessVersion::LATEST`] to it, as LightCraft's own

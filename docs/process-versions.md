@@ -127,8 +127,9 @@ Current Process. A large library is moved in pieces of 1,000 photos, each writte
 next, then the log is folded into a snapshot. A synced library is not moved while it opens: each photo moved
 queues its whole settings for the server (about 5.5 KB), and the queue is written again with every save until
 it is sent, so moving a library of 200,000 at once kept a phone on "Opening your library…" (0.8.5). Its photos
-move a piece of 1,000 at a time once it is open, each piece when the queue has room for it, that is when the
-server has taken the last (`Session::processes_after_sync`). Cached thumbnails and previews of the moved photos are
+move a piece of 100 at a time once it is open, in the sync tick (which answers the app's commands too, so a
+piece is kept small), while the queue holds fewer than 1,000 changes, that is as the server takes them
+(`Session::processes_after_sync`). Cached thumbnails and previews of the moved photos are
 keyed by process and are drawn again as they are needed.
 
 Why: a photo left on an older process drew the newer sliders' fixes the old way. Highlights and Shadows on

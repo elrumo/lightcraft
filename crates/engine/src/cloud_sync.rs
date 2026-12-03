@@ -1906,7 +1906,7 @@ impl Session {
     }
 
     /// Photos on an older rendering process move to the latest ([`Session::update_outdated_processes`]): those the library
-    /// opened with and those another device's changes bring in (or put back). A piece of `process_update::CHUNK` at a
+    /// opened with and those another device's changes bring in (or put back). A piece of `process_update::PIECE` at a
     /// time, once the outbox has room: each photo moved queues its whole settings for the server, so a library of 200,000
     /// moved at once queued a gigabyte, written again with every save until it was sent. Not while the server's library is
     /// still being read or waits for a choice, nor during a slider drag.
@@ -1921,7 +1921,7 @@ impl Session {
             && settled
             && room
             && self.interaction.is_none()
-            && self.update_outdated_processes_upto(crate::process_update::CHUNK) == 0
+            && self.update_outdated_processes_upto(crate::process_update::PIECE) == 0
         {
             self.process_update_due = false;
         }
