@@ -85,6 +85,7 @@ const MAX_PICTURE_BYTES: u64 = 64 << 20;
 
 /// Taken by a test that sets the process-wide frontend runner (`lightcraft_vision::host::set_runner`), so two don't race.
 #[cfg(test)]
+#[cfg_attr(not(feature = "enhance"), allow(dead_code))] // (its tests need the engine's own models)
 pub(crate) static HOST_RUNNER_TEST: Mutex<()> = Mutex::new(());
 
 /// The id of the frontend's Core ML Stable Diffusion 1.5 among the downloads.
@@ -419,6 +420,7 @@ pub(crate) fn load_diffusion_for(model: ExpandModel, _dir: &std::path::Path, _mo
 /// weights held on the GPU plus the peak of a pass. Stable Diffusion 1.5 (fp16, 512 pixels), measured on an iPhone 17 Pro
 /// (card #616): 4.6 GB of GPU memory and still growing when iOS ended the app at its 6.6 GB limit (about 6 GB of it free
 /// at launch), so 7 GB. `None`: the model only runs on computers.
+#[cfg_attr(not(feature = "enhance"), allow(dead_code))] // (a build without the engine's own models loads none)
 fn room_needed(model: ExpandModel) -> Option<u64> {
     match model {
         ExpandModel::Sd15 => Some(7 * GB),
@@ -428,6 +430,7 @@ fn room_needed(model: ExpandModel) -> Option<u64> {
 
 /// Why `model` can't load now, when the system says only `available` bytes are left before it ends the app (`None`: no
 /// such limit, as on a computer).
+#[cfg_attr(not(feature = "enhance"), allow(dead_code))]
 pub(crate) fn room_error(model: ExpandModel, available: Option<usize>) -> Option<String> {
     let (need, left) = (room_needed(model)?, available? as u64);
     (left < need).then(|| {
