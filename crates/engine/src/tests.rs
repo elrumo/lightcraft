@@ -1182,7 +1182,7 @@ fn auto_sync_carries_only_the_changed_settings() {
     s.execute("develop.set", &json!({"control": "light.contrast", "value": 25})).unwrap();
     s.execute("library.select", &json!({"ids": ids})).unwrap();
     s.selection.active = Some(PhotoId(ids[0]));
-    assert_eq!(s.execute("develop.autoSync", &json!({})).unwrap(), json!({"on": true}));
+    assert_eq!(s.execute("develop.autoSync", &json!({})).unwrap(), json!({"on": true, "relative": false}));
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.7})).unwrap();
     for id in &ids {
         assert_eq!(s.develop_of(PhotoId(*id)).unwrap().light.exposure, 0.7, "photo {id}");
@@ -1209,6 +1209,34 @@ fn auto_sync_carries_only_the_changed_settings() {
     s.execute("develop.autoSync", &json!({"on": false})).unwrap();
     s.execute("develop.set", &json!({"control": "light.exposure", "value": -1})).unwrap();
     assert_eq!(s.develop_of(PhotoId(ids[1])).unwrap().light.exposure, 0.7);
+}
+
+/// A batch edit of photos that differ: relative Auto Sync moves each photo's sliders by as much as the active photo's
+/// moved, kept in range, while other settings are set as on the active photo.
+#[test]
+fn relative_auto_sync_moves_each_photo_by_the_same_amount() {
+    use lightcraft_catalog::PhotoId;
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
+    for (id, ev) in [(ids[1], 1.0), (ids[2], 4.8)] {
+        s.execute("library.select", &json!({"ids": [id]})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": ev})).unwrap();
+    }
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    s.selection.active = Some(PhotoId(ids[0]));
+    let before = s.develop_of(PhotoId(ids[0])).unwrap().light.exposure;
+    assert_eq!(s.execute("develop.autoSync", &json!({"on": true, "relative": true})).unwrap(), json!({"on": true, "relative": true}));
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": before + 0.5})).unwrap();
+    let ev = |s: &Session, i: usize| s.develop_of(PhotoId(ids[i])).unwrap().light.exposure;
+    assert!((ev(&s, 1) - 1.5).abs() < 1e-9, "{}", ev(&s, 1));
+    assert_eq!(ev(&s, 2), 5.0, "kept in the slider's range");
+    // a toggle without `relative` keeps it
+    s.execute("develop.autoSync", &json!({"on": false})).unwrap();
+    assert_eq!(s.execute("develop.autoSync", &json!({"on": true})).unwrap(), json!({"on": true, "relative": true}));
+    // the same value on all, as before
+    s.execute("develop.autoSync", &json!({"relative": false, "on": true})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": -1})).unwrap();
+    assert!((0..3).all(|i| ev(&s, i) == -1.0));
 }
 
 // This fork renders the camera's local tone map by default (`Profile::default` is on and the field

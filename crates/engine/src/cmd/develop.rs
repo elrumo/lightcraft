@@ -1648,11 +1648,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto Sync",
             ["Edit"],
             Some("Cmd+Alt+Shift+A"),
-            "{on?: bool} (toggles when omitted) — edits to the active photo also change the other selected photos (only the settings that changed; not spot removal / red eye) → {on}",
+            "{on?: bool (toggles when omitted), relative?: bool (kept when omitted)} — edits to the active photo also change the other selected photos (only the settings that changed; not spot removal / red eye). `relative`: a slider moves each photo by as much as the active photo's moved, instead of to its value → {on, relative}",
             always,
             |s, p| {
                 s.auto_sync = p.get("on").and_then(Value::as_bool).unwrap_or(!s.auto_sync);
-                Ok(json!({"on": s.auto_sync}))
+                if let Some(r) = p.get("relative").and_then(Value::as_bool) {
+                    s.auto_sync_relative = r;
+                }
+                Ok(json!({"on": s.auto_sync, "relative": s.auto_sync_relative}))
             }
         ),
         // ---- presets

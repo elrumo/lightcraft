@@ -299,6 +299,9 @@ pub struct Session {
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
     /// that changed, nothing else).
     pub auto_sync: bool,
+    /// Auto Sync's sliders move each photo by as much as the active photo's moved (+0.5 exposure on each), not to the
+    /// active photo's value: a batch edit of photos that differ (`develop.autoSync {relative}`).
+    pub auto_sync_relative: bool,
     pub catalog: Catalog,
     pub source: LibrarySource,
     pub filter: Filter,
@@ -632,6 +635,7 @@ impl Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             auto_sync: false,
+            auto_sync_relative: false,
             catalog: Catalog::new(),
             source: LibrarySource::All,
             filter: Filter::default(),
@@ -1341,6 +1345,18 @@ impl Session {
                     Some(p) => crate::upright_transfer::transferred(p, &d, &delta, source.as_ref()),
                     None => lightcraft_develop::apply_partial(&d, &delta, 1.0),
                 };
+                // (relative: a slider that moved moves each photo's own value as far, kept in its range; curves, masks,
+                // switches and the rest are set as on the active photo, white balance below on each photo's own scale)
+                if self.auto_sync_relative {
+                    use lightcraft_develop::controls;
+                    for c in lightcraft_develop::CONTROLS {
+                        if let (Some(a), Some(b), Some(t)) = (controls::get(&old, c.id), controls::get(new, c.id), controls::get(&d, c.id))
+                            && a != b
+                        {
+                            controls::set(&mut synced, c.id, t + (b - a));
+                        }
+                    }
+                }
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
