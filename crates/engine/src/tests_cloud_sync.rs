@@ -2912,6 +2912,10 @@ fn big_synced_library_timings() {
             let path = lightcraft_catalog::sync::original_path(&hash, &format!("IMG_{i}.CR2"));
             let mut p = lightcraft_catalog::Photo::new(id, Source::File { path }, &format!("IMG_{i}.CR2"), "CR2", 6000, 4000, "2026-01-01T00:00:00Z");
             p.content_hash = Some(hash);
+            // (a library from before the latest rendering process: the automatic update moves it in pieces, HB-621)
+            if std::env::var("LC_BIG_OLD").is_ok() {
+                std::sync::Arc::make_mut(&mut p.develop).process = lightcraft_develop::ProcessVersion::V1;
+            }
             Op::AddPhoto { photo: Box::new(p) }
         })
         .collect();
@@ -2947,6 +2951,20 @@ fn big_synced_library_timings() {
     time("visible (cold)", &mut b, &mut |b| {
         b.visible();
     });
+    time("persist", &mut b, &mut |b| {
+        b.persist().unwrap();
+    });
+    let first = b.catalog.photos().next().unwrap().id;
+    time("photo.inspect", &mut b, &mut |b| {
+        b.execute("photo.inspect", &json!({"id": first.0})).unwrap();
+    });
+    for i in 0..3 {
+        time(&format!("sync_tasks (process piece {i}, then persist)"), &mut b, &mut |b| {
+            b.process_update_due = true;
+            b.sync_tasks();
+            b.persist().unwrap();
+        });
+    }
     time("sync_tasks (no change)", &mut b, &mut |b| {
         b.sync_tasks();
     });
@@ -3317,9 +3335,8 @@ fn originals_asked_by_id_need_a_synced_library() {
 }
 
 /// The older photos of a synced library move once a sync tick, never when a request ends: run after each of the dozens
-/// of previews a phone downloads in one tick, the pieces kept the engine thread writing the outbox (megabytes, as each
-/// photo queued its whole settings) and the loupe and the info panel waited for it (HB-626). Each piece also waits until
-/// the outbox holds fewer than a piece of changes.
+/// of previews a phone downloads in one tick, the pieces kept the engine thread busy and the loupe and the info panel
+/// waited for it (HB-626). The moves are not queued for the server (HB-627).
 #[test]
 fn older_photos_move_once_a_tick_and_never_when_a_request_ends() {
     use crate::process_update::PIECE;
@@ -3351,8 +3368,8 @@ fn older_photos_move_once_a_tick_and_never_when_a_request_ends() {
     a.sync_soon();
     for _ in 0..10_000 {
         let tasks = a.sync_tasks();
-        assert!(a.sync.as_ref().unwrap().outbox.len() <= PIECE, "a piece at most waits to be sent");
-        if tasks.is_empty() {
+        assert!(a.sync.as_ref().unwrap().outbox.is_empty(), "moves are not queued for the server");
+        if tasks.is_empty() && !a.sync_upkeep_due() {
             break;
         }
         for t in tasks {
@@ -3366,9 +3383,9 @@ fn older_photos_move_once_a_tick_and_never_when_a_request_ends() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Photos of a synced library on an older rendering process (HB-621) are not moved while it opens: each one moved queues
-/// its whole settings for the server, and 0.8.5 moving a whole server library at once kept a phone on "Opening your
-/// library…". They move a piece at a time, each once the server has taken the last, and all of them get there.
+/// Photos of a synced library on an older rendering process (HB-621) are not moved while it opens: 0.8.5 moving a whole
+/// server library at once kept a phone on "Opening your library…". They move a piece at a time once the server's library
+/// is read, all of them get there, and none is queued for the server (HB-627).
 #[test]
 fn a_synced_librarys_older_photos_move_in_pieces_after_it_opens() {
     use crate::process_update::CHUNK;
@@ -3390,16 +3407,67 @@ fn a_synced_librarys_older_photos_move_in_pieces_after_it_opens() {
 
     let mut a = open(&root.join("a"));
     assert_eq!(outdated(&a), 2 * CHUNK + 500, "nothing moves while the library opens");
-    // a piece waits until the outbox has room (here, the photos added are still to be sent)
+    // nor while the server's library is read again (the photos added are still to be sent): it would bring them back
     f.down = true;
     let st = sync(&mut a, &mut f);
     assert_eq!(st["state"], "error");
-    assert_eq!(outdated(&a), 2 * CHUNK + 500, "nothing moves while the outbox is full");
+    assert_eq!(outdated(&a), 2 * CHUNK + 500, "nothing moves before the server's library is read");
     f.down = false;
     let st = sync(&mut a, &mut f);
     assert_eq!(st["state"], "idle", "{st}");
     assert_eq!(outdated(&a), 0);
     assert!(a.sync.as_ref().unwrap().outbox.is_empty());
     assert!(!a.process_update_due);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A phone's queue held a move to the current process for every photo of a 228,000-photo library (0.8.5 builds queued
+/// them): 669 MB read at every launch and written at every save, which held "Opening your library…", the info panel and
+/// the sliders (HB-627, HB-628). Loading the queue drops those moves and keeps the edits; the server's copy keeps its
+/// process.
+#[test]
+fn queued_moves_to_the_current_process_are_dropped_when_the_library_opens() {
+    use lightcraft_develop::{DevelopSettings, ProcessVersion};
+    let mut f = Fake::new();
+    let (mut a, root, ids) = first_device("process-queued", &mut f);
+    for id in &ids {
+        let p = a.catalog.photo(*id).unwrap().clone();
+        let old = Op::SetDevelop {
+            id: *id,
+            settings: std::sync::Arc::new(DevelopSettings { process: ProcessVersion(5), ..(*p.develop).clone() }),
+            label: "old".into(),
+            edited: p.edited.clone(),
+        };
+        a.apply_system(old).unwrap();
+        a.pin_process(*id, ProcessVersion(5));
+    }
+    let st = sync(&mut a, &mut f);
+    assert_eq!(st["state"], "idle", "{st}");
+    // as a 0.8.5 build did: each move queued (apply_system records it), then an edit, all unsent when it closed
+    for id in &ids {
+        a.pin_process(*id, ProcessVersion::LATEST);
+        let p = a.catalog.photo(*id).unwrap().clone();
+        a.apply_system(Op::SetDevelop {
+            id: *id,
+            settings: std::sync::Arc::new(DevelopSettings { process: ProcessVersion::LATEST, ..(*p.develop).clone() }),
+            label: "Update to Current Process".into(),
+            edited: p.edited.clone(),
+        })
+        .unwrap();
+    }
+    a.selection = crate::Selection::single(ids[1]);
+    a.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    assert_eq!(a.sync.as_ref().unwrap().outbox.len(), ids.len() + 1);
+    a.close_library().unwrap();
+    drop(a);
+
+    let mut a = open(&root.join("a"));
+    assert_eq!(a.sync.as_ref().unwrap().outbox.len(), 1, "only the edit is left to send");
+    let st = sync(&mut a, &mut f);
+    assert_eq!(st["state"], "idle", "{st}");
+    assert!(a.catalog.photos().all(|p| !p.develop.process.is_outdated()), "every photo here on the current process");
+    let server = f.core.catalog();
+    assert_eq!(server.photo(ids[1]).unwrap().rating, 4, "the edit reached the server");
+    assert_eq!(server.photo(ids[0]).unwrap().develop.process, ProcessVersion(5), "the server's copy keeps its process");
     let _ = std::fs::remove_dir_all(&root);
 }

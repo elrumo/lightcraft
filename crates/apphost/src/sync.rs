@@ -115,7 +115,10 @@ impl Driver {
         }
         // (signing out waits for the sending to end: it is as busy as syncing; a held pull only waits)
         let held = usize::from(session.sync_watching());
-        let busy = self.in_flight > held || session.sync_state().is_some_and(|st| matches!(st.state(), "syncing" | "signingOut"));
+        // (and while photos still move to the current process, a piece a tick: they send nothing)
+        let busy = self.in_flight > held
+            || session.sync_upkeep_due()
+            || session.sync_state().is_some_and(|st| matches!(st.state(), "syncing" | "signingOut"));
         let wait = if busy { Duration::from_millis(500) } else { POLL };
         // (a photo shown on two devices is said every few seconds: come back by then)
         out.again = Some(session.sync_presence_due_in().map_or(wait, |d| wait.min(d.max(Duration::from_millis(250)))));

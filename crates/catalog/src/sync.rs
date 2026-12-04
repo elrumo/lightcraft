@@ -482,6 +482,28 @@ impl Outbox {
         self.slots.shrink_to_fit();
     }
 
+    /// Drops the changes that only move a photo to rendering process `latest` (its develop settings as they were,
+    /// with `latest` for their process): every device moves its own copy, so they are bookkeeping, not edits. Builds
+    /// of 0.8.5 queued one for every photo of a library, a full copy of its settings two or three times over: 669 MB
+    /// for 228,000 photos, read at every launch and written again whole at every save (HB-627, HB-628). Returns how
+    /// many went.
+    pub fn drop_process_moves(&mut self, latest: lightcraft_develop::ProcessVersion) -> usize {
+        let before = self.len();
+        self.retain(|s| match s {
+            Slot::Change(e) => match (&e.base, &e.latest) {
+                (Op::SetDevelop { id: a, settings: was, .. }, Op::SetDevelop { id: b, settings: now, .. }) => {
+                    !(a == b
+                        && now.process == latest
+                        && was.process != latest
+                        && **now == lightcraft_develop::DevelopSettings { process: latest, ..(**was).clone() })
+                }
+                _ => true,
+            },
+            Slot::Added(_) => true,
+        });
+        before - self.len()
+    }
+
     /// A change waiting to go that hides a photo (or adds one hidden): what a server older than the Hidden
     /// album would drop, showing the photo on every other device.
     pub fn carries_hidden(&self) -> bool {

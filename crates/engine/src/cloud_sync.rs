@@ -765,6 +765,13 @@ impl SyncState {
             }
         }
         st.outbox_dirty = st.old_outbox_left;
+        // (moves to the current process queued by 0.8.5 builds: bookkeeping, not edits, and a phone's queue of them
+        // reached 669 MB, read at every launch and written at every save, HB-627)
+        let dropped = st.outbox.drop_process_moves(lightcraft_develop::ProcessVersion::LATEST);
+        if dropped > 0 {
+            log::info!("sync: {dropped} queued move(s) to the current process dropped, they stay on this device");
+            st.outbox_dirty = true;
+        }
         if let Some(b) = files.read(PRESETS).ok().flatten() {
             st.presets_base = serde_json::from_slice(&b).unwrap_or_default();
         }
@@ -1916,22 +1923,22 @@ impl Session {
         }
     }
 
+    /// Photos are still to move to the current process a piece a sync tick ([`Session::process_update_step`]): call
+    /// [`Session::sync_tasks`] again soon, as when syncing, though the moves send nothing.
+    pub fn sync_upkeep_due(&self) -> bool {
+        self.process_update_due
+    }
+
     /// Move a piece of `process_update::PIECE` photos on an older rendering process to the latest
-    /// ([`Session::update_outdated_processes`]), once a sync tick, while some are due and the outbox holds fewer than a
-    /// piece of changes, that is once the server took the last. Each photo moved queues its whole settings for the
-    /// server (about 5.5 KB) and the outbox is written whole at every save: kept to a piece, a save stays small. A
-    /// piece run after every request that ended, with the outbox up to 1,000 changes, kept the engine thread writing
-    /// megabytes while a phone's previews downloaded, and the loupe and the info panel waited (0.8.5, HB-626). Not
-    /// while the server's library is still being read or waits for a choice, nor during a slider drag.
+    /// ([`Session::update_outdated_processes`]), once a sync tick, while some are due. The moves stay on this device
+    /// (not queued for the server, HB-627). A piece run after every request that ended kept the engine thread busy while
+    /// a phone's previews downloaded, and the loupe and the info panel waited (0.8.5, HB-626). Not while the server's
+    /// library is still being read or waits for a choice, nor during a slider drag.
     fn process_update_step(&mut self) {
         let Some(st) = self.sync.as_ref() else { return };
-        let settled = st.config.filling.is_none() && st.conflict.is_none() && !st.config.leaving && !st.config.wiping;
-        let room = st.outbox.len() < crate::process_update::PIECE;
-        if self.process_update_due
-            && settled
-            && room
-            && self.interaction.is_none()
-            && self.update_outdated_processes_upto(crate::process_update::PIECE) == 0
+        // (nor while its library is read again: the photos it replaces would move twice)
+        let settled = st.config.filling.is_none() && !st.needs_snapshot && st.conflict.is_none() && !st.config.leaving && !st.config.wiping;
+        if self.process_update_due && settled && self.interaction.is_none() && self.update_outdated_processes_upto(crate::process_update::PIECE) == 0
         {
             self.process_update_due = false;
         }
@@ -3284,8 +3291,13 @@ impl Session {
         // until nothing is left to do now (the next pull waits for the poll interval, a failure
         // for its retry time)
         while n < limit {
+            let revision = self.catalog.revision;
             let tasks = self.sync_tasks();
             if tasks.is_empty() {
+                // (photos moved to the current process send nothing: go on while pieces still move)
+                if self.process_update_due && self.catalog.revision != revision {
+                    continue;
+                }
                 break;
             }
             for t in tasks {

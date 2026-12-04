@@ -1078,3 +1078,46 @@ fn a_reload_keeps_where_history_stands() {
     crate::merge::carry_local_mapped(&c, &mut merged, &std::collections::HashMap::from([(id, new)]));
     assert_eq!(merged.photo(new).unwrap().history_cursor, Some(0), "a merge keeps it too");
 }
+
+/// The queued moves to the latest rendering process go (HB-627); edits, a move to an older process and a photo's
+/// addition stay, and so does a move that also changed something else.
+#[test]
+fn queued_process_moves_are_dropped_and_edits_kept() {
+    use lightcraft_develop::ProcessVersion;
+    let mut s = server();
+    let mut a = Replica::join(&s, 1);
+    let ids: Vec<PhotoId> = (0..5)
+        .map(|_| {
+            let add = add_photo(&mut a.cat);
+            a.local(add);
+            a.cat.photos().map(|p| p.id).max().unwrap()
+        })
+        .collect();
+    for id in &ids {
+        a.local(develop(&a.cat, *id, |d| d.process = ProcessVersion::V1));
+    }
+    a.sync(&mut s);
+    assert!(a.out.is_empty());
+    let latest = ProcessVersion::LATEST;
+    a.local(develop(&a.cat, ids[0], |d| d.process = latest));
+    a.local(develop(&a.cat, ids[1], |d| d.process = latest));
+    a.local(develop(&a.cat, ids[2], |d| d.light.exposure = 1.0));
+    a.local(develop(&a.cat, ids[3], |d| {
+        d.process = latest;
+        d.light.contrast = 10.0;
+    }));
+    let added = add_photo(&mut a.cat);
+    a.local(added);
+    assert_eq!(a.out.len(), 5);
+    assert_eq!(a.out.drop_process_moves(latest), 2, "the two moves alone");
+    assert_eq!(a.out.len(), 3);
+    assert_eq!(a.out.drop_process_moves(latest), 0, "nothing left to drop");
+    // what stays still reaches the server; the moved photos keep the latest process here
+    a.sync(&mut s);
+    assert!(a.out.is_empty());
+    let there = |id: PhotoId| s.catalog().photo(id).unwrap().develop.clone();
+    assert_eq!(there(ids[0]).process, ProcessVersion::V1, "the server keeps the process it had");
+    assert_eq!(a.cat.photo(ids[0]).unwrap().develop.process, latest);
+    assert_eq!(there(ids[2]).light.exposure, 1.0);
+    assert_eq!((there(ids[3]).process, there(ids[3]).light.contrast), (latest, 10.0));
+}

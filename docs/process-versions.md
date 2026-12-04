@@ -121,16 +121,21 @@ Every photo renders with the latest process. When a library opens, and when anot
 arrive through sync (once the server's library has been read, never during a slider drag), each photo on
 an older process than this build's latest is moved to it (`Session::update_outdated_processes`,
 `crates/engine/src/process_update.rs`). It is LightCraft's own bookkeeping, like a decode filling in a
-raw's as-shot white: saved and synced, but not an undo step, no History entry, and the photo's edit time
+raw's as-shot white: saved, but not an undo step, no History entry, and the photo's edit time
 is kept (the process is not an edit). Its sliders keep their values; its look can change, as with Update to
 Current Process. A large library is moved in pieces of 1,000 photos, each written to the log before the
-next, then the log is folded into a snapshot. A synced library is not moved while it opens: each photo moved
-queues its whole settings for the server (about 5.5 KB), and the queue is written again with every save until
-it is sent, so moving a library of 200,000 at once kept a phone on "Opening your library…" (0.8.5). Its photos
-move a piece of 100 at a time once it is open, once a sync tick (which answers the app's commands too), while
-the queue holds fewer than 100 changes, that is as the server takes them (`Session::process_update_step`). A
-request that ends only notes that some are due: run after each of them, while a phone's previews downloaded, the
-pieces kept the engine writing the queue over and over and the loupe and the info panel waited (HB-626). Cached thumbnails and previews of the moved photos are
+next, then the log is folded into a snapshot.
+
+In a synced library the move is not sent to the server: every device moves its own copy, and the server's
+copy keeps its process until an edit made on a device carries the latest. 0.8.5 builds queued every move,
+each with the photo's whole settings (about 5.5 KB): a phone's queue for 228,000 photos reached 669 MB, read
+at every launch and written again at every save, which held "Opening your library…", the info panel and the
+sliders (HB-627, HB-628). Loading the queue now drops those moves and keeps the edits
+(`Outbox::drop_process_moves`). A synced library is not moved while it opens, nor while the server's library
+is read: its photos move a piece of 100 at a time once a sync tick (which answers the app's commands too,
+`Session::process_update_step`). A request that ends only notes that some are due: run after each of them,
+while a phone's previews downloaded, the pieces kept the engine busy and the loupe and the info panel waited
+(HB-626). Cached thumbnails and previews of the moved photos are
 keyed by process and are drawn again as they are needed.
 
 Why: a photo left on an older process drew the newer sliders' fixes the old way. Highlights and Shadows on
