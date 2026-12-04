@@ -207,25 +207,48 @@ fn a_preview_is_the_first_page_of_the_file() {
             .unwrap();
         assert_eq!(seen, vec![0, 1, 2, 3, 4], "{style}: a preview renders its page's photos alone");
         assert_eq!((preview.pages, preview.photos, preview.files.len()), (2, 5, 1), "{style}: the sheet's pages and photos");
-        let (big, small) = (decode(&file.files[0]), decode(&preview.files[0]));
-        // the two pages averaged over the same coarse grid
-        let blocks = |img: &Rgba8| {
-            let (bw, bh) = (24, 34);
-            let mut sum = vec![[0u64; 4]; bw * bh];
-            for y in 0..img.height {
-                for x in 0..img.width {
-                    let b = &mut sum[y * bh / img.height * bw + x * bw / img.width];
-                    let p = img.get(x, y);
-                    (0..3).for_each(|c| b[c] += u64::from(p[c]));
-                    b[3] += 1;
-                }
-            }
-            sum.into_iter().flat_map(|b| (0..3).map(move |c| b[c] as f64 / b[3].max(1) as f64)).collect::<Vec<_>>()
-        };
-        let (a, b) = (blocks(&big), blocks(&small));
-        let diff = a.iter().zip(&b).map(|(a, b)| (a - b).abs()).sum::<f64>() / a.len() as f64;
+        let diff = page_diff(&decode(&file.files[0]), &decode(&preview.files[0]));
         assert!(diff < 6.0, "{style}: preview and file differ by {diff:.1} levels on average");
     }
+}
+
+/// How far apart two pages are: their colours averaged over the same coarse grid, the mean difference in levels.
+fn page_diff(a: &Rgba8, b: &Rgba8) -> f64 {
+    let blocks = |img: &Rgba8| {
+        let (bw, bh) = (24, 34);
+        let mut sum = vec![[0u64; 4]; bw * bh];
+        for y in 0..img.height {
+            for x in 0..img.width {
+                let b = &mut sum[y * bh / img.height * bw + x * bw / img.width];
+                let p = img.get(x, y);
+                (0..3).for_each(|c| b[c] += u64::from(p[c]));
+                b[3] += 1;
+            }
+        }
+        sum.into_iter().flat_map(|b| (0..3).map(move |c| b[c] as f64 / b[3].max(1) as f64)).collect::<Vec<_>>()
+    };
+    let (a, b) = (blocks(a), blocks(b));
+    a.iter().zip(&b).map(|(a, b)| (a - b).abs()).sum::<f64>() / a.len() as f64
+}
+
+#[test]
+fn a_preview_can_draw_any_page() {
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.catalog.photos().take(5).map(|p| p.id.0).collect();
+    let p = json!({"ids": ids, "style": "film", "columns": 2, "rows": 1, "format": "jpg", "seed": 7});
+    let file = sheet(&mut s, p.clone());
+    let mut q = p.clone();
+    q["preview"] = json!(true);
+    q["page"] = json!(1);
+    let second = sheet(&mut s, q.clone());
+    assert_eq!(second.frames.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(), [(ids[2], 1), (ids[3], 1)]);
+    let diff = page_diff(&decode(&file.files[1]), &decode(&second.files[0]));
+    assert!(diff < 6.0, "page 2's preview and file differ by {diff:.1} levels");
+    assert!(page_diff(&decode(&file.files[0]), &decode(&second.files[0])) > diff, "not the first page");
+    // past the last page: the last, its one photo
+    q["page"] = json!(99);
+    let last = sheet(&mut s, q);
+    assert_eq!(last.frames.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(), [(ids[4], 2)]);
 }
 
 #[test]
@@ -367,4 +390,50 @@ fn page_numbers_can_be_left_out() {
         assert!(ink(&on, &lo) > 10, "{style}: a number is printed");
         assert_eq!(ink(&off, &lf), 0, "{style}: no number");
     }
+}
+
+#[test]
+fn the_answer_says_where_each_photo_went() {
+    let mut s = Session::with_demo();
+    let ids: Vec<u64> = s.catalog.photos().take(5).map(|p| p.id.0).collect();
+    let doc = sheet(&mut s, json!({"ids": ids, "columns": 2, "rows": 1, "format": "jpg"}));
+    assert_eq!(doc.frames.iter().map(|f| f.0).collect::<Vec<_>>(), ids);
+    assert_eq!(doc.frames.iter().map(|f| f.1).collect::<Vec<_>>(), [0, 0, 1, 1, 2]);
+    for (_, _, [x, y, w, h]) in &doc.frames {
+        assert!(*x >= 0.0 && *y >= 0.0 && *w > 0.0 && *h > 0.0 && x + w <= 1.0 && y + h <= 1.0);
+    }
+    // (the second photo of a page is right of the first, on the same row)
+    let ([a, ..], [b, ..]) = (doc.frames[0].2, doc.frames[1].2);
+    assert!(b > a + doc.frames[0].2[2] * 0.9);
+    // (the photo's pixels are inside its box: the centre of the first is not the paper)
+    let page = decode(&doc.files[0]);
+    let [x, y, w, h] = doc.frames[0].2;
+    let at = ((y + h / 2.0) * page.height as f64) as usize * page.width + ((x + w / 2.0) * page.width as f64) as usize;
+    assert_ne!(page.data[at][..3], [255, 255, 255]);
+    let answer = write(&doc, &(0..doc.files.len()).map(|i| i.to_string()).collect::<Vec<_>>(), &mut |_, _| Ok(())).unwrap();
+    assert_eq!(answer["frames"][4]["page"], 2);
+    assert_eq!(answer["frames"][0]["rect"].as_array().map(Vec::len), Some(4));
+}
+
+#[test]
+fn wear_can_be_turned_off_on_and_measured_in_any_style() {
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.catalog.photos().take(4).map(|p| p.id.0).collect();
+    let mut page = |extra: Value| {
+        let mut p = json!({"ids": ids, "preview": true, "columns": 2, "rows": 2, "seed": 7});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        decode(&sheet(&mut s, p).files[0])
+    };
+    let changed = |a: &Rgba8, b: &Rgba8| a.data.iter().zip(&b.data).filter(|(p, q)| (0..3).any(|c| p[c].abs_diff(q[c]) > 24)).count();
+    // the film style wears by default, and not when told
+    let (film, bare) = (page(json!({"style": "film"})), page(json!({"style": "film", "wear": false})));
+    assert!(changed(&film, &bare) > 200, "film wear off changed nothing");
+    // another style wears when told, over its photos
+    let (classic, worn) = (page(json!({"style": "classic"})), page(json!({"style": "classic", "wear": true, "dust": 1.0})));
+    assert!(changed(&classic, &worn) > 100, "classic wear changed {} pixels", changed(&classic, &worn));
+    // nothing of any kind: as if off
+    let none = page(json!({"style": "film", "dust": 0.0, "scratches": 0.0, "grain": 0.0, "leaks": 0.0}));
+    assert_eq!(none, bare);
+    let e = Options::parse(&json!({"dust": 1.5})).unwrap_err();
+    assert!(e.contains("0–1"), "{e}");
 }
