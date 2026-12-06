@@ -1656,11 +1656,11 @@ fn a_big_raw_on_a_phone_is_refused_with_advice_that_can_help() {
     // 3000 px: in bands it needs about 1 GB (the original in half floats), binned more, but a smaller size fits: say how big
     s.set_export_limit(Some(900 << 20));
     let e = prepare_export(&mut s, id, &at(3000.0), 1).err().unwrap();
-    assert!(e.contains("Export up to") && e.contains("px on the long edge") && e.contains("sync server"), "{e}");
+    assert!(e.contains("Export at") && e.contains("px or less on the long edge") && e.contains("sync server"), "{e}");
     // 100 MB: even the sensor's samples do not fit, whatever the size: no advice that cannot help
     s.set_export_limit(Some(100 << 20));
     let e = prepare_export(&mut s, id, &at(1024.0), 1).err().unwrap();
-    assert!(e.contains("42 MP") && e.contains("at any size") && !e.contains("Export up to") && e.contains("sync server"), "{e}");
+    assert!(e.contains("42 MP") && e.contains("at any size") && !e.contains("Export at") && e.contains("sync server"), "{e}");
 }
 
 // A photo a frontend draws itself (`hostPixels`) is only encoded by the export: the memory check for this device's own render does not refuse it, and once
@@ -1686,7 +1686,7 @@ fn a_photo_a_frontend_draws_is_not_refused_for_this_devices_render() {
     s.set_export_limit(Some(900 << 20));
     assert!(prepare_batch(&mut s, &[one], &o).is_err(), "the export's own render does not fit");
     let e = prepare_batch_hosted(&mut s, &[one, two], &o, &[one]).err().unwrap();
-    assert!(e.contains("_DSC9467") && e.contains("Export up to"), "the photo the frontend does not draw is still refused: {e}");
+    assert!(e.contains("_DSC9467") && e.contains("Export at"), "the photo the frontend does not draw is still refused: {e}");
     let mut items = prepare_batch_hosted(&mut s, &[one], &o, &[one]).unwrap();
     assert!(!items[0].is_hosted(), "not hosted before the frontend's picture is offered");
     assert!(items[0].weight < 300 << 20, "weighs its encode, not a render ({} MB)", items[0].weight >> 20);
@@ -1698,6 +1698,13 @@ fn a_photo_a_frontend_draws_is_not_refused_for_this_devices_render() {
     );
     assert!(items[0].with_host_pixels(HostPixels { source: PixelSource::File("/nowhere/p.rgba".into()), width: w, height: h, depth: 8, space }));
     assert!(items[0].is_hosted());
+    // its picture does not come (the file is not there): refused for this device's render, with the largest long edge that fits, the one the
+    // refusal of the photo not drawn names (card #672: the app's error offers to export at it)
+    let edge = |e: &str| e.split("Export at ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse::<usize>().ok());
+    let refused = items.pop().unwrap().run().err().unwrap();
+    assert!(refused.contains("the app did not draw it") && refused.contains("px or less on the long edge"), "{refused}");
+    let at = edge(&refused).unwrap();
+    assert!(at > 0 && at < 3000 && Some(at) == edge(&e), "{refused} / {e}");
 }
 
 // `export.plan` tells a frontend with a renderer of its own what the export will write: the colour space and the bit depth the files are written with, and

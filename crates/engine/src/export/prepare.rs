@@ -301,13 +301,15 @@ fn prepare_guarded(
         let too_big = !hosted && over;
         // (a picture that does not fit whole but does in bands is rendered in bands)
         let banded = bands_ok && !too_big && session.export_limit().is_some_and(|limit| whole > limit);
+        // the largest long edge this render fits at, for the refusals below: a frontend offers to export at it ("export at N px or less", card #672)
+        let fitting_edge = if over { session.export_limit().and_then(|limit| largest_fitting_edge(session, p, w, h, limit, bands_ok)) } else { None };
         if o.on_server || too_big {
             let Some(target) = session.sync_render_target(p) else {
                 return Err(if o.on_server {
                     format!("{}: the sync server has no original of this photo to render (sign in, and let it upload)", p.file_name)
-                } else if let Some(edge) = session.export_limit().and_then(|limit| largest_fitting_edge(session, p, w, h, limit, bands_ok)) {
+                } else if let Some(edge) = fitting_edge {
                     format!(
-                        "{}: a {w} × {h} export needs about {} MB, more than this device can allow. Export up to {edge} px on the long edge, or sign in to a sync server that has the original and it renders there",
+                        "{}: a {w} × {h} export needs about {} MB, more than this device can allow. Export at {edge} px or less on the long edge, or sign in to a sync server that has the original and it renders there",
                         p.file_name,
                         need >> 20
                     )
@@ -370,7 +372,14 @@ fn prepare_guarded(
         let refused =
             too_big_for_memory((w, h), native_px, own_weight, crate::memory::total_ram()).map(|why| format!("{label}: {why}")).or_else(|| {
                 over.then(|| {
-                    format!("{label}: a {w} × {h} export needs about {} MB, more than this device can allow, and the app did not draw it", need >> 20)
+                    let why = format!(
+                        "{label}: a {w} × {h} export needs about {} MB, more than this device can allow, and the app did not draw it",
+                        need >> 20
+                    );
+                    match fitting_edge {
+                        Some(edge) => format!("{why}. Export at {edge} px or less on the long edge"),
+                        None => why,
+                    }
                 })
             });
         if !hosted && let Some(why) = refused {
