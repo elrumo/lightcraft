@@ -6,7 +6,7 @@ use lightcraft_geom::{CropGeometry, EXPAND_MAX, Rect};
 use serde_json::json;
 
 use crate::Session;
-use crate::expand::ExpandModel;
+use crate::expand::{ExpandModel, ExpandStage};
 use crate::hardware::{DeviceClass, DeviceProfile, GB};
 
 /// A computer with `gb` GB, `gpu`, `cores` threads.
@@ -139,6 +139,9 @@ fn generate_in_the_background_shows_in_the_activity_stack() {
     assert!(s.execute("crop.generate", &json!({"model": "classic", "wait": false})).is_err(), "one at a time");
     let models = s.execute("crop.expandModels", &json!({})).unwrap();
     assert_eq!(models["running"]["model"], "classic");
+    // what it is doing, for the frontend to say: a stage, and no steps (Classic has none)
+    assert!(["starting", "loading", "painting", "finishing"].contains(&models["running"]["stage"].as_str().unwrap()), "{models}");
+    assert_eq!((models["running"]["steps"].as_u64(), models["running"]["stopping"].as_bool()), (Some(0), Some(false)));
     let mut saw_row = false;
     let res = loop {
         saw_row |= s.activity.list().iter().any(|t| t.kind == "expand");
@@ -160,18 +163,47 @@ fn a_cancelled_generate_stores_nothing() {
     s.execute("crop.set", &json!({"rect": [-0.3, -0.3, 1.3, 1.3]})).unwrap();
     s.start_expand(s.active().unwrap(), Some(ExpandModel::Classic)).unwrap();
     assert!(s.cancel_expand());
+    assert_eq!(s.expand_state().map(|r| r.stopping), Some(true), "the frontend can say it is stopping");
     let res = loop {
         if let Some(r) = s.poll_expand() {
             break r;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
-    // (Classic checks once before it starts: a cancel that lands later lets it finish)
-    if let Err(e) = res {
-        assert!(e.contains("cancelled"), "{e}");
-        assert!(!has_fill(&s));
-    }
+    // (Classic checks once before it starts: a cancel that lands later lets it finish, and its fill is dropped)
+    assert!(res.is_err_and(|e| e.contains("cancelled")));
+    assert!(!has_fill(&s));
     assert!(!s.cancel_expand(), "nothing runs now");
+}
+
+/// Stop pressed when the job had just finished, before its fill was stored (the frame between them): the row is still
+/// there to take the Stop, and nothing is stored. (The ✕ of the crop takes the crop back after a Stop: a fill stored
+/// after that was a half-applied edit.)
+#[test]
+fn a_generate_stopped_after_it_finished_stores_nothing() {
+    let mut s = session();
+    s.execute("crop.expand", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [-0.3, 0.0, 1.3, 1.0]})).unwrap();
+    s.start_expand(s.active().unwrap(), Some(ExpandModel::Classic)).unwrap();
+    // the worker is done once it is finishing and its progress is full; the result waits for poll_expand
+    let row = |s: &Session| s.activity.list().into_iter().find(|t| t.kind == "expand");
+    let start = std::time::Instant::now();
+    while !(s.expand_state().is_some_and(|r| r.stage == ExpandStage::Finishing) && row(&s).is_some_and(|t| t.done == 100)) {
+        assert!(start.elapsed().as_secs() < 30, "Classic never finished");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let id = row(&s).expect("the row stays until the fill is stored").id;
+    s.execute("activity.cancel", &json!({"id": id})).unwrap();
+    let res = loop {
+        if let Some(r) = s.poll_expand() {
+            break r;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(res.is_err_and(|e| e.contains("cancelled")));
+    assert!(!has_fill(&s), "no fill after a Stop");
+    assert!(row(&s).is_none() && s.expand_state().is_none(), "the row ends with the job");
 }
 
 #[test]

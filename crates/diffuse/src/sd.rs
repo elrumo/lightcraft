@@ -290,6 +290,7 @@ impl StableDiffusion {
             };
             latents = sched.step(i, &eps, &latents)?;
             (mon.progress)(0.95 * (i + 1) as f32 / steps as f32);
+            (mon.step)(i + 1, steps);
         }
         if (mon.cancelled)() {
             return Err(Error::Cancelled);

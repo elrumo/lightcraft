@@ -702,6 +702,7 @@ impl Kandinsky {
             };
             latents = (proper.broadcast_mul(&mask)? + latents.broadcast_mul(&inv)?)?;
             (mon.progress)(0.1 + 0.85 * (i + 1) as f32 / steps as f32);
+            (mon.step)(i + 1, steps);
         }
         if (mon.cancelled)() {
             return Err(Error::Cancelled);

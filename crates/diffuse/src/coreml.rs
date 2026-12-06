@@ -139,6 +139,7 @@ impl HostStableDiffusion {
             let guided: Vec<f32> = u.iter().zip(c).map(|(u, c)| u + guidance * (c - u)).collect();
             latents = sched.step(i, &Tensor::from_vec(guided, (1, 4, LAT, LAT), &Device::Cpu)?, &latents)?;
             (mon.progress)(0.1 + 0.8 * (i + 1) as f32 / steps as f32);
+            (mon.step)(i + 1, steps);
         }
         stop()?;
         let z: Vec<f32> = latents.flatten_all()?.to_vec1::<f32>()?.into_iter().map(|v| v / SCALE).collect();
@@ -226,11 +227,16 @@ mod tests {
         assert!(out.data.iter().all(|p| p.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))));
         // (the seam is matched to the photo's brighter edge, so the new area has moved toward it)
         assert!(out.get(305, 100)[0] > 0.5, "{:?}", out.get(305, 100));
+        // each step is told as it ends, for a frontend's "step 2 of 4"
+        let told = Mutex::new(Vec::new());
+        let step = |i: usize, n: usize| told.lock().unwrap().push((i, n));
+        sd.paint_watched(&img, &hole, &Monitor { cancelled: &|| false, progress: &|_| {}, step: &step }).unwrap();
+        assert_eq!(*told.lock().unwrap(), [(1, 4), (2, 4), (3, 4), (4, 4)]);
         // a canvas of another size and a stop are errors, and the frontend failing is too
         assert!(sd.paint(&Rgb32f::filled(64, 64, [0.5; 3]), &vec![true; 64 * 64]).is_err());
         let stopped = || true;
         let progress = |_: f32| {};
-        let e = sd.paint_watched(&img, &hole, &Monitor { cancelled: &stopped, progress: &progress }).unwrap_err();
+        let e = sd.paint_watched(&img, &hole, &Monitor { cancelled: &stopped, progress: &progress, step: &|_, _| {} }).unwrap_err();
         assert!(matches!(e, lightcraft_erase::Error::Cancelled), "{e}");
         lightcraft_vision::host::set_runner(Some(Arc::new(|_: &Request<'_>| Err("the model is missing".to_string()))));
         assert!(sd.paint(&img, &hole).unwrap_err().to_string().contains("the model is missing"));

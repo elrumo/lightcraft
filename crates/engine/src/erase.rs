@@ -149,13 +149,13 @@ impl EraseJob {
     fn run(&self, cancelled: &(dyn Fn() -> bool + Sync), progress: &(dyn Fn(f32) + Sync)) -> Result<SpotFill, String> {
         let paint = |p: &dyn Painter, mon: &Monitor<'_>| fill_with_watched(p, &self.input.image, &self.input.hole, mon).map_err(|e| e.to_string());
         let filled = match &self.brush {
-            Brush::Net(p) => paint(p.as_ref(), &Monitor { cancelled, progress })?,
+            Brush::Net(p) => paint(p.as_ref(), &Monitor { cancelled, progress, step: &|_, _| {} })?,
             Brush::Diffusion { model, dir } => {
                 // loading the model is the first tenth
                 let load = |f: f32| progress(0.1 * f);
-                let p = crate::expand::load_diffusion_for(*model, dir, &Monitor { cancelled, progress: &load }, true)?;
+                let p = crate::expand::load_diffusion_for(*model, dir, &Monitor { cancelled, progress: &load, step: &|_, _| {} }, true)?;
                 let steps = |f: f32| progress(0.1 + 0.9 * f);
-                paint(&*p, &Monitor { cancelled, progress: &steps })?
+                paint(&*p, &Monitor { cancelled, progress: &steps, step: &|_, _| {} })?
             }
         };
         self.input.finish(&filled).ok_or_else(|| "AI Remove made no fill".to_string())

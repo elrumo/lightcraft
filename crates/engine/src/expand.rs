@@ -40,7 +40,7 @@
 //! or inline for scripts and agents ([`Session::expand_now`]). Either way the result lands as one
 //! undo step, "Generative Expand".
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -53,7 +53,7 @@ use lightcraft_pipeline::expand::ExpandInput;
 use serde::Serialize;
 
 use crate::Session;
-use crate::activity::{Cancel, Unit};
+use crate::activity::{Cancel, TaskGuard, Unit};
 use crate::hardware::{DeviceClass, DeviceProfile, GB};
 use crate::media::SourceLevel;
 
@@ -282,6 +282,71 @@ struct ExpandTask {
     model: ExpandModel,
     cancel: Arc<AtomicBool>,
     rx: Receiver<Result<ExpandFill, String>>,
+    status: Arc<ExpandStatus>,
+    /// Its row in the activity stack, kept until the result is stored, so a Stop (`activity.cancel`) still reaches a job
+    /// that has just finished and keeps its fill out.
+    _row: TaskGuard,
+}
+
+/// Where a Generate is ([`ExpandStatus`]), for a frontend to say what is happening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExpandStage {
+    /// The canvas is being made.
+    Starting,
+    /// The model is being loaded (LaMa, a diffusion model).
+    Loading,
+    /// The model (or Classic) paints the new area.
+    Painting,
+    /// The painted area is joined to the photo and stored.
+    Finishing,
+}
+
+/// What a running Generate is doing, written by its worker.
+#[derive(Default)]
+pub struct ExpandStatus {
+    stage: AtomicU8,
+    step: AtomicUsize,
+    steps: AtomicUsize,
+}
+
+impl ExpandStatus {
+    fn set_stage(&self, stage: ExpandStage) {
+        self.stage.store(stage as u8, Ordering::Relaxed);
+    }
+
+    fn set_step(&self, step: usize, steps: usize) {
+        self.steps.store(steps, Ordering::Relaxed);
+        self.step.store(step.min(steps), Ordering::Relaxed);
+    }
+
+    pub fn stage(&self) -> ExpandStage {
+        match self.stage.load(Ordering::Relaxed) {
+            1 => ExpandStage::Loading,
+            2 => ExpandStage::Painting,
+            3 => ExpandStage::Finishing,
+            _ => ExpandStage::Starting,
+        }
+    }
+
+    /// A diffusion model's steps done and in all (`(0, 0)` before its first step, and for a model that has none).
+    pub fn step(&self) -> (usize, usize) {
+        (self.step.load(Ordering::Relaxed), self.steps.load(Ordering::Relaxed))
+    }
+}
+
+/// The running Generate, as `crop.expandModels` → `running` says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpandRunning {
+    pub photo: u64,
+    pub model: &'static str,
+    pub stage: ExpandStage,
+    /// A diffusion model's denoising steps done, and in all (0 and 0 until it paints, and for a model without steps).
+    pub step: usize,
+    pub steps: usize,
+    /// Stop was asked: it ends at its next step and stores nothing.
+    pub stopping: bool,
 }
 
 /// What paints, resolved before the work starts (LaMa and the diffusion models load on the
@@ -331,12 +396,14 @@ impl ExpandJob {
     }
 
     /// Paint the new area. `cancelled` is asked between passes (and a diffusion model's steps);
-    /// `progress` hears the fraction done.
-    pub fn run(&self, cancelled: &(dyn Fn() -> bool + Sync), progress: &(dyn Fn(f32) + Sync)) -> Result<ExpandFill, String> {
+    /// `progress` hears the fraction done, and `status` the stage and a diffusion model's step.
+    pub fn run(&self, cancelled: &(dyn Fn() -> bool + Sync), progress: &(dyn Fn(f32) + Sync), status: &ExpandStatus) -> Result<ExpandFill, String> {
         // (the network's pass is most of a model's time on a phone, the texture after it on a computer)
         let net_progress = |f: f32| progress(0.6 * f);
-        let mon = Monitor { cancelled, progress: &net_progress };
+        let step = |i: usize, n: usize| status.set_step(i, n);
+        let mon = Monitor { cancelled, progress: &net_progress, step: &step };
         let outpaint = |p: &dyn Painter, mon: &Monitor<'_>| {
+            status.set_stage(ExpandStage::Painting);
             lightcraft_erase::expand::outpaint(p, &self.input.image, &self.input.known, mon).map_err(|e| e.to_string())
         };
         let filled = match &self.brush {
@@ -344,6 +411,7 @@ impl ExpandJob {
                 if cancelled() {
                     return Err("cancelled".into());
                 }
+                status.set_stage(ExpandStage::Painting);
                 let f = self.input.classic();
                 progress(1.0);
                 f
@@ -351,17 +419,20 @@ impl ExpandJob {
             // the network's structure, the photo's grain on it
             Brush::Net(p) => self.input.with_texture(&outpaint(&**p, &mon)?),
             Brush::LamaFile { file, slot } => {
+                status.set_stage(ExpandStage::Loading);
                 let lama = load_lama(file, slot)?;
                 self.input.with_texture(&outpaint(&*lama, &mon)?)
             }
             // a diffusion model's answer has its own detail; loading it is the first fifth
             Brush::Diffusion(dir) => {
+                status.set_stage(ExpandStage::Loading);
                 let load = |f: f32| progress(0.2 * f);
-                let painter = load_diffusion(self.model, dir, &Monitor { cancelled, progress: &load })?;
+                let painter = load_diffusion(self.model, dir, &Monitor { cancelled, progress: &load, step: &|_, _| {} })?;
                 let paint = |f: f32| progress(0.2 + 0.8 * f);
-                outpaint(&*painter, &Monitor { cancelled, progress: &paint })?
+                outpaint(&*painter, &Monitor { cancelled, progress: &paint, step: &step })?
             }
         };
+        status.set_stage(ExpandStage::Finishing);
         progress(1.0);
         self.input.finish(&filled, self.model.id()).ok_or_else(|| "Generative Expand made no fill".to_string())
     }
@@ -810,7 +881,7 @@ impl Session {
         guard.set_unit(Unit::Percent);
         guard.detail(job.model.label());
         let h = guard.handle();
-        let fill = job.run(&|| false, &|f| h.progress((f * 100.0).round() as u64, 100))?;
+        let fill = job.run(&|| false, &|f| h.progress((f * 100.0).round() as u64, 100), &ExpandStatus::default())?;
         drop(guard);
         let stored_bytes = fill.fill.data.len();
         self.finish_expand(id, fill)?;
@@ -818,7 +889,8 @@ impl Session {
     }
 
     /// Start Generate for photo `id` on a worker thread, with a row in the activity stack (✕
-    /// cancels). The result is stored by [`Session::poll_expand`]. In the browser it runs inline.
+    /// cancels). The result is stored by [`Session::poll_expand`], and [`Session::expand_state`]
+    /// says what it is doing meanwhile. In the browser it runs inline.
     pub fn start_expand(&mut self, id: PhotoId, model: Option<ExpandModel>) -> Result<(), String> {
         if self.expand_running().is_some() {
             return Err("Generative Expand is already running".into());
@@ -832,21 +904,30 @@ impl Session {
         let (tx, rx) = channel();
         let (photo, model) = (job.photo, job.model);
         let flag = cancel.clone();
+        let status = Arc::new(ExpandStatus::default());
+        let said = status.clone();
+        let h = guard.handle();
         let work = move || {
-            let h = guard.handle();
-            let run = || job.run(&|| flag.load(Ordering::Relaxed), &|f| h.progress((f * 100.0).round() as u64, 100));
-            // a panicking job reports an error instead of leaving the row up forever
+            let run = || job.run(&|| flag.load(Ordering::Relaxed), &|f| h.progress((f * 100.0).round() as u64, 100), &said);
+            // a panicking job reports an error (stored by `poll_expand`, which ends the row) instead of leaving it up forever
             let r =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| Err("Generative Expand failed unexpectedly".into()));
             let _ = tx.send(r);
-            drop(guard);
         };
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::Builder::new().name("generative-expand".into()).spawn(work).map_err(|e| e.to_string())?;
         #[cfg(target_arch = "wasm32")]
         work();
-        *self.expand.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(ExpandTask { photo, model, cancel, rx });
+        *self.expand.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(ExpandTask { photo, model, cancel, rx, status, _row: guard });
         Ok(())
+    }
+
+    /// What the running Generate is doing (its stage, a diffusion model's step, whether Stop was asked), if one runs.
+    pub fn expand_state(&self) -> Option<ExpandRunning> {
+        self.expand.task.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|t| {
+            let (step, steps) = t.status.step();
+            ExpandRunning { photo: t.photo.0, model: t.model.id(), stage: t.status.stage(), step, steps, stopping: t.cancel.load(Ordering::Relaxed) }
+        })
     }
 
     /// The photo and model of the running Generate, if one runs.
@@ -867,7 +948,8 @@ impl Session {
 
     /// Store the running Generate's result once it is done (call every frame). `None` while it
     /// runs or when none does; `Some(Ok(model))` when the fill was stored, `Some(Err(..))` when it
-    /// failed or was cancelled (the message then starts with "cancelled").
+    /// failed or was cancelled (the message then starts with "cancelled"). A job stopped after it
+    /// had finished (its result not stored yet) stores nothing either: Stop never leaves a fill.
     pub fn poll_expand(&mut self) -> Option<Result<ExpandModel, String>> {
         let (photo, model, r) = {
             let mut slot = self.expand.task.lock().unwrap_or_else(PoisonError::into_inner);
@@ -878,6 +960,7 @@ impl Session {
                 Err(TryRecvError::Disconnected) => Err("Generative Expand stopped unexpectedly".into()),
             };
             let t = slot.take()?;
+            let r = if t.cancel.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { r };
             (t.photo, t.model, r)
         };
         Some(r.and_then(|fill| self.finish_expand(photo, fill)).map(|()| model))

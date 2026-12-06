@@ -1236,7 +1236,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Generate",
             [],
             None,
-            "{model?: \"migan\"|\"lama\"|\"sd15-inpaint\"|\"kandinsky22-inpaint\"|\"sdxl-inpaint\"|\"classic\" (default: the chosen model when it is downloaded, else the most capable one that is, see crop.expandModels), wait?: bool (default true)} — Generative Expand: paints the area of the crop past the photo's edges on this device and stores it with the photo (one undo step, \"Generative Expand\"). Needs Expand on. The models are optional downloads (models.download, after the user agreed) offered by what this device can run; classic needs none. The diffusion models (sd15-inpaint, kandinsky22-inpaint, sdxl-inpaint) draw new detail and take from tens of seconds on a GPU to minutes on a CPU. With wait: false it runs in the background (a row in the activity stack; activity.cancel stops it)",
+            "{model?: \"migan\"|\"lama\"|\"sd15-inpaint\"|\"kandinsky22-inpaint\"|\"sdxl-inpaint\"|\"classic\" (default: the chosen model when it is downloaded, else the most capable one that is, see crop.expandModels), wait?: bool (default true)} — Generative Expand: paints the area of the crop past the photo's edges on this device and stores it with the photo (one undo step, \"Generative Expand\"). Needs Expand on. The models are optional downloads (models.download, after the user agreed) offered by what this device can run; classic needs none. The diffusion models (sd15-inpaint, kandinsky22-inpaint, sdxl-inpaint) draw new detail and take from tens of seconds on a GPU to minutes on a CPU. With wait: false it runs in the background (a row in the activity stack; activity.cancel stops it, and a stopped Generate stores nothing; crop.expandModels → running says its stage and step)",
             has_active,
             |s, p| {
                 let id = active(s, "crop.generate")?;
@@ -1268,10 +1268,10 @@ pub fn specs() -> Vec<CommandSpec> {
             "Generative Expand Models",
             [],
             None,
-            "{} — the ways Generative Expand can paint: models (id, label, note, available: this device runs it, ready: downloaded and on, downloadBytes, licence, credit, restricted: its licence restricts use, diffusion, recommended: Automatic's pick here, chosen: what the pickers show, default: what crop.generate uses without a model); automatic (no model chosen: Automatic); device (class computer|phone|browser, memoryBytes, gpu, cores); running ({photo, model}) while a Generate runs; and ultra (the id of the diffusion model Ultra AI Remove paints with, or null when this device runs none)",
+            "{} — the ways Generative Expand can paint: models (id, label, note, available: this device runs it, ready: downloaded and on, downloadBytes, licence, credit, restricted: its licence restricts use, diffusion, recommended: Automatic's pick here, chosen: what the pickers show, default: what crop.generate uses without a model); automatic (no model chosen: Automatic); device (class computer|phone|browser, memoryBytes, gpu, cores); running ({photo, model, stage: starting|loading|painting|finishing, step and steps: a diffusion model's denoising steps done and in all, 0 before it paints, stopping: activity.cancel was asked}) while a Generate runs; and ultra (the id of the diffusion model Ultra AI Remove paints with, or null when this device runs none)",
             always,
             |s, _| {
-                let running = s.expand_running().map(|(photo, m)| json!({"photo": photo.0, "model": m.id()}));
+                let running = s.expand_state();
                 let ultra = s.ultra_pick().map(|m| m.id());
                 Ok(
                     json!({"models": s.expand_choices(), "automatic": s.expand.preferred.is_none(), "device": s.device, "running": running, "ultra": ultra}),
