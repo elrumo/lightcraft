@@ -178,6 +178,33 @@ pub fn set_host_preview_decoder(decoder: Option<PreviewLoader>) {
     *host_decoder_slot().write().unwrap_or_else(std::sync::PoisonError::into_inner) = decoder;
 }
 
+/// A raw's embedded camera JPEG as the quick path finds it ([`preview_window`]), for a frontend that decodes the JPEG
+/// with the platform's own decoder: given the whole raw, ImageIO parses the container around the JPEG first, 8.2 s of
+/// the 14.4 s a first grid scroll of ~990 raws spent on thumbnails (card #669).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbeddedJpeg {
+    /// The JPEG (a container's padding past its end-of-image marker may follow it).
+    pub bytes: Vec<u8>,
+    /// What turns it upright: its own EXIF orientation when it has one, else the raw's, as this engine's decoder
+    /// turns it.
+    pub orientation: Orientation,
+    /// Read it as Adobe RGB: the container says the preview is, and the JPEG declares no colour space of its own (as
+    /// this engine's decoder reads it, [`lightcraft_codecs::jpeg_takes_container_space`]).
+    pub adobe_rgb: bool,
+}
+
+/// The camera JPEG [`fs_preview_loader`]'s quick path decodes for `max_edge` (the smallest that covers it, else the
+/// largest), read without the rest of the file. `None` where that path reads the whole file (a container it cannot
+/// plan, such as NEF, ORF or PEF), for a preview that is not a complete JPEG (a JPEG XL or RGB preview), and for a file
+/// it cannot read.
+pub fn embedded_jpeg(path: &str, max_edge: usize) -> Option<EmbeddedJpeg> {
+    let (header, bytes, read) = preview_window(path, max_edge).ok()??;
+    let own = lightcraft_codecs::read_header(&bytes).ok().filter(|h| h.format == lightcraft_codecs::Format::Jpeg)?;
+    let orientation = preview_orientation(&header, own.orientation);
+    let adobe_rgb = read.adobe_rgb && lightcraft_codecs::jpeg_takes_container_space(&bytes);
+    Some(EmbeddedJpeg { bytes, orientation, adobe_rgb })
+}
+
 /// What [`preview_window`] read from a file, so a caller can see what a preview cost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreviewRead {

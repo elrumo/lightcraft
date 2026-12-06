@@ -276,6 +276,13 @@ pub fn decode_jpeg_with_fallback(bytes: &[u8], opts: DecodeOptions, fallback: Na
         .unwrap_or_else(|_| Err(Error::Malformed(Format::Jpeg, "decoder panicked".into())))
 }
 
+/// Whether a raw container's colour space applies to this JPEG preview, as [`decode_jpeg_with_fallback`] decides: it
+/// carries no ICC profile (valid or not) and no EXIF of its own. For a frontend that decodes the preview with its own
+/// decoder. `false` for bytes that are not a JPEG.
+pub fn jpeg_takes_container_space(bytes: &[u8]) -> bool {
+    std::panic::catch_unwind(|| jpeg::takes_container_space(bytes)).unwrap_or(false)
+}
+
 /// [`decode`] without the panic guard (for fuzzing our own code paths).
 #[doc(hidden)]
 pub fn decode_unguarded(bytes: &[u8], format: Format, opts: &DecodeOptions) -> Result<Decoded> {

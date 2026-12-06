@@ -469,6 +469,62 @@ fn preview_loading_applies_a_container_colour_space() {
     assert!(window.starts_with(&[0xff, 0xd8]), "and hands on the JPEG");
 }
 
+/// A frontend that decodes the camera JPEG itself (ImageIO, card #669) is handed the JPEG the quick path decodes, what
+/// turns it upright as this engine turns it (the JPEG's own orientation, else the raw's), and Adobe RGB only where the
+/// container says so and the JPEG declares nothing; and nothing where the quick path reads the whole file.
+#[test]
+fn a_frontend_is_handed_the_jpeg_the_quick_path_decodes() {
+    use lightcraft_raw::PreviewColorSpace;
+    let (w, h) = (48u32, 32u32);
+    let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 19 % 229) as u8).collect();
+    let img = EncodeImage::new(w, h, 3, Samples::U8(&rgb));
+    let encode = |exif: Option<&[u8]>| encode_jpeg(&img, 90, ChromaSubsampling::S420, &EncodeMeta { exif, ..Default::default() }).unwrap();
+    let jpeg = encode(None);
+    let dir = crate::tests_xmp::temp_dir("embedded-jpeg");
+    let at = |name: &str, file: &[u8]| {
+        let p = dir.join(name);
+        std::fs::write(&p, file).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+
+    // the header route (a RAF's JPEG)
+    let raf = at("dscf0001.raf", &raf_with_embedded_jpeg(&jpeg, 200_000));
+    let found = embedded_jpeg(&raf, 512).expect("a RAF's JPEG");
+    assert_eq!((found.bytes.as_slice(), found.orientation, found.adobe_rgb), (jpeg.as_slice(), Orientation::Normal, false));
+
+    // the plan route: the raw's orientation when the JPEG has none, the JPEG's own when it has one
+    for (exif, want) in [(None, Orientation::Rotate90), (Some(lightcraft_codecs::exif::minimal_exif(3)), Orientation::Rotate180)] {
+        let jpeg = encode(exif.as_deref());
+        let dng = at("turned.dng", &tiff_with_preview_strip(&jpeg, 400_000, Fixture { dng: true, orientation: Some(6), ..Default::default() }));
+        let found = embedded_jpeg(&dng, 512).expect("a DNG's preview");
+        let (header, window, read) = preview_window(&dng, 512).unwrap().unwrap();
+        assert_eq!(found.bytes, window, "the window the quick path decodes");
+        assert_eq!(found.orientation, want);
+        let quick = quick_image_srgb(&header, &window, read.adobe_rgb, 512).unwrap();
+        let (sw, sh) = (w as usize, h as usize);
+        let turned = if want.swaps_axes() { (sh, sw) } else { (sw, sh) };
+        assert_eq!((quick.width, quick.height), turned, "the quick path turns it the same way");
+    }
+
+    // a container that declares Adobe RGB: the untagged JPEG is read in it, one with EXIF of its own is not
+    for (exif, adobe) in [(None, true), (Some(lightcraft_codecs::exif::minimal_exif(1)), false)] {
+        let file =
+            tiff_with_preview_strip(&encode(exif.as_deref()), 400_000, Fixture { sony: true, color_space: Some(0xFFFF), ..Default::default() });
+        assert_eq!(lightcraft_raw::embedded_preview_color_space(&file), Some(PreviewColorSpace::AdobeRgb));
+        let found = embedded_jpeg(&at("space.arw", &file), 512).expect("an ARW's preview");
+        assert_eq!(found.adobe_rgb, adobe);
+    }
+
+    // where the quick path reads the whole file or finds no JPEG: nothing
+    let unknown = at("unknown.tif", &tiff_with_preview_strip(&jpeg, 400_000, Fixture::default()));
+    assert!(embedded_jpeg(&unknown, 512).is_none(), "a container the plan cannot describe");
+    assert!(embedded_jpeg(&at("plain.jpg", &jpeg), 512).is_none(), "not a raw");
+    assert!(embedded_jpeg(&dir.join("nope.raf").to_string_lossy(), 512).is_none(), "no file");
+    let cut = raf_with_embedded_jpeg(&jpeg[..jpeg.len() / 2], 0);
+    assert!(embedded_jpeg(&at("cut.raf", &cut), 512).is_none(), "half a JPEG");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A JPEG with no date in its metadata (an export saved without it) takes the file's date, as
 /// in Lightroom, instead of grouping under "Unknown Date"; a dated one keeps its capture time.
 #[test]
