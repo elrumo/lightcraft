@@ -310,6 +310,20 @@ enum Control {
     PutDoc(String, Vec<Value>),
 }
 
+impl Control {
+    /// What the request is, for the slow-step line.
+    fn name(&self) -> &'static str {
+        match self {
+            Control::Login(_) => "sign-in",
+            Control::Snapshot => "library download",
+            Control::Pull => "pull",
+            Control::Push(_) => "push",
+            Control::GetPresets | Control::PutPresets(_) => "presets",
+            Control::GetDoc(_) | Control::PutDoc(..) => "shared document",
+        }
+    }
+}
+
 /// A photo file transfer step. Uploads go original → proxies → smart → mini, one step at a time.
 #[derive(Clone, Debug, PartialEq)]
 enum Job {
@@ -1779,6 +1793,13 @@ impl Session {
     /// reload, pull or push) plus photo file transfers. Cheap when there's nothing to do; call
     /// it once per frame (or after [`Session::sync_done`]).
     pub fn sync_tasks(&mut self) -> Vec<Task> {
+        let t0 = Instant::now();
+        let tasks = self.next_sync_tasks();
+        lightcraft_catalog::slow::note(t0.elapsed(), format_args!("sync tasks ({} photos, {} tasks)", self.catalog.len(), tasks.len()));
+        tasks
+    }
+
+    fn next_sync_tasks(&mut self) -> Vec<Task> {
         // (drawn again from previews built here even while syncing is paused: they are this device's own files)
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_rebuild_upkeep();
@@ -2359,27 +2380,39 @@ impl Session {
 
     /// A finished task.
     pub fn sync_done(&mut self, done: Done) {
+        let t0 = Instant::now();
         let Some(mut st) = self.sync.take() else { return };
         let revision = self.catalog.revision;
+        // (what the step was, for the slow-step line)
+        let mut step = ("answer", "");
         if st.control.as_ref().is_some_and(|(id, _)| *id == done.id) {
             if let Some((_, c)) = st.control.take() {
+                step = (c.name(), "");
                 self.control_done(&mut st, c, &done);
             }
         } else if let Some(aux) = st.aux.remove(&done.id) {
+            step.0 = "vision";
             self.vision_server_done(&mut st, aux, &done);
         } else if let Some(kind) = st.shares.take_kind(done.id) {
+            step.0 = "share";
             self.share_done(&mut st, kind, &done);
         } else if st.usage_task == Some(done.id) {
+            step.0 = "usage";
             st.usage_task = None;
             st.usage_done(&done);
         } else if st.activity_task == Some(done.id) {
+            step.0 = "activity";
             st.activity_task = None;
             st.activity_done(&done);
         } else if st.is_presence(done.id) {
+            step.0 = "presence";
             st.presence_done(&done);
         } else if st.is_watch(done.id) {
+            step.0 = "held pull";
             st.watch_done(&done);
         } else if let Some(job) = st.jobs.remove(&done.id) {
+            let (sends, what, _) = job.what();
+            step = (if sends { "upload: " } else { "download: " }, what);
             self.job_done(&mut st, job, &done);
         }
         self.sync = Some(st);
@@ -2387,6 +2420,7 @@ impl Session {
         if let Err(e) = self.persist() {
             log::error!("sync: {e}");
         }
+        lightcraft_catalog::slow::note(t0.elapsed(), format_args!("sync {}{} ({} photos)", step.0, step.1, self.catalog.len()));
     }
 
     #[allow(clippy::cognitive_complexity)]

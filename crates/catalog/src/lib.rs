@@ -37,6 +37,7 @@ pub mod revision;
 pub mod rules;
 pub mod safe_file;
 pub mod search;
+pub mod slow;
 mod snapload;
 pub mod stacks;
 pub mod store;

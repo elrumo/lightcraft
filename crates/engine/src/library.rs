@@ -1135,6 +1135,14 @@ impl Session {
     /// Called after every top-level command; cheap when nothing changed. Fails (with
     /// [`EngineError::NotSaved`]) only when the queued ops couldn't be written; they stay queued.
     pub fn persist(&mut self) -> Result<()> {
+        let t0 = web_time::Instant::now();
+        let changes = self.pending_log.len();
+        let r = self.save_library();
+        lightcraft_catalog::slow::note(t0.elapsed(), format_args!("library save ({changes} changes, {} photos)", self.catalog.len()));
+        r
+    }
+
+    fn save_library(&mut self) -> Result<()> {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
             // the sync outbox first: a change is never logged without being queued for the server

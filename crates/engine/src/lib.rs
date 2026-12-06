@@ -823,11 +823,12 @@ impl Session {
     }
 
     fn run_command(&mut self, id: &str, journal: Option<&Value>, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+        let t0 = web_time::Instant::now();
         let log_start = self.pending_log.len();
         let (was_active, was_library) = (self.active(), self.library_generation);
         self.depth += 1;
         // last-resort guard: a panic in a command is that command's error, not a crash
-        let r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
+        let mut r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
         self.depth -= 1;
         if self.depth == 0 {
             self.forget_missing_mask();
@@ -867,9 +868,13 @@ impl Session {
                 && produced
                 && r.is_ok()
             {
-                return Err(e);
+                r = Err(e);
             }
         }
+        lightcraft_catalog::slow::note(
+            t0.elapsed(),
+            format_args!("command {id} ({} photos, {} selected)", self.catalog.len(), self.selection.ids.len()),
+        );
         r
     }
 
@@ -1994,6 +1999,8 @@ mod tests_sliders;
 mod tests_sliders_raw;
 #[cfg(test)]
 mod tests_sliders_store;
+#[cfg(test)]
+mod tests_slow_steps;
 #[cfg(test)]
 mod tests_tracks;
 #[cfg(test)]

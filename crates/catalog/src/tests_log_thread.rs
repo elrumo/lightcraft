@@ -268,3 +268,30 @@ fn a_cut_to_the_synced_length_removes_bytes_a_failed_sync_left() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A write the drive takes long over gets a line in the log, with its size (card #631).
+#[test]
+fn a_slow_write_is_logged() {
+    crate::slow::capture::start();
+    let dir = temp_dir("slow-line");
+    let mut store = FsStore::open(&dir).unwrap();
+    store.append(LOG, b"first\n").unwrap();
+    store.flush().unwrap();
+    fault::install(
+        &dir,
+        Arc::new(|step| {
+            if step == Step::Sync {
+                std::thread::sleep(crate::slow::SLOW_STEP);
+            }
+            Ok(())
+        }),
+    );
+    // (a size no other test writes: tests log side by side)
+    let line = [vec![b'x'; 6312], vec![b'\n']].concat();
+    store.append(LOG, &line).unwrap();
+    store.flush().unwrap();
+    fault::remove(&dir);
+    assert_eq!(crate::slow::capture::lines("(6313 bytes)").len(), 1, "{:?}", crate::slow::capture::lines("catalog log write"));
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
