@@ -1409,7 +1409,8 @@ fn watermark_params_are_validated() {
 }
 
 /// A batch with `lanes` photos in flight into a fake folder `out` (nothing exists there):
-/// results, writes (path, bytes) and progress calls; `progress` returns false at `cancel_at`.
+/// results, writes (path, bytes) and progress calls (with the photos that had failed by then); `progress` returns
+/// false at `cancel_at`.
 #[allow(clippy::type_complexity)]
 fn lanes_batch(
     s: &mut crate::Session,
@@ -1418,7 +1419,7 @@ fn lanes_batch(
     lanes: usize,
     stop_on_error: bool,
     cancel_at: usize,
-) -> (Result<Vec<serde_json::Value>, String>, Vec<(String, Vec<u8>)>, Vec<(usize, String)>) {
+) -> (Result<Vec<serde_json::Value>, String>, Vec<(String, Vec<u8>)>, Vec<(usize, String, Vec<u64>)>) {
     let items = prepare_batch(s, ids, o).unwrap();
     let to = Destination { dir: "out".into(), exact: None };
     let mut written = Vec::new();
@@ -1427,8 +1428,9 @@ fn lanes_batch(
         Ok(())
     };
     let mut seen = Vec::new();
-    let mut progress = |i: usize, name: &str| {
-        seen.push((i, name.to_string()));
+    let mut progress = |i: usize, name: &str, placed: &[serde_json::Value]| {
+        let failed = placed.iter().filter(|f| f.get("error").is_some()).filter_map(|f| f["photo"].as_u64()).collect();
+        seen.push((i, name.to_string(), failed));
         i < cancel_at
     };
     let files = run_batch_with(items, &mut Placer::new(o, &to, &mut write, &|_| false, stop_on_error), &mut progress, lanes);
@@ -1521,7 +1523,7 @@ fn a_panic_in_progress_does_not_hang_the_lanes() {
         let to = Destination { dir: "out".into(), exact: None };
         let mut write = |_: &str, _: &[u8]| Ok(());
         let mut calls = 0;
-        let mut progress = |_: usize, _: &str| {
+        let mut progress = |_: usize, _: &str, _: &[serde_json::Value]| {
             calls += 1;
             assert!(calls < 2, "progress panics on its second call");
             true
@@ -1577,7 +1579,7 @@ fn a_ready_picture_does_not_wait_for_an_earlier_one() {
         written.push((p.to_string(), b.to_vec()));
         Ok(())
     };
-    let files = run_batch_with(items, &mut Placer::new(&o, &to, &mut write, &|_| false, true), &mut |_, _| true, 2).unwrap();
+    let files = run_batch_with(items, &mut Placer::new(&o, &to, &mut write, &|_| false, true), &mut |_, _, _| true, 2).unwrap();
     assert!(host.join().unwrap(), "the later photos were started before the first pictures came");
     assert_eq!(files.len(), 4);
     let paths = |w: &[(String, Vec<u8>)]| w.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
@@ -1599,9 +1601,12 @@ fn side_by_side_batches_report_failures_in_order() {
     s.catalog.apply(Op::AddPhoto { photo: Box::new(gone) }).unwrap();
     ids.insert(1, PhotoId(9_496));
     let o = ExportOptions::from_json(&json!({"format": "jpeg", "width": 40}));
-    let (files, written, _) = lanes_batch(&mut s, &ids, &o, 3, false, usize::MAX);
+    let (files, written, seen) = lanes_batch(&mut s, &ids, &o, 3, false, usize::MAX);
     let files = files.unwrap();
     assert_eq!(files.len(), 4);
+    // (card #660: the failure is known as the batch goes on, from the next photo's turn, not only at its end)
+    let failed: Vec<_> = seen.iter().map(|(i, _, f)| (*i, f.clone())).collect();
+    assert_eq!(failed, [(0, vec![]), (1, vec![]), (2, vec![9_496]), (3, vec![9_496])], "{seen:?}");
     assert_eq!((files[1]["photo"].as_u64(), files[1]["file"].as_str()), (Some(9_496), Some("gone.jpg")), "{files:?}");
     assert!(files[1]["error"].is_string());
     assert!([0, 2, 3].iter().all(|&i| files[i]["path"].is_string()), "{files:?}");

@@ -111,7 +111,14 @@ pub struct TaskInfo {
     /// The photo the task works on (AI Remove, Denoise, Expand, depth…), so a frontend can show it and open it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub photo: Option<u64>,
+    /// The photos the task could not do, as it finds out (an export's that failed so far, which a frontend marks as
+    /// failed rather than done; Stop is not a failure). At most [`MAX_FAILED`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<u64>,
 }
+
+/// The most photos a row lists as failed ([`TaskInfo::failed`]): the row is sent to the frontend again and again.
+pub const MAX_FAILED: usize = 1000;
 
 /// How fast a task's `done` grows: an average over half-second steps. The first change after the task starts is
 /// not counted, because a download that resumes, or skips the files it already has, jumps by what is on disk.
@@ -170,6 +177,8 @@ struct Entry {
     detail: Mutex<String>,
     /// The photo's id, 0 when the task isn't on one ([`TaskGuard::set_photo`]).
     photo: AtomicU64,
+    /// [`TaskInfo::failed`] ([`TaskHandle::set_failed`]).
+    failed: Mutex<Vec<u64>>,
     cancel: Option<Arc<AtomicBool>>,
     cancellable: AtomicBool,
     queued: AtomicBool,
@@ -262,6 +271,7 @@ impl Entry {
             eta_ms,
             age_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             photo: Some(self.photo.load(Ordering::Relaxed)).filter(|&p| p != 0),
+            failed: lock(&self.failed).clone(),
         }
     }
 }
@@ -286,6 +296,7 @@ impl Activity {
             unit: AtomicU8::new(Unit::Count.to_u8()),
             detail: Mutex::new(String::new()),
             photo: AtomicU64::new(0),
+            failed: Mutex::new(Vec::new()),
             cancellable: AtomicBool::new(cancel.is_some()),
             cancel,
             queued: AtomicBool::new(false),
@@ -477,6 +488,12 @@ impl TaskHandle {
     /// The task as `activity.list` shows it (its row may be gone: the task ended).
     pub fn info(&self) -> TaskInfo {
         self.entry.info()
+    }
+
+    /// The photos the task could not do so far ([`TaskInfo::failed`]; past [`MAX_FAILED`] the rest are left out).
+    pub fn set_failed(&self, mut photos: Vec<u64>) {
+        photos.truncate(MAX_FAILED);
+        *lock(&self.entry.failed) = photos;
     }
 
     /// [`TaskGuard::set_cancellable`] from the worker, at the moment its step starts (an export
@@ -693,5 +710,18 @@ mod tests {
         let h = g.handle();
         std::thread::spawn(move || h.progress(3, 7)).join().unwrap();
         assert_eq!((a.list()[0].done, a.list()[0].total), (3, 7));
+    }
+
+    #[test]
+    fn a_row_lists_the_photos_that_failed_and_says_nothing_when_none_did() {
+        let a = Activity::default();
+        let g = a.start("export", "Exporting", Cancel::Yes);
+        let none = serde_json::to_value(&a.list()[0]).unwrap();
+        assert!(none.get("failed").is_none(), "{none}");
+        g.handle().set_failed(vec![4, 9]);
+        let row = serde_json::to_value(&a.list()[0]).unwrap();
+        assert_eq!(row["failed"], serde_json::json!([4, 9]));
+        g.handle().set_failed((0..5000).collect());
+        assert_eq!(a.list()[0].failed.len(), MAX_FAILED);
     }
 }

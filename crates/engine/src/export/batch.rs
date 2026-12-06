@@ -23,6 +23,20 @@ pub fn run_batch(
     stop_on_error: bool,
     progress: &mut dyn FnMut(usize, &str) -> bool,
 ) -> Result<Vec<serde_json::Value>, String> {
+    run_batch_seen(items, o, to, write, exists, stop_on_error, &mut |done, name, _| progress(done, name))
+}
+
+/// [`run_batch`] whose `progress(done, next file, placed)` is also handed the results so far (those of the photos
+/// before `done`, in [`run_batch`]'s shape), so a photo that failed can be shown as it fails, not only at the end.
+pub fn run_batch_seen(
+    items: Vec<PreparedExport>,
+    o: &ExportOptions,
+    to: &Destination,
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    exists: &dyn Fn(&str) -> bool,
+    stop_on_error: bool,
+    progress: &mut dyn FnMut(usize, &str, &[serde_json::Value]) -> bool,
+) -> Result<Vec<serde_json::Value>, String> {
     let lanes = export_parallelism(items.len());
     run_batch_with(items, &mut Placer::new(o, to, write, exists, stop_on_error), progress, lanes)
 }
@@ -42,13 +56,13 @@ pub fn export_parallelism(n: usize) -> usize {
 pub(super) fn run_batch_with(
     items: Vec<PreparedExport>,
     placer: &mut Placer<'_>,
-    progress: &mut dyn FnMut(usize, &str) -> bool,
+    progress: &mut dyn FnMut(usize, &str, &[serde_json::Value]) -> bool,
     lanes: usize,
 ) -> Result<Vec<serde_json::Value>, String> {
     placer.single = items.len() == 1;
     if lanes <= 1 || items.len() <= 1 {
         for (i, item) in items.into_iter().enumerate() {
-            if !progress(i, &item.file_name) {
+            if !progress(i, &item.file_name, &placer.out) {
                 break;
             }
             let (photo, name, guard, source_dir) = (item.photo, item.file_name.clone(), item.guard.clone(), item.source_dir.clone());
@@ -83,7 +97,7 @@ pub(super) fn run_batch_with(
         }
         let placed = || {
             for (i, (photo, name, guard, source_dir)) in heads.into_iter().enumerate() {
-                if !progress(i, &name) {
+                if !progress(i, &name, &placer.out) {
                     break;
                 }
                 let e = queue.result(i);
