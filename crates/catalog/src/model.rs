@@ -783,7 +783,8 @@ impl Photo {
     pub fn in_library(&self) -> bool {
         !self.deleted && !self.local
     }
-    /// In the library and not hidden: what counts and tallies the user sees are made of.
+    /// In the library and not hidden itself. What counts and tallies the user sees are made of is
+    /// [`crate::Catalog::shows`], which also leaves out the photos of hidden albums.
     pub fn visible(&self) -> bool {
         self.in_library() && !self.hidden
     }
@@ -836,12 +837,33 @@ pub struct Album {
     /// hand (see [`crate::Catalog::album_children`]); `None`: listed by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u32>,
+    /// Hidden, with everything in it for a folder: it shows only under Hidden, and the photos of its albums leave
+    /// every other view as hidden photos do ([`crate::Catalog::is_hidden`]). Unhidden, it is back where it was.
+    /// Format version 22.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// Its photos (a folder's: those of every album in it) are left out of All Photos; it stays in the sidebar, and
+    /// they stay in every other view ([`crate::Catalog::left_out`]). Format version 22.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_out: bool,
 }
 
 impl Album {
     /// A regular (manual) album.
     pub fn new(id: AlbumId, name: impl Into<String>) -> Album {
-        Album { id, name: name.into(), parent: None, folder: false, photos: Vec::new(), cover: None, smart: None, quick: false, order: None }
+        Album {
+            id,
+            name: name.into(),
+            parent: None,
+            folder: false,
+            photos: Vec::new(),
+            cover: None,
+            smart: None,
+            quick: false,
+            order: None,
+            hidden: false,
+            left_out: false,
+        }
     }
     pub fn is_smart(&self) -> bool {
         self.smart.is_some()

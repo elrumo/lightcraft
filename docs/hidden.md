@@ -49,6 +49,35 @@ older than format 11 would drop the hidden state and show the photos on the othe
 in to one, Hide is refused and a waiting hidden change isn't sent ("Update LightCraft Server first"). The server reports
 its format with every pull (`proto::Ops.format`).
 
+### Hidden albums and folders, and albums left out of All Photos
+
+Two settings of a regular album or folder (not a smart album, whose photos are other albums' and searches'):
+
+- **Hide** (`album.setHidden {id, hidden}`): the album or folder leaves the albums list, and its photos (those of every
+  album inside a folder) leave every view as hidden photos do. They show only under Hidden: **All Hidden**
+  (`library.source {kind: "hidden"}`) lists them with the photos hidden one by one, and the hidden albums and folders
+  keep their place in the tree under Hidden, the folders above them that are not hidden drawn only to show where they
+  are. Opening one needs Hidden unlocked, like the Hidden album (`library.source` is refused with kind `locked`), and
+  Hidden stays unlocked while one is open. Unhide puts the album back where it was in the list and its photos back
+  everywhere.
+- **Leave out of All Photos** (`album.setLeftOut {id, leftOut}`): the album stays in the list and its photos stay in it
+  and everywhere else (other albums, search, People, the map); only All Photos leaves them out, as for screenshots or
+  receipts. A folder leaves out the photos of every album in it.
+
+**A photo in more than one album.** Hidden wins: a photo in a hidden album is hidden in every view, also in an album
+that is not hidden, and it counts in All Hidden. Left out wins the same way: a photo in any left-out album is missing
+from All Photos even when another album it is in is not left out. Hiding a single photo and hiding its album are
+separate; Unhide on the album doesn't show a photo that was hidden on its own.
+
+Both are catalog changes (`Op::SetAlbumHidden`, `Op::SetAlbumLeftOut`, catalog format 22) that sync as their own values
+of the album (`a<id>.hidden`, `a<id>.leftOut`), undo in one step and go to iCloud with the album record. A server older
+than format 22 would drop them and show those photos on the other devices, so while a device is signed in to one the
+two commands are refused and a waiting change isn't sent, as for hidden photos. `albums.list` marks an album `hidden`,
+`leftOut` and `inHidden` (hidden itself or in a hidden folder) so a frontend can draw both trees; `catalog.stats` has
+`allPhotos`, the count All Photos shows. Which photos a hidden or left-out album covers is worked out once per change of
+the albums (`Catalog::veils`), not per photo drawn. The Folders section (folders on disk this device browses) is not
+part of this: it is device-local and doesn't sync.
+
 ## Possibly sensitive photos
 
 An optional, downloaded model flags photos that might be sensitive (nudity and the like) so they can be reviewed and

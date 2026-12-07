@@ -306,9 +306,9 @@ pub fn capture_ms(p: &Photo) -> Option<i64> {
     Some(ms)
 }
 
-/// A photo a trip may show: here, not in Recently Deleted, not hidden.
-fn shown(p: &Photo) -> bool {
-    !p.deleted && !p.hidden
+/// A photo a trip may show: here, not in Recently Deleted, not hidden (itself or by an album).
+fn shown(c: &lightcraft_catalog::Catalog, p: &Photo) -> bool {
+    !p.deleted && !c.is_hidden(p)
 }
 
 /// A new id: `prefix` and 16 hex digits, none of `taken`'s.
@@ -346,7 +346,7 @@ impl Located {
         let mut v: Vec<(i64, PhotoId)> = s
             .catalog
             .photos()
-            .filter(|p| shown(p) && !p.local && p.copy_of.is_none() && p.meta.gps.is_some())
+            .filter(|p| shown(&s.catalog, p) && !p.local && p.copy_of.is_none() && p.meta.gps.is_some())
             .filter_map(|p| Some((capture_ms(p)?, p.id)))
             .collect();
         v.sort_unstable();
@@ -536,7 +536,7 @@ impl Session {
         let mut ids: Vec<PhotoId> = Vec::new();
         for album in refs_of(t).iter().filter_map(|r| self.resolve_album_ref(r)) {
             for id in self.catalog.album(album).map(|a| a.photos.as_slice()).unwrap_or_default() {
-                if self.catalog.photo(*id).is_some_and(|p| shown(p)) && seen.insert(*id) {
+                if self.catalog.photo(*id).is_some_and(|p| shown(&self.catalog, p)) && seen.insert(*id) {
                     ids.push(*id);
                 }
             }
@@ -553,7 +553,7 @@ impl Session {
                 }
             };
             for id in keys.iter().filter_map(|k| index.get(*k)) {
-                if self.catalog.photo(*id).is_some_and(|p| shown(p)) && seen.insert(*id) {
+                if self.catalog.photo(*id).is_some_and(|p| shown(&self.catalog, p)) && seen.insert(*id) {
                     ids.push(*id);
                 }
             }

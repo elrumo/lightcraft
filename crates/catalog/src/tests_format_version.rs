@@ -440,6 +440,7 @@ fn op_variants_are_versioned() {
             Op::SetHistoryCursor { .. } => 8,
             Op::SetServerPath { .. } => 10,
             Op::SetHidden { .. } => 11,
+            Op::SetAlbumHidden { .. } | Op::SetAlbumLeftOut { .. } => 22,
         }
     }
     /// v15 merged upstream's formats 10 to 13 into this fork, fields only: `Mask.on_photo`, `EmbeddedLens.source`,
@@ -449,7 +450,7 @@ fn op_variants_are_versioned() {
     /// `drawing`, v18 `LayerText`'s type options, v19 `ExposureLayer.style`, v20 `ExposureLayer.subject` and `name` and v21 `ExposureLayer.group` and `parent`: none has an op of its own
     /// (v9 was upstream's `Photo.preview_checked`).
     const NEWEST_FIELDS: u32 = 21;
-    let newest = since(&Op::SetHidden { id: PhotoId(1), hidden: true });
+    let newest = since(&Op::SetAlbumHidden { id: AlbumId(1), hidden: true });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
     /// The newest version whose ops or fields go over the sync protocol (v21's layer groups, v20's layer subjects and names, v19's layer styles, v18's type options, v17's shape and drawing layers, v16's text and behind-the-subject layers; v13
     /// is only how `catalog.snap` is written, and so is v15's shared grid table).

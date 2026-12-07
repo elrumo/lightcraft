@@ -162,13 +162,25 @@ impl Session {
     /// Hidden locks again once nothing shows hidden photos: the Hidden album was left with Show Hidden off,
     /// or Show Hidden went off outside it.
     pub(crate) fn relock_hidden_when_left(&mut self) {
-        if self.source != LibrarySource::Hidden && !self.hidden.show {
+        if !self.source_under_hidden() && !self.hidden.show {
             self.hidden.unlocked = false;
         }
     }
 
-    fn leave_hidden_views(&mut self) {
-        if self.source == LibrarySource::Hidden {
+    /// Whether the source shows hidden photos of its own: the Hidden album, or an album or folder under Hidden
+    /// (hidden, or in a hidden folder), which is opened from Hidden.
+    pub fn source_under_hidden(&self) -> bool {
+        match self.source {
+            LibrarySource::Hidden => true,
+            LibrarySource::Album(a) | LibrarySource::AlbumFolder(a) => self.catalog.album_in_hidden(a),
+            _ => false,
+        }
+    }
+
+    /// The source is under Hidden while Hidden is locked (it was locked, or the album was just hidden): All Photos
+    /// instead.
+    pub(crate) fn leave_hidden_views(&mut self) {
+        if self.source_under_hidden() && !self.hidden.unlocked {
             self.source = LibrarySource::All;
         }
         self.keep_active_in_view();
@@ -182,7 +194,7 @@ impl Session {
             "hasPassword": self.hidden.has_password(),
             "showHidden": self.hidden.showing(),
             // how many: only while unlocked
-            "count": unlocked.then(|| self.catalog.photos().filter(|p| p.in_library() && p.hidden).count()),
+            "count": unlocked.then(|| self.catalog.photos().filter(|p| p.in_library() && self.catalog.is_hidden(p)).count()),
         })
     }
 }

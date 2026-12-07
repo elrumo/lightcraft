@@ -74,6 +74,7 @@
 //! | 19 | layer styles (this fork): a layer's border, shadow, rounded corners and effect | `ExposureLayer.style` (an older build would drop it and sync the layer back plain) |
 //! | 20 | layer subjects and names (this fork): what covers a layer behind the subject (the people, or objects chosen with taps) and a layer's own name | `ExposureLayer.subject`, `ExposureLayer.name` (an older build would drop them and sync the layer back behind the whole subject, unnamed) |
 //! | 21 | layer groups (this fork): a group's header and the layers in it | `ExposureLayer.group`, `ExposureLayer.parent` (an older build would draw a header as a photo that is gone and sync the layers back in no group) |
+//! | 22 | hidden albums and albums left out of All Photos (this fork) | `Op::SetAlbumHidden`, `Op::SetAlbumLeftOut`, `Album.hidden`, `Album.left_out` (an older build would show a hidden album's photos everywhere) |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -103,15 +104,16 @@ pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 22;
 
 /// The newest catalog format a sync peer must understand: what a server says it keeps (`format` of
 /// [`crate::sync::proto::Ops`]), which a device compares with its own before it sends changes. It moves with [`VERSION`]
 /// for a new op or field, which go over the sync protocol, and not for a change to how a file is written: v13 only
 /// changed `catalog.snap`, so it stayed 12 (a server saying 13 would have made every device of v12 stop sending);
 /// v14's `Photo.origin` goes over the protocol, so it is 14; v15's mask, lens and Lens Blur fields do too, so it is
-/// 15 (its shared grid table is only in `catalog.snap`); v16's text and behind-the-subject layers do too, v17's shape and drawing layers, v18's type options, v19's layer styles, v20's layer subjects and names and v21's layer groups, so it is 21.
-pub const SYNC_VERSION: u32 = 21;
+/// 15 (its shared grid table is only in `catalog.snap`); v16's text and behind-the-subject layers do too, v17's shape and drawing layers, v18's type options, v19's layer styles, v20's layer subjects and names and v21's layer groups, so it is 21; v22's hidden and left-out albums
+/// too, so it is 22.
+pub const SYNC_VERSION: u32 = 22;
 
 /// How far into `catalog.snap` its header may reach: `"catalog":` comes after the develop defaults (a few KB).
 pub(crate) const HEADER_BYTES: usize = 64 << 10;

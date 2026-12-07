@@ -55,6 +55,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         if s.catalog.album(a).is_none_or(|a| a.folder) {
                             return Err(bad("library.source", "no such album"));
                         }
+                        if s.catalog.album_in_hidden(a) && !s.hidden.unlocked() {
+                            return Err(crate::EngineError::Locked("the album is hidden and Hidden is locked: unlock it first".into()));
+                        }
                         // one album at a time: `to_filter` makes the album shown replace the filter's, and the
                         // filter bar has no album chip, so a left-over one would narrow the next source unseen
                         s.filter.album = None;
@@ -64,6 +67,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         let a = album_param(p, "id", "library.source")?;
                         if !s.catalog.album(a).is_some_and(|a| a.folder) {
                             return Err(bad("library.source", "no such folder"));
+                        }
+                        if s.catalog.album_in_hidden(a) && !s.hidden.unlocked() {
+                            return Err(crate::EngineError::Locked("the folder is hidden and Hidden is locked: unlock it first".into()));
                         }
                         s.filter.album = None;
                         LibrarySource::AlbumFolder(a)
@@ -1021,7 +1027,21 @@ pub fn specs() -> Vec<CommandSpec> {
                 let cover = photos.first().copied();
                 s.commit(
                     if folder { "New Folder" } else { "New Album" },
-                    Op::AddAlbum { album: Album { id, name, parent, folder, photos, cover, smart: None, quick: false, order: None } },
+                    Op::AddAlbum {
+                        album: Album {
+                            id,
+                            name,
+                            parent,
+                            folder,
+                            photos,
+                            cover,
+                            smart: None,
+                            quick: false,
+                            order: None,
+                            hidden: false,
+                            left_out: false,
+                        },
+                    },
                 )?;
                 Ok(json!({"id": id.0, "skipped": skipped}))
             }
@@ -1163,6 +1183,24 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 Ok(json!({"count": s.catalog.album_count(id)}))
             }
+        ),
+        cmd!(
+            "album.setHidden",
+            "Hide Album",
+            [],
+            None,
+            "{id, hidden: bool} — hides an album or folder with everything in it (it shows under Hidden only, and the photos of its albums leave every other view, as hidden photos do), or puts it back where it was; one undo step. Not for a smart album (its photos follow its rules)",
+            always,
+            |s, p| set_album_veil(s, p, "album.setHidden", true)
+        ),
+        cmd!(
+            "album.setLeftOut",
+            "Leave Out of All Photos",
+            [],
+            None,
+            "{id, leftOut: bool} — leaves the photos of an album, or of every album in a folder, out of All Photos (the album stays in the sidebar and its photos in every other view), or shows them there again; one undo step. A photo in any album left out is out of All Photos, whatever other albums it is in. Not for a smart album",
+            always,
+            |s, p| set_album_veil(s, p, "album.setLeftOut", false)
         ),
         cmd!("album.rename", "Rename Album", [], None, "{id, name}", always, |s, p| {
             let id = album_param(p, "id", "album.rename")?;
@@ -1740,4 +1778,31 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
     ]
+}
+
+/// `album.setHidden` (`hide`) and `album.setLeftOut`: one flag of an album or folder, as one undo step.
+fn set_album_veil(s: &mut crate::Session, p: &Value, c: &str, hide: bool) -> Result<Value> {
+    let id = album_param(p, "id", c)?;
+    let key = if hide { "hidden" } else { "leftOut" };
+    let on = p.get(key).and_then(Value::as_bool).ok_or_else(|| bad(c, format!("missing `{key}`: true or false")))?;
+    let a = s.catalog.album(id).ok_or_else(|| bad(c, "no such album"))?;
+    if a.is_smart() {
+        return Err(bad(c, "a smart album's photos follow its rules: hide or leave out a regular album or a folder"));
+    }
+    let (label, op) = match (hide, on, a.folder) {
+        (true, true, false) => ("Hide Album", Op::SetAlbumHidden { id, hidden: true }),
+        (true, true, true) => ("Hide Folder", Op::SetAlbumHidden { id, hidden: true }),
+        (true, false, false) => ("Unhide Album", Op::SetAlbumHidden { id, hidden: false }),
+        (true, false, true) => ("Unhide Folder", Op::SetAlbumHidden { id, hidden: false }),
+        (false, true, _) => ("Leave Out of All Photos", Op::SetAlbumLeftOut { id, left_out: true }),
+        (false, false, _) => ("Show in All Photos", Op::SetAlbumLeftOut { id, left_out: false }),
+    };
+    if (hide && a.hidden == on) || (!hide && a.left_out == on) {
+        return ok();
+    }
+    crate::cloud_sync::check_server_keeps_album_veils(s)?;
+    s.commit(label, op)?;
+    // an album hidden while it was shown, with Hidden locked, leaves the view
+    s.leave_hidden_views();
+    ok()
 }

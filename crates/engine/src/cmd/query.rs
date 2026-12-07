@@ -58,6 +58,16 @@ fn album_json(a: &Album, counts: &HashMap<AlbumId, usize>, cat: &lightcraft_cata
         "cover": a.cover.map(|c| c.0),
         "children": children,
     });
+    // (set on the album itself; `inHidden`: it or a folder above it is hidden, so it lists under Hidden only)
+    if a.hidden {
+        v["hidden"] = json!(true);
+    }
+    if a.left_out {
+        v["leftOut"] = json!(true);
+    }
+    if cat.album_in_hidden(a.id) {
+        v["inHidden"] = json!(true);
+    }
     if let Some(rules) = &a.smart {
         v["smart"] = json!(true);
         v["rules"] = serde_json::to_value(rules).unwrap_or_default();
@@ -166,9 +176,9 @@ fn describe_photo(s: &Session, p: &Photo, sensitive: &std::collections::HashSet<
     })
 }
 
-/// What a system index may show: library photos (not Local), not deleted, never hidden.
-fn describable(p: &Photo) -> bool {
-    p.visible()
+/// What a system index may show: library photos (not Local), not deleted, never hidden (itself or by an album).
+fn describable(cat: &lightcraft_catalog::Catalog, p: &Photo) -> bool {
+    cat.shows(p)
 }
 
 fn describe(s: &mut Session, p: &Value) -> crate::Result<Value> {
@@ -192,7 +202,7 @@ fn describe(s: &mut Session, p: &Value) -> crate::Result<Value> {
             .iter()
             .filter_map(Value::as_u64)
             .filter_map(|id| s.catalog.photo(PhotoId(id)))
-            .filter(|ph| describable(ph))
+            .filter(|ph| describable(&s.catalog, ph))
             .map(|ph| describe_photo(s, ph, &sensitive))
             .collect();
         return Ok(json!({"total": photos.len(), "revision": revision, "photos": photos}));
@@ -204,16 +214,16 @@ fn describe(s: &mut Session, p: &Value) -> crate::Result<Value> {
         if p.get("offset").is_some_and(|v| !v.is_null()) {
             return Err(bad(C, "`after` and `offset` are two ways to page: give one"));
         }
-        let page: Vec<_> = s.catalog.photos_after(PhotoId(after)).filter(|ph| describable(ph)).take(limit).collect();
+        let page: Vec<_> = s.catalog.photos_after(PhotoId(after)).filter(|ph| describable(&s.catalog, ph)).take(limit).collect();
         // a full page may have more after it; a short one is the end
         let next = if page.len() == limit { page.last().map(|ph| ph.id.0) } else { None };
         let photos: Vec<Value> = page.into_iter().map(|ph| describe_photo(s, ph, &sensitive)).collect();
         return Ok(json!({"revision": revision, "photos": photos, "next": next}));
     }
     let offset = pagination_usize(p.get("offset").and_then(Value::as_u64).unwrap_or(0));
-    let total = s.catalog.photos().filter(|ph| describable(ph)).count();
+    let total = s.catalog.photos().filter(|ph| describable(&s.catalog, ph)).count();
     let photos: Vec<Value> =
-        s.catalog.photos().filter(|ph| describable(ph)).skip(offset).take(limit).map(|ph| describe_photo(s, ph, &sensitive)).collect();
+        s.catalog.photos().filter(|ph| describable(&s.catalog, ph)).skip(offset).take(limit).map(|ph| describe_photo(s, ph, &sensitive)).collect();
     Ok(json!({"total": total, "revision": revision, "photos": photos}))
 }
 
@@ -327,16 +337,18 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |s, p| {
                 let sensitive = s.sensitive_photos().len();
-                let all: Vec<_> = s.catalog.photos().filter(|p| p.visible()).collect();
+                let all: Vec<_> = s.catalog.photos().filter(|p| s.catalog.shows(p)).collect();
                 let mut stats = json!({
                     "photos": all.len(),
+                    // (what All Photos shows: the photos of albums left out of it are not)
+                    "allPhotos": all.iter().filter(|p| !s.catalog.left_out(p)).count(),
                     "picks": all.iter().filter(|p| p.flag == lightcraft_catalog::Flag::Pick).count(),
                     "rejects": all.iter().filter(|p| p.flag == lightcraft_catalog::Flag::Reject).count(),
-                    "deleted": s.catalog.photos().filter(|p| p.deleted && (!p.hidden || s.hidden.showing())).count(),
+                    "deleted": s.catalog.photos().filter(|p| p.deleted && (!s.catalog.is_hidden(p) || s.hidden.showing())).count(),
                     // (how many photos the sensitive-content model flagged, here or on the server)
                     "sensitive": sensitive,
                     // (how many are hidden: only while Hidden is unlocked)
-                    "hidden": s.hidden.unlocked().then(|| s.catalog.photos().filter(|p| p.in_library() && p.hidden).count()),
+                    "hidden": s.hidden.unlocked().then(|| s.catalog.photos().filter(|p| p.in_library() && s.catalog.is_hidden(p)).count()),
                     "albums": s.catalog.albums().filter(|a| !a.folder).count(),
                 });
                 let flag = |name: &str| p.get(name).and_then(Value::as_bool) == Some(true);

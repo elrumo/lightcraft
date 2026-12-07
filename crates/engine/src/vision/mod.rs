@@ -1704,7 +1704,7 @@ impl Session {
     pub(crate) fn vision_keys_shown(&self) -> HashMap<Key, Vec<PhotoId>> {
         let showing = self.hidden.showing();
         let mut map: HashMap<Key, Vec<PhotoId>> = HashMap::new();
-        for p in self.catalog.photos().filter(|p| p.in_library() && (showing || !p.hidden)) {
+        for p in self.catalog.photos().filter(|p| p.in_library() && (showing || !self.catalog.is_hidden(p))) {
             map.entry(Key::of(&content_key(p))).or_default().push(p.id);
         }
         map

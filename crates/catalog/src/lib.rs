@@ -188,6 +188,17 @@ pub enum Op {
         id: AlbumId,
         rules: Box<Filter>,
     },
+    /// Hide an album or folder (`true`; see [`Album::hidden`]) or put it back. Format version 22.
+    SetAlbumHidden {
+        id: AlbumId,
+        hidden: bool,
+    },
+    /// Leave an album's or folder's photos out of All Photos (`true`; see [`Album::left_out`]) or show them
+    /// there again. Format version 22.
+    SetAlbumLeftOut {
+        id: AlbumId,
+        left_out: bool,
+    },
     AddStack {
         stack: Stack,
     },
@@ -667,7 +678,7 @@ impl Catalog {
         // to it too (the view's own filter decides whether they show; rules never set `hidden`)
         !p.deleted
             && rules::smart_album_holds(id, p.id, || {
-                if p.hidden {
+                if self.is_hidden(p) {
                     Filter { hidden: HiddenMode::Include, ..rules.clone() }.matches_in(p, self, prepared)
                 } else {
                     rules.matches_in(p, self, prepared)
@@ -731,17 +742,49 @@ impl Catalog {
         }
     }
 
-    /// Number of photos shown for an album in the sources list (excludes deleted photos).
+    /// Number of photos shown for an album in the sources list (excludes deleted photos, and hidden ones but in an
+    /// album under Hidden, which is opened from Hidden and shows them).
     pub fn album_count(&self, id: AlbumId) -> usize {
+        let under_hidden = self.album_in_hidden(id);
+        let shown = |p: &Photo| under_hidden || !self.is_hidden(p);
         match self.albums.get(&id) {
             // counted in place: no id list is built just for its length
             Some(Album { smart: Some(rules), .. }) => {
                 let prepared = rules.prepare(self);
-                self.photos.values().filter(|p| !p.hidden && self.smart_album_has(id, rules, &prepared, p)).count()
+                self.photos.values().filter(|p| shown(p) && self.smart_album_has(id, rules, &prepared, p)).count()
             }
-            Some(a) => a.photos.iter().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted && !p.hidden)).count(),
+            Some(a) => a.photos.iter().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted && shown(p))).count(),
             None => 0,
         }
+    }
+
+    /// Whether `p` is out of sight: hidden itself ([`Photo::hidden`]), or listed by a hidden album or an album in a
+    /// hidden folder ([`Album::hidden`]). Either way it leaves every view but Hidden. A photo in a hidden album and in
+    /// another that is not is hidden: the hidden album wins (it shows in neither until that album is unhidden).
+    pub fn is_hidden(&self, p: &Photo) -> bool {
+        p.hidden || self.veils().hidden.contains(&p.id)
+    }
+
+    /// [`Photo::visible`] with hidden albums: in the library and not hidden, itself or by an album.
+    pub fn shows(&self, p: &Photo) -> bool {
+        p.in_library() && !self.is_hidden(p)
+    }
+
+    /// Whether All Photos leaves `p` out: an album left out of it lists it ([`Album::left_out`], set on the album or
+    /// on a folder above it). One such album is enough: a photo also in an album that is not left out stays out of
+    /// All Photos, and shows in both albums.
+    pub fn left_out(&self, p: &Photo) -> bool {
+        self.veils().left_out.contains(&p.id)
+    }
+
+    /// Whether album or folder `id` is hidden, itself or by a folder above it: it shows only under Hidden.
+    pub fn album_in_hidden(&self, id: AlbumId) -> bool {
+        self.veils().hidden_albums.contains(&id)
+    }
+
+    /// Whether some album or folder is hidden or left out of All Photos (when none is, no photo is veiled by one).
+    pub fn albums_veil(&self) -> bool {
+        self.albums.values().any(|a| a.hidden || a.left_out)
     }
 
     /// Smart-album rules must not reference another smart album (no recursion) or deleted photos.
@@ -982,6 +1025,8 @@ impl Catalog {
             | Op::SetAlbumPhotos { .. }
             | Op::SetAlbumCover { .. }
             | Op::SetAlbumRules { .. }
+            | Op::SetAlbumHidden { .. }
+            | Op::SetAlbumLeftOut { .. }
             | Op::AddStack { .. }
             | Op::RemoveStack { .. }
             | Op::SetStack { .. }
@@ -1101,6 +1146,7 @@ impl Catalog {
                 let id = album.id;
                 self.next_album = raise(self.next_album, id.0);
                 self.index.album_changed(id, Some(&album.photos));
+                self.index.forget_veils();
                 self.albums.insert(id, album);
                 Op::RemoveAlbum { id }
             }
@@ -1111,6 +1157,7 @@ impl Catalog {
                 }
                 let a = self.albums.remove(&id).ok_or(CatalogError::NoAlbum(id))?;
                 self.index.album_changed(id, None);
+                self.index.forget_veils();
                 Op::AddAlbum { album: a }
             }
             Op::RenameAlbum { id, name } => {
@@ -1133,6 +1180,8 @@ impl Catalog {
                         steps += 1;
                     }
                 }
+                // (a folder it leaves or enters may be hidden or left out)
+                self.index.forget_veils();
                 let a = self.album_mut(id)?;
                 if a.parent == parent {
                     return Ok(Op::MoveAlbum { id, parent });
@@ -1159,6 +1208,7 @@ impl Catalog {
                 }
                 let old = std::mem::replace(&mut a.photos, photos);
                 self.index.album_changed(id, Some(&a.photos));
+                self.index.forget_veils();
                 Op::SetAlbumPhotos { id, photos: old }
             }
             Op::SetAlbumCover { id, cover } => {
@@ -1173,6 +1223,16 @@ impl Catalog {
                     return Err(CatalogError::Invalid("not a smart album".into()));
                 };
                 Op::SetAlbumRules { id, rules: std::mem::replace(old, rules) }
+            }
+            Op::SetAlbumHidden { id, hidden } => {
+                self.index.forget_veils();
+                let a = self.album_mut(id)?;
+                Op::SetAlbumHidden { id, hidden: std::mem::replace(&mut a.hidden, hidden) }
+            }
+            Op::SetAlbumLeftOut { id, left_out } => {
+                self.index.forget_veils();
+                let a = self.album_mut(id)?;
+                Op::SetAlbumLeftOut { id, left_out: std::mem::replace(&mut a.left_out, left_out) }
             }
             Op::AddStack { stack } => {
                 if self.stacks.contains_key(&stack.id) {
@@ -1558,6 +1618,8 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetAlbumOrder { .. }
         | Op::SetAlbumPhotos { .. }
         | Op::SetAlbumCover { .. }
+        | Op::SetAlbumHidden { .. }
+        | Op::SetAlbumLeftOut { .. }
         | Op::AddStack { .. }
         | Op::RemoveStack { .. }
         | Op::SetStack { .. }
@@ -1699,6 +1761,8 @@ mod tests_format_version;
 mod tests_grids;
 #[cfg(test)]
 mod tests_hidden;
+#[cfg(test)]
+mod tests_hidden_albums;
 #[cfg(test)]
 mod tests_index;
 #[cfg(test)]

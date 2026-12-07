@@ -75,6 +75,10 @@ pub struct Filter {
     /// the session sets it.
     #[serde(skip)]
     pub hidden: HiddenMode,
+    /// The All Photos view: photos of albums left out of it ([`crate::Catalog::left_out`]) don't show. Never
+    /// (de)serialized, like `hidden`: only the session's All Photos sets it.
+    #[serde(skip)]
+    pub all_photos: bool,
     /// Capture date prefix (`2026`, `2026-04`, `2026-04-12`).
     pub date: Option<String>,
     /// A folder the library's photos were imported from: those photos and the ones imported from
@@ -391,9 +395,13 @@ impl Filter {
         if p.deleted != self.deleted {
             return false;
         }
-        match (self.hidden, p.hidden) {
+        // (hidden itself, or by a hidden album)
+        match (self.hidden, cat.is_hidden(p)) {
             (HiddenMode::Exclude, true) | (HiddenMode::Only, false) => return false,
             _ => {}
+        }
+        if self.all_photos && cat.left_out(p) {
+            return false;
         }
         // a Live Photo's clip is part of the photo, not a video to browse
         if !self.motion_clips && p.kind == crate::MediaKind::Video && cat.is_motion_clip(p.id) {
@@ -588,7 +596,7 @@ impl Catalog {
         if filter.text.trim().is_empty() {
             return vec![];
         }
-        let photos: Vec<&Photo> = self.photos().map(|p| p.as_ref()).filter(|p| p.visible()).collect();
+        let photos: Vec<&Photo> = self.photos().map(|p| p.as_ref()).filter(|p| self.shows(p)).collect();
         TextQuery::parse(&filter.text).understood(&photos)
     }
 
@@ -596,7 +604,7 @@ impl Catalog {
     pub fn date_groups(&self) -> Vec<DateGroup> {
         use std::collections::BTreeMap;
         let mut years: BTreeMap<&str, (BTreeMap<&str, usize>, BTreeMap<&str, usize>)> = BTreeMap::new();
-        for p in self.photos().filter(|p| p.visible()) {
+        for p in self.photos().filter(|p| self.shows(p)) {
             let Some(d) = p.captured.as_deref() else { continue };
             // `get`, not `[..]`: a corrupt or foreign `captured` (a Lightroom catalog's
             // captureTime is copied verbatim) may not be ASCII, and slicing it on a byte index
@@ -626,7 +634,7 @@ impl Catalog {
     /// by name. What [`Filter::place`] picks from.
     pub fn places(&self) -> Vec<(String, usize)> {
         let mut m: std::collections::HashMap<String, (String, usize)> = Default::default();
-        for p in self.photos().filter(|p| p.visible()) {
+        for p in self.photos().filter(|p| self.shows(p)) {
             let mut seen: Vec<String> = Vec::new();
             for name in place_names(p) {
                 let key = name.to_lowercase();
@@ -647,7 +655,7 @@ impl Catalog {
     /// seen). Most photos first, then by name.
     pub fn cameras(&self) -> Vec<(String, usize)> {
         let mut m: std::collections::HashMap<String, (String, usize)> = Default::default();
-        for p in self.photos().filter(|p| p.visible()) {
+        for p in self.photos().filter(|p| self.shows(p)) {
             let name = p.meta.camera.trim();
             if !name.is_empty() {
                 m.entry(name.to_lowercase()).or_insert_with(|| (name.to_string(), 0)).1 += 1;
@@ -662,7 +670,7 @@ impl Catalog {
     /// photos each. Most photos first, then by name.
     pub fn formats(&self) -> Vec<(String, usize)> {
         let mut m: std::collections::BTreeMap<String, usize> = Default::default();
-        for p in self.photos().filter(|p| p.visible()) {
+        for p in self.photos().filter(|p| self.shows(p)) {
             let f = p.format.trim().to_uppercase();
             let f = match f.as_str() {
                 "JPG" => "JPEG".to_string(),
@@ -681,7 +689,7 @@ impl Catalog {
     /// All keywords with usage counts, sorted by name.
     pub fn keywords(&self) -> Vec<(String, usize)> {
         let mut m: std::collections::BTreeMap<String, usize> = Default::default();
-        for p in self.photos().filter(|p| p.visible()) {
+        for p in self.photos().filter(|p| self.shows(p)) {
             for k in &p.meta.keywords {
                 *m.entry(k.clone()).or_default() += 1;
             }

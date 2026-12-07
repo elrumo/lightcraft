@@ -48,7 +48,8 @@ impl LibrarySource {
     pub fn to_filter(&self, f: &Filter, cat: &Catalog) -> Filter {
         let mut f = f.clone();
         match self {
-            LibrarySource::All => {}
+            // (the photos of albums left out of All Photos don't show in it)
+            LibrarySource::All => f.all_photos = true,
             // everything imported in the 30 days up to the latest import (by import, newest first)
             LibrarySource::RecentlyAdded => {
                 let latest = cat.photos().filter(|p| p.in_library()).map(|p| p.imported.clone()).max().unwrap_or_default();

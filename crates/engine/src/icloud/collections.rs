@@ -48,6 +48,8 @@ pub(super) fn touches(op: &Op, depth: usize) -> bool {
         | Op::SetAlbumPhotos { .. }
         | Op::SetAlbumCover { .. }
         | Op::SetAlbumRules { .. }
+        | Op::SetAlbumHidden { .. }
+        | Op::SetAlbumLeftOut { .. }
         | Op::AddStack { .. }
         | Op::RemoveStack { .. }
         | Op::SetStack { .. }
@@ -147,6 +149,8 @@ pub(super) fn refresh(s: &mut Session, ic: &mut ICloud) {
             "smart": a.smart,
             "cover": a.cover.and_then(|c| key_of(s, c)),
             "photos": keys,
+            "hidden": a.hidden,
+            "leftOut": a.left_out,
         });
         records.push((ALBUM.into(), uid, data.to_string()));
     }
@@ -329,11 +333,15 @@ fn apply_album(
         }
     }
     let cover = v.get("cover").and_then(Value::as_str).and_then(|k| have.get(k).copied());
+    // (a record from a device before hidden albums says neither: shown)
+    let hidden = v.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+    let left_out = v.get("leftOut").and_then(Value::as_bool).unwrap_or(false);
     match ic.local_of('a', uid).map(AlbumId).and_then(|id| s.catalog.album(id).cloned()) {
         None => {
             let id = s.catalog.alloc_album_id();
             let mut a = Album::new(id, name);
             (a.parent, a.folder, a.order, a.smart, a.cover) = (parent, folder, order, smart.map(Box::new), cover);
+            (a.hidden, a.left_out) = (hidden, left_out);
             if !folder && a.smart.is_none() {
                 a.photos = members;
             }
@@ -361,6 +369,12 @@ fn apply_album(
             }
             if a.order != order {
                 ops.push(Op::SetAlbumOrder { id: a.id, order });
+            }
+            if a.hidden != hidden {
+                ops.push(Op::SetAlbumHidden { id: a.id, hidden });
+            }
+            if a.left_out != left_out {
+                ops.push(Op::SetAlbumLeftOut { id: a.id, left_out });
             }
             if let Some(rules) = smart.filter(|f| a.smart.as_deref() != Some(f)) {
                 ops.push(Op::SetAlbumRules { id: a.id, rules: Box::new(rules) });

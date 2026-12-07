@@ -582,6 +582,10 @@ const HIDDEN_FORMAT: u32 = 11;
 /// The catalog format that added [`lightcraft_catalog::Photo::origin`] (Keep Originals Where They Are).
 const ORIGIN_FORMAT: u32 = 14;
 
+/// The catalog format that added hidden albums and albums left out of All Photos (`Op::SetAlbumHidden`,
+/// `Op::SetAlbumLeftOut`).
+const ALBUM_VEIL_FORMAT: u32 = 22;
+
 impl Session {
     /// Photos added now keep their original where it is: Keep Originals Where They Are is on, and the sync server
     /// (when signed in) keeps origins. An older server would drop a photo's origin, and this device would upload the
@@ -633,7 +637,24 @@ pub(crate) fn check_server_keeps_hidden(s: &Session) -> crate::Result<()> {
     }
 }
 
+/// Why hiding an album, or leaving one out of All Photos, waits for the sync server.
+const SERVER_TOO_OLD_FOR_ALBUM_VEILS: &str = "Update LightCraft Server before hiding albums or leaving them out of All Photos: this server can't keep the setting, so their photos would show on your other devices";
+
+/// Refuse to hide an album or leave one out of All Photos while signed in to a server that can't keep that (an
+/// older catalog format).
+pub(crate) fn check_server_keeps_album_veils(s: &Session) -> crate::Result<()> {
+    match s.sync.as_ref() {
+        Some(st) if st.signed_in() && st.server_too_old_for_album_veils() => Err(crate::EngineError::Other(SERVER_TOO_OLD_FOR_ALBUM_VEILS.into())),
+        _ => Ok(()),
+    }
+}
+
 impl SyncState {
+    /// The server answered a pull and keeps a catalog format older than hidden albums'.
+    fn server_too_old_for_album_veils(&self) -> bool {
+        self.server_format.is_some_and(|f| f < ALBUM_VEIL_FORMAT)
+    }
+
     /// The server answered a pull and keeps a catalog format older than the Hidden album's.
     fn server_too_old_for_hidden(&self) -> bool {
         self.server_format.is_some_and(|f| f < HIDDEN_FORMAT)
@@ -1866,6 +1887,9 @@ impl Session {
                 } else if !st.outbox.is_empty() && st.server_too_old_for_hidden() && st.outbox.carries_hidden() {
                     // (it would show the photos on every other device: nothing is sent until the server is updated)
                     st.fail(SERVER_TOO_OLD_FOR_HIDDEN.into());
+                } else if !st.outbox.is_empty() && st.server_too_old_for_album_veils() && st.outbox.carries_album_veils() {
+                    // (an older server can't read the op, or drops the album's setting)
+                    st.fail(SERVER_TOO_OLD_FOR_ALBUM_VEILS.into());
                 } else if !st.outbox.is_empty() {
                     let (ops, pushed) = st.outbox.take_push(PUSH_LIMIT, &self.catalog);
                     let body = serde_json::to_string(&proto::Push { base: st.config.cursor, ops }).unwrap_or_default();

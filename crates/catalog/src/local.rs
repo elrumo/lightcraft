@@ -361,6 +361,8 @@ impl Op {
             | Op::MoveAlbum { .. }
             | Op::SetAlbumOrder { .. }
             | Op::SetAlbumRules { .. }
+            | Op::SetAlbumHidden { .. }
+            | Op::SetAlbumLeftOut { .. }
             | Op::RemoveStack { .. }
             | Op::SetLabelName { .. }
             | Op::SetKeyword { .. }

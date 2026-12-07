@@ -662,7 +662,7 @@ impl Session {
             for (key, ids) in self.vision_keys() {
                 if let Some(s) = scores.get(&key) {
                     // (a photo already hidden is dealt with: not listed, counted or blurred)
-                    list.extend(ids.into_iter().filter(|id| self.catalog.photo(*id).is_some_and(|p| !p.hidden)).map(|id| (id, *s)));
+                    list.extend(ids.into_iter().filter(|id| self.catalog.photo(*id).is_some_and(|p| !self.catalog.is_hidden(p))).map(|id| (id, *s)));
                 }
             }
         }

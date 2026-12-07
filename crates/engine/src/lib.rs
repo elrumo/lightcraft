@@ -1682,7 +1682,12 @@ impl Session {
     fn album_folder_view(&self, folder: AlbumId, base: &Filter) -> AlbumFolderView {
         let mut view = AlbumFolderView::default();
         let mut seen = std::collections::HashSet::new();
+        let folder_under_hidden = self.catalog.album_in_hidden(folder);
         for album in self.catalog.albums_in_folder(folder) {
+            // (a hidden album in a folder that is not shows under Hidden only)
+            if !folder_under_hidden && self.catalog.album_in_hidden(album) {
+                continue;
+            }
             let f = self.view_filter(LibrarySource::Album(album), base);
             view.clocked |= filter_depends_on_clock(&f, &self.catalog);
             let ids: Vec<PhotoId> = self.catalog.query(&f, &self.sort).into_iter().filter(|id| seen.insert(*id)).collect();
@@ -1729,8 +1734,12 @@ impl Session {
     /// `source` as a filter over `base` (the filter bar's, or none), with the folder it shows.
     fn view_filter(&self, source: LibrarySource, base: &Filter) -> Filter {
         let mut f = source.to_filter(base, &self.catalog);
-        // (the Hidden album asks for hidden photos itself; every other view shows them only with Show Hidden)
-        if source != LibrarySource::Hidden {
+        // (the Hidden album asks for hidden photos itself, and an album under Hidden shows every photo it has; every
+        // other view shows them only with Show Hidden)
+        let under_hidden = matches!(source, LibrarySource::Album(a) | LibrarySource::AlbumFolder(a) if self.catalog.album_in_hidden(a));
+        if under_hidden {
+            f.hidden = lightcraft_catalog::HiddenMode::Include;
+        } else if source != LibrarySource::Hidden {
             f.hidden = self.hidden.mode();
         }
         if source == LibrarySource::Folder {
@@ -1965,6 +1974,8 @@ mod tests_flash;
 mod tests_hdr_sources;
 #[cfg(test)]
 mod tests_hidden;
+#[cfg(test)]
+mod tests_hidden_albums;
 #[cfg(test)]
 mod tests_icloud;
 #[cfg(test)]

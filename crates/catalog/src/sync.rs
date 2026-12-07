@@ -89,6 +89,8 @@ pub fn key_of(op: &Op) -> Option<String> {
         Op::SetAlbumCover { id, .. } => a(id, "cover"),
         Op::SetAlbumRules { id, .. } => a(id, "rules"),
         Op::SetAlbumOrder { id, .. } => a(id, "order"),
+        Op::SetAlbumHidden { id, .. } => a(id, "hidden"),
+        Op::SetAlbumLeftOut { id, .. } => a(id, "leftOut"),
         Op::AddStack { stack } => Some(format!("s{}.add", stack.id.0)),
         Op::RemoveStack { id } => Some(format!("s{}.remove", id.0)),
         Op::SetStack { id, .. } => Some(format!("s{}.set", id.0)),
@@ -512,6 +514,19 @@ impl Outbox {
             Slot::Change(e) => match &e.latest {
                 Op::SetHidden { hidden, .. } => *hidden,
                 Op::AddPhoto { photo } => photo.hidden,
+                _ => false,
+            },
+        })
+    }
+
+    /// Whether a pending change hides an album or leaves one out of All Photos (catalog format 22), which a server of
+    /// an older format can't keep: it would show those photos on every other device.
+    pub fn carries_album_veils(&self) -> bool {
+        self.iter().any(|s| match s {
+            Slot::Added(_) => false,
+            Slot::Change(e) => match &e.latest {
+                Op::SetAlbumHidden { .. } | Op::SetAlbumLeftOut { .. } => true,
+                Op::AddAlbum { album } => album.hidden || album.left_out,
                 _ => false,
             },
         })
