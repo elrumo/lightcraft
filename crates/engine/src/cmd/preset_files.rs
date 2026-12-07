@@ -1,4 +1,5 @@
-//! Preset files: import `.lcpreset`, XMP, `.lrtemplate`, DNG-preset, Luminar looks and zip bundles; export `.lcpreset`.
+//! Preset files: import `.lcpreset`, XMP, `.lrtemplate`, DNG-preset, Luminar looks and zip bundles; export `.lcpreset`,
+//! and one preset as a Lightroom preset (`.xmp`).
 
 use serde_json::{Value, json};
 
@@ -198,6 +199,23 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"path": path.display().to_string(), "count": chosen.len()}))
 }
 
+/// One preset as a Lightroom develop preset (`.xmp`, [`crate::crs::write`]).
+fn export_lightroom(s: &mut Session, p: &Value) -> Result<Value> {
+    const ID: &str = "preset.exportLightroom";
+    let id = str_param(p, "id").ok_or_else(|| bad(ID, "missing id"))?;
+    let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(ID, "missing path"))?;
+    let preset = s.presets.iter().find(|x| x.id == id).ok_or_else(|| bad(ID, format!("unknown preset `{id}`")))?;
+    let out = crate::crs::write::lightroom_preset(preset);
+    let mut path = std::path::PathBuf::from(path);
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp")) {
+        path.as_mut_os_string().push(".xmp");
+    }
+    let target = path.to_string_lossy();
+    s.check_write_target(&target).map_err(|e| bad(ID, e))?;
+    crate::export::write_file_durable(&target, out.xmp.as_bytes()).map_err(crate::EngineError::Other)?;
+    Ok(json!({"path": path.display().to_string(), "notCarried": out.not_carried}))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -217,6 +235,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{path, ids?: [presetId], group?: name} (default: all user presets) → {path, count}; writes a .lcpreset JSON file",
             always,
             export
+        ),
+        cmd!(
+            "preset.exportLightroom",
+            "Export as Lightroom Preset",
+            [],
+            None,
+            "{id: presetId, path} → {path, notCarried: [label]}; writes the preset as a Lightroom develop preset (.xmp, crs: fields per docs/xmp-interop.md, added to `path` unless it ends in .xmp) that Lightroom and Lightroom Classic import and preset.import reads back the same; notCarried names what the preset sets that has no Lightroom field (a LUT profile, film effects, glow, masks…), as the edit panels name it",
+            always,
+            export_lightroom
         ),
     ]
 }
