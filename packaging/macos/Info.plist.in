@@ -59,6 +59,14 @@
        Apple silicon and has the Metal feature set wgpu targets. -->
   <key>LSMinimumSystemVersion</key>
   <string>11.0</string>
+  <!-- libmalloc's deferral of freed blocks off: on macOS 27 the default allocator keeps every freed block
+       in the footprint until the kernel needs the memory, and malloc_zone_pressure_relief returns none
+       of it (crates/sysmem). Launch Services sets this in the app's environment. -->
+  <key>LSEnvironment</key>
+  <dict>
+    <key>MallocLargeCache</key>
+    <string>0</string>
+  </dict>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>

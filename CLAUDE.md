@@ -115,11 +115,12 @@ of it.
   "unsupported" error or is disabled. Sole exception: a provably infallible literal, as `#[allow(clippy::expect_used)]`
   + `.expect("why it can't fail")`.
 - **`unsafe` lives only in `crates/sysmem`, `crates/ios-host`, `crates/capture`, `crates/wincolor`.** `sysmem`: libSystem calls,
-  `malloc_zone_pressure_relief` (returns freed allocator pages to macOS / iOS after raw decodes),
+  `malloc_zone_pressure_relief` (returns freed allocator pages after raw decodes on older macOS; a stub on macOS
+  27, see the crate docs),
   `os_proc_available_memory` (the iOS app's memory limit), `fsync` (volumes that refuse std's `F_FULLFSYNC`, such as an SMB share), `setpriority` / `pthread_set_qos_class_self_np` (`lower_thread_priority`: the sync server's video encoder, and a device's work for its server below the High usage, run at the lowest priority; `utility_thread_priority`: a phone's background indexing runs between that and the default), `qos_class_self` / `pthread_set_qos_class_self_np` (`Qos`: a thread std starts runs at the default class, so a thread the engine or a frontend waits on takes its starter's, against priority inversions), and `mmap` / `munmap` for `ReturningAlloc`, every
   app's global allocator (large blocks get pages of their own that go back when freed, but for a few kept for the next
-  block of the same size until `release_free_memory`: macOS / iOS 27's allocator keeps freed large blocks dirty in the
-  footprint), and `CountingAlloc` (`ReturningAlloc` that counts the bytes in use and refuses requests past a limit:
+  block of the same size until `release_free_memory`: macOS 27's allocator keeps freed blocks dirty in the footprint
+  until the kernel needs them), and `CountingAlloc` (`ReturningAlloc` that counts the bytes in use and refuses requests past a limit:
   the global allocator of the corrupt-file sweep, `cargo xtask corrupt-sweep`, never of an app). `ios-host`: the iOS app's Objective-C calls through `objc2`
   (Photos and Files pickers, share sheet, pasteboard, lifecycle notifications, ImageIO decoding, status-bar taps), compiled for iOS only. (The iOS
   app's C entry point, `lightcraft_ios_main`, is the one `#[unsafe(no_mangle)]` there.) `capture`: ImageCaptureCore through
