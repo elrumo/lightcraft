@@ -1152,3 +1152,56 @@ fn zero_width_crop_with_grain_renders_finite_pixels() {
         assert!(v.iter().all(|x| x.is_finite()), "non-finite sample in a zero-width crop with grain");
     }
 }
+
+/// Grain lands on the looked-up colour: a LUT profile that turns lightness into colour, as a film look's tone does, leaves the
+/// grain neutral and no stronger. Grain put through the table came out as coloured speckle, twice as strong where the table
+/// is steep (a recipe's skin highlights).
+#[test]
+fn a_lut_profile_neither_colours_nor_strengthens_the_grain() {
+    use lightcraft_develop::Process;
+    // red and blue part as the grey rises (red + blue stays 1, so the lattice grain's strength is the same in both); green
+    // rises twice as fast as the grey (grain looked up through it would double)
+    let n = 17;
+    let mut data = Vec::with_capacity(n * n * n);
+    for b in 0..n {
+        for g in 0..n {
+            for r in 0..n {
+                let y = (r + g + b) as f32 / (3 * (n - 1)) as f32;
+                let red = (0.7 + 1.4 * (y - 0.5)).clamp(0.0, 1.0);
+                data.push([red, (0.5 + 2.0 * (y - 0.5)).clamp(0.0, 1.0), 1.0 - red]);
+            }
+        }
+    }
+    let id = "lut:test-grain-order";
+    crate::lut::register(id, crate::lut::Lut3d { size: n, data, domain_min: [0.0; 3], domain_max: [1.0; 3], title: None });
+    let std = |v: &[f64]| {
+        let m = v.iter().sum::<f64>() / v.len() as f64;
+        (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
+    };
+    let on = |p: Process, look: bool| {
+        let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+        s.grain.amount = 50.0;
+        if look {
+            s.profile.id = id.into();
+            s.profile.amount = 100.0;
+        }
+        let mut req = RenderRequest::fit(480, 360);
+        req.depth = crate::OutputDepth::U16;
+        let r = render(&Rgb32f::filled(480, 360, [0.2; 3]), &SourceInfo::default(), &s, &req);
+        let Some(crate::DeepSamples::U16(v)) = r.deep.map(|d| d.samples) else { panic!("no 16-bit render") };
+        let px: Vec<[f64; 3]> = v.chunks(3).map(|p| [p[0] as f64 / 257.0, p[1] as f64 / 257.0, p[2] as f64 / 257.0]).collect();
+        (std(&px.iter().map(|p| p[1]).collect::<Vec<_>>()), std(&px.iter().map(|p| p[0] - p[2]).collect::<Vec<_>>()))
+    };
+    for p in [Process::V6, Process::V8] {
+        let (plain, _) = on(p, false);
+        let (green, red_less_blue) = on(p, true);
+        assert!(plain > 0.3, "{p:?}: grain {plain:.2} levels");
+        assert!((green / plain - 1.0).abs() < 0.1, "{p:?}: grain {green:.2} levels under the look, {plain:.2} without");
+        // (the lattice grain is one noise for the three channels; crystal grain's strength follows each channel's value, so
+        // on a coloured pixel it differs between red and blue, look or not)
+        if p == Process::V6 {
+            assert!(red_less_blue < 0.15 * green, "{p:?}: the look colours the grain (red less blue {red_less_blue:.2} levels, grain {green:.2})");
+        }
+    }
+    crate::lut::unregister(id);
+}

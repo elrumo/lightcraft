@@ -898,7 +898,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     r = gamut_apply(r, oy, tg, peak);
 
-    // --- encode, curves, grain
+    // --- encode, curves, LUT profile, grain (on the looked-up colour, `finish.rs`)
     var e = vec3<f32>(encode_srgb(r.x), encode_srgb(r.y), encode_srgb(r.z));
     if (hdr || pu(F_HDR_OUT) != 0u) {
         // HDR: the (unbounded) curve, so values above SDR white encode above 1; a float output
@@ -916,6 +916,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             e = refine_saturation(e0, e, rs);
         }
     }
+    if (pu(F_HAS_LUT) != 0u) {
+        // a LUT profile: it sees SDR values, an HDR render keeps what is above SDR white (`finish_with`)
+        e = lut_pixel(e, hdr);
+    }
     if (pu(F_GRAIN) != 0u) {
         let px = f32(x) + 0.5;
         let py = f32(y) + 0.5;
@@ -929,10 +933,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let seed = pu(F_GRAIN_SEED);
             e = grain_apply(e, gx * sc, gy * sc, pf(F_GRAIN_AMT), coarse, seed, pu(F_GRAIN_STYLE));
         }
-    }
-    if (pu(F_HAS_LUT) != 0u) {
-        // a LUT profile: it sees SDR values, an HDR render keeps what is above SDR white (`finish_with`)
-        e = lut_pixel(e, hdr);
     }
     if (pu(F_HDR_OUT) != 0u) {
         // the HDR picture (`hdr_view::HdrPicture`): the encoded values held to the peak's encoding

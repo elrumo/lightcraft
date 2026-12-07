@@ -1296,7 +1296,7 @@ fn noise_reduction_drafts_reuse_the_wide_planes_as_on_the_cpu() {
     assert_eq!(warm.image, fresh.image, "the full render after the drag is exact");
 }
 
-/// A LUT profile (applied last, after curves and grain, blended by its Amount) renders the same on the GPU: at
+/// A LUT profile (applied after the curves and before the grain, blended by its Amount) renders the same on the GPU: at
 /// the usual amount, softened and past 100 %, in a render with grain and curves and in an HDR one.
 #[test]
 fn lut_profiles_match() {

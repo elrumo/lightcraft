@@ -164,8 +164,8 @@ size. A windowed render with a frame works on the whole output and keeps its win
 ## Grain
 
 The photo's grain (`grain` in the settings, the Effects panel's Grain: `ctl:grain.amount`, `grain.size`,
-`grain.roughness`) is not a layer of the stack: it is added to the encoded picture before the LUT and the film effects
-(`finish::grain_apply`). A frontend may show it as the stack's first layer; it is the same setting. `grain.style`
+`grain.roughness`) is not a layer of the stack: it is added to the encoded picture after the LUT and before the film effects
+(`finish::grain_apply`), so a look neither colours the grain nor makes it stronger. A frontend may show it as the stack's first layer; it is the same setting. `grain.style`
 (`GrainStyle`, left out of the JSON while it is `film`, so older settings keep their hash; a copy writes it, and Auto
 Sync compares it) says what the grain is. All three use the same lattice noise (`grain_noise`: Size, Roughness and the
 attenuation at small sizes are shared), with `n_k` the noise of seed `seed ^ GRAIN_CHANNEL[k]` for channel `k`:

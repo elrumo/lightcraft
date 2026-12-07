@@ -1016,6 +1016,11 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                     e = refine_saturation(e0, e, fp.refine_sat);
                 }
             }
+            // the LUT profile, then the grain on the looked-up colour (a look neither colours nor strengthens the grain)
+            e = match &p_lut {
+                Some((l, k)) => lut_pixel(l, *k, e, lut_sp.as_ref(), hdr),
+                None => e,
+            };
             if let Some((amt, cell, coarse, seed, style)) = *grain {
                 let n = out_to_norm.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
                 let (gx, gy) = ((n.x * fp.ow) as f32 / long as f32, (n.y * fp.oh) as f32 / long as f32);
@@ -1031,10 +1036,6 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                     }
                 };
             }
-            let e = match &p_lut {
-                Some((l, k)) => lut_pixel(l, *k, e, lut_sp.as_ref(), hdr),
-                None => e,
-            };
             *px = store(vx_u + x, vy_u + y, warn.unwrap_or(e));
         }
     });
