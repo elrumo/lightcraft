@@ -41,7 +41,7 @@ enforces it, and refuses `filmcraft-codecs` and `symphonia` (MPL-2.0)). The H.26
   `m4v`, `mov`): `folders.rs` describes a clip from its header in place, builds its smart and mini previews from the poster,
   and serves the original with Range.
 - **Commands.** `video.info {id?}` (what the file says; `unsupported` names what this version can't decode) and
-  `video.frame {id?, time?, maxEdge?, path?}` (the picture at `time`, else the poster; PNG base64, or written to `path`).
+  `video.frame {id?, time?, maxEdge?, path?}` (the picture at `time`, else the poster, and the `time` it is at; PNG base64, or written to `path`).
   Both read the file in place, so they need the file on this computer. Develop settings are not applied to them yet.
   `video.source {id?}` says where a system player can play the clip from (`path`, or `remote` for a synced clip whose
   original `sync.downloadOriginals` has yet to bring), and `catalog.query` photos carry `duration`.
@@ -52,7 +52,7 @@ enforces it, and refuses `filmcraft-codecs` and `symphonia` (MPL-2.0)). The H.26
 ## Editing a clip
 
 A clip's own edits (the part kept, the poster frame) are in its develop settings (`DevelopSettings.video`: `trim_start`,
-`trim_end`, `cover`, seconds into the clip; catalog format 12), so they are undoable, kept in the history, synced, and left
+`trim_end`, `cover`, seconds into the clip, and `muted`; catalog format 12), so they are undoable, kept in the history, synced, and left
 out of Copy Settings and presets. The develop settings themselves (exposure, colour, tone, effects, crop…) are the clip's
 too: they show on its poster frame like on a photo and are applied to every picture when it is exported.
 
@@ -60,8 +60,11 @@ too: they show on its poster frame like on a photo and are applied to every pict
 - `video.setCover {id?, time}`: the poster frame, the picture the grid, the loupe and the previews show. The source path the
   loader reads carries the time (`files::at_time` / `split_time`, a NUL between the file and the seconds) and the render
   caches' content key includes it (`media::content_key`), so a new frame is a new picture everywhere.
+- `video.setMuted {id?, muted}`: the clip plays and is exported without its sound (`muted`, written only while on); the file
+  is not touched. One undo step.
 - `video.frame {time?, edits?}`: one picture; with `edits` as an export shows it (develop settings and crop applied), without
-  as recorded. No `time` is the poster frame the clip was given, else the library's pick.
+  as recorded. No `time` is the poster frame the clip was given, else the library's pick; the answer's `time` says which, so a
+  frontend that draws a paused clip itself shows the same picture.
 - `video.export {id?, path, maxEdge?, quality?, edits?, trim?, wait?}`: the clip written again as an H.264 MP4 in the
   background (a row in the activity stack; cancelling leaves no file; written as `.part` and renamed; never over an
   original). Each picture is decoded once, in order (`Clip::for_each_frame`), goes through the same pipeline as a still
@@ -426,5 +429,6 @@ Photo movies) have not been tried.
 
 | Date | Change |
 |---|---|
+| 2026-12-08 | `video.setMuted` (a clip without its sound, played and exported); `video.frame` says the time of the picture it gave. |
 | 2026-11-15 | Header in the revision-history form upstream's `cargo xtask parity` asks for (upstream v0.21.1 merged). |
 | 2026-11-04 | minor (Keeping a native frontend's editing and export fast: read ahead, draw on two threads, write in order; edits to a playing clip change its settings in place; trim handle pictures from the system's image generator; numbers; A native frontend may also play an edited clip live, its renderer drawing each picture as it plays; a native frontend may write a clip itself: its own cut of the original stream for a trim alone, or its own renderer and hardware encoder, with `video.export` left for what that renderer does not draw; Lighter copies: a sync server keeps a smaller copy of every video beside the original, set from the admin page, made by a Mac helper later or by the server's own pure-Rust encoder at the lowest priority; the helper and replacing originals remain; poster frames cost 3 to 6 times less CPU: profiled, the decoder was fed pictures past the key frame and every pixel paid three `powf`; Hardware video: VideoToolbox decode and encode measured against the pure-Rust ones on a Mac, with a go / no-go; the FilmCraft pin moves with `cargo xtask filmcraft`; library stats; Live Photos, `live.*`; import, poster frames, `video.info` / `video.frame`; first revision) |

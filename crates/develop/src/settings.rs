@@ -267,7 +267,7 @@ impl Default for DevelopSettings {
     }
 }
 
-/// What a video clip is edited with beyond its pictures: the part of it that is kept, and the frame that stands for it.
+/// What a video clip is edited with beyond its pictures: the part of it that is kept, the frame that stands for it, and whether its sound is kept.
 /// Seconds into the clip as recorded; a missing end or start is the clip's own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -281,12 +281,15 @@ pub struct VideoEdit {
     /// The poster frame (`None`: the one the library picks, a key frame about a tenth in).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover: Option<f64>,
+    /// The clip plays and is exported without its sound. Not written while off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
 }
 
 impl VideoEdit {
     /// Nothing is edited.
     pub fn is_empty(&self) -> bool {
-        self.trim_start.is_none() && self.trim_end.is_none() && self.cover.is_none()
+        self.trim_start.is_none() && self.trim_end.is_none() && self.cover.is_none() && !self.muted
     }
 }
 

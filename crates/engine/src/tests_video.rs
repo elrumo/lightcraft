@@ -122,6 +122,10 @@ fn video_frame_returns_the_picture_at_a_time_or_writes_it() {
     let path = dir.join("poster.jpg");
     let r = s.execute("video.frame", &json!({"id": clip.0, "maxEdge": 64, "path": path.to_string_lossy()})).unwrap();
     assert_eq!(r["path"], json!(path.to_string_lossy()), "{r}");
+    // (and says where in the clip it is, so a frontend drawing the clip paused shows the same picture)
+    let at = r["time"].as_f64().unwrap();
+    assert!((0.0..2.0).contains(&at), "{r}");
+    assert_eq!(early["time"], json!(0.0));
     let jpg = lightcraft_codecs::decode(&std::fs::read(&path).unwrap(), Default::default()).unwrap();
     assert!(jpg.width <= 128 && jpg.width >= 64, "{}", jpg.width);
     // bad parameters are errors
@@ -247,9 +251,14 @@ fn a_trim_and_a_poster_frame_survive_a_reopen_and_a_peers_older_data() {
     let mut d = lightcraft_develop::DevelopSettings::default();
     // settings without a clip's edits write nothing for them (so every older settings hash stays)
     assert!(!serde_json::to_string(&d).unwrap().contains("video"));
-    d.video = Some(lightcraft_develop::VideoEdit { trim_start: Some(1.0), trim_end: None, cover: Some(2.5) });
+    d.video = Some(lightcraft_develop::VideoEdit { trim_start: Some(1.0), trim_end: None, cover: Some(2.5), muted: false });
     let json = serde_json::to_string(&d).unwrap();
     assert!(json.contains(r#""video":{"trim_start":1.0,"cover":2.5}"#), "{json}");
+    assert_eq!(serde_json::from_str::<lightcraft_develop::DevelopSettings>(&json).unwrap(), d);
+    // a muted clip says so; an unmuted one writes nothing for it
+    d.video = Some(lightcraft_develop::VideoEdit { muted: true, ..Default::default() });
+    let json = serde_json::to_string(&d).unwrap();
+    assert!(json.contains(r#""video":{"muted":true}"#), "{json}");
     assert_eq!(serde_json::from_str::<lightcraft_develop::DevelopSettings>(&json).unwrap(), d);
     // older data has no such field
     let older = serde_json::to_string(&lightcraft_develop::DevelopSettings::default()).unwrap();
@@ -260,6 +269,39 @@ fn clip_mean_red(path: &std::path::Path, t: f64) -> f32 {
     let c = lightcraft_video::Clip::open_path(path).unwrap();
     let img = c.frame_at(t, 64).unwrap();
     img.data.iter().map(|p| p[0]).sum::<f32>() / img.data.len() as f32
+}
+
+#[test]
+fn a_clip_is_muted_in_one_undo_step_and_exported_without_sound() {
+    let (mut s, clip, still, dir) = with_clip("mute");
+    let muted = |s: &mut Session| s.execute("video.source", &json!({"id": clip.0})).unwrap()["muted"].as_bool();
+    assert_eq!(muted(&mut s), Some(false));
+    let r = s.execute("video.setMuted", &json!({"id": clip.0, "muted": true})).unwrap();
+    assert_eq!((r["muted"].as_bool(), r["changed"].as_bool()), (Some(true), Some(true)), "{r}");
+    assert_eq!(muted(&mut s), Some(true));
+    assert_eq!(s.execute("video.info", &json!({"id": clip.0})).unwrap()["muted"].as_bool(), Some(true));
+    assert!(s.catalog.photo(clip).unwrap().is_edited());
+    assert_eq!(s.catalog.photo(clip).unwrap().history.last().map(|h| h.label.as_str()), Some("Mute Video"));
+    // the same again changes nothing and adds no step
+    let steps = s.undo.len();
+    let r = s.execute("video.setMuted", &json!({"id": clip.0, "muted": true})).unwrap();
+    assert_eq!((r["changed"].as_bool(), s.undo.len()), (Some(false), steps), "{r}");
+    // muted with a trim: both stay, and the export writes no sound
+    s.execute("video.setTrim", &json!({"id": clip.0, "start": 0.5})).unwrap();
+    let out = dir.join("muted.mp4");
+    let r = s.execute("video.export", &json!({"id": clip.0, "path": out.to_string_lossy(), "wait": true})).unwrap();
+    assert_eq!(r["audio"].as_bool(), Some(false), "{r}");
+    // undone, then unmuted: nothing of it is left, so the clip is not edited
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("video.setMuted", &json!({"id": clip.0, "muted": false})).unwrap();
+    assert_eq!(muted(&mut s), Some(false));
+    assert!(s.develop_of(clip).unwrap().video.is_none());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(muted(&mut s), Some(true));
+    // refused: no value, not a clip
+    for bad in [json!({"id": clip.0}), json!({"id": clip.0, "muted": "yes"}), json!({"id": still.0, "muted": true})] {
+        assert!(s.execute("video.setMuted", &bad).is_err(), "{bad}");
+    }
 }
 
 #[test]

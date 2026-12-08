@@ -1,5 +1,5 @@
 //! Video export: a clip written again with its edits as an H.264 MP4: the kept part (trim), the develop settings applied to
-//! every picture, a size and a quality, and the clip's sound copied as it is. Runs in the background with a row in the
+//! every picture, a size and a quality, and the clip's sound copied as it is (none for a muted clip). Runs in the background with a row in the
 //! activity stack (`video.export`, `video.exportStatus`); a cancelled or failed export leaves nothing behind.
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -64,6 +64,8 @@ pub struct Prepared {
     long_edge: usize,
     quality: Quality,
     apply_edits: bool,
+    /// The clip is muted (`VideoEdit::muted`, with the edits): no sound is written.
+    muted: bool,
     guard: crate::originals::OriginalGuard,
     /// The pictures the part kept holds, at the clip's own rate.
     pub frames: u64,
@@ -129,6 +131,7 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
         long_edge,
         quality,
         apply_edits,
+        muted: apply_edits && photo.develop.video.is_some_and(|v| v.muted),
         guard: s.original_guard(),
         frames: ((end - start) * fps).round().max(1.0) as u64,
         width: (f64::from(v.width) * scale).round() as u32,
@@ -177,7 +180,7 @@ impl Prepared {
     /// Write the file: `progress(done, total)` after each picture; stops (leaving nothing) when `cancel` is set.
     pub fn run(self, progress: &dyn Fn(u64, u64), cancel: &AtomicBool) -> Result<Value, String> {
         let clip = lightcraft_video::Clip::open_path(Path::new(&self.source)).map_err(|e| e.to_string())?;
-        let sound = clip.audio_track();
+        let sound = if self.muted { None } else { clip.audio_track() };
         let (part, file) = PartFile::new(Path::new(&self.path))?;
         let mut encoder: Option<lightcraft_video::Mp4Encoder<std::io::BufWriter<std::fs::File>>> = None;
         let mut file = Some(std::io::BufWriter::new(file));

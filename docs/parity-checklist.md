@@ -43,7 +43,7 @@ cited here still exists. Formerly docs/parity.md.
 | O. Merge (MERGE) | 3 | 1 | 0 | 0 | — | — |
 | P. Enhance (ENH) | 0 | 1 | 1 | 0 | — | — |
 | Q. HDR (HDR) | 3 | 3 | 0 | 0 | — | — |
-| R. Video (VID) | 0 | 5 | 1 | 1 | — | 0/3 (0%) |
+| R. Video (VID) | 1 | 5 | 1 | 1 | — | 0/3 (0%) |
 | S. Export (EXP) | 15 | 5 | 0 | 0 | 7/7 (100%) | 6/8 (75%) |
 | T. Share (SHARE) | 0 | 0 | 0 | 4 | — | — |
 | U. Map & location (MAP) | 0 | 11 | 0 | 0 | — | 0/1 (0%) |
@@ -53,9 +53,9 @@ cited here still exists. Formerly docs/parity.md.
 | Y. Menus | 90 | 2 | 3 | 5 | 47/47 (100%) | 25/25 (100%) |
 | Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 40 | 29 | 19 | 8 | — | 22/27 (81%) |
-| **Total** | 429 | 109 | 41 | 27 | 194/203 (96%) | 146/170 (86%) |
+| **Total** | 430 | 109 | 41 | 27 | 194/203 (96%) | 146/170 (86%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.5%** of 579 in-scope rows — P0 97.8% of 203 · P1 92.4% of 170 · P2 62.4% of 193.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.5%** of 580 in-scope rows — P0 97.8% of 203 · P1 92.4% of 170 · P2 62.4% of 193.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
@@ -394,6 +394,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 | LR-VID-PLAY | Video playback | P1 | ⬜ | `crates/catalog/src/model.rs` | the poster frame is shown; no player |
 | LR-VID-TRIM | Trim | P1 | 🟡 | `cmd:video.setTrim`, `path:crates/engine/src/cmd/video.rs`, `path:crates/engine/src/tests_video.rs` | the part of a clip kept, in the develop settings (`DevelopSettings.video`, catalog format 12): one undo step, in the history, synced; export honours it (the sound too) and so does a native frontend's player. Missing: a filmstrip on the trim bar, trimming several parts, a desktop (egui) trim control |
 | LR-VID-EDIT | Edits on video | P2 | 🟡 | `cmd:video.frame`, `cmd:video.export`, `path:crates/engine/src/video_export.rs` | a clip's develop settings show on its poster frame and are applied to every picture of an export (`video.frame {edits}` shows any picture as exported). Missing: seeing the edits while a clip plays (a preview file is rendered instead), per-frame deflicker of dehaze / auto tone, masks that follow a subject |
+| LR-VID-MUTE | Mute (this fork) | — | ✅ | `cmd:video.setMuted`, `path:crates/engine/src/video_export.rs`, `path:crates/engine/src/tests_video.rs` | the clip plays and is exported without its sound (`VideoEdit.muted`): one undo step, synced, export writes no sound track; a native frontend's player and writer honour it. Missing: a desktop (egui) control, a volume level |
 | LR-VID-COVER | Cover frame | P2 | 🟡 | `cmd:video.setCover`, `path:crates/engine/src/media.rs` (`clip_cover`), `path:crates/engine/src/files.rs` (`at_time`) | the poster frame chosen: the grid, the loupe and the local previews show it, one undo step. Missing: the sync server's previews still show the library's own pick (a changed frame needs a preview of its own), a desktop (egui) control |
 | LR-VID-EXPORT | Video export | P2 | 🟡 | `cmd:video.export`, `cmd:video.exportStatus`, `path:crates/video/src/encode.rs`, `path:crates/engine/src/video_export.rs`, `path:docs/video.md` | H.264 in MP4 with the edits, the trim, a size and a quality, the sound copied, in the background with a row in the activity stack. Pure-Rust software encoding only; the Mac's hardware H.264 / HEVC encoder was measured against it (30x faster, 140-300x less CPU time: docs/video.md, Hardware video) and is not adopted yet. Missing: HEVC / ProRes, HDR, presets, an export dialog on the desktop (egui) |
 | LR-VID-PHOTO2VIDEO | Photo to video (generative) | OOS | 🚫 | | |

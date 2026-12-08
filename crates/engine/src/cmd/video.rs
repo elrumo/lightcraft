@@ -54,6 +54,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
         "trimStart": edit.trim_start,
         "trimEnd": edit.trim_end,
         "cover": edit.cover,
+        "muted": edit.muted,
     }))
 }
 
@@ -67,13 +68,17 @@ fn frame(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "`maxEdge` must be between 16 and 4096"));
     }
     let edge = edge as usize;
-    let time = p.get("time").filter(|v| !v.is_null());
+    let asked = p.get("time").filter(|v| !v.is_null());
     let cover = s.develop_of(id).and_then(|d| d.video).and_then(|v| v.cover);
-    let img = match (time, cover) {
-        (Some(t), _) => clip.frame_at(t.as_f64().filter(|t| t.is_finite()).ok_or_else(|| bad(C, "`time` must be a number of seconds"))?, edge),
-        // (the poster frame the clip was given, else the library's pick)
-        (None, Some(c)) => clip.frame_at(c, edge),
-        (None, None) => clip.poster(edge),
+    let (img, time) = match (asked, cover) {
+        (Some(t), _) => {
+            let t = t.as_f64().filter(|t| t.is_finite()).ok_or_else(|| bad(C, "`time` must be a number of seconds"))?;
+            clip.frame_at(t, edge).map(|img| (img, t))
+        }
+        // (the poster frame the clip was given, else the library's pick, and its time: a frontend that draws a paused clip
+        // itself draws the same picture)
+        (None, Some(c)) => clip.frame_at(c, edge).map(|img| (img, c)),
+        (None, None) => clip.poster_timed(edge),
     }
     .map_err(|e| bad(C, e.to_string()))?;
     let img = if img.width.max(img.height) > edge {
@@ -191,6 +196,21 @@ fn set_cover(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"photo": id.0, "cover": time}))
 }
 
+fn set_muted(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "video.setMuted";
+    let (id, _) = clip_target(s, C, p)?;
+    let muted = p.get("muted").and_then(Value::as_bool).ok_or_else(|| bad(C, "pass `muted`: true or false"))?;
+    let mut d = (*s.develop_of(id).ok_or_else(|| bad(C, "no photo"))?).clone();
+    let mut v = d.video.unwrap_or_default();
+    if v.muted == muted {
+        return Ok(json!({"photo": id.0, "muted": muted, "changed": false}));
+    }
+    v.muted = muted;
+    d.video = Some(v).filter(|v| !v.is_empty());
+    s.set_develop(id, d, if muted { "Mute Video" } else { "Unmute Video" })?;
+    Ok(json!({"photo": id.0, "muted": muted, "changed": true}))
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "video.export";
     #[cfg(target_arch = "wasm32")]
@@ -236,6 +256,7 @@ fn source(s: &mut Session, p: &Value) -> Result<Value> {
         "trimStart": edit.trim_start,
         "trimEnd": edit.trim_end,
         "cover": edit.cover,
+        "muted": edit.muted,
     }))
 }
 
@@ -260,11 +281,20 @@ pub fn specs() -> Vec<CommandSpec> {
             set_cover
         ),
         cmd!(
+            "video.setMuted",
+            "Mute Video",
+            [],
+            None,
+            "{id?, muted: bool} → {photo, muted, changed} — the clip plays and is exported without its sound (true) or with it (false); the file is not touched. One undo step",
+            always,
+            set_muted
+        ),
+        cmd!(
             "video.export",
             "Export Video",
             [],
             None,
-            "{id?, path: \"….mp4\", maxEdge?: 64–8192 (the long edge; default the clip's own), quality?: \"smaller\"|\"balanced\"|\"better\", edits?: true (apply the develop settings to every picture), trim?: true (keep only the trimmed part), wait?: false} → {taskId, background, path, frames, width, height} (with `wait`: {path, frames, width, height, seconds, bytes, audio}) — write a video clip again as an H.264 MP4 with its edits, the part kept and its sound; in the background with a row in the activity stack (`activity.cancel {id}` stops it, leaving no file); `video.exportStatus` reads how it goes. Never overwrites an original",
+            "{id?, path: \"….mp4\", maxEdge?: 64–8192 (the long edge; default the clip's own), quality?: \"smaller\"|\"balanced\"|\"better\", edits?: true (apply the develop settings to every picture), trim?: true (keep only the trimmed part), wait?: false} → {taskId, background, path, frames, width, height} (with `wait`: {path, frames, width, height, seconds, bytes, audio}) — write a video clip again as an H.264 MP4 with its edits, the part kept and its sound (none when it is muted, `video.setMuted`); in the background with a row in the activity stack (`activity.cancel {id}` stops it, leaving no file); `video.exportStatus` reads how it goes. Never overwrites an original",
             always,
             export
         ),
@@ -282,7 +312,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Video Source",
             [],
             None,
-            "{id?} → {photo, path, available, remote, duration, trimStart, trimEnd, cover} — where a video clip can be played from (and, from the library alone, how it is trimmed): `path` is its file on this computer (null when it is not here: `remote` says it is a synced clip whose original is still on the server, which `sync.downloadOriginals` brings)",
+            "{id?} → {photo, path, available, remote, duration, trimStart, trimEnd, cover, muted} — where a video clip can be played from (and, from the library alone, how it is trimmed): `path` is its file on this computer (null when it is not here: `remote` says it is a synced clip whose original is still on the server, which `sync.downloadOriginals` brings)",
             always,
             source
         ),
@@ -291,7 +321,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Video Info",
             [],
             None,
-            "{id?} → {photo, duration, width, height, rotation, fps, codec, bitDepth, hdr, hasAudio, frames, created, gps, make, model, unsupported, trimStart, trimEnd, cover} — what a video clip's file says about itself, read in place (the active photo when `id` is left out). `unsupported` says why this version can't show its pictures (a codec that isn't built in), else null",
+            "{id?} → {photo, duration, width, height, rotation, fps, codec, bitDepth, hdr, hasAudio, frames, created, gps, make, model, unsupported, trimStart, trimEnd, cover, muted} — what a video clip's file says about itself, read in place (the active photo when `id` is left out). `unsupported` says why this version can't show its pictures (a codec that isn't built in), else null",
             always,
             info
         ),
@@ -300,7 +330,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Video Frame",
             [],
             None,
-            "{id?, time?: seconds, maxEdge?: 1024 (16-4096), edits?: false, path?} → {photo, time, width, height, png: base64 | path} — one picture of a video clip: the one at `time`, else the poster frame (a key frame about a tenth of the way in, skipping black ones). As recorded, or with `edits` as an export shows it (develop settings and crop applied). With `path` the picture is written there (PNG, or JPEG for .jpg) instead of returned",
+            "{id?, time?: seconds, maxEdge?: 1024 (16-4096), edits?: false, path?} → {photo, time, width, height, png: base64 | path} — one picture of a video clip: the one at `time`, else the poster frame (the one the clip was given, else a key frame about a tenth of the way in, skipping black ones), and its `time` in seconds. As recorded, or with `edits` as an export shows it (develop settings and crop applied). With `path` the picture is written there (PNG, or JPEG for .jpg) instead of returned",
             always,
             frame
         ),
