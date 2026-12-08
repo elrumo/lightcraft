@@ -476,6 +476,18 @@ mod tests {
     }
 
     #[test]
+    fn a_clips_film_kinds_round_trip_and_are_not_the_cores_marks() {
+        for k in FilmKind::CLIP {
+            let v = serde_json::to_value(k).unwrap();
+            assert_eq!(serde_json::from_value::<FilmKind>(v).unwrap(), k);
+            assert!(k.is_clip() && !k.is_mark() && !FilmKind::ALL.contains(&k), "{k:?}");
+            assert!(!k.fields().is_empty());
+        }
+        assert_eq!(serde_json::to_value(FilmKind::Gauge8).unwrap(), "gauge8");
+        assert!((FilmKind::letterbox_ratio(69.5) - 2.39).abs() < 1e-9 && FilmKind::letterbox_ratio(f64::NAN) == 1.0);
+    }
+
+    #[test]
     fn a_clip_draws_its_grain_and_dust_anew_each_picture_and_a_photo_keeps_its_own() {
         let mut s = DevelopSettings::default();
         s.grain.seed = 11;

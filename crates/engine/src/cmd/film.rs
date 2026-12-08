@@ -99,14 +99,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Film Effect",
             [],
             None,
-            "{kind: leak|streak|burn|dust|scratches|negative|shader, seed?: u32, shader?: id, values?: {amount?, size?, angle?, offset?, color?, texture?, tone?}} — a new layer on top of the stack with the kind's starting values; a `shader` layer needs the gallery effect's `shader` id and takes its slider `values`; answers {id, index}",
+            "{kind: leak|streak|burn|dust|scratches|negative|shader, or a clip's weave|flicker|halation|fade|bleach|breathe|gauge8|gauge16|gauge35|gauge70|letterbox, seed?: u32, shader?: id, values?: {amount?, size?, angle?, offset?, color?, texture?, tone?}} — a new layer on top of the stack with the kind's starting values; a `shader` layer needs the gallery effect's `shader` id and takes its slider `values`; answers {id, index}",
             has_active,
             |s, p| {
                 let c = "film.add";
                 let kind: FilmKind = serde_json::from_value(p.get("kind").cloned().ok_or_else(|| bad(c, "missing `kind`"))?)
                     .ok()
                     .filter(|k| *k != FilmKind::Unknown)
-                    .ok_or_else(|| bad(c, "`kind` must be leak, streak, burn, dust, scratches, negative or shader"))?;
+                    .ok_or_else(|| bad(c, "`kind` must be leak, streak, burn, dust, scratches, negative, shader or a clip's kind (weave, flicker, halation, fade, bleach, breathe, gauge8, gauge16, gauge35, gauge70, letterbox)"))?;
                 let seed = seed_param(p, c)?;
                 let shader = if kind == FilmKind::Shader { Some(shader_param(p, c)?) } else { None };
                 film_edit(s, c, if shader.is_some() { "Add Effect" } else { "Add Film Effect" }, |film| {
@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn kind_names_parse() {
-        for k in FilmKind::ALL {
+        for k in FilmKind::ALL.into_iter().chain(FilmKind::CLIP) {
             let v = serde_json::to_value(k).unwrap();
             assert_eq!(serde_json::from_value::<FilmKind>(v).unwrap(), k);
         }

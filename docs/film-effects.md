@@ -186,6 +186,29 @@ Dusty Negative (filed edge, dust, scratches), 35mm Slide, Negative Strip, Instan
 `film` (a frame and marks with fixed seeds; every photo still draws its own, `film.vary`) with film's grain and a
 little tone. `presets::tests::film_effects_presets_draw_film`.
 
+## On a clip
+
+A clip's pictures are drawn with `DevelopSettings::at_clip_time(seconds)`: film's grain and the dust are drawn anew for each
+picture (their seeds mixed with the picture's step of `CLIP_GRAIN_PERIOD`, 1/240 s, by `clip_seed`), scratches every
+`CLIP_SCRATCH_PERIOD` (half a second), and light leaks, streaks and burns pulse slowly (`clip_pulse`: 0.55..1 of their
+amount over a 2.5 to 5 s wave from their seed). The engine's clip export (`video_export`) does it for every picture; a native
+frontend does the same on its own renderer, so its playback, scrubbing and export agree. A photo keeps its settings as they are.
+
+A clip also takes film kinds of its own (`FilmKind::CLIP`, never in a photo's panel). The core draws none of them
+(`FilmKind::is_mark` is false, like the gallery's `shader`): a native frontend draws them on a clip's pictures by their
+time, and draws nothing for them on a photo.
+
+| Kind | Fields | What it draws |
+|---|---|---|
+| `weave` | amount, size (speed), texture (jitter) | the picture wanders in the gate, more along the film than across |
+| `flicker` | amount, size (speed), color (each colour its own), texture (jitter) | the exposure flickers, up to ±½ stop |
+| `halation` | amount, size (reach), color (hue), tone (threshold) | a red glow round bright light |
+| `fade` | amount, color (magenta red .. cyan), tone (lifted blacks), texture (colour lost) | a faded print |
+| `bleach` | amount, texture (contrast) | bleach bypass: less colour, more contrast |
+| `breathe` | amount, size (how far in), texture (how much it moves) | a vignette that breathes |
+| `gauge8`, `gauge16`, `gauge35`, `gauge70` | size (film shown), tone (print black .. negative orange), fibres (edge markings), texture (soft gate) | Super 8, 16 mm, 35 mm or 65/70 mm film round the picture: perforations, frame lines with the next frames, edge markings; our own drawing |
+| `letterbox` | amount (bars' opacity), size (ratio, `FilmKind::letterbox_ratio`: 1 + size / 50) | black bars to 1.33, 1.66, 1.85 or 2.39:1 |
+
 ## Renderers
 
 - **CPU** (`render_impl`): after `finish` (8-bit, before the histogram) and `finish_deep` (16-bit and float, before the
@@ -242,12 +265,12 @@ Paste carrying or clearing the group).
 
 - No egui panel (the core renders the settings any frontend makes).
 - A zoomed engine render with a frame renders the whole output; a banded export with a frame is not banded.
-- The marks are static on a video clip.
 
 ## Revision history
 
 | Date | Change |
 |---|---|
+| 2026-12-08 | On a clip: grain and marks move by the picture's time (`at_clip_time`), a clip's own film kinds (weave, flicker, halation, fade, bleach, breathe, four film gauges, letterbox). |
 | 2026-11-28 | Instant frame caption: `film.caption` (words and a vector sketch on the bottom strip), `film.captionStroke`, `film.captionErase`; per photo, left out of copies and presets. |
 | 2026-11-26 | Gallery effects: layer kind `shader` with a `shader` id, `film.setShader`, an `unknown` fallback for kinds from newer builds. |
 | 2026-11-19 | The Super 8 frame (`film.frame: super8`). |

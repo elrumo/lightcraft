@@ -424,8 +424,21 @@ impl Setup {
                 FilmKind::Dust => self.marks(c, dust(ctx, l, q)),
                 FilmKind::Scratches => self.marks(c, scratches(ctx, l, q)),
                 FilmKind::Negative => negative(c, l),
-                // (a gallery shader is the client's to draw, and `Setup::new` leaves both out)
-                FilmKind::Shader | FilmKind::Unknown => c,
+                // (a gallery shader and a clip's kinds are a native frontend's to draw: `FilmKind::is_mark` keeps them out of
+                // the stack `Setup::new` makes)
+                FilmKind::Shader
+                | FilmKind::Unknown
+                | FilmKind::Weave
+                | FilmKind::Flicker
+                | FilmKind::Halation
+                | FilmKind::Fade
+                | FilmKind::Bleach
+                | FilmKind::Breathe
+                | FilmKind::Gauge8
+                | FilmKind::Gauge16
+                | FilmKind::Gauge35
+                | FilmKind::Gauge70
+                | FilmKind::Letterbox => c,
             };
         }
         c

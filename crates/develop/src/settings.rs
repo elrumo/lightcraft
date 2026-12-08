@@ -953,6 +953,33 @@ pub enum FilmKind {
     Scratches,
     /// The picture as a negative: inverted, on a colour negative's orange mask.
     Negative,
+    /// On a clip: the picture wanders in the gate from frame to frame (`amount` how far, `size` how fast, `texture` how jittery).
+    /// This and the kinds down to `Letterbox` are a clip's: a native frontend draws them on a clip's pictures, by its time; a photo and
+    /// the core's own renderer draw nothing for them (`docs/film-effects.md` → *On a clip*).
+    Weave,
+    /// On a clip: the exposure flickers (`amount` how much, `size` how fast, `color` how differently each colour does, `texture` how
+    /// jittery).
+    Flicker,
+    /// On a clip: a red glow round bright light, light scattered back through the film (`amount`, `size` its reach, `color` its hue,
+    /// `tone` how bright the light must be).
+    Halation,
+    /// On a clip: a faded print (`amount`, `color` its cast from magenta red to cyan, `tone` lifted blacks, `texture` colour lost).
+    Fade,
+    /// On a clip: bleach bypass, silver left in the print (`amount`, `texture` how much contrast it adds).
+    Bleach,
+    /// On a clip: a vignette that breathes (`amount` how dark, `size` how far in, `texture` how much it moves).
+    Breathe,
+    /// On a clip: Super 8 film round the picture, perforations, frame lines and edge markings (`size` how much film shows, `tone`
+    /// a print's black base −100 .. a negative's orange 100, `fibres` the edge markings, `texture` wear: soft gate corners).
+    Gauge8,
+    /// On a clip: 16 mm film, as `Gauge8`.
+    Gauge16,
+    /// On a clip: 35 mm film, as `Gauge8`.
+    Gauge35,
+    /// On a clip: 65/70 mm film, as `Gauge8`.
+    Gauge70,
+    /// On a clip: black bars to a cinema aspect ratio ([`FilmKind::letterbox_ratio`] of `size`; `amount` the bars' opacity).
+    Letterbox,
     /// A shader effect of a native frontend's gallery: [`FilmLayer::shader`] names it, the numeric fields are its sliders in the
     /// order [`FilmKind::fields`] lists (`amount` is the layer's opacity). A frontend that has the effect draws it, one pass a layer,
     /// in stack order, over the picture the pixel loop made; the core's own renderer draws nothing for it.
@@ -967,6 +994,33 @@ impl FilmKind {
     /// The film marks the Film panel offers (not the gallery's `Shader`, which has its own panel).
     pub const ALL: [FilmKind; 6] = [FilmKind::Leak, FilmKind::Streak, FilmKind::Burn, FilmKind::Dust, FilmKind::Scratches, FilmKind::Negative];
 
+    /// A clip's kinds, in the order a clip's Film panel offers them (not in [`FilmKind::ALL`]: a photo has no use for them).
+    pub const CLIP: [FilmKind; 11] = [
+        FilmKind::Weave,
+        FilmKind::Flicker,
+        FilmKind::Halation,
+        FilmKind::Fade,
+        FilmKind::Bleach,
+        FilmKind::Breathe,
+        FilmKind::Gauge8,
+        FilmKind::Gauge16,
+        FilmKind::Gauge35,
+        FilmKind::Gauge70,
+        FilmKind::Letterbox,
+    ];
+
+    /// Whether this kind is drawn on a clip's pictures only ([`FilmKind::CLIP`]).
+    pub fn is_clip(self) -> bool {
+        FilmKind::CLIP.contains(&self)
+    }
+
+    /// The width over the height a `Letterbox` layer's `size` (0..100) leaves the picture: 1 + size / 50, so 16.5 is 1.33:1,
+    /// 33 is 1.66:1, 42.5 is 1.85:1 and 69.5 is 2.39:1.
+    pub fn letterbox_ratio(size: f64) -> f64 {
+        let size = if size.is_finite() { size.clamp(0.0, 100.0) } else { 0.0 };
+        1.0 + size / 50.0
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             FilmKind::Leak => "Light Leak",
@@ -975,14 +1029,25 @@ impl FilmKind {
             FilmKind::Dust => "Dust",
             FilmKind::Scratches => "Scratches",
             FilmKind::Negative => "Negative",
+            FilmKind::Weave => "Gate Weave",
+            FilmKind::Flicker => "Flicker",
+            FilmKind::Halation => "Halation",
+            FilmKind::Fade => "Faded Print",
+            FilmKind::Bleach => "Bleach Bypass",
+            FilmKind::Breathe => "Breathing Vignette",
+            FilmKind::Gauge8 => "Super 8 Film",
+            FilmKind::Gauge16 => "16 mm Film",
+            FilmKind::Gauge35 => "35 mm Film",
+            FilmKind::Gauge70 => "65/70 mm Film",
+            FilmKind::Letterbox => "Letterbox",
             FilmKind::Shader => "Effect",
             FilmKind::Unknown => "Unknown",
         }
     }
 
-    /// Whether the core's film pass draws this kind (a `Shader` is the client's, an `Unknown` nobody's).
+    /// Whether the core's film pass draws this kind (a `Shader` and a clip's kinds are the client's, an `Unknown` nobody's).
     pub fn is_mark(self) -> bool {
-        !matches!(self, FilmKind::Shader | FilmKind::Unknown)
+        !matches!(self, FilmKind::Shader | FilmKind::Unknown) && !self.is_clip()
     }
 
     /// The fields of [`FilmLayer`] this kind uses, in panel order (the others keep their values and draw nothing).
@@ -994,6 +1059,14 @@ impl FilmKind {
             FilmKind::Dust => &["amount", "size", "fibres", "tone", "texture"],
             FilmKind::Scratches => &["amount", "size", "angle", "tone", "texture"],
             FilmKind::Negative => &["amount", "texture"],
+            FilmKind::Weave => &["amount", "size", "texture"],
+            FilmKind::Flicker => &["amount", "size", "color", "texture"],
+            FilmKind::Halation => &["amount", "size", "color", "tone"],
+            FilmKind::Fade => &["amount", "color", "tone", "texture"],
+            FilmKind::Bleach => &["amount", "texture"],
+            FilmKind::Breathe => &["amount", "size", "texture"],
+            FilmKind::Gauge8 | FilmKind::Gauge16 | FilmKind::Gauge35 | FilmKind::Gauge70 => &["size", "tone", "fibres", "texture"],
+            FilmKind::Letterbox => &["amount", "size"],
             FilmKind::Shader => &["amount", "size", "angle", "offset", "color", "texture", "tone"],
             FilmKind::Unknown => &[],
         }
@@ -1064,6 +1137,16 @@ impl FilmLayer {
             FilmKind::Dust => FilmLayer { amount: 40.0, size: 40.0, tone: 100.0, texture: 30.0, fibres: 25.0, ..base },
             FilmKind::Scratches => FilmLayer { amount: 30.0, size: 20.0, tone: 100.0, ..base },
             FilmKind::Negative => FilmLayer { amount: 100.0, texture: 60.0, ..base },
+            FilmKind::Weave => FilmLayer { amount: 30.0, size: 40.0, texture: 30.0, ..base },
+            FilmKind::Flicker => FilmLayer { amount: 25.0, size: 60.0, texture: 30.0, ..base },
+            FilmKind::Halation => FilmLayer { amount: 40.0, size: 40.0, color: -40.0, ..base },
+            FilmKind::Fade => FilmLayer { amount: 35.0, color: -30.0, tone: 30.0, texture: 30.0, ..base },
+            FilmKind::Bleach => FilmLayer { amount: 50.0, ..base },
+            FilmKind::Breathe => FilmLayer { amount: 40.0, texture: 40.0, ..base },
+            FilmKind::Gauge8 | FilmKind::Gauge16 | FilmKind::Gauge35 | FilmKind::Gauge70 => {
+                FilmLayer { amount: 100.0, tone: -100.0, fibres: 50.0, texture: 30.0, ..base }
+            }
+            FilmKind::Letterbox => FilmLayer { amount: 100.0, size: 69.5, ..base },
             FilmKind::Shader | FilmKind::Unknown => FilmLayer { amount: 100.0, ..base },
         }
     }
