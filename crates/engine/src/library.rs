@@ -871,7 +871,9 @@ impl Session {
             kept
         };
         let (trips, notes) = (doc(crate::trips::TRIPS_FILE, crate::trips::Doc::Trips), doc(crate::trips::NOTES_FILE, crate::trips::Doc::Notes));
-        self.trips = crate::trips::Trips::load(trips, notes);
+        // (the film rolls share the trips' machinery)
+        let rolls = doc(crate::rolls::FILE, crate::trips::Doc::Rolls);
+        self.trips = crate::trips::Trips::load(trips, notes, rolls);
         self.prefs_kept = prefs.shared_prefs;
         // which photo-library assets were opened as which photos (this device's own)
         self.photo_library = files

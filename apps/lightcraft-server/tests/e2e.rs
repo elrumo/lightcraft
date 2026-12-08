@@ -964,9 +964,9 @@ fn pulled_docs(base: &str, token: &str) -> Value {
     }
 }
 
-/// The documents of recorded tracks, saved trips and the notes of a trip: kept like the other shared documents (id-keyed
+/// The documents of recorded tracks, saved trips, the notes of a trip and film rolls: kept like the other shared documents (id-keyed
 /// items, versions, `412`, survive a restart, a pull lists one once it was written), for each user alone; and a name this
-/// server doesn't keep answers `404`, which is what an older server does for these three (the client leaves it alone).
+/// server doesn't keep answers `404`, which is what an older server does for these four (the client leaves it alone).
 #[test]
 fn track_and_trip_documents_are_kept_like_the_other_shared_documents() {
     let root = temp("trip-docs");
@@ -975,7 +975,7 @@ fn track_and_trip_documents_are_kept_like_the_other_shared_documents() {
     let token = sign_in_raw(&base);
     let put = |name: &str, v: Value| put_with(&format!("{base}/api/docs/{name}"), &token, v.to_string().as_bytes(), &[]);
     let items = |name: &str| json!([{"id": format!("{name}-1"), "n": 1}, {"id": format!("{name}-2"), "n": 2}]);
-    let names = ["tracks", "trips", "trip-notes"];
+    let names = ["tracks", "trips", "trip-notes", "rolls"];
 
     // never written: version 0 and empty, and the pull doesn't list them
     for name in names {
@@ -1003,7 +1003,7 @@ fn track_and_trip_documents_are_kept_like_the_other_shared_documents() {
     }
 
     // a name this server doesn't keep: no document (case, suffix and path tricks included)
-    for name in ["track", "trip", "trip-note", "tracks.json", "Tracks", "trips%2f..%2fprefs"] {
+    for name in ["track", "trip", "trip-note", "roll", "tracks.json", "Tracks", "trips%2f..%2fprefs"] {
         assert_eq!(get_doc(&base, name, &token).0, 404, "GET {name}");
         assert_eq!(put(name, json!({"version": 0, "items": []})).0, 404, "PUT {name}");
     }
@@ -1026,7 +1026,7 @@ fn track_and_trip_documents_are_kept_like_the_other_shared_documents() {
     let server = Server::start(cfg).unwrap();
     let base = format!("http://{}", server.addr());
     let token = sign_in_raw(&base);
-    assert_eq!(pulled_docs(&base, &token), json!({"tracks": 2, "trips": 2, "trip-notes": 2}));
+    assert_eq!(pulled_docs(&base, &token), json!({"tracks": 2, "trips": 2, "trip-notes": 2, "rolls": 2}));
     for name in names {
         let got = get_doc(&base, name, &token).1;
         assert_eq!((got["version"].clone(), got["items"].as_array().map(Vec::len)), (json!(2), Some(3)), "{name}");

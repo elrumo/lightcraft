@@ -64,6 +64,7 @@ mod storage;
 mod sync;
 mod track;
 mod trip;
+pub(crate) mod roll;
 mod video;
 mod vision;
 mod xmp;
@@ -202,6 +203,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(map::specs());
         v.extend(track::specs());
         v.extend(trip::specs());
+        v.extend(roll::specs());
         v.extend(path::specs());
         v.extend(video::specs());
         v.extend(vision::specs());

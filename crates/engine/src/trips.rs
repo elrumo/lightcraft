@@ -79,23 +79,27 @@ pub enum RefMode {
     Uid,
 }
 
-/// The two documents as this device has them.
+/// The documents as this device has them: the trips, their notes and the film rolls ([`crate::rolls`]), which share
+/// this machinery.
 #[derive(Default)]
 pub(crate) struct Trips {
     trips: Vec<Value>,
     notes: Vec<Value>,
+    rolls: Vec<Value>,
     /// Their sizes as JSON.
     trips_bytes: usize,
     notes_bytes: usize,
+    rolls_bytes: usize,
     /// How the album references in `trips` are written (`None` until a library is open: taken as it is then).
     pub(crate) mode: Option<RefMode>,
 }
 
-/// Which of the two documents.
+/// Which of the documents.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Doc {
     Trips,
     Notes,
+    Rolls,
 }
 
 impl Doc {
@@ -103,21 +107,32 @@ impl Doc {
         match self {
             Doc::Trips => TRIPS_FILE,
             Doc::Notes => NOTES_FILE,
+            Doc::Rolls => crate::rolls::FILE,
+        }
+    }
+
+    /// What its items are, in a refusal's words.
+    fn what(self) -> &'static str {
+        match self {
+            Doc::Trips => "trips",
+            Doc::Notes => "trip notes",
+            Doc::Rolls => "film rolls",
         }
     }
 }
 
 impl Trips {
     /// The documents read from their files, as [`take`] kept them.
-    pub(crate) fn load(trips: Vec<Value>, notes: Vec<Value>) -> Trips {
+    pub(crate) fn load(trips: Vec<Value>, notes: Vec<Value>, rolls: Vec<Value>) -> Trips {
         let size = |v: &Vec<Value>| serde_json::to_vec(v).map_or(0, |b| b.len());
-        Trips { trips_bytes: size(&trips), notes_bytes: size(&notes), trips, notes, mode: None }
+        Trips { trips_bytes: size(&trips), notes_bytes: size(&notes), rolls_bytes: size(&rolls), trips, notes, rolls, mode: None }
     }
 
     pub(crate) fn items(&self, doc: Doc) -> &[Value] {
         match doc {
             Doc::Trips => &self.trips,
             Doc::Notes => &self.notes,
+            Doc::Rolls => &self.rolls,
         }
     }
 
@@ -125,6 +140,7 @@ impl Trips {
         match doc {
             Doc::Trips => &mut self.trips,
             Doc::Notes => &mut self.notes,
+            Doc::Rolls => &mut self.rolls,
         }
     }
 
@@ -132,6 +148,7 @@ impl Trips {
         match doc {
             Doc::Trips => &mut self.trips_bytes,
             Doc::Notes => &mut self.notes_bytes,
+            Doc::Rolls => &mut self.rolls_bytes,
         }
     }
 
@@ -150,15 +167,15 @@ pub(crate) fn id_ok(s: &str, prefix: char) -> bool {
     (2..=ID_MAX).contains(&s.len()) && s.starts_with(prefix) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn short(v: Option<&Value>, max: usize) -> bool {
+pub(crate) fn short(v: Option<&Value>, max: usize) -> bool {
     v.and_then(Value::as_str).is_some_and(|s| s.chars().count() <= max)
 }
 
-fn absent(v: Option<&Value>) -> bool {
+pub(crate) fn absent(v: Option<&Value>) -> bool {
     v.is_none_or(Value::is_null)
 }
 
-fn list_of(v: Option<&Value>, each: impl Fn(&Value) -> bool) -> bool {
+pub(crate) fn list_of(v: Option<&Value>, each: impl Fn(&Value) -> bool) -> bool {
     match v {
         None | Some(Value::Null) => true,
         Some(Value::Array(a)) => a.len() <= LIST_MAX && a.iter().all(each),
@@ -167,7 +184,7 @@ fn list_of(v: Option<&Value>, each: impl Fn(&Value) -> bool) -> bool {
 }
 
 /// The item's format: `Ok(true)` this build's, `Ok(false)` a newer one's (kept, not read), `Err` neither.
-fn readable_fmt(o: &Map<String, Value>) -> std::result::Result<bool, &'static str> {
+pub(crate) fn readable_fmt(o: &Map<String, Value>) -> std::result::Result<bool, &'static str> {
     match o.get("fmt") {
         None | Some(Value::Null) => Ok(true),
         Some(f) => match f.as_u64() {
@@ -240,6 +257,7 @@ pub(crate) fn take(doc: Doc, items: &[Value]) -> (Vec<Value>, usize) {
     let check = match doc {
         Doc::Trips => check_trip,
         Doc::Notes => check_note,
+        Doc::Rolls => crate::rolls::check_roll,
     };
     let mut seen: HashSet<&str> = HashSet::new();
     let (mut out, mut total, mut dropped) = (Vec::new(), 2usize, 0usize);
@@ -307,12 +325,12 @@ pub fn capture_ms(p: &Photo) -> Option<i64> {
 }
 
 /// A photo a trip may show: here, not in Recently Deleted, not hidden (itself or by an album).
-fn shown(c: &lightcraft_catalog::Catalog, p: &Photo) -> bool {
+pub(crate) fn shown(c: &lightcraft_catalog::Catalog, p: &Photo) -> bool {
     !p.deleted && !c.is_hidden(p)
 }
 
 /// A new id: `prefix` and 16 hex digits, none of `taken`'s.
-fn new_id(prefix: char, taken: &[Value]) -> String {
+pub(crate) fn new_id(prefix: char, taken: &[Value]) -> String {
     loop {
         let id = format!("{prefix}{}", crate::icloud::collections::new_uid());
         if !taken.iter().any(|v| str_of(v, "id") == Some(id.as_str())) {
@@ -430,11 +448,12 @@ impl Session {
     /// can't is kept as it is. Saved when anything changed.
     pub(crate) fn trips_follow(&mut self, now: RefMode) {
         let Some(was) = self.trips.mode.replace(now) else { return };
-        if was == now || self.trips.trips.is_empty() {
+        if was == now || (self.trips.trips.is_empty() && self.trips.rolls.is_empty()) {
             return;
         }
         let mut map: HashMap<String, String> = HashMap::new();
-        for t in &self.trips.trips {
+        // (a film roll links its scans' album the same way)
+        for t in self.trips.trips.iter().chain(&self.trips.rolls) {
             for r in refs_of(t) {
                 map.entry(r.to_string()).or_insert_with(|| r.to_string());
             }
@@ -453,8 +472,8 @@ impl Session {
         if map.iter().all(|(a, b)| a == b) {
             return;
         }
-        let res = self.change_doc(Doc::Trips, false, |trips| {
-            for t in trips.iter_mut().filter(|t| readable(t)) {
+        let rewrite = |items: &mut Vec<Value>| {
+            for t in items.iter_mut().filter(|t| readable(t)) {
                 let refs: Vec<Value> = refs_of(t).iter().map(|r| json!(map.get(*r).map_or(*r, String::as_str))).collect();
                 if let Some(o) = t.as_object_mut()
                     && o.contains_key("albums")
@@ -462,7 +481,14 @@ impl Session {
                     o.insert("albums".into(), Value::Array(refs));
                 }
             }
-        });
+        };
+        let changes = |items: &[Value]| items.iter().any(|t| refs_of(t).iter().any(|r| map.get(*r).is_some_and(|n| n != r)));
+        let mut res = Ok(());
+        for doc in [Doc::Trips, Doc::Rolls] {
+            if res.is_ok() && changes(self.trips.items(doc)) {
+                res = self.change_doc(doc, false, rewrite);
+            }
+        }
         if let Err(e) = res {
             log::error!("trips: the album references couldn't be rewritten: {e}");
             self.trips.mode = Some(was);
@@ -479,7 +505,7 @@ impl Session {
         let saved = match json {
             Ok(json) if limited && json.len() > BYTES_LIMIT && json.len() > was => Err(EngineError::Other(format!(
                 "limit: the {} would take {:.1} MiB, more than {} MiB; delete some first",
-                if doc == Doc::Trips { "trips" } else { "trip notes" },
+                doc.what(),
                 json.len() as f64 / 1048576.0,
                 BYTES_LIMIT >> 20
             ))),
@@ -516,7 +542,7 @@ impl Session {
                 let now: HashSet<&str> = items.iter().filter_map(|t| str_of(t, "id")).collect();
                 self.trips.trips.iter().filter_map(|t| str_of(t, "id")).filter(|id| !now.contains(id)).map(str::to_string).collect()
             }
-            Doc::Notes => HashSet::new(),
+            Doc::Notes | Doc::Rolls => HashSet::new(),
         };
         self.change_doc(doc, false, |mine| *mine = items)?;
         if !gone.is_empty() && self.trips.notes.iter().any(|n| str_of(n, "trip").is_some_and(|t| gone.contains(t))) {

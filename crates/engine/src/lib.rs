@@ -125,6 +125,7 @@ pub mod text;
 pub mod tiles;
 pub mod tracks;
 pub mod trips;
+pub mod rolls;
 pub mod upright_transfer;
 pub mod usage;
 pub mod video_export;
@@ -2020,6 +2021,8 @@ mod tests_slow_steps;
 mod tests_tracks;
 #[cfg(test)]
 mod tests_trips;
+#[cfg(test)]
+mod tests_rolls;
 #[cfg(test)]
 mod tests_upright;
 #[cfg(test)]

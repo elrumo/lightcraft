@@ -915,7 +915,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Info",
             [],
             None,
-            "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, location?, city?, state?, country?, gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..]}",
+            "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, location?, city?, state?, country?, gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..], camera?, lens? (text; a new camera replaces the file's camera details), focal?: mm, aperture?: f-number, shutter?: seconds, iso? (null clears)}",
             has_selection,
             |s, p| {
                 let strs =
@@ -942,10 +942,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     ),
                     None => None,
                 };
+                let shot = crate::cmd::roll::shot_param(p, "photo.setMeta")?;
                 let mut ops = Vec::new();
                 for id in targets {
                     let Some(ph) = s.catalog.photo(id) else { continue };
                     let mut m = ph.meta.clone();
+                    crate::cmd::roll::set_shot(&mut m, &shot);
                     if let Some(g) = gps {
                         m.gps = g;
                     }
