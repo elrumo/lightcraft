@@ -39,6 +39,7 @@ pub enum Section {
     Flash,
     DepthMap,
     Colorize,
+    Negative,
 }
 
 impl Section {
@@ -70,6 +71,7 @@ impl Section {
             Section::Flash => "Flash",
             Section::DepthMap => "Depth Map",
             Section::Colorize => "Colorize",
+            Section::Negative => "Negative",
         }
     }
 }
@@ -547,6 +549,12 @@ controls! {
     "colorize.amount" => colorize.amount, "Amount", Colorize, 0, 100, 100, 1, 0, Gradient { from: "#7a7a7a", to: "#d08040" };
     "colorize.highlights" => colorize.highlights, "Neutral Highlights", Colorize, 0, 100, 70, 1, 0, Plain;
     "colorize.shadows" => colorize.shadows, "Neutral Shadows", Colorize, 0, 100, 40, 1, 0, Plain;
+    "negative.contrast" => negative.contrast, "Contrast", Negative, -100, 100, 0, 1, 0, Centered;
+    "negative.black" => negative.black, "Shadow Clip", Negative, -100, 100, 0, 1, 0, Gradient { from: "#5a5a5a", to: "#000000" };
+    "negative.white" => negative.white, "Highlight Clip", Negative, -100, 100, 0, 1, 0, Gradient { from: "#a0a0a0", to: "#ffffff" };
+    "negative.cyanRed" => negative.cyan_red, "Cyan / Red", Negative, -50, 50, 0, 1, 0, Gradient { from: "#2fb7c4", to: "#d8463a" };
+    "negative.magentaGreen" => negative.magenta_green, "Magenta / Green", Negative, -50, 50, 0, 1, 0, Gradient { from: "#c44bb0", to: "#3fae4a" };
+    "negative.yellowBlue" => negative.yellow_blue, "Yellow / Blue", Negative, -50, 50, 0, 1, 0, Gradient { from: "#e2c23a", to: "#3c63d8" };
 }
 
 /// Template specs of the indexed controls (`<family>.<field>`; addressed as `<family>.<i>.<field>`).
@@ -1054,6 +1062,10 @@ pub fn prepare_to_show(s: &mut DevelopSettings, id: &str) {
             if id != "flash.shadow" {
                 s.flash.shadow = 100.0;
             }
+        }
+        _ if id.starts_with("negative.") => {
+            // (the sample read as a negative: the conversion is on, so its sliders move every pixel)
+            s.negative.enabled = true;
         }
         _ if id.starts_with("colorize.") => {
             // (a warm colour over the whole photo: the amount moves every pixel, the two tone sliders its whites and blacks)

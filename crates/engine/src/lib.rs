@@ -1308,6 +1308,8 @@ impl Session {
         new_json["depth_map"] = serde_json::json!(new.depth_map);
         old_json["film"] = serde_json::json!(old.film);
         new_json["film"] = serde_json::json!(new.film);
+        old_json["negative"] = serde_json::json!(old.negative);
+        new_json["negative"] = serde_json::json!(new.negative);
         // (and the grain's style, left out while it is film's: going back to film grain is a change)
         old_json["grain"]["style"] = serde_json::json!(old.grain.style);
         new_json["grain"]["style"] = serde_json::json!(new.grain.style);
@@ -1992,6 +1994,8 @@ mod tests_map;
 mod tests_mask_feel;
 #[cfg(test)]
 mod tests_models;
+#[cfg(test)]
+mod tests_negative;
 #[cfg(test)]
 mod tests_olympus;
 #[cfg(test)]

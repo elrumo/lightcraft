@@ -46,10 +46,11 @@ pub enum SettingsGroup {
     Flash,
     DepthMap,
     Film,
+    Negative,
 }
 
 impl SettingsGroup {
-    pub const ALL: [SettingsGroup; 24] = [
+    pub const ALL: [SettingsGroup; 25] = [
         SettingsGroup::Profile,
         SettingsGroup::Treatment,
         SettingsGroup::WhiteBalance,
@@ -74,13 +75,17 @@ impl SettingsGroup {
         SettingsGroup::Flash,
         SettingsGroup::DepthMap,
         SettingsGroup::Film,
+        SettingsGroup::Negative,
     ];
 
-    /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default).
+    /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default; the negative conversion too).
     pub fn default_copy() -> Vec<SettingsGroup> {
         SettingsGroup::ALL
             .into_iter()
-            .filter(|g| !matches!(g, SettingsGroup::Crop | SettingsGroup::Masks | SettingsGroup::Spots | SettingsGroup::RedEye))
+            // (a negative's conversion is of one roll's scans: copied when ticked, never by a look's copy or preset)
+            .filter(|g| {
+                !matches!(g, SettingsGroup::Crop | SettingsGroup::Masks | SettingsGroup::Spots | SettingsGroup::RedEye | SettingsGroup::Negative)
+            })
             .collect()
     }
 
@@ -110,6 +115,7 @@ impl SettingsGroup {
             SettingsGroup::Flash => "Flash",
             SettingsGroup::DepthMap => "Depth Map",
             SettingsGroup::Film => "Film Effects",
+            SettingsGroup::Negative => "Negative",
         }
     }
 
@@ -141,6 +147,7 @@ impl SettingsGroup {
             SettingsGroup::Flash => &["flash"],
             SettingsGroup::DepthMap => &["depth_map"],
             SettingsGroup::Film => &["film"],
+            SettingsGroup::Negative => &["negative"],
         }
     }
 }

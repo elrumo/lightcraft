@@ -794,7 +794,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     WbMode::AsShot => (info.as_shot_temp, info.as_shot_tint),
                     WbMode::Auto => {
                         let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wb", e))?;
-                        lightcraft_pipeline::auto::auto_wb(&src, &info)
+                        // (a film negative is balanced as its positive)
+                        let d = s.develop_of(id).unwrap_or_default();
+                        if lightcraft_pipeline::negative::active(&d) {
+                            let mut positive = (*src).clone();
+                            lightcraft_pipeline::negative::apply(&mut positive, &d);
+                            lightcraft_pipeline::auto::auto_wb(&positive, &info)
+                        } else {
+                            lightcraft_pipeline::auto::auto_wb(&src, &info)
+                        }
                     }
                     m => m
                         .preset()
@@ -836,7 +844,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                 }
             }
-            let patch = lightcraft_raster::Rgb32f::filled(4, 4, acc);
+            let mut patch = lightcraft_raster::Rgb32f::filled(4, 4, acc);
+            // (on a film negative, the colour picked is the positive's)
+            lightcraft_pipeline::negative::apply(&mut patch, &d);
             let (t, tint) = lightcraft_pipeline::auto::auto_wb(&patch, &info);
             edit(s, "develop.wbPick", "White Balance", |d| {
                 lightcraft_pipeline::local::normalize_wb(d, &info);

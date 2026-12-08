@@ -215,6 +215,9 @@ pub struct DevelopSettings {
     /// (Copy Settings, presets, sync-settings leave it). Not written while it is the default.
     #[serde(skip_serializing_if = "Colorize::is_default")]
     pub colorize: Colorize,
+    /// Negative conversion: film turned into a positive before everything else. Not written while it is the default.
+    #[serde(skip_serializing_if = "Negative::is_default")]
+    pub negative: Negative,
     pub enhance: Enhance,
     /// Camera calibration: shadows tint and primary hue/saturation (applied before tone mapping).
     pub calibration: Calibration,
@@ -260,6 +263,7 @@ impl Default for DevelopSettings {
             flash: Flash::default(),
             depth_map: DepthLook::default(),
             colorize: Colorize::default(),
+            negative: Negative::default(),
             enhance: Enhance::default(),
             calibration: Calibration::default(),
             disabled_sections: Vec::new(),
@@ -3101,6 +3105,78 @@ impl Colorize {
     /// Whether a render colours anything.
     pub fn active(&self) -> bool {
         self.enabled && self.amount > 0.0 && self.map.is_some()
+    }
+}
+
+/// Negative conversion (`docs/negative-conversion.md`): a scan or a camera photo of film turned into a positive, first of
+/// all in the scene-linear picture, so White Balance, Exposure and every tool after it work forwards on the positive.
+/// Each channel is divided by the film base (the clear film's own colour, the orange mask of a colour negative, as the
+/// picture holds it), taken to density above the base, and mapped back to light between the two clip points:
+/// `L = 10^(range · (d - high) / (high - low))`, white at `high`. [`NegativeKind::Slide`] only divides by the light.
+/// The base, the clip points and the range are what the analysis found (`negative.auto`, by frame or by roll); the
+/// sliders move from there. Left out of the JSON while it is the default.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Negative {
+    pub enabled: bool,
+    pub kind: NegativeKind,
+    /// The film base (or a slide's light) per channel, in the picture's own linear light (Rec. 2020).
+    pub base: [f64; 3],
+    /// Per channel, the density above the base drawn as black: the shadows' (a negative is thin where the scene was dark).
+    pub low: [f64; 3],
+    /// Per channel, the density above the base drawn as white: the highlights'.
+    pub high: [f64; 3],
+    /// How many decades of scene light the positive spans between the clip points (the conversion's base contrast).
+    pub range: f64,
+    /// Contrast of the conversion, -100–100: the range times 2^(contrast / 100).
+    pub contrast: f64,
+    /// Shadow clip point, -100–100: positive moves black up the shadows (deeper blacks), negative lifts them.
+    pub black: f64,
+    /// Highlight clip point, -100–100: positive brings white down the highlights (brighter), negative holds them back.
+    pub white: f64,
+    /// Colour filtration as on an enlarger's head, in CC (1 CC = 0.01 density), -50–50, each toward the second
+    /// colour: Cyan to Red, Magenta to Green, Yellow to Blue. Brightness is kept.
+    pub cyan_red: f64,
+    pub magenta_green: f64,
+    pub yellow_blue: f64,
+}
+
+/// What [`Negative`] converts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NegativeKind {
+    /// A colour negative: each channel on its own.
+    #[default]
+    Color,
+    /// A black-and-white negative: one density, from the base-divided luminance; the positive is grey.
+    Bw,
+    /// A slide (positive film): only the light's colour is taken out.
+    Slide,
+}
+
+impl Default for Negative {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            kind: NegativeKind::Color,
+            base: [1.0; 3],
+            low: [0.05; 3],
+            high: [1.2; 3],
+            range: 2.0,
+            contrast: 0.0,
+            black: 0.0,
+            white: 0.0,
+            cyan_red: 0.0,
+            magenta_green: 0.0,
+            yellow_blue: 0.0,
+        }
+    }
+}
+
+impl Negative {
+    /// Whether these are the default settings (off, nothing analysed).
+    pub fn is_default(&self) -> bool {
+        *self == Negative::default()
     }
 }
 

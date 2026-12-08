@@ -92,7 +92,9 @@ pub fn balance_for(info: &SourceInfo, s: &DevelopSettings) -> Option<Balance> {
         let g = m.apply([1.0, 1.0, 1.0]);
         1.0 / (g[0] * 0.2627 + g[1] * 0.6780 + g[2] * 0.0593)
     });
-    Some(Balance { matrix: m.mul(&lightcraft_color::Mat3::diag(scale, scale, scale)).to_f32(), keeps_white: in_kelvin })
+    // (a converted negative's whites are the film's densest parts, not the sensor's clip)
+    let keeps_white = in_kelvin && !crate::negative::active(s);
+    Some(Balance { matrix: m.mul(&lightcraft_color::Mat3::diag(scale, scale, scale)).to_f32(), keeps_white })
 }
 
 /// The green channel of the typical camera (`lightcraft_raw::spectral::generic`: the mean of the measured ones, its
@@ -126,6 +128,9 @@ fn camera_green(adapted: &lightcraft_color::Mat3) -> Option<f64> {
 }
 
 fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32) {
+    // (a film negative is turned into its positive first: the white balance and everything after it work on the positive,
+    // and so does every analysis of the white-balanced picture)
+    crate::negative::apply(img, s);
     let balance = balance_for(info, s);
     let w = img.width;
     for_rows(&mut img.data, w, |_, row| {

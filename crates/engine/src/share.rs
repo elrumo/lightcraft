@@ -69,6 +69,7 @@ fn is_shareable(g: SettingsGroup) -> bool {
             | SettingsGroup::DepthMap
             | SettingsGroup::LensBlur
             | SettingsGroup::Geometry
+            | SettingsGroup::Negative
     )
 }
 

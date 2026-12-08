@@ -43,6 +43,7 @@ mod merge;
 pub mod metadata;
 pub mod missing;
 mod models;
+mod negative;
 mod organize;
 pub mod packs;
 mod path;
@@ -181,6 +182,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(share::specs());
         v.extend(flash::specs());
         v.extend(colorize::specs());
+        v.extend(negative::specs());
         v.extend(enhance::specs());
         v.extend(models::specs());
         v.extend(organize::specs());

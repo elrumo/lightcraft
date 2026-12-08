@@ -50,6 +50,7 @@ pub mod local_tone;
 pub mod lut;
 pub mod mask_space;
 pub mod masks;
+pub mod negative;
 pub mod nrc_joint;
 #[cfg(test)]
 mod nrc_joint_reference;
@@ -695,8 +696,8 @@ pub fn plan<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a Dev
         (relight.as_ref().map(|r| (r.key, req.quality == Quality::Draft)), flash.as_ref().map(|f| (f.key, req.quality == Quality::Draft))),
         // and Blur follows Lens Blur
         fx_blur.as_ref().map(|b| b.key),
-        // Colorize follows the white balance
-        colorize.as_ref().map(|c| c.key),
+        // Colorize follows the white balance, and a negative's conversion comes before it (one element: twelve is the most)
+        (colorize.as_ref().map(|c| c.key), negative::active(s).then(|| format!("{:?}", s.negative))),
     ));
     let base_key = hash_of((
         pre_nr_key,
@@ -810,11 +811,11 @@ pub fn colour_noise<'a>(src: impl Into<PixelView<'a>>, info: &SourceInfo, p: &Pl
     Some(noise)
 }
 
-/// Whether the scene-linear stage needs work only the CPU does (defringe, spot removal, Colorize).
+/// Whether the scene-linear stage needs work only the CPU does (defringe, spot removal, Colorize, a negative's conversion).
 pub fn lin_needs_cpu(s: &DevelopSettings, info: &SourceInfo) -> bool {
     let o = &s.optics;
     let defringe = s.section_enabled("optics") && (o.defringe_purple_amount > 0.0 || o.defringe_green_amount > 0.0);
-    defringe || !s.spots.is_empty() || local_tone::enabled(info, s) || colorize::active(s)
+    defringe || !s.spots.is_empty() || local_tone::enabled(info, s) || colorize::active(s) || negative::active(s)
 }
 
 /// The white-balanced, defringed, retouched image (before noise reduction): the CPU part of the
