@@ -899,7 +899,9 @@ same. A record taken from the cloud that this version stores a little differentl
 **Turning it off** forgets what the cloud has (the cloud keeps it for the other devices, and this device keeps its
 presets, settings and edits); turning it on again merges as a new device does: nothing is deleted. The uids its albums
 and stacks were sent under stay with the library, so they meet the cloud's copies again rather than doubling. Signing
-out of iCloud or switching accounts does the same.
+out of iCloud or switching accounts does the same. Off, `icloud.status` says `chosen` once it was ever turned on for
+the library (its `icloud.json` stays): a native frontend turns sync on by default for a saved library nobody chose for,
+and leaves one turned off alone.
 
 ### The same photo on two devices (not there yet)
 

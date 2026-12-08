@@ -443,7 +443,7 @@ fn turning_it_off_and_on_again_merges_without_deleting() {
     a.sync(&mut cloud);
     b.sync(&mut cloud);
     b.s.execute("icloud.enable", &json!({"on": false})).unwrap();
-    assert_eq!(b.s.execute("icloud.status", &json!({})).unwrap(), json!({"on": false}));
+    assert_eq!(b.s.execute("icloud.status", &json!({})).unwrap(), json!({"on": false, "chosen": true}));
     // while off, b deletes it: on again, it comes back rather than being deleted for everyone
     b.s.presets.retain(|p| p.id != "one");
     b.s.execute("icloud.enable", &json!({"on": true})).unwrap();
@@ -470,6 +470,20 @@ fn on_again_after_the_clock_went_back_is_a_new_epoch() {
     s.execute("icloud.enable", &json!({"on": true})).unwrap();
     let epoch = s.icloud_epoch().unwrap();
     assert!(epoch > ahead && epoch != seen, "{epoch} after {ahead}");
+}
+
+// Given a library nobody turned sync on for, and one turned on and off again, `icloud.status` says which: a frontend
+// turns sync on by default only for the first
+#[test]
+fn status_says_whether_sync_was_ever_chosen() {
+    let root = temp_dir("chosen");
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    assert_eq!(s.execute("icloud.status", &json!({})).unwrap(), json!({"on": false, "chosen": false}));
+    s.execute("icloud.enable", &json!({"on": true})).unwrap();
+    assert_eq!(s.execute("icloud.status", &json!({})).unwrap()["on"], json!(true));
+    s.execute("icloud.enable", &json!({"on": false})).unwrap();
+    assert_eq!(s.execute("icloud.status", &json!({})).unwrap(), json!({"on": false, "chosen": true}));
 }
 
 #[test]
