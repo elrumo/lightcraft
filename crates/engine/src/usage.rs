@@ -53,66 +53,64 @@ impl LocalUsage {
     }
 }
 
-/// The files under `dir` that `keep` accepts (links are not followed; unreadable folders count
-/// as empty).
-fn walk(dir: &Path, depth: u32, keep: &dyn Fn(&Path) -> bool, out: &mut Files) {
+/// Each file under `dir`, with its size (links are not followed; unreadable folders count as
+/// empty).
+fn walk(dir: &Path, depth: u32, found: &mut dyn FnMut(&Path, u64)) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let Ok(kind) = e.file_type() else { continue };
         if kind.is_dir() {
             if depth > 0 {
-                walk(&e.path(), depth - 1, keep, out);
+                walk(&e.path(), depth - 1, found);
             }
         } else if kind.is_file() {
-            let path = e.path();
-            if keep(&path) {
-                out.files += 1;
-                out.bytes = out.bytes.saturating_add(e.metadata().map_or(0, |m| m.len()));
-            }
+            found(&e.path(), e.metadata().map_or(0, |m| m.len()));
         }
     }
 }
 
-fn everything(_: &Path) -> bool {
-    true
-}
-
-fn with_extension(ext: &'static str) -> impl Fn(&Path) -> bool {
-    move |p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+fn has_extension(path: &Path, ext: &str) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
 /// Measure a library's folders.
 pub fn measure(dirs: &LocalDirs) -> LocalUsage {
-    let sized = |dir: &Path, keep: &dyn Fn(&Path) -> bool| {
+    let sized = |dir: &Path, depth: u32| {
         let mut f = Files::default();
-        walk(dir, DEPTH, keep, &mut f);
+        walk(dir, depth, &mut |_, bytes| f = f.plus(Files { files: 1, bytes }));
         f
     };
-    // the top level only: the folders below it are counted on their own
-    let mut top = Files::default();
-    walk(&dirs.library, 0, &everything, &mut top);
+    // smart and small previews share a folder: one walk sorts them by extension
+    let (mut smart, mut mini) = (Files::default(), Files::default());
+    walk(&dirs.previews, DEPTH, &mut |path, bytes| {
+        if has_extension(path, "lcsp") {
+            smart = smart.plus(Files { files: 1, bytes });
+        } else if has_extension(path, "lcsm") {
+            mini = mini.plus(Files { files: 1, bytes });
+        }
+    });
     LocalUsage {
-        library: top.bytes,
-        thumbnails: sized(&dirs.thumbnails, &everything),
-        smart: sized(&dirs.previews, &with_extension("lcsp")),
-        mini: sized(&dirs.previews, &with_extension("lcsm")),
-        downloaded: sized(&dirs.downloaded, &everything),
-        imported: sized(&dirs.imported, &everything),
+        // the top level only: the folders below it are counted on their own
+        library: sized(&dirs.library, 0).bytes,
+        thumbnails: sized(&dirs.thumbnails, DEPTH),
+        smart,
+        mini,
+        downloaded: sized(&dirs.downloaded, DEPTH),
+        imported: sized(&dirs.imported, DEPTH),
         disk: disk_space(&dirs.library),
     }
 }
 
-/// Bytes on the file system holding `dir`, from `df` (Unix; `None` elsewhere, or when it can't
-/// say).
+/// Bytes on the file system holding `dir` (`None` when it can't say: no such folder, the web
+/// build). Read with `statvfs`, not a `df` process: Settings ▸ Sync and the server's usage ask
+/// for it at every look.
 pub fn disk_space(dir: &Path) -> Option<Disk> {
-    #[cfg(all(unix, not(target_os = "ios")))]
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        // (an absolute path: `df` would take a name starting with `-` for an option)
-        let dir = std::fs::canonicalize(dir).ok()?;
-        let out = std::process::Command::new("df").arg("-Pk").arg(dir).output().ok().filter(|o| o.status.success())?;
-        parse_df(&String::from_utf8_lossy(&out.stdout))
+        let s = fs4::statvfs(dir).ok()?;
+        Some(Disk { total: s.total_space(), free: s.available_space().min(s.total_space()) })
     }
-    #[cfg(not(all(unix, not(target_os = "ios"))))]
+    #[cfg(target_arch = "wasm32")]
     {
         let _ = dir;
         None
@@ -126,19 +124,6 @@ pub fn disk_space(dir: &Path) -> Option<Disk> {
 /// (`/proc` and the like) is nothing's disk.
 pub fn same_disk(a: Disk, b: Disk) -> bool {
     a.total > 0 && a.total == b.total && a.free.abs_diff(b.free) <= a.total / 1000
-}
-
-/// `df -Pk`'s one line for the file system: `name 1024-blocks used available capacity mount`.
-/// The name and the mount point may hold spaces, so the numbers are found by the `%` that ends
-/// the capacity column.
-#[cfg_attr(not(all(unix, not(target_os = "ios"))), allow(dead_code))]
-fn parse_df(text: &str) -> Option<Disk> {
-    let cols: Vec<&str> = text.lines().nth(1)?.split_whitespace().collect();
-    let k = |s: &str| s.parse::<u64>().ok().map(|n| n.saturating_mul(1024));
-    (3..cols.len()).find_map(|i| {
-        let (total, used, free) = (k(cols.get(i - 3)?)?, k(cols.get(i - 2)?)?, k(cols.get(i - 1)?)?);
-        (cols.get(i)?.ends_with('%') && used <= total).then_some(Disk { total, free })
-    })
 }
 
 impl Session {
@@ -233,21 +218,11 @@ mod tests {
     }
 
     #[test]
-    fn df_lines_with_spaces_in_names() {
-        let plain = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 971350180 894213448 31457280 97% /System/Volumes/Data\n";
-        assert_eq!(parse_df(plain), Some(Disk { total: 971_350_180 * 1024, free: 31_457_280 * 1024 }));
-        let spaced = "Filesystem 1024-blocks Used Available Capacity Mounted on\n//elias@nas/My Photos 1000 400 600 40% /Volumes/My Photos 2\n";
-        assert_eq!(parse_df(spaced), Some(Disk { total: 1000 * 1024, free: 600 * 1024 }));
-        assert_eq!(parse_df("garbage"), None);
-        assert_eq!(parse_df("h\nonly three cols"), None);
-    }
-
-    #[test]
     fn disks_are_told_apart_by_their_size_and_what_is_left() {
         let tb = 1_000_000_000_000u64;
         let a = Disk { total: 28 * tb, free: 10 * tb };
         assert!(same_disk(a, a));
-        // `df` asked twice, a moment apart: some megabytes were written in between
+        // the disk asked twice, a moment apart: some megabytes were written in between
         assert!(same_disk(a, Disk { free: a.free - 50_000_000, ..a }));
         assert!(same_disk(Disk { free: a.free - 50_000_000, ..a }, a));
         // another disk: a different size, or the same size with other contents
@@ -258,11 +233,12 @@ mod tests {
         assert!(!same_disk(Disk { total: 0, free: 0 }, a));
     }
 
-    #[cfg(all(unix, not(target_os = "ios")))]
+    /// (Every native platform: `statvfs` needs no `df`, which Windows lacks and iOS can't start.)
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_disk_of_a_real_folder_is_known() {
         let tmp = temp_dir("disk");
-        let d = disk_space(&tmp).expect("df answers for the temp folder");
+        let d = disk_space(&tmp).expect("statvfs answers for the temp folder");
         assert!(d.total > 0 && d.free <= d.total);
         let _ = std::fs::remove_dir_all(&tmp);
     }

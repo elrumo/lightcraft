@@ -626,7 +626,7 @@ at once):
   have only previews here.
 
 The same numbers, in bytes, are the `sync.usage` command (`lightcraft-cli run --library DIR sync.usage refresh=true`,
-MCP, control channel); `serverTotal` is the server's total. Disk space comes from `df`, so it's missing on Windows and in the browser.
+MCP, control channel); `serverTotal` is the server's total. Disk space comes from `statvfs`, so it's missing only in the browser.
 
 ## Share an album
 
