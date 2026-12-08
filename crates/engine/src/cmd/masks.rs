@@ -797,31 +797,34 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(out)
             }
         ),
-        cmd!(
-            query "mask.inputImage",
-            "Selection Input Image",
-            [],
-            None,
-            "{maxEdge?: 1008, rect?: [x0, y0, x1, y1]} → {photo, width, height, png: base64, rect}. The active photo as a selection model sees it (uncropped, oriented, without masks), for a system segmenter (Apple Vision in a native frontend); its answer goes back as `bitmap` to `mask.add` / `mask.setObject`. With `rect` (normalized, from `mask.detailRegion`), only that part, rendered from a source sharp enough for it: a zoomed-in pass, whose answer goes to `mask.setDetail`",
-            has_active,
-            |s, p| {
-                let c = "mask.inputImage";
-                let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
-                let edge = (f64_or(p, "maxEdge", INPUT_EDGE as f64) as usize).clamp(64, INPUT_EDGE);
-                let rect = rect_param(p, "rect", c)?;
-                let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
-                d.masks.clear();
-                let job = match rect {
-                    None => s.preview_job(id, edge, edge, false, &d),
-                    Some(r) => s.selection_region_job(id, d, r, edge),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                query "mask.inputImage",
+                "Selection Input Image",
+                [],
+                None,
+                "{id?: photo (default the active one), maxEdge?: 1008, rect?: [x0, y0, x1, y1]} → {photo, width, height, png: base64, rect}. The photo as a selection model sees it (uncropped, oriented, without masks), for a system segmenter (Apple Vision in a native frontend); its answer goes back as `bitmap` to `mask.add` / `mask.setObject`. With `rect` (normalized, from `mask.detailRegion`), only that part, rendered from a source sharp enough for it: a zoomed-in pass, whose answer goes to `mask.setDetail`; a frontend's own detector (dust) reads a photo sharper than `maxEdge` as tiles of `rect`s. `id`: a photo other than the active one (a detector run over a selection)",
+                has_active,
+                |s, p| {
+                    let c = "mask.inputImage";
+                    let id = target_photo(s, p, c)?;
+                    let edge = (f64_or(p, "maxEdge", INPUT_EDGE as f64) as usize).clamp(64, INPUT_EDGE);
+                    let rect = rect_param(p, "rect", c)?;
+                    let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+                    d.masks.clear();
+                    let job = match rect {
+                        None => s.preview_job(id, edge, edge, false, &d),
+                        Some(r) => s.selection_region_job(id, d, r, edge),
+                    }
+                    .ok_or_else(|| bad(c, "no such photo"))?;
+                    let img = job.run().rendered.map_err(|e| ai_err(format!("couldn't render the photo: {e}")))?.image;
+                    let png = lightcraft_codecs::encode_png(&EncodeImage::rgba8(&img), &EncodeMeta::default())
+                        .map_err(|e| ai_err(format!("couldn't encode the photo: {e}")))?;
+                    Ok(json!({"photo": id.0, "width": img.width, "height": img.height, "png": STANDARD.encode(png), "rect": rect}))
                 }
-                .ok_or_else(|| bad(c, "no such photo"))?;
-                let img = job.run().rendered.map_err(|e| ai_err(format!("couldn't render the photo: {e}")))?.image;
-                let png = lightcraft_codecs::encode_png(&EncodeImage::rgba8(&img), &EncodeMeta::default())
-                    .map_err(|e| ai_err(format!("couldn't encode the photo: {e}")))?;
-                Ok(json!({"photo": id.0, "width": img.width, "height": img.height, "png": STANDARD.encode(png), "rect": rect}))
-            }
-        ),
+            )
+        },
         cmd!(
             query "mask.detailRegion",
             "AI Mask Detail Region",
@@ -1506,6 +1509,66 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(if started { json!({"index": n - 1, "started": true}) } else { json!({"index": n - 1}) })
             }
         ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "spot.addMany",
+                "Add Spots",
+                [],
+                None,
+                "{id?: photo (default the active one), spots: [{points: [[x,y],…] (one point, or a stroke along a hair or scratch), size: fraction of the long edge, mode?: heal (default) | clone | remove | fill, feather?, opacity?, source?: [dx,dy]}], label?: the undo step's name (default \"Add Spots\")} — spots a frontend's own detector found (dust, hairs and scratches on a film scan), added to the photo as one undo step; a spot without `source` (but a fill) gets the best match nearby now, so it has a pin and stays put. At most 500 at once and 2000 on a photo → {added, first: index of the first new spot}",
+                has_active,
+                |s, p| {
+                    let c = "spot.addMany";
+                    let id = target_photo(s, p, c)?;
+                    let list = p.get("spots").and_then(Value::as_array).ok_or_else(|| bad(c, "missing `spots` (a list)"))?;
+                    if list.len() > ADD_MANY_MAX {
+                        return Err(bad(c, format!("at most {ADD_MANY_MAX} spots at once")));
+                    }
+                    let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
+                    let first = dd.spots.len();
+                    if first.saturating_add(list.len()) > SPOTS_ON_A_PHOTO {
+                        return Err(bad(c, format!("a photo holds at most {SPOTS_ON_A_PHOTO} spots")));
+                    }
+                    if list.is_empty() {
+                        return Ok(json!({"added": 0, "first": first}));
+                    }
+                    let d = Spot::default();
+                    for (k, q) in list.iter().enumerate() {
+                        let points: Vec<Point> = q
+                            .get("points")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(|v| Some(Point::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?))).collect())
+                            .unwrap_or_default();
+                        if points.is_empty() {
+                            return Err(bad(c, format!("spot {k} has no points")));
+                        }
+                        let mode: SpotMode = match q.get("mode") {
+                            None | Some(Value::Null) => SpotMode::Heal,
+                            Some(v) => serde_json::from_value(v.clone()).map_err(|e| bad(c, format!("spot {k}: {e}")))?,
+                        };
+                        let mut spot = Spot {
+                            mode,
+                            points,
+                            size: f64_or(q, "size", d.size).clamp(SPOT_SIZE.0, SPOT_SIZE.1),
+                            feather: f64_or(q, "feather", d.feather).clamp(0.0, 100.0),
+                            opacity: f64_or(q, "opacity", d.opacity).clamp(0.0, 100.0),
+                            source_offset: point(q, "source"),
+                            fill: None,
+                            shape: None,
+                        };
+                        if spot.source_offset.is_none() && spot.mode != SpotMode::Fill {
+                            // (resolved now, as `spot.add` does: a pin, and the same source at every size)
+                            spot.source_offset = pick_source(s, id, &dd, &spot, None);
+                        }
+                        dd.spots.push(spot);
+                    }
+                    let label = str_param(p, "label").filter(|l| !l.is_empty()).unwrap_or("Add Spots").to_string();
+                    s.set_develop(id, dd, &label)?;
+                    Ok(json!({"added": list.len(), "first": first}))
+                }
+            )
+        },
         cmd!(
             "spot.erase",
             "AI Remove Spot",
@@ -1708,6 +1771,21 @@ fn remove_quality(p: &Value, c: &str) -> Result<crate::erase::RemoveQuality> {
     match p.get("quality").and_then(Value::as_str) {
         None => Ok(crate::erase::RemoveQuality::Fast),
         Some(q) => crate::erase::RemoveQuality::from_id(q).ok_or_else(|| bad(c, format!("unknown quality `{q}` (fast, high, ultra)"))),
+    }
+}
+
+/// Most spots `spot.addMany` takes in one call, and most a photo holds after it.
+const ADD_MANY_MAX: usize = 500;
+const SPOTS_ON_A_PHOTO: usize = 2000;
+
+/// The photo a call names (`id`, checked to be in the catalog), else the active one.
+fn target_photo(s: &Session, p: &Value, c: &str) -> Result<crate::PhotoId> {
+    match p.get("id") {
+        None | Some(Value::Null) => s.active().ok_or_else(|| bad(c, "no active photo")),
+        Some(v) => {
+            let id = v.as_u64().map(crate::PhotoId).ok_or_else(|| bad(c, "`id` must be a photo id"))?;
+            s.catalog.photo(id).map(|_| id).ok_or_else(|| bad(c, "no such photo"))
+        }
     }
 }
 

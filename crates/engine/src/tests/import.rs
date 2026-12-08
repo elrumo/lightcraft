@@ -1916,6 +1916,44 @@ fn dust_spots_are_found_and_healed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A native frontend's own dust finder: it reads a photo that need not be the active one as tiles
+/// (`mask.inputImage {id, rect}`), and what it found goes back as heal spots in one undo step
+/// (`spot.addMany {id}`), each with a source resolved at once.
+#[test]
+fn found_spots_are_added_to_any_photo_in_one_step() {
+    let dir = temp_dir("addmany");
+    write_png(&dir.join("a.png"), 3);
+    write_png(&dir.join("b.png"), 9);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.join("a.png").to_string_lossy(), dir.join("b.png").to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    let active = s.active().unwrap().0;
+    let other = ids.iter().copied().find(|i| *i != active).unwrap();
+    let tile = s.execute("mask.inputImage", &json!({"id": other, "rect": [0.5, 0.0, 1.0, 0.5], "maxEdge": 256})).unwrap();
+    assert_eq!(tile["photo"], other);
+    assert!(tile["png"].as_str().is_some_and(|p| !p.is_empty()));
+    let r = s
+        .execute(
+            "spot.addMany",
+            &json!({"id": other, "label": "Find Dust", "spots": [
+                {"points": [[0.3, 0.3]], "size": 0.01},
+                {"points": [[0.6, 0.2], [0.65, 0.25], [0.7, 0.3]], "size": 0.004},
+            ]}),
+        )
+        .unwrap();
+    assert_eq!((r["added"].as_u64(), r["first"].as_u64()), (Some(2), Some(0)));
+    let spots = &s.develop_of(lightcraft_catalog::PhotoId(other)).unwrap().spots;
+    assert_eq!(spots.len(), 2);
+    assert!(spots.iter().all(|sp| sp.mode == lightcraft_develop::SpotMode::Heal && sp.source_offset.is_some()), "{spots:?}");
+    assert_eq!(spots[1].points.len(), 3, "a hair is a stroke");
+    assert!(s.develop_of(lightcraft_catalog::PhotoId(active)).unwrap().spots.is_empty(), "the active photo is untouched");
+    // a bad list is refused whole; an unknown photo too
+    assert!(s.execute("spot.addMany", &json!({"id": other, "spots": [{"points": []}]})).is_err());
+    assert!(s.execute("spot.addMany", &json!({"id": 999_999, "spots": [{"points": [[0.5, 0.5]]}]})).is_err());
+    assert_eq!(s.develop_of(lightcraft_catalog::PhotoId(other)).unwrap().spots.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Smart previews can live outside the library: the folder is saved per library, used for
 /// building, status and offline rendering, changing it needs an explicit choice for the
 /// previews already built, and an unavailable folder is an error (never a silent fallback).
