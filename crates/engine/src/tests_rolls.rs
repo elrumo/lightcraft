@@ -188,7 +188,7 @@ fn scans_join_the_rolls_album_and_take_its_notes_in_one_undo_step() {
     let blank = p(&s, 0);
     assert_eq!((blank.meta.camera.as_str(), blank.meta.lens.as_str(), blank.meta.iso), ("Nikon FM2", "Nikkor 50mm f/1.8", Some(800)));
     assert_eq!(blank.captured, before[0].captured, "no frame, no time");
-    assert_eq!(blank.meta.keywords, vec!["Portra 400".to_string()]);
+    assert_eq!((blank.meta.film_stock(), blank.meta.keywords.len()), ("Portra 400", 0), "the stock is the film stock field, not a keyword");
     // frame 1
     let one = p(&s, 1);
     assert_eq!(one.captured.as_deref(), Some("2026-12-08T14:05:00+01:00"));

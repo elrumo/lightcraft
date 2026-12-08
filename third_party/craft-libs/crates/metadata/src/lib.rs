@@ -160,6 +160,8 @@ pub struct Metadata {
     pub rating: Option<i8>,
     /// Colour label name (e.g. "Red").
     pub label: Option<String>,
+    /// The film a scan of film was shot on (`AnalogExif:Film`, the film's name with its maker: `Kodak Portra 400`).
+    pub film: Option<String>,
     /// Face/pet/focus/barcode regions (`mwg-rs:Regions`), read from XMP only.
     pub regions: Vec<Region>,
     /// Where the camera focused, from its maker notes ([`focus`]; Sony only for now), on the upright photo.
@@ -252,7 +254,8 @@ impl Metadata {
             state,
             country,
             rating,
-            label
+            label,
+            film
         );
         if self.keywords.is_empty() {
             self.keywords = other.keywords.clone();
@@ -271,10 +274,10 @@ impl Metadata {
         }
     }
 
-    /// Replace the user-editable fields (rating, label, title, caption, artist, copyright, keywords, GPS) with
+    /// Replace the user-editable fields (rating, label, title, caption, artist, copyright, keywords, GPS, film) with
     /// `other`'s where `other` has them — the XMP-over-EXIF precedence rule.
     pub fn overlay_user_fields(&mut self, other: &Metadata) {
-        overlay!(self, other, rating, label, title, caption, artist, copyright, copyright_marked, usage_terms, copyright_url, gps);
+        overlay!(self, other, rating, label, title, caption, artist, copyright, copyright_marked, usage_terms, copyright_url, gps, film);
         if !other.keywords.is_empty() {
             self.keywords = other.keywords.clone();
         }

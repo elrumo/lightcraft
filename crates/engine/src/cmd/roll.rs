@@ -540,7 +540,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     if !readable(r) {
         return Err(EngineError::Other("this roll was saved by a newer version of the app: update it to use the roll".into()));
     }
-    let stock = str_of(r, "stock").map(str::trim).filter(|x| !x.is_empty()).map(lightcraft_catalog::keywords::clean);
+    let stock = str_of(r, "stock").map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
     let camera = str_of(r, "camera").map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
     let roll_lens = r.get("lenses").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str).map(str::to_string);
     let speed = r.get("shotAt").or(r.get("iso")).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
@@ -563,10 +563,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         if let (Some(la), Some(lo)) = (fnum("lat"), fnum("lon")) {
             m.gps = Some((la, lo));
         }
-        if let Some(k) = &stock
-            && !m.keywords.iter().any(|x| x.to_lowercase() == k.to_lowercase())
-        {
-            m.keywords.push(k.clone());
+        if let Some(k) = &stock {
+            m.set_film_stock(k);
         }
         if let Some(note) = ftext("note")
             && m.caption.trim().is_empty()
@@ -647,7 +645,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Roll Notes to Scans",
             [],
             None,
-            "{roll, offset? (0)} → {changed, matched}: each scan gets, as roll.match pairs them, its frame's time (capture time), aperture, shutter, focal length, lens, ISO (the frame's, else the speed the roll was shot at), place and note (as the caption when it has none), and every scan the roll's camera, first lens and the stock as a keyword. One undo step",
+            "{roll, offset? (0)} → {changed, matched}: each scan gets, as roll.match pairs them, its frame's time (capture time), aperture, shutter, focal length, lens, ISO (the frame's, else the speed the roll was shot at), place and note (as the caption when it has none), and every scan the roll's camera, first lens and film stock (photo.setMeta's filmStock). One undo step",
             always,
             apply
         ),

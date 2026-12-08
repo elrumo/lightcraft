@@ -24,6 +24,7 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Rights usage terms / copyright info URL | `xmpRights:UsageTerms` / `xmpRights:WebStatement` |
 | Keywords | `dc:subject` (names: `Places`, `Italy`, `Rome`) and, when any keyword has levels, `lr:hierarchicalSubject` (paths: `Places\|Italy\|Rome`, with the flat keywords too) |
 | Capture time, GPS | `exif:DateTimeOriginal`, `photoshop:DateCreated`, `exif:GPSLatitude`/`GPSLongitude` |
+| Film stock (the film a scan was shot on) | `AnalogExif:Film` (AnalogExif's schema, `http://analogexif.sourceforge.net/ns`, which ExifTool reads; the schema's spelling with a trailing `#` reads too) |
 | Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
 | Location | `lc:location` |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots and crop; a `process` number from an older LightCraft is ignored) |
@@ -106,7 +107,9 @@ the only copy of those edits outside that application's catalog. Saving never dr
   (clearing a title in LightCraft clears it in the file). All of them are read back on import, so the library starts
   from what the sidecar said.
 - The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) and **GPS** (`exif:GPSLatitude`,
-  `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay.
+  `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay. So is the **film
+  stock** (`AnalogExif:Film`): a photo imported before LightCraft read it has none, and saving must not remove the
+  file's. It is read on import; AnalogExif's other fields (developer, lab, scanner) are kept as they are.
 - **Everything else is kept byte for byte**: other namespaces (`crs:`, `xmpMM:`, the rest of `lr:`, unknown
   ones), `xmp:CreatorTool`, comments, the packet wrapper and padding. LightCraft's properties go into one
   `rdf:Description` of their own; owned properties written by another application (in attribute or element form) are

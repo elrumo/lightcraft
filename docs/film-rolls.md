@@ -8,7 +8,7 @@ here is image math.
 
 `rolls.json` beside `trips.json` (one item per roll, merged item by item by the sync server and stored one record per
 roll in the cloud folder, as trips are): `id` (`r` and 16 hex digits), `name`, `stock` (free text, such as the film's
-name; written to scans as a keyword, never used to name a look), `iso` (box speed), `shotAt` (the speed it was exposed
+name; written to scans as their film stock, never used to name a look), `iso` (box speed), `shotAt` (the speed it was exposed
 at: pushed or pulled when it differs), `format` (`35mm`, `half`, `120`, `sheet` or free text), `camera`, `lenses`,
 `frames` (1 to 250), `status` (`loaded`, `finished`, `developing`, `developed`, `scanned`; a status a build doesn't know
 reads as loaded), `<status>Ms` stamps, `dev` (free texts and numbers: `developer`, `dilution`, `minutes`, `tempC`,
@@ -34,7 +34,7 @@ left out (and logged), never half read; one saved by a newer format is kept as i
 | `roll.frame.update {roll, frame, ...}` / `roll.frame.delete {roll, frame}` | corrects or removes a frame (numbers are kept) |
 | `roll.addPhotos {roll, ids}` | scans join the roll's album (made the first time in a top-level folder "Film rolls"); the roll moves to `scanned` (an undo step) |
 | `roll.match {roll, offset?}` | which scan takes which frame: the *i*-th scan (album order) takes the *(i + offset)*-th frame logged; answers `{offset, rows: [{photo, frame (its number, or null)}], unmatchedFrames: [frame numbers no scan takes]}` |
-| `roll.apply {roll, offset?}` | writes the frames into the scans' metadata in one undo step: capture time (in the frame's zone), camera, lens, focal length, aperture, shutter, ISO (the frame's, else the speed shot at), place, the stock as a keyword, the note as the caption when it has none |
+| `roll.apply {roll, offset?}` | writes the frames into the scans' metadata in one undo step: capture time (in the frame's zone), camera, lens, focal length, aperture, shutter, ISO (the frame's, else the speed shot at), place, the stock as the film stock (`photo.setMeta`'s `filmStock`), the note as the caption when it has none |
 
 `photo.setMeta` takes `camera`, `lens`, `focal`, `aperture`, `shutter` (seconds) and `iso` too (null clears): a new
 camera replaces the file's camera details. Exports write them as Exif; XMP sidecars don't carry them yet.

@@ -62,6 +62,7 @@ const FIELDS_WITHOUT_DEVELOP: &[&str] = &[
     "flash",
     "exposureBias",
     "cameraSerial",
+    "filmStock",
     "location",
     // the fork's "Place (from GPS)": the nearest place name of a photo's GPS position
     "place",

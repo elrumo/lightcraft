@@ -225,6 +225,7 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     }
     for (name, key, val) in [
         ("Camera", "camera", &f.camera),
+        ("Film", "filmStock", &f.film_stock),
         ("Lens", "lens", &f.lens),
         ("Keyword", "keyword", &f.keyword),
         ("Person", "person", &f.person),

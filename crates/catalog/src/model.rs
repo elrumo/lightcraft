@@ -243,6 +243,10 @@ pub struct CameraDetails {
     /// The camera body's serial number.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub serial_number: String,
+    /// The film the photo was shot on (`Kodak Portra 400`), for a scan of film: set by hand or from a roll, read from and
+    /// written to XMP as `AnalogExif:Film`. Here, not in [`Meta`], as few photos have one.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub film_stock: String,
 }
 
 /// [`Meta::details`] as the catalog JSON has them: none at all when the file gave none.
@@ -259,6 +263,7 @@ static NO_DETAILS: CameraDetails = CameraDetails {
     flash: None,
     exposure_bias: None,
     serial_number: String::new(),
+    film_stock: String::new(),
 };
 
 impl Meta {
@@ -271,6 +276,15 @@ impl Meta {
         let mut details = self.details.take().map(|d| *d).unwrap_or_default();
         f(&mut details);
         self.details = (details != CameraDetails::default()).then(|| Box::new(details));
+    }
+    /// The film the photo was shot on (empty: none).
+    pub fn film_stock(&self) -> &str {
+        &self.details().film_stock
+    }
+    /// Set the film stock (trimmed; empty clears it).
+    pub fn set_film_stock(&mut self, stock: &str) {
+        let stock = stock.trim().to_string();
+        self.edit_details(|d| d.film_stock = stock);
     }
     /// Shutter speed in seconds: the exact [`CameraDetails::exposure_time`] while `shutter` still shows it,
     /// otherwise whatever `shutter` says (set by hand, or a catalog from before the exact time was kept).

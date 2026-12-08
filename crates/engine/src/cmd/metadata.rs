@@ -22,6 +22,7 @@ pub const FIELDS: &[&str] = &[
     "state",
     "country",
     "keywords",
+    "filmStock",
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -59,6 +60,10 @@ pub fn apply_to(m: &mut Meta, fields: &Value) {
                 if !m.keywords.iter().any(|x| x.eq_ignore_ascii_case(kw)) {
                     m.keywords.push(kw.to_string());
                 }
+            }
+        } else if k == "filmStock" {
+            if let Some(t) = v.as_str() {
+                m.set_film_stock(t);
             }
         } else if let (Some(f), Some(t)) = (text_field(m, k), v.as_str()) {
             *f = t.to_string();
@@ -105,6 +110,10 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
                 } else if k == "copyrightStatus" {
                     if !m.copyright_status.is_unknown() {
                         o.insert(k.clone(), json!(m.copyright_status.id()));
+                    }
+                } else if k == "filmStock" {
+                    if !m.film_stock().is_empty() {
+                        o.insert(k.clone(), json!(m.film_stock()));
                     }
                 } else if let Some(v) = text_field(&mut m, k).filter(|v| !v.trim().is_empty()) {
                     o.insert(k.clone(), json!(v.clone()));

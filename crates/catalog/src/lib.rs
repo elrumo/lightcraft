@@ -1752,6 +1752,8 @@ mod tests_album_order;
 #[cfg(test)]
 mod tests_background;
 #[cfg(test)]
+mod tests_film_stock;
+#[cfg(test)]
 mod tests_folder_records;
 #[cfg(test)]
 mod tests_folders;

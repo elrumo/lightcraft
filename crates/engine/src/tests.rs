@@ -24,6 +24,7 @@ pub(super) mod face_recognize;
 mod face_tiles;
 mod filesystem_history;
 mod film;
+mod film_stock;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod focus_scan;
 mod folders;

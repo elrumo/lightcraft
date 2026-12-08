@@ -22,6 +22,7 @@ fn full() -> Metadata {
         regions: Vec::new(),
         focus: None,
         fuji_recipe: None,
+        film: Some("Kodak Portra 400 & <Co>".into()),
         make: Some("Maker & Sons".into()),
         model: Some("X <1>".into()),
         serial_number: Some("SN1".into()),

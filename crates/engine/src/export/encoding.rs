@@ -412,6 +412,8 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
         out.f_number = m.aperture.map(f64::from);
         out.exposure_time = m.shutter_seconds();
         out.iso = m.iso;
+        // (the film a scan was shot on goes with the camera it was shot with, in XMP: `AnalogExif:Film`)
+        out.film = text(m.film_stock());
     }
     Some(out)
 }

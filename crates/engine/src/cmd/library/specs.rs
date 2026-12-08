@@ -29,6 +29,69 @@ fn next_seed(prev: u64, now: &str) -> u64 {
     (lightcraft_catalog::mix64(prev.wrapping_add(1)) ^ t) & (MAX_SEED - 1)
 }
 
+/// `photo.commonMeta`: the photo.setMeta fields the photos share, the ones they differ in, and their keywords counted.
+fn common_meta(s: &mut crate::Session, p: &Value) -> Result<Value> {
+    // (an `f32` as the decimal it was typed as: 2.8, not 2.799999952316284)
+    let dec = |v: Option<f32>| v.map(|v| v.to_string().parse::<f64>().unwrap_or(f64::from(v)));
+    let targets = s.targets(p)?;
+    let mut common = serde_json::Map::new();
+    let mut mixed: Vec<String> = Vec::new();
+    // keyword (lower case) → (as first written, photos)
+    let mut keywords: std::collections::HashMap<String, (String, usize)> = std::collections::HashMap::new();
+    let mut count = 0usize;
+    for ph in targets.iter().filter_map(|id| s.catalog.photo(*id)) {
+        let m = &ph.meta;
+        let fields = json!({
+            "title": m.title, "caption": m.caption, "altText": m.alt_text, "creator": m.creator, "copyright": m.copyright,
+            "copyrightStatus": m.copyright_status.id(), "usageTerms": m.usage_terms, "copyrightUrl": m.copyright_url,
+            "location": m.location, "city": m.city, "state": m.state, "country": m.country, "gps": m.gps.map(|(la, lo)| [la, lo]),
+            "camera": m.camera, "lens": m.lens, "focal": dec(m.focal_mm), "aperture": dec(m.aperture), "shutter": m.shutter_seconds(),
+            "iso": m.iso, "filmStock": m.film_stock(), "captured": ph.captured,
+        });
+        for (k, v) in fields.as_object().into_iter().flatten() {
+            if count == 0 {
+                common.insert(k.clone(), v.clone());
+            } else if common.get(k).is_some_and(|c| c != v) {
+                common.remove(k);
+                mixed.push(k.clone());
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for k in &m.keywords {
+            let key = k.to_lowercase();
+            if seen.insert(key.clone()) {
+                keywords.entry(key).or_insert_with(|| (k.clone(), 0)).1 += 1;
+            }
+        }
+        count += 1;
+    }
+    let mut keywords: Vec<(String, (String, usize))> = keywords.into_iter().collect();
+    keywords.sort_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.cmp(&b.0)));
+    let anchor = s.active().filter(|a| targets.contains(a)).or(targets.first().copied());
+    let anchor_captured = anchor.and_then(|a| s.catalog.photo(a)).map(|ph| ph.date().to_string());
+    Ok(json!({
+        "count": count,
+        "common": common,
+        "mixed": mixed,
+        "keywords": keywords.into_iter().map(|(_, (name, n))| json!({"name": name, "count": n})).collect::<Vec<_>>(),
+        "anchorCaptured": anchor_captured,
+    }))
+}
+
+/// The longest film stock name `photo.setMeta` takes, in characters: real ones are a few words.
+const MAX_FILM_STOCK: usize = 200;
+
+/// `filmStock`: `None` when absent, `Some("")` to clear (`""` or null), else the name; anything else is an error.
+fn film_stock_param(p: &Value, cmd: &str) -> Result<Option<String>> {
+    match p.get("filmStock") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(String::new())),
+        Some(Value::String(s)) if s.trim().chars().count() <= MAX_FILM_STOCK => Ok(Some(s.trim().to_string())),
+        Some(Value::String(_)) => Err(bad(cmd, format!("filmStock is longer than {MAX_FILM_STOCK} characters"))),
+        Some(_) => Err(bad(cmd, "filmStock must be a string (\"\" or null clears it)")),
+    }
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         // ---- view source / filter / sort
@@ -105,7 +168,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter",
             [],
             None,
-            "partial Filter: {text?, rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, kind?, merged?: hdr|panorama|hdrPanorama|any, edited?, locked?: protected in the camera (the file had the Read-Only attribute when imported), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, serverFolder?: a folder of the library folders on the sync server (`Photos/2024`; its subfolders too), only?: [photo ids] (an empty list clears it), semantic?: the description of a library.search (null clears it, together with `only: []`)}",
+            "partial Filter: {text?, rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, kind?, merged?: hdr|panorama|hdrPanorama|any, edited?, locked?: protected in the camera (the file had the Read-Only attribute when imported), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, filmStock?: a name from catalog.filmStocks, serverFolder?: a folder of the library folders on the sync server (`Photos/2024`; its subfolders too), only?: [photo ids] (an empty list clears it), semantic?: the description of a library.search (null clears it, together with `only: []`)}",
             always,
             |s, p| {
                 let mut v = serde_json::to_value(&s.filter).unwrap_or_default();
@@ -422,17 +485,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter Choices",
             [],
             None,
-            "{field: camera|format|person|place|keyword} → [{value, count, name?}] the values the filter can pick for `field` (`format`: the file formats, which no filter picks), each with how many of the library's photos have it (most first; keywords by name); a camera's `name` is the one to show (`Canon EOS R6` for the `value` `Canon Canon EOS R6`), `value` the one the filter takes",
+            "{field: camera|filmStock|format|person|place|keyword} → [{value, count, name?}] the values the filter can pick for `field` (`format`: the file formats, which no filter picks), each with how many of the library's photos have it (most first; keywords by name); a camera's `name` is the one to show (`Canon EOS R6` for the `value` `Canon Canon EOS R6`), `value` the one the filter takes",
             always,
             |s, p| {
                 let field = str_param(p, "field");
                 let values = match field {
                     Some("camera") => s.catalog.cameras(),
+                    Some("filmStock") => s.catalog.film_stocks(),
                     Some("format") => s.catalog.formats(),
                     Some("person") => s.catalog.people().into_iter().map(|p| (p.name, p.count)).collect(),
                     Some("place") => s.catalog.places(),
                     Some("keyword") => s.catalog.keywords(),
-                    _ => return Err(bad("library.facets", "field must be camera|format|person|place|keyword")),
+                    _ => return Err(bad("library.facets", "field must be camera|filmStock|format|person|place|keyword")),
                 };
                 let camera = field == Some("camera");
                 Ok(Value::Array(
@@ -447,6 +511,18 @@ pub fn specs() -> Vec<CommandSpec> {
                         })
                         .collect(),
                 ))
+            }
+        ),
+        cmd!(
+            query "catalog.filmStocks",
+            "Film Stocks",
+            [],
+            None,
+            "{} → {stocks: [{name, count}]} the film stocks the library's photos were shot on (photo.setMeta's filmStock), each with how many photos have it, most first; the filter's `filmStock` takes the name",
+            always,
+            |s, _| {
+                let stocks: Vec<Value> = s.catalog.film_stocks().into_iter().map(|(name, count)| json!({"name": name, "count": count})).collect();
+                Ok(json!({"stocks": stocks}))
             }
         ),
         // ---- selection
@@ -510,13 +586,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 serde_json::from_value(p.get("files").cloned().unwrap_or_else(|| json!([]))).map_err(|e| bad("library.cameraFiles", format!("files: {e}")))?;
             Ok(json!({"files": crate::devices::review(&s.catalog, files)}))
         }),
-        cmd!(query "photo.copyMetadata", "Copy Metadata", ["Photo"], Some("Cmd+Alt+Shift+C"), "{} — title, caption, copyright (notice, status, usage terms, info URL), creator, location and keywords of the active photo", has_active, |s, _| {
+        cmd!(query "photo.copyMetadata", "Copy Metadata", ["Photo"], Some("Cmd+Alt+Shift+C"), "{} — title, caption, copyright (notice, status, usage terms, info URL), creator, location, keywords and film stock of the active photo", has_active, |s, _| {
             let id = s.active().ok_or_else(|| bad("photo.copyMetadata", "no active photo"))?;
             let m = &s.catalog.photo(id).ok_or_else(|| bad("photo.copyMetadata", "no photo"))?.meta;
             let v = json!({"title": m.title, "caption": m.caption, "altText": m.alt_text, "extendedDescription": m.extended_description,
                 "copyright": m.copyright, "copyrightStatus": m.copyright_status.id(), "usageTerms": m.usage_terms, "copyrightUrl": m.copyright_url,
                 "creator": m.creator, "location": m.location, "city": m.city, "state": m.state, "country": m.country,
-                "keywords": m.keywords});
+                "keywords": m.keywords, "filmStock": m.film_stock()});
             s.meta_clipboard = Some(v.clone());
             Ok(v)
         }),
@@ -525,7 +601,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Metadata",
             ["Photo"],
             Some("Cmd+Alt+Shift+V"),
-            "{ids?, fields?: [title|caption|copyright|copyrightStatus|usageTerms|copyrightUrl|creator|location|keywords] (default: all copied)}",
+            "{ids?, fields?: [title|caption|copyright|copyrightStatus|usageTerms|copyrightUrl|creator|location|keywords|filmStock] (default: all copied)}",
             has_selection,
             |s, p| {
                 let c = "photo.pasteMetadata";
@@ -915,7 +991,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Info",
             [],
             None,
-            "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, location?, city?, state?, country?, gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..], camera?, lens? (text; a new camera replaces the file's camera details), focal?: mm, aperture?: f-number, shutter?: seconds, iso? (null clears)}",
+            "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, location?, city?, state?, country?, gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..], camera?, lens? (text; a new camera replaces the file's camera details), focal?: mm, aperture?: f-number, shutter?: seconds, iso? (null clears), filmStock? (the film a scan was shot on, at most 200 characters; \"\" or null clears), captureTime?: {time, each?, shift?, hours?} (photo.setCaptureTime's change, in the same undo step)}",
             has_selection,
             |s, p| {
                 let strs =
@@ -942,7 +1018,18 @@ pub fn specs() -> Vec<CommandSpec> {
                     ),
                     None => None,
                 };
+                let film = film_stock_param(p, "photo.setMeta")?;
                 let shot = crate::cmd::roll::shot_param(p, "photo.setMeta")?;
+                // (a capture-time change goes in the same undo step: a batch Edit Info is one)
+                let captured = match p.get("captureTime") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Object(ct)) => {
+                        let mut q = ct.clone();
+                        q.insert("ids".into(), json!(targets.iter().map(|id| id.0).collect::<Vec<_>>()));
+                        Some(crate::cmd::manage::capture_time_ops(s, &Value::Object(q), "photo.setMeta")?.0)
+                    }
+                    Some(_) => return Err(bad("photo.setMeta", "captureTime is {time, each?, shift?, hours?}, as photo.setCaptureTime takes")),
+                };
                 let mut ops = Vec::new();
                 for id in targets {
                     let Some(ph) = s.catalog.photo(id) else { continue };
@@ -953,6 +1040,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     if let Some(st) = status {
                         m.copyright_status = st;
+                    }
+                    if let Some(f) = &film {
+                        m.set_film_stock(f);
                     }
                     for (k, field) in [
                         ("title", &mut m.title),
@@ -1000,6 +1090,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     ops.push(Op::SetMeta { id, meta: Box::new(m) });
                 }
                 let n = ops.len();
+                ops.extend(captured.unwrap_or_default());
                 s.commit("Edit Info", Op::Batch { ops })?;
                 // keywords just added become the Recent Keywords set
                 let added: Vec<String> = strs("addKeywords").unwrap_or_default().into_iter().chain(strs("keywords").unwrap_or_default()).collect();
@@ -1008,6 +1099,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 Ok(json!({"changed": n}))
             }
+        ),
+        cmd!(
+            query "photo.commonMeta",
+            "Shared Info",
+            [],
+            None,
+            "{ids?} → {count, common: {field: value}, mixed: [field], keywords: [{name, count}], anchorCaptured} what a batch Edit Info shows for the photos: each photo.setMeta field (title, caption, altText, creator, copyright, copyrightStatus, usageTerms, copyrightUrl, location, city, state, country, gps, camera, lens, focal, aperture, shutter: seconds, iso, filmStock) and `captured` in `common` when every photo has the same value (\"\" or null: none), in `mixed` when they differ; the keywords with how many of the photos have each, most first; anchorCaptured: the capture time photo.setCaptureTime's `time` moves (the active photo's, else the first's)",
+            always,
+            common_meta
         ),
         // ---- albums
         cmd!(

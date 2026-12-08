@@ -10,7 +10,7 @@ use super::{CommandSpec, always, bad, cmd, has_active};
 use crate::{LibrarySource, Session};
 
 pub fn photo_summary(p: &Photo) -> Value {
-    json!({
+    let mut v = json!({
         "id": p.id.0,
         "fileName": p.file_name,
         "format": p.format,
@@ -35,7 +35,12 @@ pub fn photo_summary(p: &Photo) -> Value {
         "copyName": p.copy_name,
         // an undecodable raw variant, shown and edited from its embedded JPEG: why
         "previewOnly": p.preview_only,
-    })
+    });
+    // the film a scan was shot on, only when set (few photos have one)
+    if !p.meta.film_stock().is_empty() {
+        v["filmStock"] = json!(p.meta.film_stock());
+    }
+    v
 }
 
 /// How deep [`album_json`] lists folders inside folders: a catalog that loops (an album inside

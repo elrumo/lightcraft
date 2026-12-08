@@ -168,6 +168,9 @@ pub struct Metadata {
     pub rating: Option<i8>,
     /// Colour label name (e.g. "Red").
     pub label: Option<String>,
+    /// The film a scan of film was shot on (`AnalogExif:Film`: `Kodak Portra 400`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub film: Option<String>,
     /// Face/pet/focus/barcode regions (`mwg-rs:Regions`), read from XMP only.
     pub regions: Vec<Region>,
     /// Where the camera focused, from its maker notes ([`focus`]; Sony only for now), on the upright photo.
@@ -261,7 +264,8 @@ impl Metadata {
             state,
             country,
             rating,
-            label
+            label,
+            film
         );
         if self.keywords.is_empty() {
             self.keywords = other.keywords.clone();
@@ -277,10 +281,10 @@ impl Metadata {
         }
     }
 
-    /// Replace the user-editable fields (rating, label, title, caption, artist, copyright, keywords, GPS) with
+    /// Replace the user-editable fields (rating, label, title, caption, artist, copyright, keywords, GPS, film) with
     /// `other`'s where `other` has them — the XMP-over-EXIF precedence rule.
     pub fn overlay_user_fields(&mut self, other: &Metadata) {
-        overlay!(self, other, rating, label, title, caption, artist, copyright, copyright_marked, usage_terms, copyright_url, gps);
+        overlay!(self, other, rating, label, title, caption, artist, copyright, copyright_marked, usage_terms, copyright_url, gps, film);
         if !other.keywords.is_empty() {
             self.keywords = other.keywords.clone();
         }
@@ -794,5 +798,28 @@ mod tests {
         let m = extract(&craft_tiff::TiffWriter::default().write(&[ifd0]).unwrap());
         assert_eq!(m.orientation, Some(Orientation::Rotate90));
         assert!(near(m.regions[0].rect, DRAWN), "TIFF: {:?}", m.regions[0].rect);
+    }
+
+    /// The film a scan was shot on is AnalogExif's `Film`, read under either of the URIs its writers use and any prefix,
+    /// and declared in a written packet only when there is one.
+    #[test]
+    fn analogexif_film() {
+        let m = Metadata { film: Some("Ilford HP5 Plus".into()), ..Default::default() };
+        let x = write_xmp(&m, None);
+        assert!(x.contains("xmlns:AnalogExif=\"http://analogexif.sourceforge.net/ns\""), "{x}");
+        assert!(x.contains("<AnalogExif:Film>Ilford HP5 Plus</AnalogExif:Film>"), "{x}");
+        assert_eq!(parse_xmp(&x).unwrap().metadata.film, m.film);
+        assert!(!write_xmp(&Metadata::default(), None).contains("analogexif"), "no film, no namespace");
+        let read = |uri: &str| {
+            let x = format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="" xmlns:ae="{uri}" ae:Film=" Kodak Portra 400 " ae:Developer="C-41"/>
+                </rdf:RDF></x:xmpmeta>"#
+            );
+            parse_xmp(&x).unwrap().metadata.film
+        };
+        assert_eq!(read("http://analogexif.sourceforge.net/ns").as_deref(), Some("Kodak Portra 400"));
+        assert_eq!(read("http://analogexif.sourceforge.net/ns#").as_deref(), Some("Kodak Portra 400"));
+        assert_eq!(read("http://example.com/other/"), None, "another schema's Film is not the film");
     }
 }

@@ -44,6 +44,7 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         d.flash = m.flash.map(|f| f.fired);
         d.exposure_bias = m.exposure_bias.map(|v| v as f32);
         d.serial_number = m.serial_number.clone().unwrap_or_default();
+        d.film_stock = m.film.as_deref().map(str::trim).unwrap_or_default().to_string();
     });
     (meta, m.capture_time.as_ref().map(|d| d.to_iso()))
 }

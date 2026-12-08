@@ -94,6 +94,9 @@ pub struct Filter {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
     pub camera: Option<String>,
+    /// Film stock, as [`Catalog::film_stocks`] lists them (case-insensitive, whole name).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub film_stock: Option<String>,
     /// Lens (case-insensitive substring).
     pub lens: Option<String>,
     /// Capture date range, inclusive: `dateFrom` is compared as a lower bound (`2026-04-01`),
@@ -307,6 +310,7 @@ impl Filter {
             ("person", &self.person),
             ("place", &self.place),
             ("camera", &self.camera),
+            ("film", &self.film_stock),
             ("lens", &self.lens),
             ("date", &self.date),
             ("folder", &self.library_folder),
@@ -526,6 +530,11 @@ impl Filter {
         {
             return false;
         }
+        if let Some(f) = &self.film_stock
+            && !p.meta.film_stock().eq_ignore_ascii_case(f.trim())
+        {
+            return false;
+        }
         if let Some(place) = &self.place
             && !at_place(p, place)
         {
@@ -654,9 +663,21 @@ impl Catalog {
     /// [`Filter::camera`] matches them: names that differ only in case are one (shown as first
     /// seen). Most photos first, then by name.
     pub fn cameras(&self) -> Vec<(String, usize)> {
+        self.names_counted(|p| &p.meta.camera)
+    }
+
+    /// The film stocks the library's photos were shot on, with how many photos each, as [`Catalog::cameras`] lists cameras
+    /// and [`Filter::film_stock`] matches them.
+    pub fn film_stocks(&self) -> Vec<(String, usize)> {
+        self.names_counted(|p| p.meta.film_stock())
+    }
+
+    /// The names `of` gives the photos shown, each with how many photos have it: names that differ only in case are one
+    /// (shown as first seen). Most photos first, then by name.
+    fn names_counted(&self, of: impl Fn(&Photo) -> &str) -> Vec<(String, usize)> {
         let mut m: std::collections::HashMap<String, (String, usize)> = Default::default();
         for p in self.photos().filter(|p| self.shows(p)) {
-            let name = p.meta.camera.trim();
+            let name = of(p).trim();
             if !name.is_empty() {
                 m.entry(name.to_lowercase()).or_insert_with(|| (name.to_string(), 0)).1 += 1;
             }

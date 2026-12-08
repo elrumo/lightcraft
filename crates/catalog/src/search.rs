@@ -1,6 +1,6 @@
 //! The search field. Plain words match a photo's text (file name, title, caption, camera, lens,
-//! place fields, keywords, format); `field:value` tokens match one property (`rating:3`,
-//! `iso:>800`, `camera:x2`, `date:2025`, `place:madrid`, `near:40.4,-3.7,5`, `bbox:s,w,n,e`).
+//! film stock, place fields, keywords, format); `field:value` tokens match one property (`rating:3`,
+//! `iso:>800`, `camera:x2`, `film:portra`, `date:2025`, `place:madrid`, `near:40.4,-3.7,5`, `bbox:s,w,n,e`).
 //!
 //! Beyond that the field understands a little natural language, so the way people write is the way
 //! they search:
@@ -379,7 +379,10 @@ impl Word {
 fn text_contains(p: &Photo, t: &str) -> bool {
     let m = &p.meta;
     let hay = [&p.file_name, &m.title, &m.caption, &m.camera, &m.lens, &m.location, &m.city, &m.state, &m.country, &p.format];
-    hay.iter().any(|h| contains_ci(h, t)) || m.keywords.iter().any(|k| contains_ci(k, t)) || p.people().iter().any(|n| contains_ci(n, t))
+    hay.iter().any(|h| contains_ci(h, t))
+        || contains_ci(m.film_stock(), t)
+        || m.keywords.iter().any(|k| contains_ci(k, t))
+        || p.people().iter().any(|n| contains_ci(n, t))
 }
 
 /// The photos of `photos` whose file name holds `query`, ignoring case ("IMG_4008", "img_4008.dng",
@@ -447,6 +450,8 @@ fn field_matches(p: &Photo, t: &str) -> bool {
         "focal" => p.meta.focal_mm.is_some_and(|a| cmp32(a, val)),
         "camera" => p.meta.camera.to_lowercase().contains(val),
         "lens" => p.meta.lens.to_lowercase().contains(val),
+        // the film a scan was shot on (`film:portra`, `film:"hp5 plus"`)
+        "film" | "stock" => contains_ci(p.meta.film_stock(), val),
         "keyword" | "kw" => p.meta.keywords.iter().any(|k| crate::keywords::is_under(k, val)),
         "person" | "who" => has_person(p, val),
         "type" | "kind" => format!("{:?}", p.kind).eq_ignore_ascii_case(val),

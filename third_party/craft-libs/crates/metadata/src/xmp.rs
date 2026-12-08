@@ -62,7 +62,15 @@ const NAMESPACES: &[(&str, &str)] = &[
     ("mwg-rs", "http://www.metadataworkinggroup.com/schemas/regions/"),
     ("stArea", "http://ns.adobe.com/xmp/sType/Area#"),
     ("stDim", "http://ns.adobe.com/xap/1.0/sType/Dimensions#"),
+    // AnalogExif's film schema (analogexif.sourceforge.net/ns), as ExifTool and AnalogExif write it: `Film` is the
+    // film a scan was shot on. Its RDF schema names the URI with a trailing `#`, which some writers use, so both read.
+    // Declared by the writer only when the packet has a film.
+    ("AnalogExif", ANALOGEXIF_NS),
+    ("AnalogExif", "http://analogexif.sourceforge.net/ns#"),
 ];
+
+/// The AnalogExif namespace URI (prefix `AnalogExif`).
+const ANALOGEXIF_NS: &str = "http://analogexif.sourceforge.net/ns";
 
 /// The camera-raw-settings namespace URI (prefix `crs`), read for interchange only.
 pub const CRS_NS: &str = "http://ns.adobe.com/camera-raw-settings/1.0/";
@@ -1087,6 +1095,7 @@ fn project(props: &BTreeMap<String, Vec<String>>, values: &BTreeMap<String, XmpV
         copyright_url: first("xmpRights:WebStatement"),
         rating: num("xmp:Rating").map(|v| v.round().clamp(-1.0, 5.0) as i8),
         label: first("xmp:Label"),
+        film: first("AnalogExif:Film"),
         ..Default::default()
     };
     let iso = |key: &str| first(key).and_then(|value| iso_from_text(&value));
@@ -1242,6 +1251,7 @@ pub fn write_xmp_with(meta: &Metadata, with: &XmpWrite) -> String {
     push("photoshop:Country", meta.country.clone());
     push("xmpRights:Marked", meta.copyright_marked.map(|m| if m { "True" } else { "False" }.to_string()));
     push("xmpRights:WebStatement", meta.copyright_url.clone());
+    push("AnalogExif:Film", meta.film.clone());
     if let Some(g) = meta.gps {
         push("exif:GPSLatitude", Some(fmt_gps_coord(g.latitude, 'N', 'S')));
         push("exif:GPSLongitude", Some(fmt_gps_coord(g.longitude, 'E', 'W')));
@@ -1261,6 +1271,8 @@ pub fn write_xmp_with(meta: &Metadata, with: &XmpWrite) -> String {
     for (p, u) in NAMESPACES.iter().skip(2).filter_map(|&ns| match ns.0 {
         "crs" => own,
         "xmpNote" => None,
+        "AnalogExif" if ns.1 == ANALOGEXIF_NS && meta.film.is_some() => Some(ns),
+        "AnalogExif" => None,
         _ => Some(ns),
     }) {
         x.push_str(&format!("\n    xmlns:{p}=\"{}\"", escape(xml_safe(u))));
