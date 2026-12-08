@@ -2040,9 +2040,10 @@ fn merge_options(p: &Value) -> crate::merge::MergeOptions {
     o
 }
 
-/// The state's `presetsGeneration`: the preset list's generation, moved also by the imported (LUT)
-/// profiles, imported here or brought by the sync (the profile browser lists them, and a preset that
-/// uses one looks different once it is here), and by the presets and groups hidden and the groups' order.
+/// The state's `presetsGeneration`: the preset list's generation, moved also by the imported profiles (LUT
+/// profiles imported here or brought by the sync, camera profiles imported or deleted here: the profile browser
+/// lists them, and a preset that uses one looks different once it is here), and by the presets and groups hidden
+/// and the groups' order.
 fn presets_generation(s: &Session) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2052,6 +2053,9 @@ fn presets_generation(s: &Session) -> u64 {
     s.item_order.hash(&mut h);
     for p in &s.lut_profiles {
         (&p.id, &p.name, &p.group, &p.file).hash(&mut h);
+    }
+    for p in &s.dcp_profiles {
+        (&p.id, &p.name, &p.file).hash(&mut h);
     }
     h.finish()
 }

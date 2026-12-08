@@ -589,6 +589,23 @@ fn the_state_says_when_the_presets_change() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// A camera profile (`.dcp`) imported or deleted moves `presetsGeneration` too: the profile browser reads its list again
+#[test]
+fn camera_profiles_move_the_presets_generation() {
+    let mut s = Session::new();
+    let before = presets_generation(&s);
+    s.dcp_profiles.push(lightcraft_engine::cmd::dcp_profiles::DcpEntry {
+        id: "dcp:mine".into(),
+        name: "Mine".into(),
+        camera_model: "Canon EOS R6".into(),
+        file: "Profiles/Mine.dcp".into(),
+    });
+    let imported = presets_generation(&s);
+    assert_ne!(imported, before, "imported");
+    s.dcp_profiles.clear();
+    assert_ne!(presets_generation(&s), imported, "deleted");
+}
+
 // Marking a photo sensitive is no catalog change, so the state's `catalogRevision` stays: its `sensitiveRev` moves instead (a
 // native frontend reads the grid's photos again then, for their `sensitive` flag), and not for a rating
 #[test]
