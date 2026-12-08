@@ -79,8 +79,16 @@ cut to the trim when nothing else is set and the size is the clip's own (no pict
 HDR kept), or each picture decoded by the system, drawn by the frontend's own renderer and written by the system's hardware
 encoder. It may also play the edited clip live, the same renderer drawing each picture as it plays (measured on a Mac: a 1080p
 clip with an exposure edit played at its full 30 pictures a second at a 720p preview size, so edits show while playing with no
-render pass). A clip with anything that renderer does not draw (masks, spots, lens blur, Expand, HDR, and for live playback a
+render pass). A clip with anything that renderer does not draw (spots, Expand, HDR, and for live playback a
 crop) is still `video.export`'s: it renders a preview file.
+
+Masks and Lens Blur on a clip (a native frontend's): the mask settings are a photo's, drawn on every picture. What changes from
+picture to picture the frontend works out once per clip and keeps: an AI selection (subject, object, people) is found again on
+each picture, a mask marked `mask.setFollow {id?, follow?}` (`Mask.follow`, written only while on; one undo step) has the area
+under it tracked through the clip and its gradients and strokes moved with it, and Lens Blur reads a depth map per picture.
+`depth.estimatePicture {png}` gives that depth for a picture that is no photo of the library (a frame the frontend read
+itself) with the model Lens Blur uses, in the `lens_blur.depth` format; a clip filmed with depth (a phone's cinematic mode)
+carries its own. The core's renderer and `video.export` draw masks and Lens Blur at the same place in every picture.
 
 Keeping that fast (measured on a Mac with the GPU free, a 1080p H.264 clip with an exposure edit): the picture reading, the
 drawing and the encoding must overlap, as the GPU takes the pictures one at a time and the rest is waiting. Read ahead on a
@@ -93,8 +101,8 @@ to 190 for `video.frame` with edits, which opens the file, decodes in Rust and r
 
 Not built in the engine: playing an edited clip in real time (a native frontend draws it itself, or renders a small preview file
 with `video.export` and plays that), the hardware encoder in the engine itself (see *Hardware video*), HDR output, joining clips, copying the video
-stream of an untouched trim without re-encoding, and following a moving subject with a mask (masks, spots and lens blur apply at
-the same place in every picture).
+stream of an untouched trim without re-encoding, and following a moving subject with a mask in `video.export` (it draws masks,
+spots and lens blur at the same place in every picture; a native frontend follows them, above).
 
 ## Live Photos
 
@@ -430,6 +438,7 @@ Photo movies) have not been tried.
 
 | Date | Change |
 |---|---|
+| 2026-12-08 | Masks and Lens Blur on a clip: `mask.setFollow` (`Mask.follow`), `depth.estimatePicture`; a native frontend tracks masks and reads depth per picture. |
 | 2026-12-08 | `video.setMuted` (a clip without its sound, played and exported); `video.frame` says the time of the picture it gave. |
 | 2026-11-15 | Header in the revision-history form upstream's `cargo xtask parity` asks for (upstream v0.21.1 merged). |
 | 2026-11-04 | minor (Keeping a native frontend's editing and export fast: read ahead, draw on two threads, write in order; edits to a playing clip change its settings in place; trim handle pictures from the system's image generator; numbers; A native frontend may also play an edited clip live, its renderer drawing each picture as it plays; a native frontend may write a clip itself: its own cut of the original stream for a trim alone, or its own renderer and hardware encoder, with `video.export` left for what that renderer does not draw; Lighter copies: a sync server keeps a smaller copy of every video beside the original, set from the admin page, made by a Mac helper later or by the server's own pure-Rust encoder at the lowest priority; the helper and replacing originals remain; poster frames cost 3 to 6 times less CPU: profiled, the decoder was fed pictures past the key frame and every pixel paid three `powf`; Hardware video: VideoToolbox decode and encode measured against the pure-Rust ones on a Mac, with a go / no-go; the FilmCraft pin moves with `cargo xtask filmcraft`; library stats; Live Photos, `live.*`; import, poster frames, `video.info` / `video.frame`; first revision) |

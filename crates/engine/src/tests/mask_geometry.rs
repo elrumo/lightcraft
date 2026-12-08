@@ -313,3 +313,24 @@ fn a_pending_click_on_an_old_object_mask_is_in_the_masks_coordinates() {
         assert!((got.x - want.x).abs() < 1e-9 && (got.y - want.y).abs() < 1e-9, "{got:?} vs {want:?}");
     }
 }
+
+#[test]
+fn a_mask_follows_in_a_clip_by_choice() {
+    let mut s = Session::with_demo();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let follow = |s: &Session| active_dev(s).masks[0].follow;
+    assert!(!follow(&s), "a new mask stays where it is drawn");
+    s.execute("mask.setFollow", &json!({})).unwrap();
+    assert!(follow(&s), "no `follow`: toggles");
+    let saved = serde_json::to_value(&active_dev(&s).masks[0]).unwrap();
+    assert_eq!(saved["follow"], json!(true));
+    s.execute("mask.setFollow", &json!({"follow": false})).unwrap();
+    assert!(!follow(&s));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(follow(&s), "one undo step each");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!follow(&s));
+    // off is not written, so a mask saved before this field reads the same
+    let saved = serde_json::to_value(&active_dev(&s).masks[0]).unwrap();
+    assert!(saved.get("follow").is_none(), "{saved}");
+}

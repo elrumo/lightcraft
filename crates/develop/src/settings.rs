@@ -2495,6 +2495,11 @@ pub struct Mask {
     /// edit converts an old one (`lightcraft_pipeline::mask_space::attach`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub on_photo: bool,
+    /// On a clip, the mask follows what is under it from frame to frame: a native frontend tracks that area through
+    /// the clip and moves the mask's gradients and strokes with it (an AI selection follows its subject on a clip
+    /// whether or not this is set). Nothing on a photo, and nothing the core's own renderer draws.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub follow: bool,
 }
 
 impl Mask {
@@ -2543,6 +2548,7 @@ impl Default for Mask {
             shift: 0.0,
             feather: 0.0,
             on_photo: true,
+            follow: false,
         }
     }
 }

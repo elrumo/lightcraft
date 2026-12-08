@@ -1248,6 +1248,22 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         }),
         cmd!(
+            "mask.setFollow",
+            "Follow in Clip",
+            [],
+            None,
+            "{id?, follow?: bool (default: toggle)}: on a clip, the mask follows what is under it from frame to frame (a native frontend tracks the area and moves the mask's gradients and strokes with it); nothing on a photo. One undo step",
+            has_active,
+            |s, p| {
+                let mid = mask_id(p, s.active_mask, "mask.setFollow")?;
+                masks_edit(s, "mask.setFollow", "Follow in Clip", |masks, _| {
+                    let i = find(masks, mid, "mask.setFollow")?;
+                    masks[i].follow = bool_or(p, "follow", !masks[i].follow);
+                    Ok(())
+                })
+            }
+        ),
+        cmd!(
             "mask.duplicate",
             "Duplicate Mask",
             [],
