@@ -572,6 +572,93 @@ fn film_effects() -> Vec<Preset> {
     ]
 }
 
+/// The group a clip's film presets are in: a native frontend offers it on clips only.
+pub const CLIP_FILM_GROUP: &str = "Film for Clips";
+
+/// One-tap film for a clip (`docs/film-effects.md` → *On a clip*): a look, film's grain, the gate's weave and flicker, dust and
+/// scratches, a film format round the picture and the frame rate it was shot at (`video.fps`, which `preset.apply` gives clips only).
+fn clip_film() -> Vec<Preset> {
+    use FilmKind::{Bleach, Dust, Fade, Flicker, Gauge8, Gauge16, Gauge70, Halation, Letterbox, Scratches, Weave};
+    let mark = |kind, seed| FilmLayer::new(0, kind, seed);
+    let grain = |amount: f64, size: f64, roughness: f64| json!({"amount": amount, "size": size, "roughness": roughness, "style": "film"});
+    let none = |marks| film(FilmFrame::None, FrameTone::Dark, marks);
+    let g = CLIP_FILM_GROUP;
+    vec![
+        p(
+            g,
+            "clip-holiday-reel",
+            "Holiday Reel",
+            json!({"film": none(vec![
+                FilmLayer { amount: 30.0, color: -20.0, ..mark(Fade, 101) },
+                FilmLayer { amount: 35.0, size: 45.0, tone: -100.0, fibres: 30.0, ..mark(Dust, 102) },
+                FilmLayer { amount: 45.0, size: 55.0, texture: 45.0, ..mark(Weave, 103) },
+                FilmLayer { amount: 30.0, color: 20.0, ..mark(Flicker, 104) },
+                mark(Gauge8, 105),
+            ]), "grain": grain(35.0, 55.0, 60.0), "wb": {"mode": "custom", "temp": 6600.0, "tint": 6.0},
+                "color": {"saturation": 12.0}, "light": {"contrast": 12.0}, "video": {"fps": 18.0}}),
+        ),
+        p(
+            g,
+            "clip-newsreel",
+            "Newsreel",
+            json!({"treatment": "bw", "film": none(vec![
+                FilmLayer { amount: 45.0, size: 50.0, tone: -100.0, fibres: 40.0, ..mark(Dust, 111) },
+                FilmLayer { amount: 40.0, angle: 90.0, tone: -100.0, ..mark(Scratches, 112) },
+                FilmLayer { amount: 35.0, ..mark(Weave, 113) },
+                FilmLayer { amount: 45.0, texture: 50.0, ..mark(Flicker, 114) },
+                FilmLayer { amount: 45.0, size: 45.0, ..mark(FilmKind::Breathe, 115) },
+                FilmLayer { fibres: 30.0, ..mark(Gauge16, 116) },
+            ]), "grain": grain(40.0, 45.0, 65.0), "light": {"contrast": 25.0}, "video": {"fps": 24.0}}),
+        ),
+        p(
+            g,
+            "clip-feature",
+            "Feature Print",
+            json!({"film": none(vec![
+                mark(Halation, 121),
+                FilmLayer { amount: 15.0, ..mark(Weave, 122) },
+                FilmLayer { amount: 10.0, ..mark(Flicker, 123) },
+                FilmLayer { amount: 12.0, size: 30.0, tone: -100.0, fibres: 10.0, ..mark(Dust, 124) },
+                mark(Letterbox, 125),
+            ]), "grain": grain(20.0, 30.0, 50.0), "grading": {"shadows": {"hue": 195.0, "sat": 14.0, "lum": 0.0}, "highlights": {"hue": 40.0, "sat": 12.0, "lum": 0.0}},
+                "light": {"contrast": 10.0}, "video": {"fps": 24.0}}),
+        ),
+        p(
+            g,
+            "clip-wide",
+            "Epic Wide",
+            json!({"film": none(vec![
+                FilmLayer { amount: 30.0, size: 30.0, ..mark(Halation, 131) },
+                FilmLayer { amount: 10.0, ..mark(Weave, 132) },
+                FilmLayer { size: 35.0, fibres: 60.0, ..mark(Gauge70, 133) },
+            ]), "grain": grain(10.0, 20.0, 40.0), "color": {"vibrance": 10.0}, "video": {"fps": 24.0}}),
+        ),
+        p(
+            g,
+            "clip-bleach",
+            "Silver Retained",
+            json!({"film": none(vec![
+                FilmLayer { amount: 60.0, texture: 55.0, ..mark(Bleach, 141) },
+                FilmLayer { amount: 25.0, size: 30.0, ..mark(Halation, 142) },
+                FilmLayer { amount: 15.0, ..mark(Weave, 143) },
+                FilmLayer { size: 42.5, ..mark(Letterbox, 144) },
+            ]), "grain": grain(25.0, 35.0, 55.0), "video": {"fps": 24.0}}),
+        ),
+        p(
+            g,
+            "clip-faded-reel",
+            "Faded Reel",
+            json!({"film": none(vec![
+                FilmLayer { amount: 70.0, color: -60.0, tone: 45.0, texture: 45.0, ..mark(Fade, 151) },
+                FilmLayer { amount: 40.0, size: 45.0, tone: -100.0, fibres: 35.0, ..mark(Dust, 152) },
+                FilmLayer { amount: 35.0, angle: 90.0, tone: -100.0, ..mark(Scratches, 153) },
+                FilmLayer { amount: 30.0, ..mark(Weave, 154) },
+                FilmLayer { amount: 30.0, color: 40.0, ..mark(Flicker, 155) },
+            ]), "grain": grain(30.0, 40.0, 60.0), "video": {"fps": 24.0}}),
+        ),
+    ]
+}
+
 pub fn builtin() -> Vec<Preset> {
     let mut list = vec![
         p(
@@ -824,6 +911,7 @@ pub fn builtin() -> Vec<Preset> {
         ),
     ];
     list.extend(film_effects());
+    list.extend(clip_film());
     list
 }
 
@@ -1015,6 +1103,24 @@ mod tests {
             // and at half strength it still parses (the marks' numbers scale, their seeds stay whole)
             assert_eq!(pr.apply(&base, 0.5).film.layers.len(), out.film.layers.len(), "{}", pr.id);
         }
+    }
+
+    /// A clip's film presets put a clip's film kinds on it, with grain and a frame rate, and nothing the core draws is lost.
+    #[test]
+    fn clip_film_presets_carry_a_clips_film_and_frame_rate() {
+        let base = lightcraft_develop::DevelopSettings::default();
+        let fx = clip_film();
+        assert!(fx.len() >= 4);
+        for pr in fx {
+            assert_eq!(pr.group, CLIP_FILM_GROUP);
+            let out = pr.apply(&base, 1.0);
+            assert!(out.film.layers.iter().any(|l| l.kind.is_clip()), "{}", pr.id);
+            assert!(out.film.layers.len() <= lightcraft_develop::MAX_FILM_LAYERS, "{}", pr.id);
+            assert!(out.grain.amount > 0.0, "{}", pr.id);
+            let fps = out.video.and_then(|v| v.fps).unwrap_or_default();
+            assert!(lightcraft_develop::VideoEdit::FPS.contains(&fps), "{}", pr.id);
+        }
+        assert!(clip_film().iter().any(|p| p.settings.pointer("/video/fps") == Some(&json!(18.0))), "Super 8 at 18");
     }
 
     #[test]

@@ -209,6 +209,12 @@ time, and draws nothing for them on a photo.
 | `gauge8`, `gauge16`, `gauge35`, `gauge70` | size (film shown), tone (print black .. negative orange), fibres (edge markings), texture (soft gate) | Super 8, 16 mm, 35 mm or 65/70 mm film round the picture: perforations, frame lines with the next frames, edge markings; our own drawing |
 | `letterbox` | amount (bars' opacity), size (ratio, `FilmKind::letterbox_ratio`: 1 + size / 50) | black bars to 1.33, 1.66, 1.85 or 2.39:1 |
 
+The **Film for Clips** presets (`presets::clip_film`, `CLIP_FILM_GROUP`): Holiday Reel (Super 8 at 18 fps), Newsreel (16 mm
+black and white), Feature Print (2.39:1), Epic Wide (65/70 mm), Silver Retained (bleach bypass) and Faded Reel. Each sets a
+look, film's grain, a clip's film kinds and `video.fps`; `preset.apply` gives the frame rate to clips only, a photo takes the
+rest. `presets::tests::clip_film_presets_carry_a_clips_film_and_frame_rate`,
+`tests_video::a_clip_film_preset_gives_a_clip_its_frame_rate_and_a_photo_only_its_film`.
+
 ## Renderers
 
 - **CPU** (`render_impl`): after `finish` (8-bit, before the histogram) and `finish_deep` (16-bit and float, before the
@@ -270,7 +276,7 @@ Paste carrying or clearing the group).
 
 | Date | Change |
 |---|---|
-| 2026-12-08 | On a clip: grain and marks move by the picture's time (`at_clip_time`), a clip's own film kinds (weave, flicker, halation, fade, bleach, breathe, four film gauges, letterbox). |
+| 2026-12-08 | On a clip: grain and marks move by the picture's time (`at_clip_time`), a clip's own film kinds (weave, flicker, halation, fade, bleach, breathe, four film gauges, letterbox) and the Film for Clips presets. |
 | 2026-11-28 | Instant frame caption: `film.caption` (words and a vector sketch on the bottom strip), `film.captionStroke`, `film.captionErase`; per photo, left out of copies and presets. |
 | 2026-11-26 | Gallery effects: layer kind `shader` with a `shader` id, `film.setShader`, an `unknown` fallback for kinds from newer builds. |
 | 2026-11-19 | The Super 8 frame (`film.frame: super8`). |

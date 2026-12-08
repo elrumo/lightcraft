@@ -361,6 +361,13 @@ fn settle_wb(d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo) {
     }
 }
 
+/// A preset's clip edits (`video`: a clip film preset's frame rate) are a clip's: a photo it lands on leaves them out.
+fn clip_edits_on_clips_only(settings: &mut Value, clip: bool) {
+    if !clip && let Some(o) = settings.as_object_mut() {
+        o.remove("video");
+    }
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -1682,6 +1689,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let (id, before) = (i.photo, i.original.clone());
                 let mut preset = preset;
                 let Some(photo) = s.catalog.photo(id) else { return ok() };
+                clip_edits_on_clips_only(&mut preset.settings, photo.is_video());
                 crate::crs::lightroom_white_to_dial(&mut preset.settings, &photo.meta.camera);
                 crate::crs::lightroom_shadow_tint_to_slider(&mut preset.settings, &photo.meta.camera);
                 s.lightroom_crop_to_frame(id, &mut preset.settings);
@@ -1698,6 +1706,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     // it, or solves its own for another mode
                     // Lightroom's Kelvin is read on this body's own scale
                     let mut preset = preset.clone();
+                    clip_edits_on_clips_only(&mut preset.settings, s.catalog.photo(id).is_some_and(|p| p.is_video()));
                     if let Some(p) = s.catalog.photo(id) {
                         crate::crs::lightroom_white_to_dial(&mut preset.settings, &p.meta.camera);
                         crate::crs::lightroom_shadow_tint_to_slider(&mut preset.settings, &p.meta.camera);

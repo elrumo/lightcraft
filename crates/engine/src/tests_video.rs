@@ -467,3 +467,15 @@ fn a_frame_can_be_asked_for_with_the_edits() {
     let cover = red(&s.execute("video.frame", &json!({"id": clip.0})).unwrap());
     assert!(cover > red(&s.execute("video.frame", &json!({"id": clip.0, "time": 0.0})).unwrap()) + 20.0);
 }
+
+#[test]
+fn a_clip_film_preset_gives_a_clip_its_frame_rate_and_a_photo_only_its_film() {
+    let (mut s, clip, still, _dir) = with_clip("clip-film-preset");
+    s.execute("preset.apply", &json!({"id": "lc.clip-holiday-reel", "ids": [clip.0, still.0]})).unwrap();
+    let (c, p) = (s.develop_of(clip).unwrap(), s.develop_of(still).unwrap());
+    assert_eq!(c.video.and_then(|v| v.fps), Some(18.0), "Super 8 at 18 pictures a second");
+    assert!(p.video.is_none(), "a photo is given no clip edits");
+    for d in [&c, &p] {
+        assert!(d.film.layers.iter().any(|l| l.kind == lightcraft_develop::FilmKind::Gauge8));
+    }
+}
