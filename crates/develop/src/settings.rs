@@ -1108,6 +1108,48 @@ impl Film {
     }
 }
 
+/// How long a clip keeps one grain and dust pattern: shorter than any frame, so each picture draws its own.
+pub const CLIP_GRAIN_PERIOD: f64 = 1.0 / 240.0;
+/// How long a clip keeps one set of scratches before they move on.
+pub const CLIP_SCRATCH_PERIOD: f64 = 0.5;
+
+/// `seed` mixed with the step of `period` seconds that `seconds` into a clip falls in (a SplitMix64 finaliser), so a clip's grain and
+/// marks change from picture to picture as film's do. A native frontend mixes its seeds the same way.
+pub fn clip_seed(seed: u32, seconds: f64, period: f64) -> u32 {
+    let step = if seconds.is_finite() && period > 0.0 { (seconds.max(0.0) / period).floor().min(f64::from(u32::MAX)) as u64 } else { 0 };
+    let mut x = (u64::from(seed) ^ (step << 32) ^ step).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x ^ (x >> 31)) as u32
+}
+
+impl DevelopSettings {
+    /// The settings a clip's picture `seconds` into the clip is drawn with: the grain and the dust drawn anew for each picture, the
+    /// scratches every [`CLIP_SCRATCH_PERIOD`], and light leaks, streaks and burns pulsing slowly, each from its own seed. A photo is
+    /// drawn with its settings as they are; a native frontend varies its own renderer's the same way.
+    pub fn at_clip_time(&self, seconds: f64) -> DevelopSettings {
+        let mut s = self.clone();
+        s.grain.seed = clip_seed(s.grain.seed, seconds, CLIP_GRAIN_PERIOD);
+        for l in &mut s.film.layers {
+            match l.kind {
+                FilmKind::Dust => l.seed = clip_seed(l.seed, seconds, CLIP_GRAIN_PERIOD),
+                FilmKind::Scratches => l.seed = clip_seed(l.seed, seconds, CLIP_SCRATCH_PERIOD),
+                FilmKind::Leak | FilmKind::Streak | FilmKind::Burn => l.amount *= clip_pulse(l.seed, seconds),
+                _ => {}
+            }
+        }
+        s
+    }
+}
+
+/// A light leak's strength on a clip `seconds` in, 0.55..1 of its own: a slow wave whose length (2.5..5 s) and phase come from its seed.
+pub fn clip_pulse(seed: u32, seconds: f64) -> f64 {
+    let t = if seconds.is_finite() { seconds } else { 0.0 };
+    let period = 2.5 + f64::from(seed % 1000) / 1000.0 * 2.5;
+    let phase = f64::from((seed / 1000) % 1000) / 1000.0;
+    0.55 + 0.45 * (0.5 + 0.5 * (std::f64::consts::TAU * (t / period + phase)).sin())
+}
+
 /// The longest caption an instant frame keeps, in characters (a longer one is cut).
 pub const MAX_CAPTION_TEXT: usize = 120;
 /// The most strokes a caption's sketch keeps.

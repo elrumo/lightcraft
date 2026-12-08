@@ -191,7 +191,8 @@ impl Prepared {
             if cancel.load(Ordering::Relaxed) {
                 return Err(lightcraft_video::Error::Io(CANCELLED.into()));
             }
-            let frame = finish_picture(picture, &self.info, &settings, &req, self.apply_edits);
+            // (each picture draws its own grain and film marks, by its time in the clip)
+            let frame = finish_picture(picture, &self.info, &settings.at_clip_time(seconds), &req, self.apply_edits);
             let frame = even(frame);
             if encoder.is_none() {
                 size = (frame.width, frame.height);

@@ -68,7 +68,8 @@ too: they show on its poster frame like on a photo and are applied to every pict
 - `video.export {id?, path, maxEdge?, quality?, edits?, trim?, wait?}`: the clip written again as an H.264 MP4 in the
   background (a row in the activity stack; cancelling leaves no file; written as `.part` and renamed; never over an
   original). Each picture is decoded once, in order (`Clip::for_each_frame`), goes through the same pipeline as a still
-  (`media::develop`, on the GPU when there is one), is made even and encoded by FilmCraft's pure-Rust encoder
+  (`media::develop`, on the GPU when there is one) with its own grain and film marks (`DevelopSettings::at_clip_time`, by its
+  time: `docs/film-effects.md` → *On a clip*), is made even and encoded by FilmCraft's pure-Rust encoder
   (`Mp4Encoder`: constant quality 28 / 23 / 19 for smaller / balanced / better, two B pictures, key frames every two seconds).
   The kept part's sound is copied sample for sample, not decoded. `video.exportStatus` reads the progress.
 

@@ -476,6 +476,26 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_draws_its_grain_and_dust_anew_each_picture_and_a_photo_keeps_its_own() {
+        let mut s = DevelopSettings::default();
+        s.grain.seed = 11;
+        s.film.layers.push(FilmLayer::new(1, FilmKind::Dust, 7));
+        s.film.layers.push(FilmLayer::new(2, FilmKind::Scratches, 8));
+        s.film.layers.push(FilmLayer::new(3, FilmKind::Leak, 9));
+        let (a, b) = (s.at_clip_time(1.0), s.at_clip_time(1.0 + 1.0 / 30.0));
+        assert_eq!(a, s.at_clip_time(1.0), "the same picture draws the same");
+        assert_ne!(a.grain.seed, b.grain.seed);
+        assert_ne!(a.film.layers[0].seed, b.film.layers[0].seed);
+        assert_eq!(a.film.layers[1].seed, b.film.layers[1].seed, "a scratch stays for a while");
+        assert_ne!(a.film.layers[1].seed, s.at_clip_time(1.6).film.layers[1].seed);
+        assert!(a.film.layers[2].amount <= 60.0 && a.film.layers[2].amount >= 0.55 * 60.0);
+        assert_eq!(s.grain.seed, 11, "the photo's own settings are left alone");
+        assert_eq!(clip_seed(5, f64::NAN, CLIP_GRAIN_PERIOD), clip_seed(5, 0.0, CLIP_GRAIN_PERIOD));
+        // (pinned: a native frontend's `ClipTime.seed` gives the same numbers)
+        assert_eq!((clip_seed(7, 1.0, CLIP_GRAIN_PERIOD), clip_seed(5, 0.0, CLIP_SCRATCH_PERIOD)), (0x484d_343e, 0xa389_c35a));
+    }
+
+    #[test]
     fn hdr_peak_is_finite_for_a_non_finite_headroom() {
         let mut h = Hdr { enabled: true, max_ev: f64::NAN, ..Hdr::default() };
         assert_eq!(h.peak(), (Hdr::DEFAULT_MAX_EV as f32).exp2());
