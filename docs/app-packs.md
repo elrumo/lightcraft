@@ -6,7 +6,9 @@ copying); the engine reads them and keeps the result in memory:
 
 - every `.cube` file (a 3D LUT, see `crates/pipeline/src/lut.rs`) becomes a profile, named by the file's `TITLE`
   (else its file name) and filed in `group` (default: the folder's name, else the pack's). Its id is `lut:pack-<pack>-<name>` (slugs, see
-  `cmd/packs.rs` `profile_id`), so presets in the same folder can name it. Only the file's header is read: the table is
+  `cmd/packs.rs` `profile_id`), so presets in the same folder can name it. A profile that one of the pack's presets sets is
+  shown under that preset's name instead (the first such preset's), so a frontend or a server can rename a look by renaming its
+  preset while the id, and every photo edited with it, stays. Only the file's header is read: the table is
   parsed when a render first needs it (`lut::register_file`), so a pack of big tables adds nothing to a start.
 - every `.lcpreset` file (see `presets.rs`) adds its presets to the list as built-in ones: they can be hidden and made
   favourites, not edited, moved, renamed or deleted.

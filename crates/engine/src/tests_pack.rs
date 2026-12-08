@@ -547,3 +547,26 @@ fn a_table_replaced_under_its_look_draws_the_photos_that_use_it_again() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&fetched);
 }
+
+/// A look shows its preset's name (a code of the pack's own, or a server's rename), in the menu too; its id stays the table's TITLE's,
+/// so a photo edited with it keeps it. A look no preset sets keeps its TITLE.
+#[test]
+fn a_look_is_called_what_its_preset_is_called() {
+    let dir = temp_dir("preset-names");
+    write_cube(&dir.join("Portrait 400.cube"), "Portrait 400", 0.3);
+    write_cube(&dir.join("Plain.cube"), "Plain", 0.1);
+    let pid = |n: &str| super::cmd::packs::profile_id("renamed", n);
+    let preset = |id: &str, name: &str, look: &str| json!({"id": id, "name": name, "group": "Test +", "settings": {"profile": {"id": pid(look), "amount": 100.0}}});
+    let presets = json!({"format": "lightcraft.preset", "version": 1, "presets": [preset("t.p400", "P400", "Portrait 400"), preset("t.later", "L100", "Later")]});
+    std::fs::write(dir.join("looks.lcpreset"), presets.to_string()).unwrap();
+    let mut s = Session::with_demo();
+    s.execute("pack.set", &json!({"id": "renamed", "dir": dir.to_string_lossy(), "group": "Test +", "absent": ["Later"]})).unwrap();
+    assert_eq!(s.profile_info(&pid("Portrait 400")), Some(("P400", "Test +")));
+    assert_eq!(s.profile_info(&pid("Later")), Some(("L100", "Test +")), "an absent look too");
+    assert_eq!(s.profile_info(&pid("Plain")), Some(("Plain", "Test +")), "no preset sets it");
+    let menu = s.profile_menu();
+    let group = menu["groups"].as_array().unwrap().iter().find(|g| g["name"] == "Test +").unwrap().clone();
+    let listed: Vec<&str> = group["profiles"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(listed, ["L100", "P400", "Plain"], "listed by the names shown");
+    let _ = std::fs::remove_dir_all(&dir);
+}

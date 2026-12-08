@@ -300,6 +300,14 @@ fn set_pack(s: &mut Session, p: &Value) -> Result<Value> {
         profiles.push(LutProfile { id: pid, name: name.to_string(), group: group.clone(), file: String::new() });
         absent += 1;
     }
+    // a look is called what the pack's preset that sets it is called (a name of the pack's own, or one a server gave it): the
+    // table's TITLE stays the profile's id, so a photo edited with the look keeps it whatever the look is called
+    for prof in &mut profiles {
+        let preset = presets.iter().find(|q| q.settings.pointer("/profile/id").and_then(Value::as_str) == Some(prof.id.as_str()));
+        if let Some(q) = preset.filter(|q| !q.name.trim().is_empty()) {
+            prof.name.clone_from(&q.name);
+        }
+    }
     // one order whether a look's table is in the app, was fetched into another folder or is absent: by name
     profiles.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
 
@@ -358,7 +366,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set App Pack",
             [],
             None,
-            "{id: pack name, dir?: folder and/or files?: [paths] of .cube files (profiles `lut:pack-<id>-<name>`, named by their TITLE) and .lcpreset files (built-in presets), group?: the profiles' group (default the folder's name, else the pack's), aliases?: {old profile name: .cube path | null} (looks the pack no longer offers: photos edited with one keep rendering with that table; not listed; null: its table is not on this device), absent?: [look name] (looks of the pack whose tables are not on this device: profiles with no file, listed with `absent: true`; a name with a table in this call is not absent)} → {id, profiles (absent ones included), presets, aliases, absent, arrived: [profile ids that have a table now and had none], changed: [profile ids whose table is another file, or the same file written again, since the last call], failed} — sets the app's own looks, replacing the pack's earlier version; nothing is saved or synced, so call it each time the app starts, and again when an absent look's table has been fetched or a table was replaced (the photos that use it are drawn again). Without `dir`, `files` and `absent` the pack is taken out.",
+            "{id: pack name, dir?: folder and/or files?: [paths] of .cube files (profiles `lut:pack-<id>-<name>`: the id from their TITLE, the name from the pack's preset that sets the profile, else the TITLE) and .lcpreset files (built-in presets), group?: the profiles' group (default the folder's name, else the pack's), aliases?: {old profile name: .cube path | null} (looks the pack no longer offers: photos edited with one keep rendering with that table; not listed; null: its table is not on this device), absent?: [look name] (looks of the pack whose tables are not on this device: profiles with no file, listed with `absent: true`; a name with a table in this call is not absent)} → {id, profiles (absent ones included), presets, aliases, absent, arrived: [profile ids that have a table now and had none], changed: [profile ids whose table is another file, or the same file written again, since the last call], failed} — sets the app's own looks, replacing the pack's earlier version; nothing is saved or synced, so call it each time the app starts, and again when an absent look's table has been fetched or a table was replaced (the photos that use it are drawn again). Without `dir`, `files` and `absent` the pack is taken out.",
             always,
             set_pack
         ),
