@@ -52,7 +52,8 @@ enforces it, and refuses `filmcraft-codecs` and `symphonia` (MPL-2.0)). The H.26
 ## Editing a clip
 
 A clip's own edits (the part kept, the poster frame) are in its develop settings (`DevelopSettings.video`: `trim_start`,
-`trim_end`, `cover`, seconds into the clip, and `muted`; catalog format 12), so they are undoable, kept in the history, synced, and left
+`trim_end`, `cover`, seconds into the clip, `muted`, `volume`, `speed`, `smooth`, `fps` and `motion_blur`; catalog format 12; each
+written only while it is set), so they are undoable, kept in the history, synced, and left
 out of Copy Settings and presets. The develop settings themselves (exposure, colour, tone, effects, crop…) are the clip's
 too: they show on its poster frame like on a photo and are applied to every picture when it is exported.
 
@@ -62,6 +63,15 @@ too: they show on its poster frame like on a photo and are applied to every pict
   caches' content key includes it (`media::content_key`), so a new frame is a new picture everywhere.
 - `video.setMuted {id?, muted}`: the clip plays and is exported without its sound (`muted`, written only while on); the file
   is not touched. One undo step.
+- `video.setVolume {id?, volume}`: the level of its sound, 0 to 1 (`null` or 1: as recorded). Mute is apart from it and keeps it.
+  A slider's steps in a row are one undo step.
+- `video.setSpeed {id?, speed?, smooth?}`: how fast it plays and is exported, 0.25 to 4 (`null` or 1: as recorded). The trim stays
+  in the clip's own seconds. `smooth` asks a frontend that can make pictures between the clip's own (frame interpolation) to do so
+  for a slowed clip; where none can, each picture is held. One undo step.
+- `video.setFrameRate {id?, fps?, motionBlur?}`: the pictures a second it plays and is exported at (`null`: its own), 1 to 120: a
+  lower rate holds each picture longer, a film's cadence (24, 18 for Super 8, 12). `motionBlur` asks a frontend that can blur
+  each picture along its motion to do so. One undo step. `video.source` says these five (`speed`, `smooth`, `volume`, `fps`,
+  `motionBlur`); `video.info`'s `fps` stays the file's own.
 - `video.frame {time?, edits?}`: one picture; with `edits` as an export shows it (develop settings and crop applied), without
   as recorded. No `time` is the poster frame the clip was given, else the library's pick; the answer's `time` says which, so a
   frontend that draws a paused clip itself shows the same picture.
@@ -72,6 +82,12 @@ too: they show on its poster frame like on a photo and are applied to every pict
   time: `docs/film-effects.md` → *On a clip*), is made even and encoded by FilmCraft's pure-Rust encoder
   (`Mp4Encoder`: constant quality 28 / 23 / 19 for smaller / balanced / better, two B pictures, key frames every two seconds).
   The kept part's sound is copied sample for sample, not decoded. `video.exportStatus` reads the progress.
+  Speed and frame rate: each picture is shown at its time into the part kept over the speed and, when either is not the clip's
+  own, put on a grid of the clip's rate or the frame rate it was given (`video_export::output_time`): a picture that lands where
+  the last one did is dropped, a gap holds the last one longer, and one rounded onto the line at the very end is dropped (it would
+  make the clip longer). No picture is made between two (`smooth`) and none is blurred
+  (`motion_blur`): those are a frontend's. The sound is left out at volume 0 or at another speed, and copied as recorded at any
+  other volume (it is not decoded, so this encoder can neither retime nor level it; a frontend's writer can).
 
 A native (non-Rust) frontend does not have to call `video.export` for every clip. The edit (trim, poster frame, develop
 settings) stays the engine's and is read with `photo.inspect`; the frontend may then write the file itself: the original stream
@@ -79,8 +95,9 @@ cut to the trim when nothing else is set and the size is the clip's own (no pict
 HDR kept), or each picture decoded by the system, drawn by the frontend's own renderer and written by the system's hardware
 encoder. It may also play the edited clip live, the same renderer drawing each picture as it plays (measured on a Mac: a 1080p
 clip with an exposure edit played at its full 30 pictures a second at a 720p preview size, so edits show while playing with no
-render pass). A clip with anything that renderer does not draw (spots, Expand, HDR, and for live playback a
-crop) is still `video.export`'s: it renders a preview file.
+render pass). An HDR clip (HLG or PQ) is drawn and written in 10 bits in its own transfer and colours, so it stays HDR. A clip
+with anything that renderer does not draw (spots, Expand, and for live playback a crop) is still `video.export`'s: it renders
+a preview file.
 
 Masks and Lens Blur on a clip (a native frontend's): the mask settings are a photo's, drawn on every picture. What changes from
 picture to picture the frontend works out once per clip and keeps: an AI selection (subject, object, people) is found again on
@@ -439,6 +456,7 @@ Photo movies) have not been tried.
 | Date | Change |
 |---|---|
 | 2026-12-08 | Masks and Lens Blur on a clip: `mask.setFollow` (`Mask.follow`), `depth.estimatePicture`; a native frontend tracks masks and reads depth per picture. |
+| 2026-12-08 | `video.setSpeed`, `video.setVolume` and `video.setFrameRate` (speed with smooth slow motion, sound level, frame rate with motion blur; the export retimes the pictures). |
 | 2026-12-08 | `video.setMuted` (a clip without its sound, played and exported); `video.frame` says the time of the picture it gave. |
 | 2026-11-15 | Header in the revision-history form upstream's `cargo xtask parity` asks for (upstream v0.21.1 merged). |
 | 2026-11-04 | minor (Keeping a native frontend's editing and export fast: read ahead, draw on two threads, write in order; edits to a playing clip change its settings in place; trim handle pictures from the system's image generator; numbers; A native frontend may also play an edited clip live, its renderer drawing each picture as it plays; a native frontend may write a clip itself: its own cut of the original stream for a trim alone, or its own renderer and hardware encoder, with `video.export` left for what that renderer does not draw; Lighter copies: a sync server keeps a smaller copy of every video beside the original, set from the admin page, made by a Mac helper later or by the server's own pure-Rust encoder at the lowest priority; the helper and replacing originals remain; poster frames cost 3 to 6 times less CPU: profiled, the decoder was fed pictures past the key frame and every pixel paid three `powf`; Hardware video: VideoToolbox decode and encode measured against the pure-Rust ones on a Mac, with a go / no-go; the FilmCraft pin moves with `cargo xtask filmcraft`; library stats; Live Photos, `live.*`; import, poster frames, `video.info` / `video.frame`; first revision) |

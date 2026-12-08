@@ -271,7 +271,8 @@ impl Default for DevelopSettings {
     }
 }
 
-/// What a video clip is edited with beyond its pictures: the part of it that is kept, the frame that stands for it, and whether its sound is kept.
+/// What a video clip is edited with beyond its pictures: the part of it that is kept, the frame that stands for it, whether its sound is kept
+/// and how loud, how fast it plays and at what frame rate.
 /// Seconds into the clip as recorded; a missing end or start is the clip's own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -288,12 +289,55 @@ pub struct VideoEdit {
     /// The clip plays and is exported without its sound. Not written while off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
+    /// How fast the clip plays and is exported, `VideoEdit::SPEEDS` (`None`: as recorded). The trim stays in the clip's own seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+    /// Pictures that are not in the clip are made between the ones that are, so a slowed clip plays smoothly (a frontend's frame
+    /// interpolation; where there is none the pictures are held). Not written while off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub smooth: bool,
+    /// The level of the clip's sound, 0 to 1 (`None`: as recorded).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f64>,
+    /// Pictures a second the clip plays and is exported at, `VideoEdit::FPS` (`None`: the clip's own): a lower rate holds each picture
+    /// longer, the cadence of film.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    /// Each picture is blurred along its motion (a frontend's motion blur; none where there is none). Not written while off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub motion_blur: bool,
 }
 
 impl VideoEdit {
+    /// The slowest and fastest a clip may play.
+    pub const SPEEDS: std::ops::RangeInclusive<f64> = 0.25..=4.0;
+    /// The lowest and highest frame rate a clip may be given.
+    pub const FPS: std::ops::RangeInclusive<f64> = 1.0..=120.0;
+
     /// Nothing is edited.
     pub fn is_empty(&self) -> bool {
-        self.trim_start.is_none() && self.trim_end.is_none() && self.cover.is_none() && !self.muted
+        self.trim_start.is_none()
+            && self.trim_end.is_none()
+            && self.cover.is_none()
+            && !self.muted
+            && self.speed.is_none()
+            && !self.smooth
+            && self.volume.is_none()
+            && self.fps.is_none()
+            && !self.motion_blur
+    }
+
+    /// How fast the clip plays: its speed, else 1 (a stored value out of range is held to it).
+    pub fn rate(&self) -> f64 {
+        self.speed.filter(|s| s.is_finite()).map_or(1.0, |s| s.clamp(*Self::SPEEDS.start(), *Self::SPEEDS.end()))
+    }
+
+    /// The level of its sound, 0 to 1: none while muted, else its volume, else 1.
+    pub fn level(&self) -> f64 {
+        if self.muted {
+            return 0.0;
+        }
+        self.volume.filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(0.0, 1.0))
     }
 }
 

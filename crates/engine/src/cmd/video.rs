@@ -211,6 +211,104 @@ fn set_muted(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"photo": id.0, "muted": muted, "changed": true}))
 }
 
+/// Change clip `id`'s own edits with `change`, as one undo step named `label` (`join`: steps of one clip in a row, with nothing else between,
+/// are one, as a slider's drag sends them). The edits as they are now, and whether they changed.
+fn change_video(
+    s: &mut Session,
+    c: &str,
+    id: lightcraft_catalog::PhotoId,
+    label: &'static str,
+    join: bool,
+    change: impl FnOnce(&mut lightcraft_develop::VideoEdit),
+) -> Result<(lightcraft_develop::VideoEdit, bool)> {
+    let mut d = (*s.develop_of(id).ok_or_else(|| bad(c, "no photo"))?).clone();
+    let was = d.video.unwrap_or_default();
+    let mut v = was;
+    change(&mut v);
+    if v == was {
+        return Ok((v, false));
+    }
+    d.video = Some(v).filter(|v| !v.is_empty());
+    let before = (s.commits(), s.undo.len());
+    s.set_develop(id, d, label)?;
+    if join {
+        s.join_repeated(id, label, before);
+    }
+    Ok((v, true))
+}
+
+/// `p[key]` as a number in `range`, `Ok(None)` for `null` (and for `plain`, the value that means "as recorded"), an error for anything else.
+fn level(p: &Value, key: &str, c: &str, range: std::ops::RangeInclusive<f64>, plain: Option<f64>) -> Result<Option<f64>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let x = v
+                .as_f64()
+                .filter(|x| x.is_finite() && range.contains(x))
+                .ok_or_else(|| bad(c, format!("`{key}` must be a number from {} to {} (null: as recorded)", range.start(), range.end())))?;
+            Ok(Some(x).filter(|x| plain.is_none_or(|plain| (x - plain).abs() > 1e-6)))
+        }
+    }
+}
+
+/// `p[key]` as true or false when it is there.
+fn flag(p: &Value, key: &str, c: &str) -> Result<Option<bool>> {
+    match p.get(key) {
+        None => Ok(None),
+        Some(v) => v.as_bool().map(Some).ok_or_else(|| bad(c, format!("`{key}` must be true or false"))),
+    }
+}
+
+fn set_speed(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "video.setSpeed";
+    let (id, _) = clip_target(s, C, p)?;
+    if p.get("speed").is_none() && p.get("smooth").is_none() {
+        return Err(bad(C, "pass `speed` (0.25 to 4; null or 1: as recorded) and / or `smooth`"));
+    }
+    let speed = p.get("speed").map(|_| level(p, "speed", C, lightcraft_develop::VideoEdit::SPEEDS, Some(1.0))).transpose()?;
+    let smooth = flag(p, "smooth", C)?;
+    let (v, changed) = change_video(s, C, id, "Video Speed", false, |v| {
+        if let Some(speed) = speed {
+            v.speed = speed;
+        }
+        if let Some(smooth) = smooth {
+            v.smooth = smooth;
+        }
+    })?;
+    Ok(json!({"photo": id.0, "speed": v.rate(), "smooth": v.smooth, "changed": changed}))
+}
+
+fn set_volume(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "video.setVolume";
+    let (id, _) = clip_target(s, C, p)?;
+    if p.get("volume").is_none() {
+        return Err(bad(C, "pass `volume`: 0 to 1 (null or 1: as recorded)"));
+    }
+    let volume = level(p, "volume", C, 0.0..=1.0, Some(1.0))?;
+    // (a slider sends a step per move: the steps of one drag are one undo step)
+    let (v, changed) = change_video(s, C, id, "Video Volume", true, |v| v.volume = volume)?;
+    Ok(json!({"photo": id.0, "volume": v.volume.unwrap_or(1.0), "muted": v.muted, "changed": changed}))
+}
+
+fn set_frame_rate(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "video.setFrameRate";
+    let (id, _) = clip_target(s, C, p)?;
+    if p.get("fps").is_none() && p.get("motionBlur").is_none() {
+        return Err(bad(C, "pass `fps` (1 to 120; null: the clip's own) and / or `motionBlur`"));
+    }
+    let fps = p.get("fps").map(|_| level(p, "fps", C, lightcraft_develop::VideoEdit::FPS, None)).transpose()?;
+    let blur = flag(p, "motionBlur", C)?;
+    let (v, changed) = change_video(s, C, id, "Video Frame Rate", false, |v| {
+        if let Some(fps) = fps {
+            v.fps = fps;
+        }
+        if let Some(blur) = blur {
+            v.motion_blur = blur;
+        }
+    })?;
+    Ok(json!({"photo": id.0, "fps": v.fps, "motionBlur": v.motion_blur, "changed": changed}))
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "video.export";
     #[cfg(target_arch = "wasm32")]
@@ -257,6 +355,11 @@ fn source(s: &mut Session, p: &Value) -> Result<Value> {
         "trimEnd": edit.trim_end,
         "cover": edit.cover,
         "muted": edit.muted,
+        "speed": edit.rate(),
+        "smooth": edit.smooth,
+        "volume": edit.volume.unwrap_or(1.0),
+        "fps": edit.fps,
+        "motionBlur": edit.motion_blur,
     }))
 }
 
@@ -290,11 +393,38 @@ pub fn specs() -> Vec<CommandSpec> {
             set_muted
         ),
         cmd!(
+            "video.setSpeed",
+            "Video Speed",
+            [],
+            None,
+            "{id?, speed?: 0.25–4 | null, smooth?: bool} → {photo, speed, smooth, changed} — how fast a video clip plays and is exported (null or 1: as recorded); the trim stays in the clip's own seconds. `smooth`: a frontend that can make pictures between the clip's own (frame interpolation) does so for a slowed clip; elsewhere each picture is held. A missing key is left as it is. One undo step",
+            always,
+            set_speed
+        ),
+        cmd!(
+            "video.setVolume",
+            "Video Volume",
+            [],
+            None,
+            "{id?, volume: 0–1 | null} → {photo, volume, muted, changed} — the level of a video clip's sound as it plays and is exported (null or 1: as recorded); mute (`video.setMuted`) is apart from it and keeps it. Steps of one clip in a row, with nothing else between, are one undo step (a slider's drag)",
+            always,
+            set_volume
+        ),
+        cmd!(
+            "video.setFrameRate",
+            "Video Frame Rate",
+            [],
+            None,
+            "{id?, fps?: 1–120 | null, motionBlur?: bool} → {photo, fps, motionBlur, changed} — the pictures a second a video clip plays and is exported at (null: the clip's own): a lower rate holds each picture longer, a film's cadence (24, 18, 12). `motionBlur`: a frontend that can blur each picture along its motion does so; elsewhere it has no effect. A missing key is left as it is. One undo step",
+            always,
+            set_frame_rate
+        ),
+        cmd!(
             "video.export",
             "Export Video",
             [],
             None,
-            "{id?, path: \"….mp4\", maxEdge?: 64–8192 (the long edge; default the clip's own), quality?: \"smaller\"|\"balanced\"|\"better\", edits?: true (apply the develop settings to every picture), trim?: true (keep only the trimmed part), wait?: false} → {taskId, background, path, frames, width, height} (with `wait`: {path, frames, width, height, seconds, bytes, audio}) — write a video clip again as an H.264 MP4 with its edits, the part kept and its sound (none when it is muted, `video.setMuted`); in the background with a row in the activity stack (`activity.cancel {id}` stops it, leaving no file); `video.exportStatus` reads how it goes. Never overwrites an original",
+            "{id?, path: \"….mp4\", maxEdge?: 64–8192 (the long edge; default the clip's own), quality?: \"smaller\"|\"balanced\"|\"better\", edits?: true (apply the develop settings to every picture), trim?: true (keep only the trimmed part), wait?: false} → {taskId, background, path, frames, width, height} (with `wait`: {path, frames, width, height, seconds, bytes, audio}) — write a video clip again as an H.264 MP4 with its edits, the part kept at its speed and frame rate (`video.setSpeed`, `video.setFrameRate`: pictures held, none made between), and its sound as recorded (none when it is muted or at volume 0, or at another speed: this encoder copies the sound and can't retime or level it); in the background with a row in the activity stack (`activity.cancel {id}` stops it, leaving no file); `video.exportStatus` reads how it goes. Never overwrites an original",
             always,
             export
         ),
@@ -312,7 +442,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Video Source",
             [],
             None,
-            "{id?} → {photo, path, available, remote, duration, trimStart, trimEnd, cover, muted} — where a video clip can be played from (and, from the library alone, how it is trimmed): `path` is its file on this computer (null when it is not here: `remote` says it is a synced clip whose original is still on the server, which `sync.downloadOriginals` brings)",
+            "{id?} → {photo, path, available, remote, duration, trimStart, trimEnd, cover, muted, speed, smooth, volume, fps, motionBlur} — where a video clip can be played from (and, from the library alone, how it is trimmed): `path` is its file on this computer (null when it is not here: `remote` says it is a synced clip whose original is still on the server, which `sync.downloadOriginals` brings)",
             always,
             source
         ),

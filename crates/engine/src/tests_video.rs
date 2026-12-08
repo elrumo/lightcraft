@@ -251,7 +251,7 @@ fn a_trim_and_a_poster_frame_survive_a_reopen_and_a_peers_older_data() {
     let mut d = lightcraft_develop::DevelopSettings::default();
     // settings without a clip's edits write nothing for them (so every older settings hash stays)
     assert!(!serde_json::to_string(&d).unwrap().contains("video"));
-    d.video = Some(lightcraft_develop::VideoEdit { trim_start: Some(1.0), trim_end: None, cover: Some(2.5), muted: false });
+    d.video = Some(lightcraft_develop::VideoEdit { trim_start: Some(1.0), trim_end: None, cover: Some(2.5), ..Default::default() });
     let json = serde_json::to_string(&d).unwrap();
     assert!(json.contains(r#""video":{"trim_start":1.0,"cover":2.5}"#), "{json}");
     assert_eq!(serde_json::from_str::<lightcraft_develop::DevelopSettings>(&json).unwrap(), d);
@@ -301,6 +301,90 @@ fn a_clip_is_muted_in_one_undo_step_and_exported_without_sound() {
     // refused: no value, not a clip
     for bad in [json!({"id": clip.0}), json!({"id": clip.0, "muted": "yes"}), json!({"id": still.0, "muted": true})] {
         assert!(s.execute("video.setMuted", &bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn speed_volume_and_frame_rate_are_undoable_edits_the_export_honours() {
+    let dir = folder("timing");
+    std::fs::write(dir.join("IMG_1.MP4"), lightcraft_video::testdata::clip_with_sound(20, 10, 2)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let clip = s.catalog.photos().find(|p| p.kind == MediaKind::Video).map(|p| p.id).unwrap();
+    let source = |s: &mut Session| s.execute("video.source", &json!({"id": clip.0})).unwrap();
+    let export = |s: &mut Session, name: &str| {
+        let out = dir.join(name);
+        s.execute("video.export", &json!({"id": clip.0, "path": out.to_string_lossy(), "wait": true})).unwrap()
+    };
+    let r = source(&mut s);
+    assert_eq!(
+        (r["speed"].as_f64(), r["volume"].as_f64(), r["fps"].is_null(), r["smooth"].as_bool(), r["motionBlur"].as_bool()),
+        (Some(1.0), Some(1.0), true, Some(false), Some(false)),
+        "{r}"
+    );
+    let plain = export(&mut s, "plain.mp4");
+    assert_eq!(plain["audio"].as_bool(), Some(true));
+    let whole = plain["seconds"].as_f64().unwrap();
+    // twice as fast: one undo step; half as long, every other picture on the clip's own grid, no sound (it is copied: it can't be retimed)
+    let r = s.execute("video.setSpeed", &json!({"id": clip.0, "speed": 2.0, "smooth": true})).unwrap();
+    assert_eq!((r["speed"].as_f64(), r["smooth"].as_bool(), r["changed"].as_bool()), (Some(2.0), Some(true), Some(true)), "{r}");
+    assert_eq!(s.catalog.photo(clip).unwrap().history.last().map(|h| h.label.as_str()), Some("Video Speed"));
+    let json = serde_json::to_string(&*s.develop_of(clip).unwrap()).unwrap();
+    assert!(json.contains(r#""video":{"speed":2.0,"smooth":true}"#), "{json}");
+    let r = export(&mut s, "fast.mp4");
+    assert_eq!((r["frames"].as_u64(), r["audio"].as_bool()), (Some(10), Some(false)), "{r}");
+    assert!(r["seconds"].as_f64().is_some_and(|d| (d - whole / 2.0).abs() < 1e-9), "{r} {plain}");
+    let info = lightcraft_video::probe_path(&dir.join("fast.mp4")).unwrap();
+    assert!((info.duration - 1.0).abs() < 0.11, "{}", info.duration);
+    // undone: as recorded again, nothing of it left
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(source(&mut s)["speed"].as_f64(), Some(1.0));
+    assert!(s.develop_of(clip).unwrap().video.is_none());
+    // a volume slider's steps are one undo step; the sound is still copied as recorded (this encoder can't level it), and none at 0
+    let steps = s.undo.len();
+    for v in [0.8, 0.6, 0.5] {
+        s.execute("video.setVolume", &json!({"id": clip.0, "volume": v})).unwrap();
+    }
+    assert_eq!((s.undo.len(), source(&mut s)["volume"].as_f64()), (steps + 1, Some(0.5)));
+    assert_eq!(export(&mut s, "half.mp4")["audio"].as_bool(), Some(true));
+    s.execute("video.setVolume", &json!({"id": clip.0, "volume": 0})).unwrap();
+    assert_eq!(export(&mut s, "silent.mp4")["audio"].as_bool(), Some(false));
+    // muted keeps the level it had
+    s.execute("video.setVolume", &json!({"id": clip.0, "volume": 0.5})).unwrap();
+    s.execute("video.setMuted", &json!({"id": clip.0, "muted": true})).unwrap();
+    s.execute("video.setMuted", &json!({"id": clip.0, "muted": false})).unwrap();
+    assert_eq!(source(&mut s)["volume"].as_f64(), Some(0.5));
+    // a film's cadence: 5 pictures a second from the clip's 10, each held twice as long, the sound as it was
+    s.execute("video.setVolume", &json!({"id": clip.0, "volume": null})).unwrap();
+    let r = s.execute("video.setFrameRate", &json!({"id": clip.0, "fps": 5, "motionBlur": true})).unwrap();
+    assert_eq!((r["fps"].as_f64(), r["motionBlur"].as_bool(), r["changed"].as_bool()), (Some(5.0), Some(true), Some(true)), "{r}");
+    let r = export(&mut s, "cadence.mp4");
+    assert_eq!((r["frames"].as_u64(), r["fps"].as_f64(), r["audio"].as_bool()), (Some(10), Some(5.0), Some(true)), "{r}");
+    let info = lightcraft_video::probe_path(&dir.join("cadence.mp4")).unwrap();
+    assert!((info.duration - 2.0).abs() < 0.21, "{}", info.duration);
+    // the same again changes nothing; only `motionBlur` leaves the rate as it is
+    let steps = s.undo.len();
+    assert_eq!(s.execute("video.setFrameRate", &json!({"id": clip.0, "fps": 5})).unwrap()["changed"].as_bool(), Some(false));
+    assert_eq!(s.undo.len(), steps);
+    s.execute("video.setFrameRate", &json!({"id": clip.0, "motionBlur": false})).unwrap();
+    assert_eq!(source(&mut s)["fps"].as_f64(), Some(5.0));
+    s.execute("video.setFrameRate", &json!({"id": clip.0, "fps": null})).unwrap();
+    assert!(s.develop_of(clip).unwrap().video.is_none());
+    // refused: out of range, not a number, nothing asked, no such clip
+    let none = PhotoId(u64::MAX);
+    for (c, bad) in [
+        ("video.setSpeed", json!({"id": clip.0, "speed": 8})),
+        ("video.setSpeed", json!({"id": clip.0, "speed": "fast"})),
+        ("video.setSpeed", json!({"id": clip.0, "smooth": "yes"})),
+        ("video.setSpeed", json!({"id": clip.0})),
+        ("video.setVolume", json!({"id": clip.0, "volume": 2})),
+        ("video.setVolume", json!({"id": clip.0})),
+        ("video.setFrameRate", json!({"id": clip.0, "fps": 0})),
+        ("video.setFrameRate", json!({"id": clip.0, "motionBlur": 1})),
+        ("video.setFrameRate", json!({"id": clip.0})),
+        ("video.setSpeed", json!({"id": none.0, "speed": 2})),
+    ] {
+        assert!(s.execute(c, &bad).is_err(), "{c} {bad}");
     }
 }
 
