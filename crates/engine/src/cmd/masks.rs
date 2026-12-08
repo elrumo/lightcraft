@@ -1516,7 +1516,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Add Spots",
                 [],
                 None,
-                "{id?: photo (default the active one), spots: [{points: [[x,y],…] (one point, or a stroke along a hair or scratch), size: fraction of the long edge, mode?: heal (default) | clone | remove | fill, feather?, opacity?, source?: [dx,dy]}], label?: the undo step's name (default \"Add Spots\")} — spots a frontend's own detector found (dust, hairs and scratches on a film scan), added to the photo as one undo step; a spot without `source` (but a fill) gets the best match nearby now, so it has a pin and stays put. At most 500 at once and 2000 on a photo → {added, first: index of the first new spot}",
+                "{id?: photo (default the active one), spots: [{points: [[x,y],…] (one point, or a stroke along a hair or scratch), size: fraction of the long edge, mode?: heal (default) | clone | remove | fill, feather?, opacity?, source?: [dx,dy]}], label?: the undo step's name (default \"Add Spots\")}: spots a frontend's own detector found (dust, hairs and scratches on a film scan), added to the photo as one undo step; a spot without `source` (but a fill) gets the best match nearby now, so it has a pin and stays put. At most 500 at once and 2000 on a photo → {added, first: index of the first new spot}",
                 has_active,
                 |s, p| {
                     let c = "spot.addMany";
