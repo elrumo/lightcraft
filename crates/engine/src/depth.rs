@@ -393,6 +393,18 @@ impl Session {
         DepthMap::from_nearness(d.width, d.height, &d.data).ok_or_else(|| "the depth model gave no usable answer".to_string())
     }
 
+    /// Estimate the depth of a picture that is no photo of the library (`bytes`: a PNG or JPEG, such as a frame of a
+    /// clip a native frontend reads itself) with the model Lens Blur uses: nearness over the whole picture, stored as
+    /// [`estimate_depth`](Self::estimate_depth) stores a photo's. No row in the activity stack: the caller's own work
+    /// (a clip's analysis, many frames) shows there.
+    pub fn estimate_picture_depth(&mut self, bytes: &[u8]) -> Result<DepthMap, String> {
+        let model = self.depth_model()?;
+        let (src, _) = crate::files::load_bytes(bytes, INPUT_EDGE)?;
+        let mut d = model.estimate(&model_input(&src)).map_err(|e| e.to_string())?;
+        lightcraft_pipeline::lensblur::normalize_estimate(&mut d);
+        DepthMap::from_nearness(d.width, d.height, &d.data).ok_or_else(|| "the depth model gave no usable answer".to_string())
+    }
+
     /// The focal distance (0–100) on photo `id`'s subject, with `depth` (an estimate about to be
     /// stored) or the depth it renders with.
     pub fn subject_focus(&mut self, id: PhotoId, depth: Option<&DepthMap>) -> Option<f64> {
@@ -469,6 +481,23 @@ mod tests {
         assert!(e.contains(NOT_INSTALLED) && e.contains(lightcraft_depth::LARGE_HOST_ID), "{e}");
         assert!(!s.depth_model_ready());
         assert!(s.install_depth_model(b"not", b"the model".to_vec()).is_err());
+    }
+
+    #[test]
+    fn a_pictures_depth_needs_a_picture_and_the_model() {
+        let mut s = Session::new();
+        let q = |s: &mut Session, p: serde_json::Value| s.execute("depth.estimatePicture", &p).map_err(|e| e.to_string());
+        let e = q(&mut s, serde_json::json!({})).unwrap_err();
+        assert!(e.contains("`png`"), "{e}");
+        let e = q(&mut s, serde_json::json!({"png": "not base64!"})).unwrap_err();
+        assert!(e.contains("base64"), "{e}");
+        // a real picture, but no model here: says which one to download
+        let px = [90u8, 120, 200].repeat(8 * 6);
+        let img = lightcraft_codecs::EncodeImage::new(8, 6, 3, lightcraft_codecs::Samples::U8(&px));
+        let png = lightcraft_codecs::encode_png(&img, &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        use base64::Engine as _;
+        let e = q(&mut s, serde_json::json!({"png": base64::engine::general_purpose::STANDARD.encode(&png)})).unwrap_err();
+        assert!(e.contains(NOT_INSTALLED), "{e}");
     }
 
     #[test]

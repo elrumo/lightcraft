@@ -120,6 +120,22 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(s.depth_backend_status())
             }
         ),
+        cmd!(
+            query "depth.estimatePicture",
+            "Estimate a Picture's Depth",
+            [],
+            None,
+            "{png: base64 PNG or JPEG}: the depth of a picture that is no photo of the library (a frame of a clip a native frontend reads itself), estimated by the model Lens Blur uses → {w, h, data}: nearness over the whole picture, as `lens_blur.depth` stores it. Fails as lensBlur.apply does when the model isn't downloaded",
+            always,
+            |s, p| {
+                const C: &str = "depth.estimatePicture";
+                use base64::Engine as _;
+                let data = str_param(p, "png").ok_or_else(|| bad(C, "missing `png` (a base64 PNG or JPEG)"))?;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| bad(C, format!("`png` isn't base64: {e}")))?;
+                let depth = s.estimate_picture_depth(&bytes).map_err(|e| bad(C, e))?;
+                serde_json::to_value(depth).map_err(|e| bad(C, e.to_string()))
+            }
+        ),
         cmd!(query "depth.backend", "What Estimates Depth", [], None, "{} → {choice: auto|cpu|gpu, using: cpu|gpu|null (what runs now; null until the model loads), size: small|base|large, sizesInstalled: [small|base|large], cpuInstalled (the chosen size is downloaded), gpuInstalled, gpuAvailable}", always, |s, _| Ok(s.depth_backend_status())),
         cmd!(
             "lensBlur.estimate",
