@@ -95,14 +95,16 @@ fn file_of(data: &str) -> Option<String> {
     serde_json::from_str::<Value>(data).ok()?.get("file")?.as_str().map(str::to_string)
 }
 
-/// A name for `to` that no file has yet: `IMG_1.JPG`, else `IMG_1-1.JPG`, `IMG_1-2.JPG`…
-fn free_name(to: &Path) -> Option<PathBuf> {
-    if !to.exists() {
+/// A name for `to` that no file has yet and no other device's photo `claimed` (its record may come before its file):
+/// `IMG_1.JPG`, else `IMG_1-1.JPG`, `IMG_1-2.JPG`…
+fn free_name(to: &Path, claimed: &HashSet<PathBuf>) -> Option<PathBuf> {
+    let free = |p: &Path| !p.exists() && !claimed.contains(p);
+    if free(to) {
         return Some(to.to_path_buf());
     }
     let stem = to.file_stem()?.to_string_lossy().to_string();
     let ext = to.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    (1..10_000).map(|k| to.with_file_name(format!("{stem}-{k}{ext}"))).find(|p| !p.exists())
+    (1..10_000).map(|k| to.with_file_name(format!("{stem}-{k}{ext}"))).find(|p| free(p.as_path()))
 }
 
 impl ICloud {
@@ -205,6 +207,9 @@ impl Session {
 
     fn icloud_wanted_files(&self, ic: &ICloud, folder: &Path) -> Vec<Value> {
         let here: HashSet<String> = self.catalog.photos().filter(|p| !p.local).filter_map(|p| lightcraft_catalog::sync::content_key(p)).collect();
+        // (a record whose place holds a photo of this library's own, an import or a move having taken the name first, is never
+        // wanted: `icloud_adopt` takes that file for this library's, so the host would hand it over again and again)
+        let ours: HashSet<String> = self.catalog.photos().filter(|p| !p.local).filter_map(|p| file_in(p, folder)).collect();
         let mut out: Vec<Value> = ic
             .held
             .values()
@@ -212,7 +217,7 @@ impl Session {
             .filter_map(|h| {
                 let file = file_of(&h.data)?;
                 path_in(folder, &file)?;
-                Some(json!({"file": file, "key": h.key}))
+                (!ours.contains(&file)).then(|| json!({"file": file, "key": h.key}))
             })
             .collect();
         for p in self.catalog.photos().filter(|p| !p.local && p.copy_of.is_none()) {
@@ -338,11 +343,17 @@ impl Session {
                 ids.push(p.id);
             }
         }
+        // the places other devices' photos have in the folder, whose files may not have come yet: taken too
+        let claimed: HashSet<PathBuf> = self
+            .icloud
+            .as_ref()
+            .map(|ic| ic.held.values().filter(|h| h.kind == EDIT).filter_map(|h| path_in(&folder, &file_of(&h.data)?)).collect())
+            .unwrap_or_default();
         let mut ops = Vec::new();
         let (mut moved, mut failed, mut files) = (Vec::new(), Vec::new(), 0usize);
         for from in &paths {
             let Some(rel) = Path::new(from).strip_prefix(&originals).ok().map(Path::to_path_buf) else { continue };
-            let Some(to) = free_name(&folder.join(&rel)) else {
+            let Some(to) = free_name(&folder.join(&rel), &claimed) else {
                 failed.push(json!({"file": from, "error": "no free name in iCloud Drive"}));
                 continue;
             };

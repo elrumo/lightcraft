@@ -735,6 +735,48 @@ fn originals_the_library_keeps_move_into_icloud_drive() {
     assert_eq!(a.s.execute("icloud.status", &json!({})).unwrap()["inFolder"], 2);
 }
 
+/// Import a picture made from `seed` as `IMG_1.png` of 1 May 2024: each device's own picture, with one name and day.
+fn import_img_1(d: &mut Device, seed: u8) -> PhotoId {
+    let p = d.root.join("camera").join("IMG_1.png");
+    png(&p, seed);
+    let may = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_714_564_800);
+    std::fs::File::options().write(true).open(&p).unwrap().set_modified(may).unwrap();
+    let r = d.s.execute("library.import", &json!({"paths": [p.to_string_lossy()], "mode": "copy"})).unwrap();
+    PhotoId(r["imported"][0].as_u64().unwrap_or_else(|| panic!("{r}")))
+}
+
+// Given a photo another device keeps in iCloud Drive whose file hasn't come yet, when an original of this library with
+// the same name and day moves in, then it takes another name, and the other device's photo comes once its file does; and
+// a photo of a device's own at such a place (imported there before the record came) is never wanted: the device would
+// take its own file for the other's and the host hand it over again and again (#777)
+#[test]
+fn an_original_moving_in_leaves_the_name_another_devices_photo_has() {
+    let root = temp_dir("claimed");
+    let mut cloud = Cloud::default();
+    let (mut a, mut b, mut c) = (with_drive(&root, "a"), Device::new(&root, "b"), with_drive(&root, "c"));
+    let on_a = import_img_1(&mut a, 7);
+    let a_rel = path_of(&a, on_a).strip_prefix(&*drive(&a).to_string_lossy()).unwrap().to_string();
+    assert!(a_rel.ends_with("IMG_1.png"), "{a_rel}");
+    a.sync(&mut cloud);
+
+    let on_b = import_img_1(&mut b, 8);
+    b.sync(&mut cloud);
+    std::fs::create_dir_all(drive(&b)).unwrap();
+    b.s.execute("icloud.folder", &json!({"path": drive(&b).to_string_lossy()})).unwrap();
+    b.s.execute("icloud.photos", &json!({"on": true})).unwrap();
+    assert_eq!(b.s.execute("icloud.moveIn", &json!({})).unwrap()["moved"], 1);
+    assert_eq!(path_of(&b, on_b), format!("{}{}", drive(&b).to_string_lossy(), a_rel.replace("IMG_1.png", "IMG_1-1.png")));
+    drive_sync(&[&a, &b]);
+    let r = bring(&mut b);
+    assert_eq!((r["added"].as_u64(), r["left"].as_u64()), (Some(1), Some(0)), "{r}");
+
+    let on_c = import_img_1(&mut c, 9);
+    assert_eq!(path_of(&c, on_c), format!("{}{a_rel}", drive(&c).to_string_lossy()));
+    c.sync(&mut cloud);
+    let w = c.s.execute("icloud.wanted", &json!({})).unwrap();
+    assert_eq!(w["total"], 0, "{w}");
+}
+
 #[test]
 fn a_file_icloud_drive_took_back_is_wanted_until_it_is_here_again() {
     let root = temp_dir("evicted");
