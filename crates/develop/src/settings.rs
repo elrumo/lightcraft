@@ -1010,8 +1010,8 @@ pub enum FilmKind {
     /// The picture as a negative: inverted, on a colour negative's orange mask.
     Negative,
     /// On a clip: the picture wanders in the gate from frame to frame (`amount` how far, `size` how fast, `texture` how jittery).
-    /// This and the kinds down to `Letterbox` are a clip's: a native frontend draws them on a clip's pictures, by its time; a photo and
-    /// the core's own renderer draw nothing for them (`docs/film-effects.md` → *On a clip*).
+    /// This and the kinds down to `Letterbox` are a clip's: drawn on a clip's pictures only, by the picture's time (the core's film
+    /// pass when its render has one, `SourceInfo::clip_time`); a photo draws nothing for them (`docs/film-effects.md` → *On a clip*).
     Weave,
     /// On a clip: the exposure flickers (`amount` how much, `size` how fast, `color` how differently each colour does, `texture` how
     /// jittery).
@@ -1101,7 +1101,8 @@ impl FilmKind {
         }
     }
 
-    /// Whether the core's film pass draws this kind (a `Shader` and a clip's kinds are the client's, an `Unknown` nobody's).
+    /// Whether the core's film pass draws this kind on a photo (a `Shader` is the client's, a clip's kinds are drawn only by a clip
+    /// picture's time, an `Unknown` by nobody).
     pub fn is_mark(self) -> bool {
         !matches!(self, FilmKind::Shader | FilmKind::Unknown) && !self.is_clip()
     }
@@ -1287,6 +1288,19 @@ pub fn clip_pulse(seed: u32, seconds: f64) -> f64 {
     let period = 2.5 + f64::from(seed % 1000) / 1000.0 * 2.5;
     let phase = f64::from((seed / 1000) % 1000) / 1000.0;
     0.55 + 0.45 * (0.5 + 0.5 * (std::f64::consts::TAU * (t / period + phase)).sin())
+}
+
+/// A smooth wander in −1..1 `seconds` into a clip at `rate` turns a second (value noise between steps hashed by [`clip_seed`]), and
+/// a jump each picture at `jitter` (0..1) of it: a gate's weave, a projector's flicker, a vignette's breathing (`FilmKind::CLIP`).
+pub fn clip_wander(seed: u32, seconds: f64, rate: f64, jitter: f64) -> f64 {
+    let t = if seconds.is_finite() && rate.is_finite() { seconds.max(0.0) * rate.max(0.0) } else { 0.0 };
+    let (i, f) = (t.floor(), t - t.floor());
+    let unit = |x: u32| f64::from(x) / f64::from(u32::MAX) * 2.0 - 1.0;
+    let (a, b) = (unit(clip_seed(seed, i, 1.0)), unit(clip_seed(seed, i + 1.0, 1.0)));
+    let smooth = a + (b - a) * (f * f * (3.0 - 2.0 * f));
+    let each = unit(clip_seed(seed ^ 0x5bd1_e995, seconds, CLIP_GRAIN_PERIOD));
+    let j = if jitter.is_finite() { jitter.clamp(0.0, 1.0) } else { 0.0 };
+    smooth * (1.0 - j) + each * j
 }
 
 /// The longest caption an instant frame keeps, in characters (a longer one is cut).

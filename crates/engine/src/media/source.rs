@@ -387,6 +387,7 @@ impl DecodedSource {
             Some(info) => SourceInfo {
                 native_long: info.native_long.or(header.native_long),
                 film_salt: header.film_salt,
+                clip_time: header.clip_time,
                 lens: pinned_lens(info.lens, header.lens),
                 ..info.clone()
             },

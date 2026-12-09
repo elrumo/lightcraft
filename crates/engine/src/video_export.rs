@@ -156,8 +156,9 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
 #[cfg(not(target_arch = "wasm32"))]
 const CANCELLED: &str = "Video export cancelled";
 
-/// A decoded picture (linear Rec.2020) as 8-bit sRGB: with the develop settings applied and the crop (`edits`), the way
-/// an export shows it, else as recorded.
+/// A decoded picture (linear Rec.2020) `seconds` into its clip as 8-bit sRGB: with the develop settings applied and the crop
+/// (`edits`), the way an export shows it, else as recorded. Each picture draws its own grain and film marks and the clip's
+/// own film kinds by its time (`DevelopSettings::at_clip_time`, `SourceInfo::clip_time`).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finish_picture(
     picture: lightcraft_raster::Rgb32f,
@@ -165,9 +166,11 @@ pub(crate) fn finish_picture(
     settings: &DevelopSettings,
     req: &RenderRequest,
     edits: bool,
+    seconds: f64,
 ) -> Rgba8 {
     if edits {
-        return crate::media::develop(picture, info, settings, req, None, true).image;
+        let info = SourceInfo { clip_time: Some(seconds), ..info.clone() };
+        return crate::media::develop(picture, &info, &settings.at_clip_time(seconds), req, None, true).image;
     }
     let m = lightcraft_color::WORKING.to_space(&lightcraft_color::SRGB).to_f32();
     let enc = lightcraft_color::transfer::encode_srgb8;
@@ -236,8 +239,8 @@ impl Prepared {
                 return Ok(true);
             };
             last_slot = at.1.or(last_slot);
-            // (each picture draws its own grain and film marks, by its time in the clip)
-            let frame = finish_picture(picture, &self.info, &settings.at_clip_time(seconds), &req, self.apply_edits);
+            // (each picture draws its own grain, film marks and film kinds, by its time in the clip)
+            let frame = finish_picture(picture, &self.info, &settings, &req, self.apply_edits, seconds);
             let frame = even(frame);
             if encoder.is_none() {
                 size = (frame.width, frame.height);

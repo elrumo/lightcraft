@@ -221,14 +221,17 @@ pub fn lens_key(p: &Photo) -> u64 {
 pub fn source_info(p: &Photo) -> SourceInfo {
     // (film marks that vary per photo are seeded by its id, the one sync uses, so every device draws the same ones)
     let film_salt = lightcraft_pipeline::film::salt_of(&p.id.0.to_string());
+    // (a clip is shown by a picture at its poster's time, the cover it was given or its start: its own film kinds are drawn by it)
+    let clip_time =
+        (p.kind == MediaKind::Video).then(|| p.develop.video.as_ref().and_then(|v| v.cover).filter(|t| t.is_finite() && *t >= 0.0).unwrap_or(0.0));
     // Procedural demo scenes are scene-referred HDR (like raw files): use the filmic tone map.
     // (They are drawn afresh at every size, so they have no original size.)
     if matches!(p.source, Source::Demo { .. }) {
-        return SourceInfo { raw: true, film_salt, ..Default::default() };
+        return SourceInfo { raw: true, film_salt, clip_time, ..Default::default() };
     }
     // the thumbnail and preview levels are smaller copies: noise reduction works in the original's pixels (#960)
     let native_long = Some(p.width.max(p.height) as usize).filter(|&n| n > 0);
-    SourceInfo { native_long, film_salt, ..header_info(p) }
+    SourceInfo { native_long, film_salt, clip_time, ..header_info(p) }
 }
 
 fn header_info(p: &Photo) -> SourceInfo {

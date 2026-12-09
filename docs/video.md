@@ -85,14 +85,15 @@ too: they show on its poster frame like on a photo and are applied to every pict
   moved (image registration from each picture to the one before), smooths that path and moves each picture onto it, zoomed in
   to hide the edges that uncovers, and filters the noise with the system's temporal filter or a recursive one of its own. This
   engine's `video.export` does neither, and `video.source` / `video.info` say both.
-- `video.frame {time?, edits?}`: one picture; with `edits` as an export shows it (develop settings and crop applied), without
-  as recorded. No `time` is the poster frame the clip was given, else the library's pick; the answer's `time` says which, so a
+- `video.frame {time?, edits?}`: one picture; with `edits` as an export shows it (develop settings and crop applied, and
+  the clip's own film kinds drawn by its time), without as recorded. No `time` is the poster frame the clip was given, else the library's pick; the answer's `time` says which, so a
   frontend that draws a paused clip itself shows the same picture.
 - `video.export {id?, path, maxEdge?, quality?, edits?, trim?, wait?}`: the clip written again as an H.264 MP4 in the
   background (a row in the activity stack; cancelling leaves no file; written as `.part` and renamed; never over an
   original). Each picture is decoded once, in order (`Clip::for_each_frame`), goes through the same pipeline as a still
   (`media::develop`, on the GPU when there is one) with its own grain and film marks (`DevelopSettings::at_clip_time`, by its
-  time: `docs/film-effects.md` → *On a clip*), is made even and encoded by FilmCraft's pure-Rust encoder
+  time) and the clip's own film kinds (weave, flicker, halation, fade, bleach, breathe, the film gauges, letterbox:
+  `SourceInfo::clip_time`, `docs/film-effects.md` → *On a clip*), is made even and encoded by FilmCraft's pure-Rust encoder
   (`Mp4Encoder`: constant quality 28 / 23 / 19 for smaller / balanced / better, two B pictures, key frames every two seconds).
   The kept part's sound is copied sample for sample, not decoded. `video.exportStatus` reads the progress.
   Speed and frame rate: each picture is shown at its time into the part kept over the speed and, when either is not the clip's
@@ -468,6 +469,7 @@ Photo movies) have not been tried.
 
 | Date | Change |
 |---|---|
+| 2026-12-09 | The export and `video.frame {edits}` draw a clip's own film kinds by each picture's time, as the app does. |
 | 2026-12-09 | `video.setStabilize` and `video.setDenoise` (`VideoEdit.stabilize`, `VideoEdit.denoise`: a native frontend steadies a clip and filters its noise over time). |
 | 2026-12-08 | An edited clip's thumbnail can be a native frontend's picture (`media::set_host_clip_drawer`), in the colours the clip plays in. |
 | 2026-12-08 | Masks and Lens Blur on a clip: `mask.setFollow` (`Mask.follow`), `depth.estimatePicture`; a native frontend tracks masks and reads depth per picture. |

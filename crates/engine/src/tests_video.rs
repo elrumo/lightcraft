@@ -517,3 +517,31 @@ fn a_clip_film_preset_gives_a_clip_its_frame_rate_and_a_photo_only_its_film() {
         assert!(d.film.layers.iter().any(|l| l.kind == lightcraft_develop::FilmKind::Gauge8));
     }
 }
+
+#[test]
+fn a_clips_own_film_kinds_are_drawn_on_its_pictures_and_go_on_clips_only() {
+    use base64::Engine as _;
+    let (mut s, clip, still, dir) = with_clip("clip-kinds");
+    // a clip's kinds go on a clip, never on a photo (where they would draw nothing)
+    s.selection = crate::Selection::single(still);
+    let e = s.execute("film.add", &json!({"kind": "letterbox"})).unwrap_err().to_string();
+    assert!(e.contains("not a clip"), "{e}");
+    s.selection = crate::Selection::single(clip);
+    s.execute("film.add", &json!({"kind": "letterbox"})).unwrap();
+    // a picture as an export shows it: 2.39:1 bars over the 4:3 clip (its top and bottom 22 % each), at any size it is asked
+    let r = s.execute("video.frame", &json!({"id": clip.0, "time": 1.0, "edits": true})).unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(r["png"].as_str().unwrap()).unwrap();
+    let img = lightcraft_codecs::decode(&bytes, Default::default()).unwrap().to_srgb8();
+    let row = |y: usize| (0..img.width).map(|x| f64::from(img.get(x, y)[1])).sum::<f64>() / img.width as f64;
+    let at = |f: usize| img.height * f / 96;
+    assert!(row(at(2)) < 2.0 && row(at(93)) < 2.0 && row(at(48)) > 40.0, "{} {} {}", row(at(2)), row(at(93)), row(at(48)));
+    // and every picture of the export
+    let out = dir.join("boxed.mp4");
+    s.execute("video.export", &json!({"id": clip.0, "path": out.to_string_lossy(), "wait": true})).unwrap();
+    let c = lightcraft_video::Clip::open_path(&out).unwrap();
+    for t in [0.5, 1.4] {
+        let f = c.frame_at(t, 128).unwrap();
+        let row = |y: usize| (0..f.width).map(|x| f.get(x, y)[1]).sum::<f32>() / f.width as f32;
+        assert!(row(3) < 0.003 && row(48) > 0.01, "{t}: {} {}", row(3), row(48));
+    }
+}

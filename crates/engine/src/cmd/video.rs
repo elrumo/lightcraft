@@ -97,6 +97,7 @@ fn frame(s: &mut Session, p: &Value) -> Result<Value> {
         &photo.develop,
         &lightcraft_pipeline::RenderRequest::fit(edge, edge),
         edits,
+        time,
     );
     let path = str_param(p, "path");
     let jpeg = path.is_some_and(|f| f.to_lowercase().ends_with(".jpg") || f.to_lowercase().ends_with(".jpeg"));

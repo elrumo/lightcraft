@@ -355,6 +355,7 @@ fn load_bytes_now(
                 // (the catalog knows the original's size and the photo's id: `media::source_info`)
                 native_long: None,
                 film_salt: 0,
+                clip_time: None,
             },
             used_reduced,
         ));

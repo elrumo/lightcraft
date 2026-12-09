@@ -165,6 +165,9 @@ pub struct SourceInfo {
     /// The photo's id hashed ([`film::salt_of`]): film marks that vary per photo mix it into their seeds. 0 for a render
     /// of no particular photo.
     pub film_salt: u32,
+    /// The picture's time in its clip, seconds: a clip's own film kinds (`FilmKind::CLIP`) are drawn by it. `None` for a photo, which
+    /// draws none of them.
+    pub clip_time: Option<f64>,
 }
 
 impl Default for SourceInfo {
@@ -184,6 +187,7 @@ impl Default for SourceInfo {
             local_tone: None,
             hdr_gain: None,
             native_long: None,
+            clip_time: None,
         }
     }
 }
@@ -619,7 +623,7 @@ pub fn plan<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a Dev
     let flash = flash::Setup::new(s, mattes.as_deref(), s.orientation);
     let colorize = colorize::Setup::new(s);
     // (the Crop tool's uncropped view shows the photo, not the frame it sits in)
-    let film = film::Setup::new(s, info.film_salt, req.space, req.apply_crop);
+    let film = film::Setup::new_at(s, info.film_salt, info.clip_time, req.space, req.apply_crop);
     let src_long = src.width().max(src.height());
     // (an original reported smaller than the source is the source)
     let native_long = info.native_long.unwrap_or(0).max(src_long).max(1);
@@ -669,10 +673,11 @@ pub fn plan<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a Dev
                 Some(params) => grown(work, params.passes.last().map_or(0, |p| (6.0 * p.sigma).ceil() as usize).saturating_add(4), full_w, full_h),
                 None => work,
             };
-            // (a film frame shrinks the whole photo into its window: the window is cut from the whole output.
+            // (a film frame shrinks the whole photo into its window, and a clip's halation, gauge and weave read and move the whole
+            // picture: the window is cut from the whole output.
             // ponytail: maps the window back to the photo if a zoomed engine render with a frame ever needs to be fast)
             let work = match &film {
-                Some(f) if f.has_frame() => PixelWindow { x: 0, y: 0, w: full_w, h: full_h },
+                Some(f) if f.needs_whole() => PixelWindow { x: 0, y: 0, w: full_w, h: full_h },
                 _ => work,
             };
             if work != win {
