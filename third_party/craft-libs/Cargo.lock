@@ -204,7 +204,7 @@ dependencies = [
 [[package]]
 name = "craft-crw"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=c7a872e2f24b2c0d9aa78f25c83f342be26fcad3#c7a872e2f24b2c0d9aa78f25c83f342be26fcad3"
+source = "git+https://github.com/storytold/craft-libs?rev=94777dcf7f8962476e96b049d08d22e25b9330c2#94777dcf7f8962476e96b049d08d22e25b9330c2"
 dependencies = [
  "thiserror",
 ]
