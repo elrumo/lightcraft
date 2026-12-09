@@ -610,10 +610,21 @@ pub fn specs() -> Vec<CommandSpec> {
                 }))
             }
         ),
-        cmd!(query "develop.controls", "List Develop Controls", [], None, "{section?, id?} — every slider with range, default and current value (of photo `id`, else the active photo); white balance as that photo shows it: Kelvin (the effective white for As Shot and presets) for a raw, `wb.tempRel` / `wb.tintRel` (−100…100, relative to the photo's own colour; `develop.set` takes them) for a rendered photo", always, |s, p| {
+        cmd!(query "develop.controls", "List Develop Controls", [], None, "{section?, id?, layer?: index} — every slider with range, default and current value (of photo `id`, else the active photo; with `layer`, that double exposure layer's: its own edits, else its photo's); white balance as that photo shows it: Kelvin (the effective white for As Shot and presets) for a raw, `wb.tempRel` / `wb.tintRel` (−100…100, relative to the photo's own colour; `develop.set` takes them) for a rendered photo", always, |s, p| {
             // a photo that is not the active one (a frontend drawing it without opening it); an id the library lacks is the active photo's
             let active = p.get("id").and_then(Value::as_u64).map(PhotoId).filter(|id| s.catalog.photo(*id).is_some()).or_else(|| s.active());
             let d = active.and_then(|id| s.develop_of(id)).unwrap_or_default();
+            // a double exposure's photo layer (card #452): its own edits for it, else its photo's in the library, white balance as its photo shows it
+            let (active, d) = match p.get("layer").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let l = v.as_u64().and_then(|i| usize::try_from(i).ok()).and_then(|i| d.exposure_layers.get(i)).filter(|l| l.is_photo());
+                    let l = l.ok_or_else(|| bad("develop.controls", "`layer` must be the index of a photo layer of the photo"))?;
+                    let lid = PhotoId(l.photo);
+                    let own = l.edits.as_ref().map(|e| std::sync::Arc::new((**e).clone()));
+                    (Some(lid).filter(|id| s.catalog.photo(*id).is_some()), own.or_else(|| s.develop_of(lid)).unwrap_or_default())
+                }
+                None => (active, d),
+            };
             let sec = p.get("section").and_then(|v| serde_json::from_value::<lightcraft_develop::Section>(v.clone()).ok());
             // white balance as this photo shows it (the egui app's Color group does the same)
             let photo = active.and_then(|id| s.catalog.photo(id));

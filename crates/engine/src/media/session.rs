@@ -7,6 +7,13 @@ use super::source::{
 };
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Rgba8, Source, SourceInfo};
 
+/// The settings a job develops a photo with: its own edits, the Before look, or a double exposure layer's edits of its own.
+pub(crate) enum Look {
+    Edited,
+    Before,
+    Own(Arc<DevelopSettings>),
+}
+
 impl crate::Session {
     /// Build a render job for `id` fitting `max_w × max_h`. `before` renders the unedited look.
     pub fn render_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, before: bool, apply_crop: bool) -> Option<RenderJob> {
@@ -65,7 +72,8 @@ impl crate::Session {
         apply_crop: bool,
         thumb_bucket: Option<usize>,
     ) -> Option<RenderJob> {
-        let mut job = self.build_plain_job(id, max_w, max_h, before, apply_crop, thumb_bucket)?;
+        let look = if before { Look::Before } else { Look::Edited };
+        let mut job = self.build_plain_job(id, max_w, max_h, look, apply_crop, thumb_bucket)?;
         // (the Before side is the photo without its edits, layers included)
         if !before {
             self.add_layer_jobs(&mut job);
@@ -99,7 +107,16 @@ impl crate::Session {
             // (decoded for about the size it is drawn at: the box is set when the job runs, `composite_layers`)
             let k = if l.scale.is_finite() { (l.scale / 100.0).clamp(1.0, 2.0) } else { 1.0 };
             let (w, h) = ((job.request.max_w as f64 * k) as usize, (job.request.max_h as f64 * k) as usize);
-            let Some(mut sub) = self.build_plain_job(lid, w.max(1), h.max(1), false, true, None) else { continue };
+            // (a layer with edits of its own for this double exposure is drawn with them; one without follows its photo's)
+            let look = match &l.edits {
+                Some(own) => {
+                    let mut d = (**own).clone();
+                    d.exposure_layers.clear();
+                    Look::Own(Arc::new(d))
+                }
+                None => Look::Edited,
+            };
+            let Some(mut sub) = self.build_plain_job(lid, w.max(1), h.max(1), look, true, None) else { continue };
             if !sub.settings.exposure_layers.is_empty() {
                 let mut d = (*sub.settings).clone();
                 d.exposure_layers.clear();
@@ -122,12 +139,19 @@ impl crate::Session {
         id: PhotoId,
         max_w: usize,
         max_h: usize,
-        before: bool,
+        look: Look,
         apply_crop: bool,
         thumb_bucket: Option<usize>,
     ) -> Option<RenderJob> {
         let p = self.catalog.photo(id)?.clone();
-        let settings = if before { Arc::new(self.before_settings(&p)) } else { p.develop.clone() };
+        let before = matches!(look, Look::Before);
+        // (settings that are not the photo's own: the Before look, or a double exposure layer's)
+        let custom = !matches!(look, Look::Edited);
+        let settings = match look {
+            Look::Before => Arc::new(self.before_settings(&p)),
+            Look::Own(s) => s,
+            Look::Edited => p.develop.clone(),
+        };
         let level = SourceLevel::for_size(if thumb_bucket.is_some() {
             max_w.max(max_h) // (grid thumbnails of tight crops stay cheap)
         } else {
@@ -143,8 +167,8 @@ impl crate::Session {
             let (fw, fh) = frame.fit(max_w, max_h);
             source_edge_needed(&p, &settings, apply_crop, fw.max(fh))
         });
-        // the Before side develops with the Before settings' camera profile (or none), not the edit's
-        let source = if before {
+        // the Before side develops with the Before settings' camera profile (or none), not the edit's (a layer's own edits likewise)
+        let source = if custom {
             let mut q = (*p).clone();
             q.develop = settings.clone();
             self.media.source_ref(&q, level)
@@ -164,9 +188,9 @@ impl crate::Session {
         let content = (Hasher128::new().str(&content_key).finish().0 as u64)
             ^ u64::from(tier).wrapping_mul(0xd6e8_feb8_6659_fd93)
             ^ self.media.preview_gen(id).wrapping_mul(0xa076_1d64_78bd_642f);
-        // Temporary "before" settings must not replace the photo's cached develop hash.
+        // Temporary "before" settings (or a layer's own) must not replace the photo's cached develop hash.
         let settings_hash =
-            if before { settings.hash64() ^ crate::files::hot_pixel_key(&settings) } else { self.media.settings_hashes.get(id, &settings) };
+            if custom { settings.hash64() ^ crate::files::hot_pixel_key(&settings) } else { self.media.settings_hashes.get(id, &settings) };
         // (an edited clip's thumbnail has a key of its own: not one this engine drew before a frontend drew them, HB-769)
         let edited_clip = !before && p.kind == MediaKind::Video && p.is_edited();
         let salt = self.media.denoise_salt(id, &settings) ^ if edited_clip { super::clip_thumbs::EDITED_CLIP_SALT } else { 0 };

@@ -1783,6 +1783,11 @@ pub struct ExposureLayer {
     /// The group this layer is in (a header's `group`). Groups hold layers, not groups. Not written outside a group.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<u32>,
+    /// A photo layer's edits for this double exposure alone (their own layers are never drawn): its picture changes here
+    /// and nowhere else. `None`: the photo's own edits in the library, followed as they change, as a linked smart object
+    /// is. Not written while linked, so the layers there were keep their JSON and `hash64`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edits: Option<Box<DevelopSettings>>,
     pub visible: bool,
     pub blend: LayerBlend,
     /// 0..100.
@@ -1817,6 +1822,7 @@ impl ExposureLayer {
             name: None,
             group: None,
             parent: None,
+            edits: None,
             visible: true,
             blend: LayerBlend::Screen,
             opacity: 100.0,

@@ -20,10 +20,10 @@
 //! group. A group moves, is copied and is removed whole by its header, and every edit leaves each group's layers just
 //! under its header (`tidy_layers`), so a layer is still named by its place. Groups hold layers, not groups.
 
-use lightcraft_catalog::{MediaKind, PhotoId};
+use lightcraft_catalog::{AlbumId, MediaKind, Op, PhotoId};
 use lightcraft_develop::{
-    ExposureLayer, LayerBlend, LayerDrawing, LayerShape, LayerStyle, LayerSubject, LayerText, MAX_EXPOSURE_LAYERS, MAX_LAYER_DRAWING,
-    MAX_LAYER_FAMILY, MAX_LAYER_NAME, MAX_LAYER_TEXT, MAX_LAYERS, MAX_SUBJECT_POINTS, layer_header, next_group_id, tidy_layers,
+    DevelopSettings, ExposureLayer, LayerBlend, LayerDrawing, LayerShape, LayerStyle, LayerSubject, LayerText, MAX_EXPOSURE_LAYERS,
+    MAX_LAYER_DRAWING, MAX_LAYER_FAMILY, MAX_LAYER_NAME, MAX_LAYER_TEXT, MAX_LAYERS, MAX_SUBJECT_POINTS, layer_header, next_group_id, tidy_layers,
 };
 use serde_json::{Value, json};
 
@@ -386,13 +386,133 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let layers = others.iter().map(|o| new_layer(s, base, *o, C)).collect::<Result<Vec<_>>>()?;
     // (the copy's name, in the language of the app that asks)
     let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Double Exposure").to_string();
+    // (the album the person is looking at, when the call names one: the copy shows there even when the base is not in it)
+    let album = match p.get("album").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let a = v.as_u64().map(AlbumId).and_then(|a| s.catalog.album(a)).ok_or_else(|| bad(C, "`album` must be an album of the library"))?;
+            (!a.is_smart() && !a.folder).then_some(a.id)
+        }
+        None => None,
+    };
     let copy = super::organize::virtual_copy(s, base, &name)?.ok_or_else(|| bad(C, "the base photo is not in the library"))?;
     let mut d = (*s.develop_of(copy).unwrap_or_default()).clone();
     d.exposure_layers = layers;
     s.set_develop(copy, d, "Double Exposure")?;
-    s.merge_undo(2, "Create Double Exposure");
+    let mut steps = 2;
+    let into = album.and_then(|a| s.catalog.album(a)).filter(|a| !a.photos.contains(&copy)).map(|a| {
+        let mut photos = a.photos.clone();
+        let at = photos.iter().position(|ph| *ph == base).map_or(photos.len(), |i| i + 1);
+        photos.insert(at, copy);
+        (a.id, photos)
+    });
+    if let Some((id, photos)) = into {
+        s.commit("Add to Album", Op::SetAlbumPhotos { id, photos })?;
+        steps += 1;
+    }
+    s.merge_undo(steps, "Create Double Exposure");
     s.selection = Selection::single(copy);
     Ok(json!({"id": copy.0, "base": base.0, "layers": others.iter().map(|o| o.0).collect::<Vec<_>>()}))
+}
+
+/// The edits a photo layer starts its own from: its photo's in the library as they are now (their layers left out).
+fn photo_edits(s: &Session, photo: u64) -> DevelopSettings {
+    let mut d = (*s.develop_of(PhotoId(photo)).unwrap_or_default()).clone();
+    d.exposure_layers.clear();
+    d
+}
+
+/// The photo layers a call names: `all` of them, or `layers` / `layer` (each of them a photo layer); none when it names
+/// none of these.
+fn photo_layers_param(p: &Value, layers: &[ExposureLayer], c: &str) -> Result<Vec<usize>> {
+    if bool_or(p, "all", false) {
+        return Ok(layers.iter().enumerate().filter(|(_, l)| l.is_photo()).map(|(i, _)| i).collect());
+    }
+    if p.get("layers").is_none_or(Value::is_null) && p.get("layer").is_none_or(Value::is_null) {
+        return Ok(Vec::new());
+    }
+    let picked = layers_param(p, layers, c)?;
+    if let Some(i) = picked.iter().find(|i| !layers.get(**i).is_some_and(ExposureLayer::is_photo)) {
+        return Err(bad(c, format!("layer {i} is not a photo: only a photo layer has edits")));
+    }
+    Ok(picked)
+}
+
+/// `layer.edits`: the chosen photo layers get edits of their own for this double exposure (`own: true`; from their photo's
+/// edits as they are now, or `from: "base"`, the double exposure's own), so an edit of them changes them here and the
+/// photo in the library stays as it is; or follow their photo's edits again (`own: false`), as a linked smart object does.
+fn edits(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "layer.edits";
+    let id = base_of(s, p, C)?;
+    let own = p.get("own").and_then(Value::as_bool).ok_or_else(|| bad(C, "`own` must be true (edits of its own) or false (its photo's)"))?;
+    let d = s.develop_of(id).unwrap_or_default();
+    let picked = photo_layers_param(p, &d.exposure_layers, C)?;
+    if picked.is_empty() {
+        return Err(bad(C, "name the layers: `layers`, `layer` or `all`"));
+    }
+    let from_base = match str_param(p, "from") {
+        None | Some("photo") => false,
+        Some("base") => true,
+        Some(other) => return Err(bad(C, format!("`from` is \"photo\" or \"base\", not \"{other}\""))),
+    };
+    let mut base = (*d).clone();
+    base.exposure_layers.clear();
+    let starts: Vec<(usize, Option<DevelopSettings>)> = picked
+        .iter()
+        .filter_map(|i| d.exposure_layers.get(*i).map(|l| (*i, l)))
+        .map(|(i, l)| match (own, from_base, &l.edits) {
+            (false, ..) => (i, None),
+            (true, true, _) => (i, Some(base.clone())),
+            // (edits of its own already: kept)
+            (true, false, Some(e)) => (i, Some((**e).clone())),
+            (true, false, None) => (i, Some(photo_edits(s, l.photo))),
+        })
+        .collect();
+    let label = if own { "Layer's Own Edits" } else { "Follow Photo's Edits" };
+    layers_edit(s, id, label, |layers| {
+        for (i, e) in starts {
+            if let Some(l) = layers.get_mut(i) {
+                l.edits = e.map(Box::new);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// `layer.develop`: develop values set as `develop.set` sets them, on the chosen photo layers' own edits (`layers`,
+/// `layer` or `all`) and, with `base`, on the double exposure itself, so one slider can move them all alike or one at a
+/// time. A layer following its photo's edits gets its own first: the photo in the library never changes.
+fn develop(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "layer.develop";
+    let id = base_of(s, p, C)?;
+    let vals = super::develop::values_param(p, C)?;
+    let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+    let picked = photo_layers_param(p, &d.exposure_layers, C)?;
+    let base = bool_or(p, "base", false);
+    if picked.is_empty() && !base {
+        return Err(bad(C, "name what to edit: `layers`, `layer`, `all` (every photo layer) or `base`"));
+    }
+    for i in &picked {
+        let Some(photo) = d.exposure_layers.get(*i).map(|l| l.photo) else { continue };
+        let lid = PhotoId(photo);
+        let (info, dims) = (s.source_info(lid), super::develop::crop_dims(s, lid));
+        let start = d.exposure_layers.get_mut(*i).and_then(|l| l.edits.take());
+        let mut own = start.map_or_else(|| photo_edits(s, photo), |e| *e);
+        super::develop::set_values(&mut own, &vals, &info, dims);
+        own.exposure_layers.clear();
+        if let Some(l) = d.exposure_layers.get_mut(*i) {
+            l.edits = Some(Box::new(own));
+        }
+    }
+    if base {
+        let (info, dims) = (s.source_info(id), super::develop::crop_dims(s, id));
+        super::develop::set_values(&mut d, &vals, &info, dims);
+    }
+    let label = match &vals[..] {
+        [(k, _)] => lightcraft_develop::controls::find(k).map_or("Edit", |c| c.label),
+        _ => "Edit",
+    };
+    s.set_develop(id, d, label)?;
+    Ok(json!({"id": id.0, "layers": picked, "base": base}))
 }
 
 fn list(s: &Session, p: &Value) -> Result<Value> {
@@ -427,6 +547,8 @@ fn list(s: &Session, p: &Value) -> Result<Value> {
                 o.insert("kind".into(), json!(l.kind()));
                 o.insert("state".into(), json!(st));
                 o.insert("name".into(), json!(name));
+                // (a photo layer with edits of its own for this double exposure, not its photo's)
+                o.insert("own".into(), json!(l.edits.is_some()));
                 o.insert("drawn".into(), json!((!l.is_photo() || photos_below < MAX_EXPOSURE_LAYERS) && st == "ok"));
                 // (a group's header: how many layers it holds; a layer in a group: where its header is)
                 if let Some(g) = l.group {
@@ -451,11 +573,29 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Create Double Exposure",
                 ["Photo"],
                 None,
-                "{ids?, base?: photoId (default: the active photo among them, else the first), name?: the copy's name (default \"Double Exposure\")} → {id, base, layers} — a virtual copy of the base with the other photos (at most 4) screened over it as layers; one undo step, the copy selected",
+                "{ids?, base?: photoId (default: the active photo among them, else the first), name?: the copy's name (default \"Double Exposure\"), album?: albumId (the album shown: the copy goes in it too, after the base when it is there)} → {id, base, layers} — a virtual copy of the base with the other photos (at most 4) screened over it as layers; one undo step, the copy selected",
                 two_selected,
                 create
             )
         },
+        cmd!(
+            "layer.edits",
+            "Layer Edits",
+            [],
+            None,
+            "{id?: the double exposure (default: the active photo), layers?: [index] | layer?: index | all?: true (every photo layer), own: bool, from?: \"photo\" (default) | \"base\"} — own: true gives the photo layers edits of their own for this double exposure (from their photo's edits as they are now, or the double exposure's own with from: base; kept when they have some); own: false makes them follow their photo's edits in the library again",
+            has_active,
+            edits
+        ),
+        cmd!(
+            "layer.develop",
+            "Edit Layers",
+            [],
+            None,
+            "{id?, layers?: [index] | layer?: index | all?: true (every photo layer), base?: bool (the double exposure itself too), control?, value?, values?: {controlId: number}} — develop values set as develop.set sets them on each chosen photo layer's own edits (a layer following its photo's gets its own first: the library's photo never changes) and on the base; one undo step",
+            has_active,
+            develop
+        ),
         CommandSpec {
             explicit_targets: true,
             ..cmd!(

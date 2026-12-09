@@ -125,7 +125,7 @@ fn recipe_partial(recipe: &[(String, f64)]) -> Option<Value> {
 /// The longest name or group a saved recipe preset may have (characters).
 const MAX_PRESET_TEXT: usize = 100;
 
-fn crop_dims(s: &Session, id: PhotoId) -> (f64, f64) {
+pub(super) fn crop_dims(s: &Session, id: PhotoId) -> (f64, f64) {
     let p = s.catalog.photo(id);
     let (w, h) = p.map(|p| (p.width.max(1) as f64, p.height.max(1) as f64)).unwrap_or((3.0, 2.0));
     let o = p.map(|p| p.develop.orientation).unwrap_or_default();
@@ -368,6 +368,60 @@ fn clip_edits_on_clips_only(settings: &mut Value, clip: bool) {
     }
 }
 
+/// The values a call sets: `control` + `value` and `values: {controlId: number}`, a rendered photo's white balance on its
+/// relative scale (`wb.tempRel`, `wb.tintRel`) as Kelvin and tint, every id a known control.
+pub(super) fn values_param(p: &Value, c: &str) -> Result<Vec<(String, f64)>> {
+    let mut vals: Vec<(String, f64)> = Vec::new();
+    if let (Some(k), Some(v)) = (str_param(p, "control"), p.get("value").and_then(Value::as_f64)) {
+        vals.push((k.to_string(), v));
+    }
+    if let Some(o) = p.get("values").and_then(Value::as_object) {
+        for (k, v) in o {
+            vals.push((k.clone(), v.as_f64().ok_or_else(|| bad(c, format!("`{k}` must be a number")))?));
+        }
+    }
+    if vals.is_empty() {
+        return Err(bad(c, "give `control`+`value` or `values`"));
+    }
+    // a rendered photo's white balance on its relative scale (`develop.controls` lists it so)
+    for (k, v) in vals.iter_mut() {
+        match k.as_str() {
+            "wb.tempRel" => {
+                *k = "wb.temp".into();
+                *v = controls::relative_to_kelvin(*v);
+            }
+            "wb.tintRel" => *k = "wb.tint".into(),
+            _ => {}
+        }
+    }
+    if let Some((k, _)) = vals.iter().find(|(k, _)| controls::find(k).is_none()) {
+        return Err(bad(c, format!("unknown control `{k}`")));
+    }
+    Ok(vals)
+}
+
+/// Set `vals` (control id, value) on `d` as `develop.set` does: white balance from the photo's as-shot values (`info`) and
+/// made custom, a turned crop refitted into the frame (`dims`). Ids are known controls.
+pub(super) fn set_values(d: &mut DevelopSettings, vals: &[(String, f64)], info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)) {
+    let angle = vals.iter().any(|(k, _)| k == CROP_ANGLE);
+    let before = d.crop.geometry;
+    if vals.iter().any(|(k, _)| k == "wb.temp" || k == "wb.tint") {
+        lightcraft_pipeline::local::normalize_wb(d, info);
+        if d.wb.mode == WbMode::AsShot {
+            d.wb.temp = info.as_shot_temp;
+            d.wb.tint = info.as_shot_tint;
+        }
+    }
+    for (k, v) in vals {
+        controls::set(d, k, *v);
+        if k == "wb.temp" || k == "wb.tint" {
+            d.wb.mode = WbMode::Custom;
+        }
+    }
+    settle_wb(d, info);
+    refit_crop_angle(angle, before, d, dims);
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -378,54 +432,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "{control?: controlId, value?: number, values?: {controlId: number}, ids?: [photo]} — see develop.controls; `crop.angle` turns the crop as crop.straighten does (kept if it still fits, else the largest of its aspect inside the photo)",
             has_active,
             |s, p| {
-                let mut vals: Vec<(String, f64)> = Vec::new();
-                if let (Some(c), Some(v)) = (str_param(p, "control"), p.get("value").and_then(Value::as_f64)) {
-                    vals.push((c.to_string(), v));
-                }
-                if let Some(o) = p.get("values").and_then(Value::as_object) {
-                    for (k, v) in o {
-                        vals.push((k.clone(), v.as_f64().ok_or_else(|| bad("develop.set", format!("`{k}` must be a number")))?));
-                    }
-                }
-                if vals.is_empty() {
-                    return Err(bad("develop.set", "give `control`+`value` or `values`"));
-                }
-                // a rendered photo's white balance on its relative scale (`develop.controls` lists it so)
-                for (k, v) in vals.iter_mut() {
-                    match k.as_str() {
-                        "wb.tempRel" => {
-                            *k = "wb.temp".into();
-                            *v = controls::relative_to_kelvin(*v);
-                        }
-                        "wb.tintRel" => *k = "wb.tint".into(),
-                        _ => {}
-                    }
-                }
-                for (k, _) in &vals {
-                    if controls::find(k).is_none() {
-                        return Err(bad("develop.set", format!("unknown control `{k}`")));
-                    }
-                }
+                let vals = values_param(p, "develop.set")?;
                 let label = if vals.len() == 1 { controls::find(&vals[0].0).map(|c| c.label).unwrap_or("Edit").to_string() } else { "Edit".into() };
-                let angle = vals.iter().any(|(k, _)| k == CROP_ANGLE);
-                let apply = |d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)| {
-                    let before = d.crop.geometry;
-                    if vals.iter().any(|(k, _)| k == "wb.temp" || k == "wb.tint") {
-                        lightcraft_pipeline::local::normalize_wb(d, info);
-                        if d.wb.mode == WbMode::AsShot {
-                            d.wb.temp = info.as_shot_temp;
-                            d.wb.tint = info.as_shot_tint;
-                        }
-                    }
-                    for (k, v) in &vals {
-                        controls::set(d, k, *v);
-                        if k == "wb.temp" || k == "wb.tint" {
-                            d.wb.mode = WbMode::Custom;
-                        }
-                    }
-                    settle_wb(d, info);
-                    refit_crop_angle(angle, before, d, dims);
-                };
+                let apply = |d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)| set_values(d, &vals, info, dims);
                 if let Some(ids) = super::photo_ids(p, "develop.set")? {
                     let ops = ids
                         .iter()
