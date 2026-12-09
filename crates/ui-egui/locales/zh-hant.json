@@ -2832,5 +2832,20 @@
   "Gaussian": "高斯",
   "Spin": "旋轉",
   "Center X": "中心 X",
-  "Center Y": "中心 Y"
+  "Center Y": "中心 Y",
+  "Light Leak": "漏光",
+  "First Frame": "首格",
+  "Dusty Negative": "積塵負片",
+  "35mm Slide": "35mm 正片",
+  "Negative Strip": "負片條",
+  "Instant Print": "即時成像相片",
+  "Old Projector": "老式放映機",
+  "Holiday Reel": "假日影片",
+  "Newsreel": "新聞片",
+  "Feature Print": "戲院拷貝",
+  "Epic Wide": "史詩寬銀幕",
+  "Silver Retained": "留銀",
+  "Faded Reel": "褪色膠卷",
+  "Film Effects": "底片效果",
+  "Film for Clips": "片段底片"
 }

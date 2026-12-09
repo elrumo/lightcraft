@@ -2463,5 +2463,20 @@
   "Gaussian": "Gaussinen",
   "Spin": "Pyörähdys",
   "Center X": "Keskipiste X",
-  "Center Y": "Keskipiste Y"
+  "Center Y": "Keskipiste Y",
+  "Light Leak": "Valovuoto",
+  "First Frame": "Ensimmäinen ruutu",
+  "Dusty Negative": "Pölyinen negatiivi",
+  "35mm Slide": "35 mm:n dia",
+  "Negative Strip": "Negatiiviliuska",
+  "Instant Print": "Pikakuva",
+  "Old Projector": "Vanha projektori",
+  "Holiday Reel": "Lomafilmi",
+  "Newsreel": "Uutiskatsaus",
+  "Feature Print": "Elokuvakopio",
+  "Epic Wide": "Eeppinen laajakuva",
+  "Silver Retained": "Säilytetty hopea",
+  "Faded Reel": "Haalistunut filmi",
+  "Film Effects": "Filmitehosteet",
+  "Film for Clips": "Filmi leikkeille"
 }
