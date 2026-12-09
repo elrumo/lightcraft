@@ -37,6 +37,12 @@ enforces it, and refuses `filmcraft-codecs` and `symphonia` (MPL-2.0)). The H.26
   thumbnails, the loupe, smart and mini previews and the server's proxies all use it; `cloud_sync::build_proxies` branches
   on video before reading the original, which serves the server scanner, device uploads and the admin's "Build missing
   previews".
+- **Edited clips' thumbnails from a frontend's renderer.** A native frontend that plays a clip with its own renderer
+  drawing the edits can draw its edited clips' thumbnails too (`media::set_host_clip_drawer`): the engine still picks and
+  decodes the frame (the cover, else the poster and its time), keys, caches and retains the thumbnail; the frontend gets
+  the frame, its time, the clip's file, its settings and sliders (`develop.controls`' list, `controls::listed`), and
+  answers the developed picture, or nothing to leave it to the engine (an edit its renderer lacks). Edited clips'
+  thumbnails have keys of their own, so one the engine drew before is not shown again.
 - **Server libraries.** A library folder of phone clips is scanned like photos (`import::EXTENSIONS` now lists `mp4`,
   `m4v`, `mov`): `folders.rs` describes a clip from its header in place, builds its smart and mini previews from the poster,
   and serves the original with Range.
@@ -455,6 +461,7 @@ Photo movies) have not been tried.
 
 | Date | Change |
 |---|---|
+| 2026-12-08 | An edited clip's thumbnail can be a native frontend's picture (`media::set_host_clip_drawer`), in the colours the clip plays in. |
 | 2026-12-08 | Masks and Lens Blur on a clip: `mask.setFollow` (`Mask.follow`), `depth.estimatePicture`; a native frontend tracks masks and reads depth per picture. |
 | 2026-12-08 | `video.setSpeed`, `video.setVolume` and `video.setFrameRate` (speed with smooth slow motion, sound level, frame rate with motion blur; the export retimes the pictures). |
 | 2026-12-08 | `video.setMuted` (a clip without its sound, played and exported); `video.frame` says the time of the picture it gave. |

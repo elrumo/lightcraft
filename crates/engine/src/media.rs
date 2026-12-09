@@ -28,6 +28,7 @@ pub use lightcraft_raw::dcp::DcpProfile;
 use serde::{Deserialize, Serialize};
 
 mod cache;
+mod clip_thumbs;
 pub(crate) mod facts_store;
 mod quick;
 mod render;
@@ -38,6 +39,7 @@ mod source;
 pub use cache::DenoiseIndex;
 #[cfg(test)]
 pub(crate) use cache::rendered_budget;
+pub use clip_thumbs::{ClipThumbAsk, ClipThumbDrawer, set_host_clip_drawer};
 pub(crate) use quick::shrink;
 pub use quick::{QuickJob, QuickSource, clip_cover, content_key, source_info};
 pub use render::{RenderJob, RenderResult, ScreenFrame, develop, develop_hdr, develop_reporting, develop_reporting_hdr, fit_cached, fit_for_display};

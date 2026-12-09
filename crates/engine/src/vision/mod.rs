@@ -1653,6 +1653,7 @@ pub fn neutral_from_preview(photo: &lightcraft_catalog::Photo, preview: &std::pa
         server_tile: None,
         display_fit: None,
         layers: Vec::new(),
+        edited_clip: false,
     };
     guard::catch("rendering a photo for search", || job.run().rendered.map(|r| r.image))?
 }

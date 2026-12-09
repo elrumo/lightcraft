@@ -542,6 +542,7 @@ impl Session {
             server_tile: None,
             display_fit: None,
             layers: Vec::new(),
+            edited_clip: false,
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),

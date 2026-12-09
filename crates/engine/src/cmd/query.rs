@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use lightcraft_catalog::{Album, AlbumId, Photo, PhotoId};
-use lightcraft_develop::{CONTROLS, controls};
+use lightcraft_develop::controls;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, has_active};
@@ -625,40 +625,7 @@ pub fn specs() -> Vec<CommandSpec> {
             // (a raw's white balance sits back at the white the camera recorded, not at 6500 K / 0: the default a
             // reset, a detent and a double tap go to)
             let as_shot = (raw && photo.is_some()).then(|| active.map(|id| s.source_info(id))).flatten().map(|i| (i.as_shot_temp, i.as_shot_tint));
-            Ok(Value::Array(
-                CONTROLS
-                    .iter()
-                    .filter(|c| sec.is_none_or(|x| x == c.section))
-                    .map(|c| {
-                        let (spec, value) = match c.id {
-                            "wb.temp" if relative => (&controls::WB_TEMP_REL, if as_shot_rel { 0.0 } else { controls::kelvin_to_relative(d.wb.temp) }),
-                            "wb.tint" if relative => (&controls::WB_TINT_REL, if as_shot_rel { 0.0 } else { d.wb.tint.clamp(-100.0, 100.0) }),
-                            "wb.temp" => (c, effective.map_or(d.wb.temp, |e| e.0)),
-                            "wb.tint" => (c, effective.map_or(d.wb.tint, |e| e.1)),
-                            _ => (c, controls::get(&d, c.id).unwrap_or(c.default)),
-                        };
-                        let mut v = serde_json::to_value(spec).unwrap_or_default();
-                        v["value"] = json!(value);
-                        if let Some((temp, tint)) = as_shot {
-                            match c.id {
-                                "wb.temp" => v["default"] = json!(c.clamp(temp)),
-                                "wb.tint" => v["default"] = json!(c.clamp(tint)),
-                                _ => {}
-                            }
-                        }
-                        v
-                    })
-                    // indexed controls of the list elements that exist (`pointColor.0.hueShift`, …)
-                    .chain(controls::indexed_instances(&d).into_iter().filter(|(_, c)| sec.is_none_or(|x| x == c.section)).map(|(id, c)| {
-                        let mut v = serde_json::to_value(c).unwrap_or_default();
-                        v["value"] = json!(controls::get(&d, &id));
-                        // (what a reset puts back: a film effect's slider starts where its kind does)
-                        v["default"] = json!(controls::default_in(&d, &id).unwrap_or(c.default));
-                        v["id"] = json!(id);
-                        v
-                    }))
-                    .collect(),
-            ))
+            Ok(Value::Array(controls::listed(&d, sec, controls::WbShown { relative, as_shot_rel, effective, as_shot })))
         }),
         cmd!(query "presets.list", "List Presets", [], None, "{} → [{id, name, group, favorite, builtin (built-in or the sync server's: not editable), hidden (the preset itself, `preset.hide`), look?: the app pack profile it sets (`lut:pack-…`), absent?: true when that look's table is not on this device (`pack.set` `absent`)}]", always, |s, _| {
             // (an app pack's presets are never hidden: what a server or another device hides doesn't reach them)

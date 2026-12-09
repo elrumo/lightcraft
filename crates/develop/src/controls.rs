@@ -945,6 +945,52 @@ pub fn indexed_instances(s: &DevelopSettings) -> Vec<(String, &'static ControlSp
     out
 }
 
+/// How a photo's white balance shows in [`listed`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WbShown {
+    /// On [`WB_TEMP_REL`]'s −100…100 scale (a rendered photo, a video clip, a raw developed from its own look), not in Kelvin.
+    pub relative: bool,
+    /// As Shot on that scale: 0 / 0.
+    pub as_shot_rel: bool,
+    /// A raw's white as it is developed (Kelvin, tint): what As Shot or a preset makes of the stored numbers.
+    pub effective: Option<(f64, f64)>,
+    /// A raw's as-shot white: the sliders' default (a reset goes back to the camera's white, not to 6500 K / 0).
+    pub as_shot: Option<(f64, f64)>,
+}
+
+/// Every slider of `s` (of `section` alone when given) as `develop.controls` lists it: its spec with the current `value`, white
+/// balance as `wb` shows it, and then the indexed controls of the list elements `s` has (`pointColor.0.hueShift`, …).
+pub fn listed(s: &DevelopSettings, section: Option<Section>, wb: WbShown) -> Vec<serde_json::Value> {
+    let fixed = CONTROLS.iter().filter(|c| section.is_none_or(|x| x == c.section)).map(|c| {
+        let (spec, value) = match c.id {
+            "wb.temp" if wb.relative => (&WB_TEMP_REL, if wb.as_shot_rel { 0.0 } else { kelvin_to_relative(s.wb.temp) }),
+            "wb.tint" if wb.relative => (&WB_TINT_REL, if wb.as_shot_rel { 0.0 } else { s.wb.tint.clamp(-100.0, 100.0) }),
+            "wb.temp" => (c, wb.effective.map_or(s.wb.temp, |e| e.0)),
+            "wb.tint" => (c, wb.effective.map_or(s.wb.tint, |e| e.1)),
+            _ => (c, get(s, c.id).unwrap_or(c.default)),
+        };
+        let mut v = serde_json::to_value(spec).unwrap_or_default();
+        v["value"] = serde_json::json!(value);
+        if let Some((temp, tint)) = wb.as_shot {
+            match c.id {
+                "wb.temp" => v["default"] = serde_json::json!(c.clamp(temp)),
+                "wb.tint" => v["default"] = serde_json::json!(c.clamp(tint)),
+                _ => {}
+            }
+        }
+        v
+    });
+    let indexed = indexed_instances(s).into_iter().filter(|(_, c)| section.is_none_or(|x| x == c.section)).map(|(id, c)| {
+        let mut v = serde_json::to_value(c).unwrap_or_default();
+        v["value"] = serde_json::json!(get(s, &id));
+        // (what a reset puts back: a film effect's slider starts where its kind does)
+        v["default"] = serde_json::json!(default_in(s, &id).unwrap_or(c.default));
+        v["id"] = serde_json::json!(id);
+        v
+    });
+    fixed.chain(indexed).collect()
+}
+
 pub fn in_section(section: Section) -> impl Iterator<Item = &'static ControlSpec> {
     CONTROLS.iter().filter(move |c| c.section == section)
 }

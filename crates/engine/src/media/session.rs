@@ -167,7 +167,9 @@ impl crate::Session {
         // Temporary "before" settings must not replace the photo's cached develop hash.
         let settings_hash =
             if before { settings.hash64() ^ crate::files::hot_pixel_key(&settings) } else { self.media.settings_hashes.get(id, &settings) };
-        let salt = self.media.denoise_salt(id, &settings);
+        // (an edited clip's thumbnail has a key of its own: not one this engine drew before a frontend drew them, HB-769)
+        let edited_clip = !before && p.kind == MediaKind::Video && p.is_edited();
+        let salt = self.media.denoise_salt(id, &settings) ^ if edited_clip { super::clip_thumbs::EDITED_CLIP_SALT } else { 0 };
         let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
         let lens = super::quick::lens_key(&p);
         let key = settings_hash
@@ -209,6 +211,7 @@ impl crate::Session {
             server_tile: None,
             display_fit: None,
             layers: Vec::new(),
+            edited_clip,
         })
     }
 
@@ -307,6 +310,7 @@ impl crate::Session {
             server_tile: None,
             display_fit: None,
             layers: Vec::new(),
+            edited_clip: false,
         })
     }
 
@@ -375,6 +379,7 @@ impl crate::Session {
             server_tile,
             display_fit: None,
             layers: Vec::new(),
+            edited_clip: false,
         })
     }
 

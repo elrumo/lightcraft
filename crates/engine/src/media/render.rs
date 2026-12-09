@@ -58,6 +58,9 @@ pub struct RenderJob {
     /// own and drawn over this job's picture, bottom to top ([`crate::Session`] builds them with the job). Empty for
     /// every other photo.
     pub layers: Vec<LayerJob>,
+    /// An edited video clip's thumbnail or render: a frontend that draws clips' edits itself may draw its thumbnail
+    /// ([`super::set_host_clip_drawer`], HB-769).
+    pub edited_clip: bool,
 }
 
 /// One layer of a double exposure: the layer's values and the job that renders its photo (its own edits, no layers
@@ -353,7 +356,7 @@ impl RenderJob {
     }
 
     /// This job's result when it fails with `e`.
-    fn failed(&self, e: String) -> RenderResult {
+    pub(super) fn failed(&self, e: String) -> RenderResult {
         RenderResult {
             request_id: self.request_id,
             source_key: self.source_key,
@@ -502,6 +505,10 @@ impl RenderJob {
                 hdr: None,
                 frame: None,
             };
+        }
+        // an edited clip's thumbnail in the colours it plays in, when the frontend draws it
+        if let Some(r) = self.host_clip_thumb() {
+            return r;
         }
         let was_loaded = matches!(self.source, SourceRef::Loaded(_));
         // The app is closing (issue #620): nobody is left to show this, and quitting waits for the
