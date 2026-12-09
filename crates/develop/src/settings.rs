@@ -2274,6 +2274,18 @@ pub struct LocalAdjustments {
     pub blur_center_x: f64,
     #[serde(skip_serializing_if = "is_fifty")]
     pub blur_center_y: f64,
+    /// Smooth Tone, 0..100 (frequency separation, `lightcraft_pipeline::smooth`): what the mask selects has its light and
+    /// colour evened out over areas larger than [`Self::smooth_size`], while its fine detail (pores, grain, fabric) is kept.
+    /// Omitted while 0 (and the two below while at their defaults), so masks without it keep their JSON.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub smooth: f64,
+    /// Fine Detail, -100..100: the detail smaller than [`Self::smooth_size`] softened (below 0; -100 leaves only the
+    /// tone) or brought out (above 0), the tone under it left as it is.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub smooth_detail: f64,
+    /// Detail Size, 0..100 (default 50): where fine detail ends and tone starts.
+    #[serde(skip_serializing_if = "is_fifty")]
+    pub smooth_size: f64,
     /// Colour overlay (hue degrees, saturation 0..100); sat 0 = none.
     pub color_hue: f64,
     pub color_sat: f64,
@@ -2311,6 +2323,9 @@ impl Default for LocalAdjustments {
             blur_angle: 0.0,
             blur_center_x: 50.0,
             blur_center_y: 50.0,
+            smooth: 0.0,
+            smooth_detail: 0.0,
+            smooth_size: 50.0,
             color_hue: 0.0,
             color_sat: 0.0,
             amount: 100.0,

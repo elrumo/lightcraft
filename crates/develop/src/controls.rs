@@ -233,6 +233,10 @@ pub const LOCAL: &[ControlSpec] = &[
     local("blur_angle", "Angle", -90.0, 90.0, 1.0, 0, Track::Centered),
     ControlSpec { default: 50.0, ..local("blur_center_x", "Center X", 0.0, 100.0, 1.0, 0, Track::Plain) },
     ControlSpec { default: 50.0, ..local("blur_center_y", "Center Y", 0.0, 100.0, 1.0, 0, Track::Plain) },
+    // (frequency separation: the tone evened out, the fine detail kept or changed, and the size that tells them apart)
+    local("smooth", "Smooth Tone", 0.0, 100.0, 1.0, 0, Track::Plain),
+    local("smooth_detail", "Fine Detail", -100.0, 100.0, 1.0, 0, Track::Centered),
+    ControlSpec { default: 50.0, ..local("smooth_size", "Detail Size", 0.0, 100.0, 1.0, 0, Track::Plain) },
 ];
 
 /// How strongly a mask applies its adjustments (`mask.adjust {amount}`, percent).

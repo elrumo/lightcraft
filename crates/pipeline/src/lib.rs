@@ -59,6 +59,7 @@ pub mod output;
 pub mod profiles;
 pub mod redeye;
 pub mod relight;
+pub mod smooth;
 pub mod spots;
 pub mod straighten;
 pub mod tone;
@@ -556,6 +557,8 @@ pub struct Plan<'a> {
     pub blur: Option<lensblur::Setup>,
     /// Blur (Effects panel: Gaussian, lens, motion, spin, zoom; the photo's and the masks'), when it blurs anything.
     pub fx_blur: Option<blur::Setup>,
+    /// Smooth (frequency separation in masks), when a mask smooths.
+    pub smooth: Option<smooth::Setup>,
     /// Depth Map, when it draws the depth.
     pub depth_look: Option<relight::Look>,
     /// Relight, when it lights anything.
@@ -609,6 +612,7 @@ pub fn plan<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a Dev
     let mattes = lensblur::mattes_for(s, info.mattes.as_ref());
     let blur = lensblur::Setup::new(s, mattes.as_deref(), px_per_long);
     let fx_blur = blur::Setup::new(s, px_per_long);
+    let smooth = smooth::Setup::new(s, px_per_long);
     let glow = glow::Setup::new(s, px_per_long).map(|g| g.with_white(glow::source_white(info)));
     let depth_look = relight::Look::new(s, mattes.as_deref());
     let relight = relight::Setup::new(s, mattes.as_deref(), s.orientation);
@@ -648,6 +652,11 @@ pub fn plan<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a Dev
             // (and so does Blur, by how far it reads)
             let work = match &fx_blur {
                 Some(b) => grown(work, b.reach([full_w, full_h]), full_w, full_h),
+                None => work,
+            };
+            // (and so does Smooth, by its widest blur)
+            let work = match &smooth {
+                Some(m) => grown(work, m.reach(), full_w, full_h),
                 None => work,
             };
             // (and so does the glow, by how far its light spreads)
@@ -694,8 +703,8 @@ pub fn plan<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a Dev
         depth_look.as_ref().map(|l| l.key),
         // (and Flash follows Relight; one element, a tuple hashes up to twelve)
         (relight.as_ref().map(|r| (r.key, req.quality == Quality::Draft)), flash.as_ref().map(|f| (f.key, req.quality == Quality::Draft))),
-        // and Blur follows Lens Blur
-        fx_blur.as_ref().map(|b| b.key),
+        // and Blur follows Lens Blur, and Smooth follows Blur (one element: twelve is the most)
+        (fx_blur.as_ref().map(|b| b.key), smooth.as_ref().map(|m| m.key)),
         // Colorize follows the white balance, and a negative's conversion comes before it (one element: twelve is the most)
         (colorize.as_ref().map(|c| c.key), negative::active(s).then(|| format!("{:?}", s.negative))),
     ));
@@ -736,6 +745,7 @@ pub fn plan<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a Dev
         mattes,
         blur,
         fx_blur,
+        smooth,
         depth_look,
         relight,
         flash,
@@ -786,6 +796,7 @@ pub fn colour_noise<'a>(src: impl Into<PixelView<'a>>, info: &SourceInfo, p: &Pl
                 mattes: None,
                 blur: None,
                 fx_blur: None,
+                smooth: None,
                 depth_look: None,
                 relight: None,
                 flash: None,
@@ -843,8 +854,8 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
     redeye::apply(img, &p.eyes);
 }
 
-/// What follows noise reduction in the scene-linear stage, in place: Depth Map, Relight, Flash, Lens Blur, then Blur
-/// (`draft`: their interactive quality). The GPU renderer runs it on the CPU too.
+/// What follows noise reduction in the scene-linear stage, in place: Depth Map, Relight, Flash, Lens Blur, Blur, then
+/// Smooth (`draft`: their interactive quality). The GPU renderer runs it on the CPU too.
 pub fn after_denoise(img: &mut Rgb32f, p: &Plan<'_>, draft: bool) {
     if let Some(l) = &p.depth_look {
         relight::apply_look(img, l, &p.frame, p.px_per_long);
@@ -861,11 +872,14 @@ pub fn after_denoise(img: &mut Rgb32f, p: &Plan<'_>, draft: bool) {
     if let Some(b) = &p.fx_blur {
         blur::apply(img, b, &p.frame, p.origin, p.full, p.settings.light.exposure as f32, p.mattes.as_deref());
     }
+    if let Some(m) = &p.smooth {
+        smooth::apply(img, m, &p.frame, p.settings.light.exposure as f32, p.mattes.as_deref());
+    }
 }
 
 /// Whether anything follows noise reduction in the scene-linear stage ([`after_denoise`]).
 pub fn has_after_denoise(p: &Plan<'_>) -> bool {
-    p.depth_look.is_some() || p.relight.is_some() || p.flash.is_some() || p.blur.is_some() || p.fx_blur.is_some()
+    p.depth_look.is_some() || p.relight.is_some() || p.flash.is_some() || p.blur.is_some() || p.fx_blur.is_some() || p.smooth.is_some()
 }
 
 /// The settings a render of `s` for `req` uses: the HDR edit for an [`OutputDepth::F32Hdr`]
