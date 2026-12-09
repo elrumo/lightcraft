@@ -40,7 +40,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Share Edit Groups",
             [],
             None,
-            "{} → [{id, label, defaultOn, inUse}] the groups an edit can share (crop, local masks, Remove spots, red eye, depth, Lens Blur and Upright are never shared); `defaultOn` is what the checklist ticks at first; `inUse` is whether the active photo has edited that group",
+            "{} → [{id, label, defaultOn, inUse}] the groups an edit can share (crop, local masks, Remove spots, red eye, depth, Lens Blur and Perspective Correction are never shared); `defaultOn` is what the checklist ticks at first; `inUse` is whether the active photo has edited that group",
             always,
             |s, _| {
                 let default = share::default_groups();
