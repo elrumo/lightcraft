@@ -85,6 +85,48 @@ fn the_film_goes_to_the_sidecar_and_comes_back_from_one_another_app_wrote() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A scan of film's camera (from its roll's notes, or set by hand) goes to its sidecar and comes back from it on import; a
+/// digital photo's camera is its file's own and stays out of its sidecar (HB-798).
+#[test]
+fn a_scans_film_camera_goes_to_the_sidecar_and_comes_back() {
+    let scans = temp_dir("film-camera-scan");
+    let digital = temp_dir("film-camera-digital");
+    write_png(&scans.join("scan.png"), 3);
+    write_png(&digital.join("photo.png"), 4);
+    let mut s = Session::new().with_fs();
+    run(&mut s, "library.xmpPreferences", json!({"autoWrite": true}));
+    run(&mut s, "library.import", json!({"paths": [scans.to_string_lossy()]}));
+    let scan = s.catalog.photos().next().unwrap().id;
+    run(&mut s, "library.import", json!({"paths": [digital.to_string_lossy()]}));
+    let photo = s.catalog.photos().map(|p| p.id).find(|id| *id != scan).unwrap();
+
+    let shot = json!({"camera": "Nikon FM2", "lens": "Nikkor 50mm f/1.4", "focal": 50, "aperture": 8, "shutter": 0.008, "iso": 400});
+    let mut scan_meta = shot.clone();
+    scan_meta["ids"] = json!([scan.0]);
+    scan_meta["filmStock"] = json!("Ilford HP5 Plus");
+    run(&mut s, "photo.setMeta", scan_meta);
+    let text = std::fs::read_to_string(scans.join("scan.xmp")).unwrap();
+    let m = lightcraft_meta::parse_xmp(&text).unwrap().metadata;
+    assert_eq!((m.make.as_deref(), m.model.as_deref(), m.lens_model.as_deref()), (Some("Nikon"), Some("FM2"), Some("Nikkor 50mm f/1.4")), "{text}");
+    assert_eq!((m.focal_length, m.f_number, m.iso), (Some(50.0), Some(8.0), Some(400)), "{text}");
+    assert!(m.exposure_time.is_some_and(|t| (t - 0.008).abs() < 1e-9), "{text}");
+
+    let mut photo_meta = shot;
+    photo_meta["ids"] = json!([photo.0]);
+    run(&mut s, "photo.setMeta", photo_meta);
+    let text = std::fs::read_to_string(digital.join("photo.xmp")).unwrap();
+    assert!(!text.contains("tiff:Make") && !text.contains("FNumber"), "no film, no camera in the sidecar:\n{text}");
+
+    // a library that imports the scan again finds its film camera in the sidecar
+    let mut again = Session::new().with_fs();
+    run(&mut again, "library.import", json!({"paths": [scans.to_string_lossy()]}));
+    let m = &again.catalog.photos().next().unwrap().meta;
+    assert_eq!((m.camera.as_str(), m.lens.as_str(), m.film_stock()), ("Nikon FM2", "Nikkor 50mm f/1.4", "Ilford HP5 Plus"));
+    assert_eq!((m.focal_mm, m.aperture, m.iso, m.shutter.as_str()), (Some(50.0), Some(8.0), Some(400), "1/125"));
+    let _ = std::fs::remove_dir_all(&scans);
+    let _ = std::fs::remove_dir_all(&digital);
+}
+
 /// What a batch Edit Info starts from: the values the photos share, the fields they differ in, their keywords counted.
 #[test]
 fn common_meta_says_what_the_photos_share_and_where_they_differ() {

@@ -37,6 +37,7 @@ left out (and logged), never half read; one saved by a newer format is kept as i
 | `roll.apply {roll, offset?}` | writes the frames into the scans' metadata in one undo step: capture time (in the frame's zone), camera, lens, focal length, aperture, shutter, ISO (the frame's, else the speed shot at), place, the stock as the film stock (`photo.setMeta`'s `filmStock`), the note as the caption when it has none |
 
 `photo.setMeta` takes `camera`, `lens`, `focal`, `aperture`, `shutter` (seconds) and `iso` too (null clears): a new
-camera replaces the file's camera details. Exports write them as Exif; XMP sidecars don't carry them yet.
+camera replaces the file's camera details. Exports write them as Exif, and a scan's XMP sidecar carries them when it
+has a film stock (a digital photo's camera is its file's own and stays out of its sidecar); import reads them back.
 
 Tests: `crates/engine/src/tests_rolls.rs` and the checks in `crates/engine/src/rolls.rs`.

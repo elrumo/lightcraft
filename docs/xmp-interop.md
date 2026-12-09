@@ -25,6 +25,7 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Keywords | `dc:subject` (names: `Places`, `Italy`, `Rome`) and, when any keyword has levels, `lr:hierarchicalSubject` (paths: `Places\|Italy\|Rome`, with the flat keywords too) |
 | Capture time, GPS | `exif:DateTimeOriginal`, `photoshop:DateCreated`, `exif:GPSLatitude`/`GPSLongitude` |
 | Film stock (the film a scan was shot on) | `AnalogExif:Film` (AnalogExif's schema, `http://analogexif.sourceforge.net/ns`, which ExifTool reads; the schema's spelling with a trailing `#` reads too) |
+| A scan of film's camera (only a photo with a film stock: the camera, lens and exposure it was shot with) | `tiff:Make`, `tiff:Model`, `exifEX:LensModel`, `exif:FocalLength`, `exif:FNumber`, `exif:ExposureTime`, `exif:ISOSpeedRatings`; read back only from a packet with `AnalogExif:Film`, and never cleared from a sidecar that has them |
 | Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
 | Location | `lc:location` |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots and crop; a `process` number from an older LightCraft is ignored) |

@@ -194,6 +194,19 @@ impl SidecarTimes {
     }
 }
 
+/// The camera a scan of film was shot with, as its sidecar states it (`tiff:Make`/`Model`, `exifEX:LensModel`,
+/// `exif:FocalLength`, `FNumber`, `ExposureTime`, `ISOSpeedRatings`). `None` = not stated.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FilmShot {
+    pub camera: Option<String>,
+    pub lens: Option<String>,
+    pub focal: Option<f32>,
+    pub aperture: Option<f32>,
+    /// Seconds.
+    pub shutter: Option<f64>,
+    pub iso: Option<u32>,
+}
+
 /// What a sidecar (or embedded XMP packet) says about a photo. `None` = not stated.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SidecarData {
@@ -218,6 +231,9 @@ pub struct SidecarData {
     pub extended_description: Option<String>,
     /// The film a scan was shot on (`AnalogExif:Film`).
     pub film_stock: Option<String>,
+    /// The film camera's settings, read only from a packet that names a film: a scan's sidecar carries the camera it was
+    /// shot with (HB-798), where a digital photo's camera is its file's own.
+    pub film_shot: Option<FilmShot>,
     pub keywords: Option<Vec<String>>,
     pub regions: Option<Vec<lightcraft_meta::Region>>,
     /// The size the regions were drawn on, when they don't say how the photo was turned
@@ -290,6 +306,20 @@ pub enum DevelopPatch {
     Partial(Value),
 }
 
+/// The camera fields packet metadata `m` states, if any.
+fn film_shot_of(m: &lightcraft_meta::Metadata) -> Option<FilmShot> {
+    let camera = [m.make.as_deref().unwrap_or_default(), m.model.as_deref().unwrap_or_default()].join(" ").trim().to_string();
+    let shot = FilmShot {
+        camera: (!camera.is_empty()).then_some(camera),
+        lens: m.lens_model.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string),
+        focal: m.focal_length.filter(|f| f.is_finite() && *f > 0.0).map(|f| f as f32),
+        aperture: m.f_number.filter(|f| f.is_finite() && *f > 0.0).map(|f| f as f32),
+        shutter: m.exposure_time.filter(|t| t.is_finite() && *t > 0.0),
+        iso: m.iso.filter(|i| *i > 0),
+    };
+    (shot != FilmShot::default()).then_some(shot)
+}
+
 /// Parse a sidecar / XMP packet. `target` selects how a `crs:` white balance is read
 /// ([`crate::crs::Target`]: absolute Kelvin for raws with a measured illuminant, a shift from the
 /// as-shot white for everything developed relative to it).
@@ -312,6 +342,7 @@ pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Resu
         alt_text: m.alt_text.clone(),
         extended_description: m.extended_description.clone(),
         film_stock: m.film.clone(),
+        film_shot: m.film.as_ref().and_then(|_| film_shot_of(m)),
         keywords: (!m.keywords.is_empty() || !m.hierarchical_keywords.is_empty())
             .then(|| lightcraft_catalog::keywords::from_file(&m.keywords, &m.hierarchical_keywords)),
         // A sidecar that has `mwg-rs:Regions` at all (even an empty list) was written by an app that
@@ -429,6 +460,17 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
     }
     if let Some(film) = &sc.film_stock {
         m.set_film_stock(film);
+    }
+    if let Some(f) = &sc.film_shot {
+        let shot = crate::cmd::roll::Shot {
+            camera: f.camera.clone(),
+            lens: f.lens.clone(),
+            focal: f.focal.map(Some),
+            aperture: f.aperture.map(Some),
+            shutter: f.shutter.map(Some),
+            iso: f.iso.map(Some),
+        };
+        crate::cmd::roll::set_shot(m, &shot);
     }
     if let Some(k) = &sc.keywords {
         m.keywords = k.clone();
@@ -930,6 +972,16 @@ pub fn sidecar_packet_with(p: &Photo, cat: &lightcraft_catalog::Catalog, remove_
     if remove_location {
         (meta.sublocation, meta.city, meta.state, meta.country, meta.gps) = (None, None, None, None, None);
     }
+    if !p.meta.film_stock().trim().is_empty() {
+        // a scan of film: its camera is the film camera, set by hand or from its roll's notes, not the scanner that made
+        // the file, so the sidecar carries it (HB-798). A digital photo's is its file's own and stays out.
+        let (make, model) = p.meta.make_and_model();
+        (meta.make, meta.model, meta.lens_model) = (nz(make), nz(model), nz(&p.meta.lens));
+        meta.focal_length = p.meta.focal_mm.map(f64::from);
+        meta.f_number = p.meta.aperture.map(f64::from);
+        meta.exposure_time = p.meta.shutter_seconds();
+        meta.iso = p.meta.iso;
+    }
     let settings = serde_json::to_string(&*p.develop).unwrap_or_default();
     let flag = match p.flag {
         Flag::None => "none",
@@ -968,10 +1020,23 @@ pub const OWNED: &[&str] = &[
 ];
 
 /// Properties replaced only when LightCraft has a value (capture time; GPS, which LightCraft
-/// doesn't read from sidecars; the film stock, which a photo imported before LightCraft read it doesn't have):
-/// otherwise the sidecar's own value stays. Anything else LightCraft
+/// doesn't read from sidecars; the film stock, which a photo imported before LightCraft read it doesn't have; a scan of
+/// film's camera, which only a scan's sidecar carries): otherwise the sidecar's own value stays. Anything else LightCraft
 /// writes (`xmp:CreatorTool`) goes only into new sidecars.
-pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude", "AnalogExif:Film"];
+pub const OWNED_IF_STATED: &[&str] = &[
+    "exif:DateTimeOriginal",
+    "photoshop:DateCreated",
+    "exif:GPSLatitude",
+    "exif:GPSLongitude",
+    "AnalogExif:Film",
+    "tiff:Make",
+    "tiff:Model",
+    "exifEX:LensModel",
+    "exif:FocalLength",
+    "exif:FNumber",
+    "exif:ExposureTime",
+    "exif:ISOSpeedRatings",
+];
 
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {

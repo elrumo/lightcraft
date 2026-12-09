@@ -286,6 +286,16 @@ impl Meta {
         let stock = stock.trim().to_string();
         self.edit_details(|d| d.film_stock = stock);
     }
+    /// The camera's Exif make and model: the maker as the file named it when it was read, else split from `camera`
+    /// ([`camera_make_model`], for a photo from before the maker was kept: HB-284).
+    pub fn make_and_model(&self) -> (&str, &str) {
+        let maker = self.details().make.as_str();
+        if maker.is_empty() {
+            camera_make_model(&self.camera)
+        } else {
+            (maker, self.camera.strip_prefix(maker).and_then(|rest| rest.strip_prefix(' ')).unwrap_or(&self.camera))
+        }
+    }
     /// Shutter speed in seconds: the exact [`CameraDetails::exposure_time`] while `shutter` still shows it,
     /// otherwise whatever `shutter` says (set by hand, or a catalog from before the exact time was kept).
     pub fn shutter_seconds(&self) -> Option<f64> {
