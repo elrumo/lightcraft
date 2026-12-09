@@ -108,6 +108,7 @@ pub mod proof;
 pub(crate) mod read_file;
 pub mod rename;
 pub mod render_dng;
+pub mod rolls;
 pub mod scene_level;
 pub mod segment;
 pub mod share;
@@ -125,7 +126,6 @@ pub mod text;
 pub mod tiles;
 pub mod tracks;
 pub mod trips;
-pub mod rolls;
 pub mod upright_transfer;
 pub mod usage;
 pub mod video_export;
@@ -2010,6 +2010,8 @@ mod tests_photo_library;
 #[cfg(test)]
 mod tests_relight;
 #[cfg(test)]
+mod tests_rolls;
+#[cfg(test)]
 mod tests_sliders;
 #[cfg(test)]
 mod tests_sliders_raw;
@@ -2021,8 +2023,6 @@ mod tests_slow_steps;
 mod tests_tracks;
 #[cfg(test)]
 mod tests_trips;
-#[cfg(test)]
-mod tests_rolls;
 #[cfg(test)]
 mod tests_upright;
 #[cfg(test)]
