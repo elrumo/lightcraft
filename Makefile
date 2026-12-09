@@ -12,8 +12,10 @@
 # is never below the workspace version in Cargo.toml, so the image follows the app's releases, and an
 # existing version is never overwritten.
 #
-# Needs `docker login registry.eliasruiz.com` once, and a buildx that can push multi-platform
-# (Docker Desktop / OrbStack with the containerd image store).
+# Needs `docker login registry.eliasruiz.com` once. The build and push are Kiri Forge's (`kfg build --push`, which
+# reads docker's credentials; tested 2026-11-30); the version lookup still reads the registry with `docker buildx
+# imagetools`. Forge, like BuildKit, uses a base image that is in Kiri's local store for every platform, so the
+# target refuses to start while rust:1-bookworm or debian:bookworm-slim is there (`docker rmi` them).
 
 IMAGE     ?= registry.eliasruiz.com/library/lightcraft
 PLATFORMS ?= linux/amd64,linux/arm64
@@ -42,6 +44,19 @@ next_version = set -e; \
 	echo "$$v"
 
 .PHONY: push-server server-version push-server-lite server-version-lite
+
+# Local image build (no push): Kiri Forge, which rebuilds faster than BuildKit (see CLAUDE.md). Native platform
+# only; loads $(LOCAL_IMAGE):$(LOCAL_TAG) into Kiri. `make build-server-lite` leaves out the web client.
+# Pushes and multi-platform builds stay on `docker buildx` (push-server above).
+LOCAL_IMAGE ?= lightbites-server
+LOCAL_TAG   ?= dev
+.PHONY: build-server build-server-lite
+build-server-lite: LOCAL_TARGET := --target lite
+build-server build-server-lite:
+	kiri build -f apps/lightcraft-server/Dockerfile $(LOCAL_TARGET) \
+	  --build-arg SERVER_BRAND=packaging/lightbites-server/brand.env \
+	  --build-arg LIGHTCRAFT_VERSION=$(or $(VERSION),0.0.0-dev) --build-arg "LIGHTCRAFT_COMMIT=$$(git rev-parse --short=10 HEAD)" \
+	  -t $(LOCAL_IMAGE):$(LOCAL_TAG) .
 # lite: the Dockerfile's `lite` stage, in an image of its own so its versions and :latest don't mix with the full one
 push-server-lite server-version-lite: IMAGE := $(IMAGE)-lite
 push-server-lite: STAGE := lite
@@ -55,7 +70,10 @@ push-server push-server-lite:
 	fi; \
 	c=$$(git rev-parse --short=10 $(or $(REF),HEAD)); \
 	if [ -z "$(REF)" ] && [ -n "$$(git status --porcelain --untracked-files=no)" ]; then c="$$c-dirty"; fi; \
-	docker buildx build --platform $(PLATFORMS) -f apps/lightcraft-server/Dockerfile $(if $(STAGE),--target $(STAGE)) \
+	for b in rust:1-bookworm debian:bookworm-slim; do \
+	  if docker image inspect $$b >/dev/null 2>&1; then echo "$$b is in Kiri's local store: a multi-platform build would use it for every platform. Run: docker rmi $$b" >&2; exit 1; fi; \
+	done; \
+	kfg build --platform $(PLATFORMS) -f apps/lightcraft-server/Dockerfile $(if $(STAGE),--target $(STAGE)) \
 	  --build-arg "LIGHTCRAFT_VERSION=$$v" --build-arg "LIGHTCRAFT_COMMIT=$$c" \
 	  --label "org.opencontainers.image.version=$$v" -t "$(IMAGE):$$v" -t "$(IMAGE):latest" --push "$$ctx"; \
 	echo "pushed $(IMAGE):$$v (also :latest)"

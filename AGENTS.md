@@ -280,6 +280,17 @@ of it.
 - Text boxes use `crates/ui-egui/src/widgets/text_field.rs` (`TextField`), not `egui::TextEdit`: it gives every field the
   Cut / Copy / Paste / Select All menu, Esc restoring the text, and reports how an edit ended. Give each a widget id
   that is unique on screen. Older fields still on `TextEdit` move over as they are touched.
+- **Local image builds use Kiri Forge, not Docker's BuildKit** (measured 2026-11-30, `lightbites-server` `lite` image,
+  linux/arm64, one-file edit: Forge 43-47 s vs BuildKit 60-76 s; unchanged rebuild ~0.1 s vs 2-6 s; a cold build is
+  a tie, since cargo dominates). `make build-server` (or `make build-server-lite`; or `kiri build` / `kfg build`)
+  builds the server image natively and loads it into Kiri. `docker build` and `docker buildx build` still run
+  BuildKit here (Kiri's `kiri-build` builder), so don't use them for a build. Pushes and multi-platform release
+  builds (`make push-server`, `tools/release-server.sh`) use `kfg build --platform linux/amd64,linux/arm64 --push` /
+  `-o type=local` (`kiri build` itself hands those outputs to BuildKit; tested 2026-11-30 against a local registry and
+  a throwaway tag: correct manifest list, per-platform base layers, same `linux_<arch>/` output layout). Forge has the
+  same multi-platform base-image bug as BuildKit (`docker-on-kiri` memory note): a base tag in Kiri's local store is
+  used for every platform, and Forge's single-platform builds leave `rust:1-bookworm` / `debian:bookworm-slim` there.
+  The Makefile and `tools/release-server.sh` refuse to build while they are there: `docker rmi` them first.
 - Shell gotcha: `mv`/`cp` are aliased interactive here — use `/bin/mv -f` / `/bin/cp -f`.
 - **Big rebuildable data goes to the Backup drive when it is mounted** (the main drive is small and fills mid-CI):
   `~/bin/ext-storage <subpath> <fallback>` prints `/Volumes/Backup/dev-cache/<subpath>` while the drive is really
