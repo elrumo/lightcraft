@@ -78,7 +78,12 @@ to copy a conversion. Sidecars carry it in our own namespace with the rest of th
   points are found again from it; the sliders are kept.
 - `negative.info {id?}` → the analysed values, and the film base as a display colour (`baseColor`, `#rrggbb` in sRGB) for a swatch.
 - `negative.detect {id?}` → `{negative: bool, kind?}`: whether the photo looks like an unconverted colour negative
-  (orange from its clearest to its densest parts; a warm positive has neutral darks).
+  (orange from its clearest to its densest parts, its clearest as orange as a film base, orange or red nearly all over,
+  in film's narrow range of light, and with the film's clear base in view: its rebate, the gap between frames or a
+  scene's deep shadows make a ceiling of light that a positive's trailing highlights do not; clipped pixels are left
+  out). Of the 188 test photos (every test camera, warm indoor and sunset shots among them), none is offered, and none
+  comes within one check of it. A scan cropped inside the frame is not offered; it converts the same from the Negative
+  group.
 
 ## Accuracy
 

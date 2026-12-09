@@ -47,6 +47,19 @@ pub const RANGE_LIMITS: [f64; 2] = [1.0, 3.5];
 const CLIPPED: f32 = 0.998;
 /// Long edge of the proxy the analysis reads.
 const PROXY_EDGE: usize = 512;
+/// [`looks_like`]: the share of a negative's pixels (all but its densest twentieth) that are orange or red (a scene's
+/// greens and blues make a negative's dense parts magenta or brown on top of the mask), and the most its brightest
+/// twentieth is brighter than its densest (film holds a scene in a narrow range of light; a positive's shadows are far
+/// darker than its highlights).
+const LOOKS_ORANGE: f64 = 0.8;
+const LOOKS_RANGE: f32 = 40.0;
+/// [`looks_like`]: the film's clear base shows as a ceiling of light (its rebate, the gap between frames, a scene's
+/// deep shadows): its brightest pixels (the 99.5th percentile) at most this much brighter than its brightest
+/// twentieth, and at least [`LOOKS_AT_BASE`] of its pixels near them. A positive's highlights trail off instead.
+/// Measured on the 188 test photos (every test camera, the warm ones included) against simulated scans: no photo
+/// passes, nor comes within one check.
+const LOOKS_CEILING: f32 = 1.1;
+const LOOKS_AT_BASE: f64 = 0.05;
 
 /// Whether `s` converts anything: on, with the Negative section's eye on.
 pub fn active(s: &DevelopSettings) -> bool {
@@ -331,16 +344,24 @@ pub fn base_at(src: &Rgb32f, x: f64, y: f64) -> Option<[f64; 3]> {
     out.iter().all(|v| *v > MIN_T as f64).then_some(out)
 }
 
-/// Whether `src` looks like a colour negative (the photo of one, not yet converted): orange from its clearest parts to
-/// its densest, as a mask makes it. A warm positive (a sunset) has neutral darks. `None` when it does not, or the
-/// source has no usable pixel.
+/// Whether `src` looks like a colour negative (the photo of one, not yet converted), as a scan shows one and a warm
+/// positive (a lamp-lit room, a sunset) does not:
+/// - orange from its clearest parts to its densest, as a mask makes it, and its clearest as orange as a film base
+///   (green under 0.8 of red: a lamp-lit wall is paler);
+/// - orange or red nearly all over ([`LOOKS_ORANGE`]): a positive has greens, blues or neutrals;
+/// - in film's narrow range of light ([`LOOKS_RANGE`]);
+/// - with its clear base in view ([`LOOKS_CEILING`]): a scan cropped inside the frame is not offered (it converts the
+///   same from the Negative group).
+///
+/// Clipped pixels (light around the film, a sprocket hole) are left out. `None` when it does not, or the source has no
+/// usable pixel.
 pub fn looks_like(src: &Rgb32f) -> Option<NegativeKind> {
-    let px = proxy(src);
-    let mut l: Vec<f32> = px.iter().map(|(p, _)| luma(*p)).collect();
-    let (lo, hi) = (quantile(&mut l, 0.05)?, quantile(&mut l, 0.95)?);
+    let px: Vec<[f32; 3]> = proxy(src).into_iter().map(|(p, _)| p).filter(|p| p[0].max(p[1]).max(p[2]) < CLIPPED).collect();
+    let mut l: Vec<f32> = px.iter().map(|p| luma(*p)).collect();
+    let (lo, hi, top) = (quantile(&mut l, 0.05)?, quantile(&mut l, 0.95)?, quantile(&mut l, 0.995)?);
     let mean_of = |keep: &dyn Fn(f32) -> bool| {
         let (mut s, mut n) = ([0f64; 3], 0usize);
-        for (p, _) in px.iter().filter(|(p, _)| keep(luma(*p))) {
+        for p in px.iter().filter(|p| keep(luma(**p))) {
             for c in 0..3 {
                 s[c] += p[c] as f64;
             }
@@ -350,7 +371,13 @@ pub fn looks_like(src: &Rgb32f) -> Option<NegativeKind> {
     };
     let orange = |c: [f64; 3]| c[0] > 0.0 && c[0] > c[1] * 1.15 && c[1] > c[2] * 1.15 && c[2] < 0.6 * c[0];
     let (dark, bright) = (mean_of(&|v| v <= lo)?, mean_of(&|v| v >= hi)?);
-    (orange(dark) && orange(bright) && hi > lo * 1.5).then_some(NegativeKind::Color)
+    let body: Vec<&[f32; 3]> = px.iter().filter(|p| luma(**p) >= lo).collect();
+    let warm = body.iter().filter(|p| p[0] >= 0.95 * p[1] && p[2] < 0.9 * p[0]).count();
+    let all_over = !body.is_empty() && warm as f64 >= LOOKS_ORANGE * body.len() as f64;
+    let film_range = hi > lo * 1.5 && hi <= lo * LOOKS_RANGE;
+    let at_base = l.iter().filter(|v| **v >= 0.85 * top).count();
+    let base_shows = top <= hi * LOOKS_CEILING && at_base as f64 >= LOOKS_AT_BASE * l.len() as f64;
+    (orange(dark) && orange(bright) && bright[1] < 0.8 * bright[0] && all_over && film_range && base_shows).then_some(NegativeKind::Color)
 }
 
 #[cfg(test)]
@@ -542,17 +569,33 @@ mod tests {
 
     #[test]
     fn an_orange_negative_is_recognised_and_a_warm_positive_is_not() {
-        let (scene, _) = scene(120, 80);
+        let (scene, frame) = scene(120, 80);
         let mut negative = Rgb32f::new(120, 80);
         for (o, e) in negative.data.iter_mut().zip(&scene.data) {
             *o = expose(*e, [0.6; 3], [0.85, 0.48, 0.26], [1.0; 3]);
         }
         assert_eq!(looks_like(&negative), Some(NegativeKind::Color));
+        // on a light table whose light clipped around the film strip (its rebate still between that and the frame)
+        let mut lit = negative.clone();
+        for (i, p) in lit.data.iter_mut().enumerate() {
+            let (fx, fy) = ((i % 120) as f32 / 120.0, (i / 120) as f32 / 80.0);
+            if !(0.025..0.975).contains(&fx) || !(0.025..0.975).contains(&fy) {
+                *p = [1.0; 3];
+            }
+        }
+        assert_eq!(looks_like(&lit), Some(NegativeKind::Color));
         let mut warm = scene.clone();
         for p in warm.data.iter_mut() {
             *p = [p[0] * 1.3, p[1], p[2] * 0.5];
         }
         assert_eq!(looks_like(&warm), None);
+        // a lamp-lit room: warm from its shadows to its wall, as every indoor photo was taken for a negative before
+        let mut room = scene.clone();
+        for (p, inside) in room.data.iter_mut().zip(&frame) {
+            let wall = if *inside { *p } else { [0.5, 0.45, 0.4] };
+            *p = [wall[0], wall[1] * 0.72, wall[2] * 0.45];
+        }
+        assert_eq!(looks_like(&room), None);
     }
 
     #[test]

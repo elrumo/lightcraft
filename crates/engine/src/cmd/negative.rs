@@ -161,7 +161,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Looks Like a Negative",
             [],
             None,
-            "{id?} → {negative: bool, kind?: \"color\"}: whether the photo looks like an unconverted colour negative (orange from its clearest parts to its densest, as a film's mask makes it); false for a photo already converted",
+            "{id?} → {negative: bool, kind?: \"color\"}: whether the photo looks like an unconverted colour negative (orange nearly all over and from its clearest parts to its densest, as a film's mask makes it, in film's narrow range of light, with the film's clear base in view as a ceiling of light; a lamp-lit positive is not); false for a photo already converted",
             has_active,
             |s, p| {
                 const C: &str = "negative.detect";
