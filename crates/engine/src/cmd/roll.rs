@@ -199,12 +199,16 @@ fn apply_fields(o: &mut Map<String, Value>, p: &Value, c: &str) -> Result<()> {
 }
 
 /// The roll moves to status `st`: the moment it got there is noted (once), and those of the steps after it are forgotten.
+/// A step it went past without stopping (a roll sent to a lab goes from finished to developed) takes that moment too, as
+/// it was done by then at the latest (HB-801).
 fn set_status(o: &mut Map<String, Value>, st: &str) {
     let now = now_ms();
     for later in STATUSES.iter().skip(rank(st) + 1) {
         o.remove(&format!("{later}Ms"));
     }
-    o.entry(format!("{st}Ms")).or_insert(json!(now));
+    for step in STATUSES.iter().take(rank(st) + 1) {
+        o.entry(format!("{step}Ms")).or_insert(json!(now));
+    }
     o.insert("status".into(), json!(st));
 }
 
@@ -608,7 +612,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{name? (the stock's), stock?, iso? (box speed), shotAt? (the speed it is exposed at; the box speed), format? (\"35mm\"), camera?, lenses?: [name], frames? (36), note?, dev?: {..}, loadedMs?} → as roll.get. A roll of the shared `rolls` document, loaded now. Refused with `limit: …` past 1000 rolls. Not an undo step",
             always, create),
         cmd!(query "roll.update", "Edit Film Roll", [], None,
-            "{roll, name?, stock?, iso?, shotAt?, format?, camera?, lenses?, frames?, note?, status?: loaded|finished|developing|developed|scanned (notes when it got there as <status>Ms, and forgets the steps after it), dev?: {developer?, dilution?, minutes?, tempC?, lab?, notes?, ..} | null, loadedMs?} → as roll.get. Only what is given changes; null clears",
+            "{roll, name?, stock?, iso?, shotAt?, format?, camera?, lenses?, frames?, note?, status?: loaded|finished|developing|developed|scanned (notes when it got there as <status>Ms, and when a step it skips got there with the same moment, and forgets the steps after it), dev?: {developer?, dilution?, minutes?, tempC?, lab?, notes?, ..} | null, loadedMs?} → as roll.get. Only what is given changes; null clears",
             always, update),
         cmd!(query "roll.delete", "Delete Film Roll", [], None,
             "{roll} → {removed: true}: the roll and its logged frames, on this device and, through the sync, the others. Its album and scans stay. Not an undo step: ask first",

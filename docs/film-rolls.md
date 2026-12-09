@@ -26,7 +26,7 @@ left out (and logged), never half read; one saved by a newer format is kept as i
 | Command | Does |
 |---|---|
 | `roll.create {stock?, iso?, shotAt?, format?, camera?, lenses?, frames?, name?, note?}` | loads a new roll (status `loaded`, `loadedMs` now); its name defaults to the stock |
-| `roll.update {roll, ...}` | changes fields; `status` stamps `<status>Ms` and clears later stamps; `dev: null` clears |
+| `roll.update {roll, ...}` | changes fields; `status` stamps `<status>Ms` (a step it skips takes the same moment) and clears later stamps; `dev: null` clears |
 | `roll.delete {roll}` | removes the roll (its album and scans stay) |
 | `roll.list {}` | every roll, latest loaded first, without frames |
 | `roll.get {roll}` | a roll with `framesLog` and `photos` (its album's, in order) |

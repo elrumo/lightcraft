@@ -127,6 +127,12 @@ fn its_life(s: &mut Session, id: &str) {
     assert_eq!((r["status"].as_str(), r["dev"]["developer"].as_str()), (Some("developing"), Some("HC-110")));
     let r = run(s, "roll.update", json!({"roll": id, "status": "finished"}));
     assert!(r.get("developingMs").is_none() && r["finishedMs"].as_i64().is_some());
+    // straight to developed (a lab): the developing step it skipped takes the same moment (HB-801)
+    let r = run(s, "roll.update", json!({"roll": id, "status": "developed"}));
+    assert_eq!((r["status"].as_str(), r["developingMs"].as_i64()), (Some("developed"), r["developedMs"].as_i64()));
+    assert!(r["developedMs"].as_i64().is_some());
+    let r = run(s, "roll.update", json!({"roll": id, "status": "finished"}));
+    assert!(r.get("developingMs").is_none() && r.get("developedMs").is_none());
     assert!(err(s, "roll.update", json!({"roll": id, "status": "lost"})).contains("status"));
     assert!(err(s, "roll.update", json!({"roll": id, "name": " "})).contains("empty"));
     assert!(err(s, "roll.update", json!({"roll": id, "iso": 0})).contains("film speed"));
