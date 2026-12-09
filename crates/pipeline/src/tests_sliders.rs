@@ -188,9 +188,10 @@ const DIRECTION: &[(&str, Metric, i8)] = &[
     ("bw.magenta", Metric::Luma, 1),
 ];
 
-/// A hue that goes all the way round: its top end is its default again.
+/// A control that goes all the way round (a hue, the flash's angle: 0 to 360): its top end is its bottom end again, so
+/// the last stretch comes back towards the default.
 fn wraps(c: &controls::ControlSpec, end: f64) -> bool {
-    c.id.ends_with(".hue") && c.id.starts_with("grading.") && end == c.max
+    end == c.max && c.min == 0.0 && c.max == 360.0
 }
 
 fn base_for(c: &controls::ControlSpec) -> DevelopSettings {
