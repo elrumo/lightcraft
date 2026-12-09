@@ -78,6 +78,13 @@ too: they show on its poster frame like on a photo and are applied to every pict
   lower rate holds each picture longer, a film's cadence (24, 18 for Super 8, 12). `motionBlur` asks a frontend that can blur
   each picture along its motion to do so. One undo step. `video.source` says these five (`speed`, `smooth`, `volume`, `fps`,
   `motionBlur`); `video.info`'s `fps` stays the file's own.
+- `video.setStabilize {id?, strength}` and `video.setDenoise {id?, strength}`: how much a frontend steadies the clip's camera
+  and takes the noise out of its pictures with the pictures around each one (temporal noise reduction), 0 to 100 (`null` or 0:
+  none; `stabilize` and `denoise` in its `video` settings, written only while set). A slider's steps in a row are one undo
+  step. Both are a native frontend's work, done on the clip's pictures before its develop settings: it measures how the camera
+  moved (image registration from each picture to the one before), smooths that path and moves each picture onto it, zoomed in
+  to hide the edges that uncovers, and filters the noise with the system's temporal filter or a recursive one of its own. This
+  engine's `video.export` does neither, and `video.source` / `video.info` say both.
 - `video.frame {time?, edits?}`: one picture; with `edits` as an export shows it (develop settings and crop applied), without
   as recorded. No `time` is the poster frame the clip was given, else the library's pick; the answer's `time` says which, so a
   frontend that draws a paused clip itself shows the same picture.
@@ -461,6 +468,7 @@ Photo movies) have not been tried.
 
 | Date | Change |
 |---|---|
+| 2026-12-09 | `video.setStabilize` and `video.setDenoise` (`VideoEdit.stabilize`, `VideoEdit.denoise`: a native frontend steadies a clip and filters its noise over time). |
 | 2026-12-08 | An edited clip's thumbnail can be a native frontend's picture (`media::set_host_clip_drawer`), in the colours the clip plays in. |
 | 2026-12-08 | Masks and Lens Blur on a clip: `mask.setFollow` (`Mask.follow`), `depth.estimatePicture`; a native frontend tracks masks and reads depth per picture. |
 | 2026-12-08 | `video.setSpeed`, `video.setVolume` and `video.setFrameRate` (speed with smooth slow motion, sound level, frame rate with motion blur; the export retimes the pictures). |

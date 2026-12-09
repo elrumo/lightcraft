@@ -469,6 +469,44 @@ fn a_frame_can_be_asked_for_with_the_edits() {
 }
 
 #[test]
+fn stabilize_and_denoise_are_clip_edits_of_one_undo_step_per_drag() {
+    let (mut s, clip, still, _dir) = with_clip("process");
+    let source = |s: &mut Session| s.execute("video.source", &json!({"id": clip.0})).unwrap();
+    let r = source(&mut s);
+    assert_eq!((r["stabilize"].as_f64(), r["denoise"].as_f64()), (Some(0.0), Some(0.0)), "{r}");
+    // a slider's steps are one undo step, kept in the clip's own edits
+    let steps = s.undo.len();
+    for v in [10, 30, 45] {
+        s.execute("video.setStabilize", &json!({"id": clip.0, "strength": v})).unwrap();
+    }
+    let r = s.execute("video.setDenoise", &json!({"id": clip.0, "strength": 60})).unwrap();
+    assert_eq!((r["strength"].as_f64(), r["changed"].as_bool()), (Some(60.0), Some(true)), "{r}");
+    assert_eq!(s.undo.len(), steps + 2);
+    let r = source(&mut s);
+    assert_eq!((r["stabilize"].as_f64(), r["denoise"].as_f64()), (Some(45.0), Some(60.0)), "{r}");
+    let json = serde_json::to_string(&*s.develop_of(clip).unwrap()).unwrap();
+    assert!(json.contains(r#""video":{"stabilize":45.0,"denoise":60.0}"#), "{json}");
+    assert_eq!(s.catalog.photo(clip).unwrap().history.last().map(|h| h.label.as_str()), Some("Video Noise Reduction"));
+    // the same again changes nothing; 0 or null takes it out, and with nothing else the clip has no edits of its own
+    assert_eq!(s.execute("video.setDenoise", &json!({"id": clip.0, "strength": 60})).unwrap()["changed"].as_bool(), Some(false));
+    s.execute("video.setStabilize", &json!({"id": clip.0, "strength": 0})).unwrap();
+    s.execute("video.setDenoise", &json!({"id": clip.0, "strength": null})).unwrap();
+    assert!(s.develop_of(clip).unwrap().video.is_none());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(source(&mut s)["denoise"].as_f64(), Some(60.0));
+    // refused: out of range, not a number, nothing asked, not a clip
+    for (c, bad) in [
+        ("video.setStabilize", json!({"id": clip.0, "strength": 101})),
+        ("video.setStabilize", json!({"id": clip.0, "strength": -1})),
+        ("video.setDenoise", json!({"id": clip.0, "strength": "max"})),
+        ("video.setDenoise", json!({"id": clip.0})),
+        ("video.setStabilize", json!({"id": still.0, "strength": 50})),
+    ] {
+        assert!(s.execute(c, &bad).is_err(), "{c} {bad}");
+    }
+}
+
+#[test]
 fn a_clip_film_preset_gives_a_clip_its_frame_rate_and_a_photo_only_its_film() {
     let (mut s, clip, still, _dir) = with_clip("clip-film-preset");
     s.execute("preset.apply", &json!({"id": "lc.clip-holiday-reel", "ids": [clip.0, still.0]})).unwrap();

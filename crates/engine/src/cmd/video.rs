@@ -55,6 +55,8 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
         "trimEnd": edit.trim_end,
         "cover": edit.cover,
         "muted": edit.muted,
+        "stabilize": edit.stabilize.unwrap_or(0.0),
+        "denoise": edit.denoise.unwrap_or(0.0),
     }))
 }
 
@@ -309,6 +311,29 @@ fn set_frame_rate(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"photo": id.0, "fps": v.fps, "motionBlur": v.motion_blur, "changed": changed}))
 }
 
+fn set_stabilize(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "video.setStabilize";
+    let (id, _) = clip_target(s, C, p)?;
+    if p.get("strength").is_none() {
+        return Err(bad(C, "pass `strength`: 0 to 100 (null or 0: not steadied)"));
+    }
+    let strength = level(p, "strength", C, lightcraft_develop::VideoEdit::STRENGTH, Some(0.0))?;
+    // (a slider sends a step per move: the steps of one drag are one undo step)
+    let (v, changed) = change_video(s, C, id, "Stabilize Video", true, |v| v.stabilize = strength)?;
+    Ok(json!({"photo": id.0, "strength": v.stabilize.unwrap_or(0.0), "changed": changed}))
+}
+
+fn set_denoise(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "video.setDenoise";
+    let (id, _) = clip_target(s, C, p)?;
+    if p.get("strength").is_none() {
+        return Err(bad(C, "pass `strength`: 0 to 100 (null or 0: none)"));
+    }
+    let strength = level(p, "strength", C, lightcraft_develop::VideoEdit::STRENGTH, Some(0.0))?;
+    let (v, changed) = change_video(s, C, id, "Video Noise Reduction", true, |v| v.denoise = strength)?;
+    Ok(json!({"photo": id.0, "strength": v.denoise.unwrap_or(0.0), "changed": changed}))
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "video.export";
     #[cfg(target_arch = "wasm32")]
@@ -360,6 +385,8 @@ fn source(s: &mut Session, p: &Value) -> Result<Value> {
         "volume": edit.volume.unwrap_or(1.0),
         "fps": edit.fps,
         "motionBlur": edit.motion_blur,
+        "stabilize": edit.stabilize.unwrap_or(0.0),
+        "denoise": edit.denoise.unwrap_or(0.0),
     }))
 }
 
@@ -420,6 +447,24 @@ pub fn specs() -> Vec<CommandSpec> {
             set_frame_rate
         ),
         cmd!(
+            "video.setStabilize",
+            "Stabilize Video",
+            [],
+            None,
+            "{id?, strength: 0–100 | null} → {photo, strength, changed} — how much a frontend steadies a video clip's camera as it plays and is exported (null or 0: not at all): it measures how the camera moved, smooths that path and moves each picture onto it, zoomed in to hide the edges that uncovers (more strength, a steadier picture and a tighter one). This engine's own `video.export` doesn't steady a clip. Steps of one clip in a row, with nothing else between, are one undo step (a slider's drag)",
+            always,
+            set_stabilize
+        ),
+        cmd!(
+            "video.setDenoise",
+            "Video Noise Reduction",
+            [],
+            None,
+            "{id?, strength: 0–100 | null} → {photo, strength, changed} — how much noise a frontend takes out of a video clip's pictures with the pictures around each one (temporal noise reduction; null or 0: none), as it plays and is exported; apart from the develop settings' noise reduction, which works within each picture. This engine's own `video.export` doesn't do it. Steps of one clip in a row, with nothing else between, are one undo step (a slider's drag)",
+            always,
+            set_denoise
+        ),
+        cmd!(
             "video.export",
             "Export Video",
             [],
@@ -442,7 +487,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Video Source",
             [],
             None,
-            "{id?} → {photo, path, available, remote, duration, trimStart, trimEnd, cover, muted, speed, smooth, volume, fps, motionBlur} — where a video clip can be played from (and, from the library alone, how it is trimmed): `path` is its file on this computer (null when it is not here: `remote` says it is a synced clip whose original is still on the server, which `sync.downloadOriginals` brings)",
+            "{id?} → {photo, path, available, remote, duration, trimStart, trimEnd, cover, muted, speed, smooth, volume, fps, motionBlur, stabilize, denoise} — where a video clip can be played from (and, from the library alone, how it is trimmed): `path` is its file on this computer (null when it is not here: `remote` says it is a synced clip whose original is still on the server, which `sync.downloadOriginals` brings)",
             always,
             source
         ),
@@ -451,7 +496,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Video Info",
             [],
             None,
-            "{id?} → {photo, duration, width, height, rotation, fps, codec, bitDepth, hdr, hasAudio, frames, created, gps, make, model, unsupported, trimStart, trimEnd, cover, muted} — what a video clip's file says about itself, read in place (the active photo when `id` is left out). `unsupported` says why this version can't show its pictures (a codec that isn't built in), else null",
+            "{id?} → {photo, duration, width, height, rotation, fps, codec, bitDepth, hdr, hasAudio, frames, created, gps, make, model, unsupported, trimStart, trimEnd, cover, muted, stabilize, denoise} — what a video clip's file says about itself, read in place (the active photo when `id` is left out). `unsupported` says why this version can't show its pictures (a codec that isn't built in), else null",
             always,
             info
         ),

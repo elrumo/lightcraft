@@ -306,6 +306,14 @@ pub struct VideoEdit {
     /// Each picture is blurred along its motion (a frontend's motion blur; none where there is none). Not written while off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub motion_blur: bool,
+    /// How much the camera is steadied, 0 to 100 (`None`: not at all; a frontend's stabilisation): the camera's path through the clip is
+    /// measured and smoothed, and each picture is moved onto the smoothed path, zoomed in to hide the edges that uncovers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stabilize: Option<f64>,
+    /// How much noise is taken out of the pictures with the pictures around each one, 0 to 100 (`None`: none; a frontend's temporal
+    /// noise reduction). Apart from the develop settings' noise reduction, which works within each picture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denoise: Option<f64>,
 }
 
 impl VideoEdit {
@@ -313,6 +321,8 @@ impl VideoEdit {
     pub const SPEEDS: std::ops::RangeInclusive<f64> = 0.25..=4.0;
     /// The lowest and highest frame rate a clip may be given.
     pub const FPS: std::ops::RangeInclusive<f64> = 1.0..=120.0;
+    /// The range of `stabilize` and `denoise`.
+    pub const STRENGTH: std::ops::RangeInclusive<f64> = 0.0..=100.0;
 
     /// Nothing is edited.
     pub fn is_empty(&self) -> bool {
@@ -325,6 +335,8 @@ impl VideoEdit {
             && self.volume.is_none()
             && self.fps.is_none()
             && !self.motion_blur
+            && self.stabilize.is_none()
+            && self.denoise.is_none()
     }
 
     /// How fast the clip plays: its speed, else 1 (a stored value out of range is held to it).

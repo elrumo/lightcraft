@@ -36,14 +36,14 @@ cited here still exists. Formerly docs/parity.md.
 | H. Crop & rotate (CROP) | 10 | 3 | 0 | 0 | 8/8 (100%) | 2/4 (50%) |
 | I. Remove / healing (REM) | 8 | 2 | 2 | 1 | 4/4 (100%) | 2/3 (67%) |
 | J. Red eye (EYE) | 2 | 0 | 0 | 0 | — | 1/1 (100%) |
-| K. Masking (MASK) | 16 | 5 | 4 | 0 | 7/8 (88%) | 7/7 (100%) |
+| K. Masking (MASK) | 16 | 6 | 4 | 0 | 7/8 (88%) | 7/7 (100%) |
 | L. Presets (PRE) | 6 | 0 | 1 | 1 | 2/2 (100%) | 2/2 (100%) |
 | M. Versions & history (VER) | 5 | 0 | 0 | 0 | 1/1 (100%) | 3/3 (100%) |
 | N. Copy / paste / sync (SYNC) | 5 | 0 | 0 | 0 | 3/3 (100%) | 1/1 (100%) |
 | O. Merge (MERGE) | 3 | 1 | 0 | 0 | — | — |
 | P. Enhance (ENH) | 0 | 1 | 1 | 0 | — | — |
 | Q. HDR (HDR) | 3 | 3 | 0 | 0 | — | — |
-| R. Video (VID) | 1 | 6 | 1 | 1 | — | 0/3 (0%) |
+| R. Video (VID) | 1 | 7 | 1 | 1 | — | 0/3 (0%) |
 | S. Export (EXP) | 15 | 5 | 0 | 0 | 7/7 (100%) | 6/8 (75%) |
 | T. Share (SHARE) | 0 | 0 | 0 | 4 | — | — |
 | U. Map & location (MAP) | 0 | 11 | 0 | 0 | — | 0/1 (0%) |
@@ -53,9 +53,9 @@ cited here still exists. Formerly docs/parity.md.
 | Y. Menus | 90 | 2 | 3 | 5 | 47/47 (100%) | 25/25 (100%) |
 | Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 40 | 29 | 19 | 8 | — | 22/27 (81%) |
-| **Total** | 430 | 110 | 41 | 27 | 194/203 (96%) | 146/170 (86%) |
+| **Total** | 430 | 112 | 41 | 27 | 194/203 (96%) | 146/170 (86%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.5%** of 581 in-scope rows — P0 97.8% of 203 · P1 92.4% of 170 · P2 62.4% of 193.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.4%** of 583 in-scope rows — P0 97.8% of 203 · P1 92.4% of 170 · P2 62.4% of 194.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
@@ -397,6 +397,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 | LR-VID-EDIT | Edits on video | P2 | 🟡 | `cmd:video.frame`, `cmd:video.export`, `cmd:mask.setFollow`, `cmd:depth.estimatePicture`, `path:crates/engine/src/video_export.rs` | a clip's develop settings show on its poster frame and are applied to every picture of an export (`video.frame {edits}` shows any picture as exported). Masks and Lens Blur on a clip are a native frontend's: its AI selections are found again on each picture, a mask marked to follow (`Mask.follow`) is tracked through the clip, and Lens Blur reads a depth per picture (`depth.estimatePicture`, or the clip's own cinematic depth). Missing: seeing the edits while a clip plays (a preview file is rendered instead), per-frame deflicker of dehaze / auto tone, masks that follow a subject or depth per picture in the engine's own export |
 | LR-VID-MUTE | Mute and volume (this fork) | — | ✅ | `cmd:video.setMuted`, `cmd:video.setVolume`, `path:crates/engine/src/video_export.rs`, `path:crates/engine/src/tests_video.rs` | the clip plays and is exported without its sound (`VideoEdit.muted`), or at a level of 0 to 100 % (`VideoEdit.volume`, a slider's drag one undo step): synced; a native frontend's player and writer honour both. The engine's export copies the sound, so it writes none at 0 and the recorded level otherwise. Missing: a desktop (egui) control, a level above 100 % |
 | LR-VID-SPEED | Speed and frame rate (this fork) | — | 🟡 | `cmd:video.setSpeed`, `cmd:video.setFrameRate`, `path:crates/engine/src/video_export.rs`, `path:crates/engine/src/tests_video.rs` | a clip plays and is exported at 0.25x to 4x (`VideoEdit.speed`, the trim in the clip's own seconds) and at a frame rate of its own (`VideoEdit.fps`: pictures held or dropped, a film's cadence), each one undo step, synced. `smooth` (pictures made between, for slow motion) and `motion_blur` are a native frontend's (frame interpolation and motion blur by the system); the engine's export holds pictures and writes no sound at another speed. Missing: a desktop (egui) control, speed ramps, sound retimed by the engine |
+| LR-VID-STAB | Stabilisation and temporal noise reduction (this fork) | — | 🟡 | `cmd:video.setStabilize`, `cmd:video.setDenoise`, `path:crates/engine/src/tests_video.rs` | how much a clip is steadied and how much noise is taken out of its pictures with the pictures around each one (`VideoEdit.stabilize`, `VideoEdit.denoise`, 0 to 100, a slider's drag one undo step), synced. The work is a native frontend's (camera path from image registration, smoothed, each picture moved onto it and zoomed to hide the edges; the system's temporal noise filter or a recursive one); the engine's export does neither. Missing: a desktop (egui) control, the engine's own stabilisation and temporal noise reduction |
 | LR-VID-COVER | Cover frame | P2 | 🟡 | `cmd:video.setCover`, `path:crates/engine/src/media.rs` (`clip_cover`), `path:crates/engine/src/files.rs` (`at_time`) | the poster frame chosen: the grid, the loupe and the local previews show it, one undo step. Missing: the sync server's previews still show the library's own pick (a changed frame needs a preview of its own), a desktop (egui) control |
 | LR-VID-EXPORT | Video export | P2 | 🟡 | `cmd:video.export`, `cmd:video.exportStatus`, `path:crates/video/src/encode.rs`, `path:crates/engine/src/video_export.rs`, `path:docs/video.md` | H.264 in MP4 with the edits, the trim, a size and a quality, the sound copied, in the background with a row in the activity stack. Pure-Rust software encoding only; the Mac's hardware H.264 / HEVC encoder was measured against it (30x faster, 140-300x less CPU time: docs/video.md, Hardware video) and is not adopted yet. Missing: HEVC / ProRes, HDR, presets, an export dialog on the desktop (egui) |
 | LR-VID-PHOTO2VIDEO | Photo to video (generative) | OOS | 🚫 | | |
