@@ -3863,6 +3863,7 @@ fn smart_preview_status_names_a_synced_photos_mini_preview() {
 /// with this engine's facts; the proxy reads back with the frontend's pixels.
 #[test]
 fn smart_previews_of_a_raw_take_a_frontends_development() {
+    let _turn = crate::smart::DEVELOPER_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use std::sync::Arc;
     let src = temp_dir("smart-host-src");
     let lib = temp_dir("smart-host-lib");

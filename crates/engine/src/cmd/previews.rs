@@ -645,6 +645,36 @@ fn original_only(source: crate::media::SourceRef) -> Option<crate::media::Source
     }
 }
 
+/// What a frontend's development of `source` takes this engine's facts from ([`crate::smart::host_preview`]): its raw file decoded
+/// at `max_edge` (with no smart preview standing in and no denoised twin), or the picture of it already decoded; `None` for
+/// anything else.
+#[cfg(not(target_arch = "wasm32"))]
+fn raw_file_at(source: &crate::media::SourceRef, max_edge: usize) -> Option<crate::media::SourceRef> {
+    use crate::media::SourceRef;
+    match source {
+        SourceRef::File { path, loader, camera_profile, outliers, catalogued, .. }
+            if std::path::Path::new(path)
+                .extension()
+                .is_some_and(|e| crate::import::RAW_EXTENSIONS.contains(&e.to_string_lossy().to_lowercase().as_str())) =>
+        {
+            Some(SourceRef::File {
+                path: path.clone(),
+                max_edge,
+                loader: loader.clone(),
+                fallback: None,
+                denoise: None,
+                camera_profile: camera_profile.clone(),
+                outliers: *outliers,
+                reduced: None,
+                catalogued: *catalogued,
+                compact: None,
+            })
+        }
+        SourceRef::Loaded(d) if !d.from_proxy => Some(source.clone()),
+        _ => None,
+    }
+}
+
 /// The file-system half of Build / Discard Smart Previews (runs on a worker thread in the app).
 /// `custom`: the folder was chosen (on another drive, perhaps): it must be there, it is never
 /// recreated. With `state`, progress and cancel.
@@ -698,12 +728,20 @@ fn smart_run(
                 let clip = original.as_deref().filter(|o| crate::files::is_video_file(std::path::Path::new(o)) && std::path::Path::new(o).is_file());
                 let r = match clip {
                     Some(o) => crate::smart::encode_pair_video(o, crate::cloud_sync::MINI_EDGE).map(|(smart, _)| smart),
-                    None => source.ok_or_else(|| "nothing to build from".to_string()).and_then(|s| s.load_source()).and_then(|src| {
-                        let info = src.info_or(Default::default());
-                        let image = src.image.to_f32();
-                        // (a raw decoded from its original: the frontend's development of it, when it has one; never a picture made from a proxy)
-                        let host = original.as_deref().filter(|_| !src.from_proxy).and_then(|o| crate::smart::host_picture(o, &image, &info));
-                        crate::smart::encode(host.as_ref().unwrap_or(&image), Some(&info))
+                    None => source.ok_or_else(|| "nothing to build from".to_string()).and_then(|s| {
+                        // (a raw read from its original: the frontend's development of it, when it has one, with this engine's facts from
+                        // a decode at thumbnail size; never a picture made from a proxy)
+                        let edge = crate::media::SourceLevel::Preview.max_edge();
+                        let hosted = original.as_deref().and_then(|o| {
+                            crate::smart::host_preview(o, edge, |max_edge| {
+                                let src = raw_file_at(&s, max_edge).ok_or("not a raw file")?.load_source()?;
+                                Ok((std::sync::Arc::unwrap_or_clone(src.image.to_f32()), src.info_or(Default::default())))
+                            })
+                        });
+                        match hosted {
+                            Some((image, info)) => crate::smart::encode(&image, Some(&info)),
+                            None => s.load_source().and_then(|src| crate::smart::encode(&src.image.to_f32(), Some(&src.info_or(Default::default())))),
+                        }
                     }),
                 }
                 .and_then(|b| {

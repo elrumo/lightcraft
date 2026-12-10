@@ -493,6 +493,7 @@ fn a_proxy_from_an_older_encode_is_stale() {
 /// another frame or a file that is not a raw leave this engine's picture.
 #[test]
 fn a_frontends_development_is_a_raw_previews_picture_with_the_engines_facts() {
+    let _turn = crate::smart::DEVELOPER_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dng = crate::tests::xmp::synthetic_dng_with(None, lightcraft_meta::Metadata::default());
     let png = lightcraft_codecs::encode_png(
@@ -512,7 +513,8 @@ fn a_frontends_development_is_a_raw_previews_picture_with_the_engines_facts() {
     set_host_developer(Some(Arc::new(move |ask: &HostDevelop<'_>| {
         if ask.original == g {
             seen.fetch_add(1, Ordering::Relaxed);
-            assert_eq!(ask.edge, w.max(h));
+            // (at most the preview's size: a raw this small comes back at its own)
+            assert_eq!(ask.edge, crate::media::SourceLevel::Preview.max_edge());
             assert!(ask.reference.get("level").is_some() && ask.reference.get("colour").is_some(), "{}", ask.reference);
             Ok(Rgb32f { width: w, height: h, data: vec![[0.25, 0.25, 0.25]; w * h] })
         } else if ask.original == sq {
@@ -540,7 +542,9 @@ fn a_frontends_development_is_a_raw_previews_picture_with_the_engines_facts() {
         let nl = rest.iter().position(|c| *c == b'\n').unwrap();
         serde_json::from_slice::<serde_json::Value>(&rest[..nl]).unwrap()["scale"].as_f64().unwrap()
     };
-    assert_eq!(scale(&lit), scale(&core_smart), "the lamp at this engine's top");
+    // (this engine's top on the thumbnail-size decode the facts are measured on)
+    let thumb = crate::files::load_bytes_for(&dng, crate::media::SourceLevel::Thumb.max_edge(), None).unwrap().0;
+    assert_eq!(scale(&lit), f64::from(scale_of(&thumb)), "the lamp at this engine's top");
     let shadows = decode(&lit).unwrap().0;
     assert!(shadows.data[w * h / 2..].iter().all(|c| c.iter().all(|v| (0.0035..0.0065).contains(v))), "{:?}", &shadows.data[w * h / 2..][..4]);
     assert_eq!(asked.load(Ordering::Relaxed), 1, "asked once, for the raw only");
@@ -557,6 +561,7 @@ fn a_frontends_development_is_a_raw_previews_picture_with_the_engines_facts() {
 /// A clip's previews are the frontend's picture of this engine's poster frame, asked for by its time; without one, this engine's.
 #[test]
 fn a_frontends_poster_frame_is_a_clips_previews_picture() {
+    let _turn = crate::smart::DEVELOPER_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = temp("host-poster");
     let clip = dir.join("clip.mp4");
     std::fs::write(&clip, lightcraft_video::testdata::clip(20, 10, 2)).unwrap();
@@ -604,4 +609,44 @@ fn a_preview_is_the_same_on_one_thread_or_many() {
     )
     .unwrap();
     assert!(one.windows(jpg.len()).any(|w| w == jpg.as_slice()), "the JPEG of the step done pixel by pixel");
+}
+
+/// Card #850: a raw a frontend develops is decoded here at thumbnail size only (for its facts and the reference the frontend's
+/// light and colour are brought to), the frontend is asked for the preview's size, and its picture is kept; when it gives none,
+/// this engine develops the preview itself; with no developer, nothing is decoded.
+#[test]
+fn a_raw_the_frontend_develops_is_decoded_here_at_thumbnail_size_only() {
+    let _turn = DEVELOPER_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (w, h) = (1600usize, 1200usize);
+    let data = (0..w * h).map(|i| (300 + ((i % w) * 5 + (i / w) * 7) % 12_000) as u16).collect();
+    let dng = crate::tests::xmp::synthetic_dng_of(w, h, "RGGB", data, None, lightcraft_meta::Metadata::default());
+    let path = format!("/nowhere/host-thumb-{}.dng", std::process::id());
+    let decodes = std::sync::Mutex::new(Vec::new());
+    let decode = |max_edge| {
+        decodes.lock().unwrap().push(max_edge);
+        crate::files::load_bytes_for(&dng, max_edge, None)
+    };
+    let preview = crate::media::SourceLevel::Preview.max_edge();
+    set_host_developer(None);
+    assert!(host_preview(&path, preview, decode).is_none());
+    assert!(decodes.lock().unwrap().is_empty(), "no developer: nothing decoded");
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let mine = path.clone();
+    set_host_developer(Some(Arc::new(move |ask: &HostDevelop<'_>| {
+        seen.lock().unwrap().push((ask.original == mine, ask.edge, ask.reference["level"].is_array()));
+        if ask.original != mine {
+            return Err("not this test's".into());
+        }
+        Ok(Rgb32f { width: w, height: h, data: vec![[0.3; 3]; w * h] })
+    })));
+    let hosted = host_preview(&path, preview, decode);
+    let failed = host_preview("/nowhere/another.dng", preview, decode);
+    set_host_developer(None);
+    let (picture, info) = hosted.expect("the frontend's picture");
+    assert_eq!((picture.width, picture.height), (w, h));
+    assert!(picture.data.iter().all(|c| (c[0] - 0.3).abs() < 1e-6) && info.raw, "the frontend's pixels with this engine's facts");
+    assert_eq!(*decodes.lock().unwrap(), [crate::media::SourceLevel::Thumb.max_edge(); 2], "decoded at thumbnail size only");
+    assert_eq!(*asked.lock().unwrap(), [(true, preview, true), (false, preview, true)], "asked for the preview's size, with a level");
+    assert!(failed.is_none(), "no picture: this engine develops the preview");
 }

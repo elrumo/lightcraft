@@ -313,10 +313,10 @@ pub fn encode_pair(original: &[u8], mini_edge: usize, catalogued: crate::media::
 pub struct HostDevelop<'a> {
     /// The original's path.
     pub original: &'a str,
-    /// The long edge to develop it to: this engine's picture's.
+    /// The long edge to develop it to, at most: a raw (or clip) smaller than that is developed at its own size, never enlarged.
     pub edge: usize,
-    /// `photo.cameraTone`'s answer for this engine's picture (`{tone, level, colour}`): what the frontend brings its light and
-    /// colour to, as it does for a raw it draws itself. `null` for a clip.
+    /// `photo.cameraTone`'s answer for this engine's picture (`{tone, level, colour}`, measured on its thumbnail-size decode of the
+    /// raw): what the frontend brings its light and colour to, as it does for a raw it draws itself. `null` for a clip.
     pub reference: serde_json::Value,
     /// For a video clip: the poster frame's time in the clip, in seconds of presentation time. The frontend gives that picture
     /// (linear Rec. 2020, upright), or none for a clip whose frames it would show otherwise than this engine (an HDR one).
@@ -326,6 +326,10 @@ pub struct HostDevelop<'a> {
 /// A frontend's development of a raw as a preview's picture: scene-linear Rec. 2020, oriented, about `edge` on its long side.
 pub type HostDeveloper = dyn Fn(&HostDevelop<'_>) -> Result<Rgb32f, String> + Send + Sync;
 
+/// Tests that set the process's one developer ([`set_host_developer`]) take turns.
+#[cfg(test)]
+pub(crate) static DEVELOPER_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn host_developer() -> &'static std::sync::RwLock<Option<Arc<HostDeveloper>>> {
     static SLOT: std::sync::OnceLock<std::sync::RwLock<Option<Arc<HostDeveloper>>>> = std::sync::OnceLock::new();
     SLOT.get_or_init(Default::default)
@@ -334,15 +338,33 @@ fn host_developer() -> &'static std::sync::RwLock<Option<Arc<HostDeveloper>>> {
 /// Have a frontend that develops raws itself (a native one, through Core Image) make the pixels of the raws' previews this
 /// process builds from a file ([`encode_pair_of`]), so a photo shows the same development whether its original is on the
 /// device or not. This engine still decodes the file for its facts (the camera look, local tone mapping, the colour model,
-/// mattes, white balance), which go in the preview as before, and its own picture is used when the frontend gives none or
-/// one of another frame. `None`: this engine's pixels.
+/// mattes, white balance), which go in the preview as before, at thumbnail size ([`host_preview`]); it develops the raw at
+/// preview size itself when the frontend gives no picture or one of another frame. `None`: this engine's pixels.
 pub fn set_host_developer(developer: Option<Arc<HostDeveloper>>) {
     *host_developer().write().unwrap_or_else(std::sync::PoisonError::into_inner) = developer;
 }
 
-/// The frontend's picture of the raw at `path` in place of `core`, when a developer is set ([`set_host_developer`]) and it gives
-/// one of the same frame. `None`: keep `core`.
-pub(crate) fn host_picture(path: &str, core: &Rgb32f, info: &SourceInfo) -> Option<Rgb32f> {
+/// A raw's preview picture by the frontend's developer ([`set_host_developer`]), at most `edge` on its long side, and the facts it
+/// is written with. `decode(max_edge)` is this engine's decode of the file, asked for at thumbnail size only: the facts and the
+/// reference the frontend brings its light and colour to are all it is for here (card #850: a development at preview size, half
+/// the CPU of each preview, was thrown away). `None` when no developer is set (nothing is decoded), or the file is no raw or the
+/// developer gives no picture of its frame: this engine then develops the preview itself.
+pub(crate) fn host_preview(
+    path: &str,
+    edge: usize,
+    decode: impl FnOnce(usize) -> Result<(Rgb32f, SourceInfo), String>,
+) -> Option<(Rgb32f, SourceInfo)> {
+    if host_developer().read().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
+        return None;
+    }
+    let (small, info) = decode(crate::media::SourceLevel::Thumb.max_edge()).ok()?;
+    host_picture(path, &small, edge, &info).map(|picture| (picture, info))
+}
+
+/// The frontend's picture of the raw at `path`, at most `edge` on its long side, in place of this engine's `core` (a picture of the
+/// same frame at any size), when a developer is set ([`set_host_developer`]) and it gives one of that frame. `None`: keep this
+/// engine's.
+fn host_picture(path: &str, core: &Rgb32f, edge: usize, info: &SourceInfo) -> Option<Rgb32f> {
     // (only a raw this engine developed: an embedded JPEG stand-in carries no raw facts to render a development against)
     if !info.raw {
         return None;
@@ -354,7 +376,7 @@ pub(crate) fn host_picture(path: &str, core: &Rgb32f, info: &SourceInfo) -> Opti
         "level": crate::scene_level::luminance_quantiles(core),
         "colour": colour,
     });
-    ask_host(&HostDevelop { original: path, edge: core.width.max(core.height), reference, poster: None }, core)
+    ask_host(&HostDevelop { original: path, edge, reference, poster: None }, core)
 }
 
 /// The frontend's picture of the clip at `path` `seconds` in, in place of this engine's poster frame `core` ([`host_picture`]).
@@ -406,8 +428,13 @@ pub fn encode_pair_of(
     catalogued: crate::media::Catalogued,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     use lightcraft_raster::resample::{Filter, fit};
-    let (img, info) = crate::files::load_bytes_for(original, crate::media::SourceLevel::Preview.max_edge(), catalogued)?;
-    let img = path.and_then(|p| host_picture(p, &img, &info)).unwrap_or(img);
+    let edge = crate::media::SourceLevel::Preview.max_edge();
+    let decode = |max_edge| crate::files::load_bytes_for(original, max_edge, catalogued);
+    let hosted = path.filter(|_| lightcraft_raw::probe(original).is_some()).and_then(|p| host_preview(p, edge, decode));
+    let (img, info) = match hosted {
+        Some(picture) => picture,
+        None => decode(edge)?,
+    };
     let smart = encode(&img, Some(&info))?;
     let small = if img.width.max(img.height) > mini_edge { fit(&img, mini_edge, mini_edge, Filter::Mitchell) } else { img };
     Ok((smart, encode(&small, Some(&info))?))
