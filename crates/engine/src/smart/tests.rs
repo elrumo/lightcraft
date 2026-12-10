@@ -584,3 +584,24 @@ fn a_frontends_poster_frame_is_a_clips_previews_picture() {
     assert_eq!(encode_pair_video(&path, 16).unwrap().0, core_smart, "no developer: this engine's poster");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Card #851: the sRGB step runs on every core, and the file is the same on one thread or many, and the same as the step done
+/// one pixel at a time.
+#[test]
+fn a_preview_is_the_same_on_one_thread_or_many() {
+    let img = Rgb32f::from_fn(301, 157, |x, y| [x as f32 / 300.0, y as f32 / 156.0 * 1.7, ((x * y) % 97) as f32 / 96.0]);
+    let on = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(|| encode(&img, None).unwrap());
+    let one = on(1);
+    assert_eq!(one, on(4));
+    let scale = scale_of(&img);
+    let e = |v: f32| (linear_to_srgb((v / scale).clamp(0.0, 1.0)) * 255.0).round() as u8;
+    let rgba = Rgba8 { width: img.width, height: img.height, data: img.data.iter().map(|c| [e(c[0]), e(c[1]), e(c[2]), 255]).collect() };
+    let jpg = lightcraft_codecs::encode_jpeg(
+        &lightcraft_codecs::EncodeImage::rgba8(&rgba),
+        JPEG_QUALITY,
+        lightcraft_codecs::ChromaSubsampling::S444,
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(one.windows(jpg.len()).any(|w| w == jpg.as_slice()), "the JPEG of the step done pixel by pixel");
+}

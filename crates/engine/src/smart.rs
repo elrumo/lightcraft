@@ -230,10 +230,12 @@ fn scale_of(img: &Rgb32f) -> f32 {
 /// Encode a source image and its decoder facts (the camera tone curve and the [`SourceInfo`] the
 /// render interprets settings against, if given) as a smart preview.
 pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String> {
+    use rayon::prelude::*;
     let scale = scale_of(img);
+    // (on every core: one `powf` a channel was a whole core's work for a 2560 px preview while the JPEG beside it is parallel)
     let data: Vec<[u8; 4]> = img
         .data
-        .iter()
+        .par_iter()
         .map(|c| {
             let e = |v: f32| (linear_to_srgb((v / scale).clamp(0.0, 1.0)) * 255.0).round() as u8;
             [e(c[0]), e(c[1]), e(c[2]), 255]
