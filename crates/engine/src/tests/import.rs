@@ -3119,8 +3119,43 @@ fn smart_previews_from_an_older_look_fit_are_refreshed() {
     }
 }
 
+/// Card #847: the opening's look refresh rebuilt every raw's proxy with no row, no ✕ and at full priority (half an hour
+/// of CPU for 330 raws on a Mac). It shows a row with its progress, waits while the photo on screen is made, and a
+/// refresh stopped from its row leaves the folder unmarked, so the next opening goes on with it.
+#[test]
+fn the_look_refresh_shows_a_row_and_can_be_stopped() {
+    let mut case = SmartLookCase::new("ARW", "row-");
+    case.session.media.file_loader = Some(case.plain_loader.clone());
+    case.session.execute("library.smartPreviews", &json!({})).unwrap();
+    edit_smart_header(&case.file, |h| h["look_version"] = json!(0));
+    std::fs::write(case.dir.join("look-version"), b"0\n").unwrap();
+    let row = |s: &Session| s.activity.list().into_iter().find(|t| t.kind == "smartPreviews");
+    let hold = crate::prep::TestHold::new();
+    let worker = crate::cmd::previews::refresh_stale_smart_previews(&mut case.session).unwrap();
+    let start = std::time::Instant::now();
+    let task = loop {
+        if let Some(t) = row(&case.session) {
+            break t;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(30), "no row");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!((task.label.as_str(), task.total, task.done, task.cancellable), ("Building smart previews", 1, 0, true));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(crate::smart::is_stale(&case.file), "held while the photo on screen is made");
+    case.session.activity.cancel(task.id).unwrap();
+    worker.join().unwrap();
+    drop(hold);
+    assert!(row(&case.session).is_none(), "the row goes with the job");
+    assert!(crate::smart::is_stale(&case.file) && !crate::smart::look_checked(&case.dir), "stopped: left for the next opening");
+    crate::cmd::previews::refresh_stale_smart_previews(&mut case.session).unwrap().join().unwrap();
+    assert!(!crate::smart::is_stale(&case.file) && crate::smart::look_checked(&case.dir));
+    let _ = std::fs::remove_dir_all(&case.src);
+    let _ = std::fs::remove_dir_all(&case.lib);
+}
+
 fn smart_look_refresh_for(format: &str) {
-    let mut case = SmartLookCase::new(format);
+    let mut case = SmartLookCase::new(format, "");
     assert_current_smart_look_is_not_rebuilt(&mut case);
     let (old_bytes, png_bytes) = keep_offline_previews(&mut case);
     refresh_online_previews(&mut case, &old_bytes, &png_bytes);
@@ -3143,9 +3178,10 @@ struct SmartLookCase {
 }
 
 impl SmartLookCase {
-    fn new(format: &str) -> Self {
-        let src = temp_dir(&format!("smartlook-src-{format}"));
-        let lib = temp_dir(&format!("smartlook-lib-{format}"));
+    /// `tag`: a test's own folders, apart from another's running beside it.
+    fn new(format: &str, tag: &str) -> Self {
+        let src = temp_dir(&format!("smartlook-src-{tag}{format}"));
+        let lib = temp_dir(&format!("smartlook-lib-{tag}{format}"));
         write_png(&src.join("a.png"), 3);
         write_png(&src.join("b.png"), 9);
         let mut session = Session::new().with_fs();

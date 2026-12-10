@@ -65,6 +65,7 @@ guard.detail(&file_name);
 |---|---|---|
 | Export, contact sheet | `crates/ui-egui/src/export_task.rs` | adopt the job's flag; update the row each frame |
 | Build Previews | `crates/engine/src/cmd/previews.rs` | move the guard into the worker thread |
+| Smart previews' look refresh (opening a library) | `crates/engine/src/cmd/previews.rs` (`refresh_stale_smart_previews`) | a job no command starts: the row is made on its thread from a clone of `session.activity`, only once it has found work; `Cancel::Flag`; it waits for the photo on screen, runs at the lowest priority on a rayon pool of its own, and stopped, leaves the rest for the next opening |
 | Slideshow export | `crates/engine/src/cmd/slideshow.rs`, `crates/engine/src/slideshow_export.rs` | an engine command that owns its worker and row; progress from the worker through a `TaskHandle`; results read back by command |
 | Model downloads | `crates/engine/src/face_download.rs` | report progress through a `TaskHandle` in shared state |
 | Lightroom catalog import | `crates/ui-egui/src/lightroom_import.rs` | stop being cancellable for a phase that must finish |

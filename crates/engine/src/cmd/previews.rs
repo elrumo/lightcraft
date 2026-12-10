@@ -195,14 +195,14 @@ impl Drop for Building {
 }
 
 /// The build's row in the activity stack (`what` as in [`PreviewBuild::what`]).
-fn task_for(s: &Session, state: &PreviewBuild) -> TaskGuard {
+fn task_for(activity: &crate::activity::Activity, state: &PreviewBuild) -> TaskGuard {
     let (kind, label) = match state.what {
         "" if state.background => ("previews", "Preparing photos in the background"),
         "" => ("previews", "Building previews"),
         "smart previews" => ("smartPreviews", "Building smart previews"),
         _ => ("smartPreviews", "Discarding smart previews"),
     };
-    let task = s.activity.start(kind, label, Cancel::Flag(state.cancel.clone()));
+    let task = activity.start(kind, label, Cancel::Flag(state.cancel.clone()));
     task.progress(0, state.total as u64);
     task
 }
@@ -530,7 +530,7 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
         state.focus_on(lightcraft_catalog::PhotoId(at), p.get("backward").and_then(Value::as_bool).unwrap_or(false));
     }
     s.preview_build = Some(state.clone());
-    let task = row.then(|| task_for(s, &state));
+    let task = row.then(|| task_for(&s.activity, &state));
     // the background preparation leaves most of the machine to the photo on screen and the user
     let lanes = if background { crate::prep::background_lanes() } else { lanes(jobs.len(), edge.is_none()) };
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false) || cfg!(target_arch = "wasm32");
@@ -666,7 +666,8 @@ fn smart_run(
         }
     }
     for (id, path, source, look, original) in jobs {
-        if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
+        // (a background job also waits while the photo on screen is being made)
+        if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed) || (st.background && crate::prep::wait_for_foreground(&st.cancel))) {
             break;
         }
         let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -786,7 +787,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         let what = if discard { "discarding smart previews" } else { "smart previews" };
         let state = Arc::new(PreviewBuild { total: jobs.len(), what, ..Default::default() });
         let previous = s.preview_build.replace(state.clone());
-        let task = task_for(s, &state);
+        let task = task_for(&s.activity, &state);
         let st = state.clone();
         let work = move || {
             if let Err(e) = smart_run(&dir, custom, discard, jobs, Some((&st, &task))) {
@@ -829,7 +830,10 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
 /// (every photo), or, for a raw that takes the per-file camera look or a DNG, one written by an older fit.
 /// One whose original can't be read (offline) is kept as it is, still marked stale in its header:
 /// Build Smart Previews rebuilds it once the original is back. Only existing proxies are touched:
-/// none is built, and a missing folder is never created. Returns the thread, if started.
+/// none is built, and a missing folder is never created. A fit or encoding bump rebuilds every raw's proxy (half an hour of
+/// CPU for 330 raws on a Mac, card #847): the work shows a row in the activity stack with its progress and a ✕, runs at
+/// the lowest priority and gives way to the photo on screen. Stopped, the folder is not marked: the next opening goes on
+/// with the proxies still stale. Returns the thread, if started.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::thread::JoinHandle<()>> {
     let dir = s.media.smart_dir.clone()?;
@@ -850,24 +854,60 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
             )
         })
         .collect();
+    let activity = s.activity.clone();
     std::thread::Builder::new()
         .name("lc-smart-look".into())
-        .spawn(move || refresh_stale(&dir, jobs))
+        .spawn(move || match low_priority_pool() {
+            // (the decodes' and encodes' rayon work stays on the pool's lowered threads, not the global pool's)
+            Some(pool) => pool.install(|| refresh_stale(&dir, jobs, &activity)),
+            None => {
+                lower_priority();
+                refresh_stale(&dir, jobs, &activity);
+            }
+        })
         .map_err(|e| log::warn!("smart previews: could not start the look refresh: {e}"))
+        .ok()
+}
+
+/// The calling thread at the lowest priority (but in tests, where a busy machine would hardly run it).
+#[cfg(not(target_arch = "wasm32"))]
+fn lower_priority() {
+    if !cfg!(test) {
+        lightcraft_sysmem::lower_thread_priority();
+    }
+}
+
+/// Threads of their own for the look refresh, at the lowest priority.
+#[cfg(not(target_arch = "wasm32"))]
+fn low_priority_pool() -> Option<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(crate::prep::background_lanes())
+        .thread_name(|i| format!("lc-smart-look-{i}"))
+        .start_handler(|_| lower_priority())
+        .build()
+        .map_err(|e| log::info!("smart previews: the look refresh has no threads of its own ({e})"))
         .ok()
 }
 
 /// The body of [`refresh_stale_smart_previews`]: rebuild the stale proxies among `jobs`.
 #[cfg(not(target_arch = "wasm32"))]
-fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>) {
+fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>, activity: &crate::activity::Activity) {
     let stale: Vec<SmartJob> = jobs
         .into_iter()
         .map(|(id, path, source, look, original)| (id, crate::smart::existing_file_path(dir, path), source, look, original))
         .filter(|(_, path, _, look, _)| crate::smart::is_stale_for(path, *look))
         .collect();
     if !stale.is_empty() {
+        // (a background build: the activity stack's row and ✕, and it gives way to the photo on screen)
+        let state = PreviewBuild { total: stale.len(), what: "smart previews", background: true, ..Default::default() };
+        let task = task_for(activity, &state);
         // `custom`: the folder is there already, and must not be recreated if it went away since
-        match smart_run(dir, true, false, stale, None) {
+        match smart_run(dir, true, false, stale, Some((&state, &task))) {
+            // not marked: the next opening goes on with those still stale
+            Ok(n) if state.cancel.load(Ordering::Relaxed) => {
+                log::info!("smart previews: look refresh stopped after {} refreshed", n.refreshed);
+                return;
+            }
             Ok(n) => log::info!("smart previews: {} refreshed to the current camera look, {} kept (original offline)", n.refreshed, n.stale_kept),
             Err(e) => {
                 // not marked: the next opening tries again
