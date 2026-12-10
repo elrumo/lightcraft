@@ -170,6 +170,11 @@ mod tests {
         // (cached: shown again without asking)
         assert!(red(s.thumb_job(id, 128).unwrap()));
         assert_eq!(asked.lock().unwrap().len(), 1);
+        // drawn again when the frontend's picture changed with nothing in the settings (a steadied clip measured): not
+        // the cached one (HB-809)
+        s.redraw_thumbnails(id);
+        assert!(red(s.thumb_job(id, 128).unwrap()));
+        assert_eq!(asked.lock().unwrap().len(), 2, "asked again, not taken from the cache");
 
         // a frontend that declines leaves the thumbnail to this engine
         declines.store(true, std::sync::atomic::Ordering::Relaxed);

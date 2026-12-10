@@ -57,6 +57,8 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
         "muted": edit.muted,
         "stabilize": edit.stabilize.unwrap_or(0.0),
         "denoise": edit.denoise.unwrap_or(0.0),
+        // the clip's edits this engine's `video.export` leaves out (a native frontend's)
+        "notApplied": crate::video_export::not_applied(&edit),
     }))
 }
 
@@ -452,7 +454,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stabilize Video",
             [],
             None,
-            "{id?, strength: 0–100 | null} → {photo, strength, changed} — how much a frontend steadies a video clip's camera as it plays and is exported (null or 0: not at all): it measures how the camera moved, smooths that path and moves each picture onto it, zoomed in to hide the edges that uncovers (more strength, a steadier picture and a tighter one). This engine's own `video.export` doesn't steady a clip. Steps of one clip in a row, with nothing else between, are one undo step (a slider's drag)",
+            "{id?, strength: 0–100 | null} → {photo, strength, changed} — how much a frontend steadies a video clip's camera as it plays and is exported (null or 0: not at all): it measures how the camera moved, smooths that path and moves each picture onto it, zoomed in to hide the edges that uncovers (more strength, a steadier picture and a tighter one). This engine's own `video.export` doesn't steady a clip (its answer and `video.info` name it in `notApplied`). Steps of one clip in a row, with nothing else between, are one undo step (a slider's drag)",
             always,
             set_stabilize
         ),
@@ -461,7 +463,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Video Noise Reduction",
             [],
             None,
-            "{id?, strength: 0–100 | null} → {photo, strength, changed} — how much noise a frontend takes out of a video clip's pictures with the pictures around each one (temporal noise reduction; null or 0: none), as it plays and is exported; apart from the develop settings' noise reduction, which works within each picture. This engine's own `video.export` doesn't do it. Steps of one clip in a row, with nothing else between, are one undo step (a slider's drag)",
+            "{id?, strength: 0–100 | null} → {photo, strength, changed} — how much noise a frontend takes out of a video clip's pictures with the pictures around each one (temporal noise reduction; null or 0: none), as it plays and is exported; apart from the develop settings' noise reduction, which works within each picture. This engine's own `video.export` doesn't do it (its answer and `video.info` name it in `notApplied`). Steps of one clip in a row, with nothing else between, are one undo step (a slider's drag)",
             always,
             set_denoise
         ),
@@ -470,7 +472,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Video",
             [],
             None,
-            "{id?, path: \"….mp4\", maxEdge?: 64–8192 (the long edge; default the clip's own), quality?: \"smaller\"|\"balanced\"|\"better\", edits?: true (apply the develop settings to every picture), trim?: true (keep only the trimmed part), wait?: false} → {taskId, background, path, frames, width, height} (with `wait`: {path, frames, width, height, seconds, bytes, audio}) — write a video clip again as an H.264 MP4 with its edits, the part kept at its speed and frame rate (`video.setSpeed`, `video.setFrameRate`: pictures held, none made between), and its sound as recorded (none when it is muted or at volume 0, or at another speed: this encoder copies the sound and can't retime or level it); in the background with a row in the activity stack (`activity.cancel {id}` stops it, leaving no file); `video.exportStatus` reads how it goes. Never overwrites an original",
+            "{id?, path: \"….mp4\", maxEdge?: 64–8192 (the long edge; default the clip's own), quality?: \"smaller\"|\"balanced\"|\"better\", edits?: true (apply the develop settings to every picture), trim?: true (keep only the trimmed part), wait?: false} → {taskId, background, path, frames, width, height, notApplied} (with `wait`: {path, frames, width, height, seconds, bytes, audio, fps, notApplied}) — write a video clip again as an H.264 MP4 with its edits, the part kept at its speed and frame rate (`video.setSpeed`, `video.setFrameRate`: pictures held, none made between), and its sound as recorded (none when it is muted or at volume 0, or at another speed: this encoder copies the sound and can't retime or level it). `notApplied` names the clip's edits it leaves out: `stabilize` and `denoise`, which only a frontend that measures the camera's motion applies (empty with `edits: false`). In the background with a row in the activity stack (`activity.cancel {id}` stops it, leaving no file); `video.exportStatus` reads how it goes. Never overwrites an original",
             always,
             export
         ),
@@ -497,7 +499,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Video Info",
             [],
             None,
-            "{id?} → {photo, duration, width, height, rotation, fps, codec, bitDepth, hdr, hasAudio, frames, created, gps, make, model, unsupported, trimStart, trimEnd, cover, muted, stabilize, denoise} — what a video clip's file says about itself, read in place (the active photo when `id` is left out). `unsupported` says why this version can't show its pictures (a codec that isn't built in), else null",
+            "{id?} → {photo, duration, width, height, rotation, fps, codec, bitDepth, hdr, hasAudio, frames, created, gps, make, model, unsupported, trimStart, trimEnd, cover, muted, stabilize, denoise, notApplied} — what a video clip's file says about itself, read in place (the active photo when `id` is left out). `unsupported` says why this version can't show its pictures (a codec that isn't built in), else null; `notApplied` names the clip's edits this engine's `video.export` leaves out (`stabilize`, `denoise`: a frontend that measures the camera's motion applies them)",
             always,
             info
         ),

@@ -439,7 +439,9 @@ impl crate::Session {
     pub(crate) fn forget_renders(&self, p: &Photo) {
         let cache = &self.media.rendered;
         let h = p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop);
-        let salt = self.media.denoise_salt(p.id, &p.develop);
+        // (an edited clip's thumbnails have keys of their own, as `build_plain_job` makes them)
+        let clip = if p.kind == MediaKind::Video && p.is_edited() { super::clip_thumbs::EDITED_CLIP_SALT } else { 0 };
+        let salt = self.media.denoise_salt(p.id, &p.develop) ^ clip;
         let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
         for b in THUMB_SIZES {
             cache.remove(Self::thumb_key(p, h, b, salt, profile_salt));
@@ -447,6 +449,16 @@ impl crate::Session {
         for crop in [true, false] {
             cache.remove(self.view_key_with(p, h, crop));
         }
+    }
+
+    /// Draw `id`'s thumbnails again although its settings didn't change: what a frontend draws into them did (a native
+    /// frontend's steadied clip, once it has measured the camera's motion). Its cached thumbnails go, memory and disk, and a
+    /// host asks for them again (`MediaCache::note_rebuilt`).
+    pub fn redraw_thumbnails(&mut self, id: PhotoId) {
+        if let Some(p) = self.catalog.photo(id).cloned() {
+            self.forget_renders(&p);
+        }
+        self.media.note_rebuilt(id);
     }
 
     /// How a face tile of `p` can come from its embedded preview ([`crate::face_tiles`]): only an

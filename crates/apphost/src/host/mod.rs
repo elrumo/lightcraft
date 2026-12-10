@@ -19,7 +19,8 @@
 //!   out the film effects' frame, for a screen that maps taps onto the photo),
 //!   `render.prefetch {photos, width, height}`, `render.cancel {slots}`, `render.retain {thumbs, max?}`
 //!   — pictures arrive as `image` events. A thumbnail asked for once stays asked for, every tick, while
-//!   `render.retain` lists its photo and it has no picture (`thumbs_wanted`).
+//!   `render.retain` lists its photo and it has no picture (`thumbs_wanted`). `render.redrawThumb {photos}`: the frontend
+//!   draws those thumbnails differently now (a steadied clip once its motion is measured), each is drawn again unasked.
 //! - `import.scan {paths}` — the files and folders for the import review (answered when the scan
 //!   ends: `{candidates}`, each with `inTrash`); `render.candidate {index, edge?}` — a candidate's
 //!   thumbnail (slot `import:<index>`); `import.start {paths | indexes, …library.import params,
@@ -1005,6 +1006,18 @@ impl Engine {
                 self.thumbs_wanted.insert(id, (edge, priority));
                 self.busy = true;
                 Ok(json!({"slot": Slot::Thumb(id).name()}))
+            }
+            // the frontend draws these photos' thumbnails differently now, their settings unchanged (a steadied clip once
+            // its camera's motion is measured): each one drawn before is drawn again, unasked, its old picture shown until
+            // then (`Session::redraw_thumbnails`: its cached thumbnails go and its renders get a new key; `Sched::preview_arrived`
+            // asks again)
+            "render.redrawThumb" => {
+                let photos = p.get("photos").and_then(Value::as_array).ok_or_else(|| bad("missing `photos`"))?;
+                for id in photos.iter().filter_map(Value::as_u64).take(1000) {
+                    self.session.redraw_thumbnails(PhotoId(id));
+                }
+                self.busy = true;
+                Ok(json!({}))
             }
             "render.view" => {
                 let id = photo(p, &self.session).ok_or_else(|| bad("no photo"))?;

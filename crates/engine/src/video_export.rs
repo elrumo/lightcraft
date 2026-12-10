@@ -55,6 +55,16 @@ impl Quality {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// The clip's edits this engine's export leaves out, by their `video.source` names: steadying (`stabilize`) and temporal noise
+/// reduction (`denoise`) need the camera's motion measured (image registration from each picture to the one before), which a native
+/// frontend does with its own and this engine doesn't. `video.info` and `video.export` name them, so a clip written here isn't taken
+/// for the one that plays steadied there.
+pub fn not_applied(edit: &lightcraft_develop::VideoEdit) -> Vec<&'static str> {
+    let set = |v: Option<f64>| v.is_some_and(|v| v.is_finite() && v > 0.0);
+    [("stabilize", edit.stabilize), ("denoise", edit.denoise)].into_iter().filter(|(_, v)| set(*v)).map(|(name, _)| name).collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 /// A video export ready to run: everything it needs, detached from the session.
 pub struct Prepared {
     pub path: String,
@@ -79,6 +89,8 @@ pub struct Prepared {
     pub height: u32,
     /// Pictures a second written: the clip's own, or the frame rate it was given.
     pub fps: f64,
+    /// The clip's edits it leaves out ([`not_applied`]; none when it is written without its edits).
+    pub not_applied: Vec<&'static str>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -150,6 +162,7 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
         width: (f64::from(v.width) * scale).round() as u32,
         height: (f64::from(v.height) * scale).round() as u32,
         fps: rate,
+        not_applied: if apply_edits { not_applied(&photo.develop.video.unwrap_or_default()) } else { Vec::new() },
     })
 }
 
@@ -274,7 +287,7 @@ impl Prepared {
         let bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
         Ok(json!({
             "path": self.path, "frames": written, "width": size.0, "height": size.1, "seconds": (self.end - self.start) / self.speed,
-            "bytes": bytes, "audio": copied > 0, "fps": self.fps,
+            "bytes": bytes, "audio": copied > 0, "fps": self.fps, "notApplied": self.not_applied,
         }))
     }
 }
@@ -315,7 +328,10 @@ pub fn start(s: &mut crate::Session, p: &Value, wait: bool) -> Result<Value, Str
         ..Default::default()
     });
     s.video_export = Some(run.clone());
-    let started = json!({"taskId": task.id(), "background": !wait, "path": prepared.path, "frames": prepared.frames, "width": prepared.width, "height": prepared.height});
+    let started = json!({
+        "taskId": task.id(), "background": !wait, "path": prepared.path, "frames": prepared.frames, "width": prepared.width,
+        "height": prepared.height, "notApplied": prepared.not_applied,
+    });
     if wait {
         run_to_end(prepared, &run, &task);
         drop(task);

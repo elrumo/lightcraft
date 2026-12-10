@@ -506,6 +506,35 @@ fn stabilize_and_denoise_are_clip_edits_of_one_undo_step_per_drag() {
     }
 }
 
+// This engine's export can't steady a clip or filter its noise over time (a native frontend's work, which measures the camera's
+// motion): `video.info` and the export's answer say which of the clip's edits it leaves out (HB-809)
+#[test]
+fn the_export_and_video_info_name_the_edits_the_export_leaves_out() {
+    let (mut s, clip, _still, dir) = with_clip("not-applied");
+    let info = |s: &mut Session| s.execute("video.info", &json!({"id": clip.0})).unwrap()["notApplied"].clone();
+    assert_eq!(info(&mut s), json!([]));
+    s.execute("video.setStabilize", &json!({"id": clip.0, "strength": 40})).unwrap();
+    assert_eq!(info(&mut s), json!(["stabilize"]));
+    s.execute("video.setDenoise", &json!({"id": clip.0, "strength": 25})).unwrap();
+    assert_eq!(info(&mut s), json!(["stabilize", "denoise"]));
+    let out = dir.join("steadied.mp4");
+    let r = s.execute("video.export", &json!({"id": clip.0, "path": out.to_string_lossy(), "wait": true})).unwrap();
+    assert_eq!(r["notApplied"], json!(["stabilize", "denoise"]), "{r}");
+    assert!(out.is_file());
+    // written as recorded (no edits asked for): nothing is left out
+    let plain = dir.join("plain.mp4");
+    let r = s.execute("video.export", &json!({"id": clip.0, "path": plain.to_string_lossy(), "edits": false, "wait": true})).unwrap();
+    assert_eq!(r["notApplied"], json!([]), "{r}");
+    // in the background, the answer that starts it says so too
+    let r = s.execute("video.export", &json!({"id": clip.0, "path": dir.join("later.mp4").to_string_lossy()})).unwrap();
+    assert_eq!(r["notApplied"], json!(["stabilize", "denoise"]), "{r}");
+    let t0 = std::time::Instant::now();
+    while s.execute("video.exportStatus", &json!({})).unwrap()["running"].as_bool() == Some(true) {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(60), "the export never ended");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn a_clip_film_preset_gives_a_clip_its_frame_rate_and_a_photo_only_its_film() {
     let (mut s, clip, still, _dir) = with_clip("clip-film-preset");

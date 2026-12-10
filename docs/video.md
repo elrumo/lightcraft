@@ -42,7 +42,10 @@ enforces it, and refuses `filmcraft-codecs` and `symphonia` (MPL-2.0)). The H.26
   decodes the frame (the cover, else the poster and its time), keys, caches and retains the thumbnail; the frontend gets
   the frame, its time, the clip's file, its settings and sliders (`develop.controls`' list, `controls::listed`), and
   answers the developed picture, or nothing to leave it to the engine (an edit its renderer lacks). Edited clips'
-  thumbnails have keys of their own, so one the engine drew before is not shown again.
+  thumbnails have keys of their own, so one the engine drew before is not shown again. A frontend that steadies a clip
+  draws its thumbnail with the steadying's zoom and move at the frame's time, from the camera's motion it measured; when
+  that measurement comes after the thumbnail was drawn (the settings unchanged), `render.redrawThumb` (the engine host)
+  draws it again.
 - **Server libraries.** A library folder of phone clips is scanned like photos (`import::EXTENSIONS` now lists `mp4`,
   `m4v`, `mov`): `folders.rs` describes a clip from its header in place, builds its smart and mini previews from the poster,
   and serves the original with Range.
@@ -84,7 +87,10 @@ too: they show on its poster frame like on a photo and are applied to every pict
   step. Both are a native frontend's work, done on the clip's pictures before its develop settings: it measures how the camera
   moved (image registration from each picture to the one before), smooths that path and moves each picture onto it, zoomed in
   to hide the edges that uncovers, and filters the noise with the system's temporal filter or a recursive one of its own. This
-  engine's `video.export` does neither, and `video.source` / `video.info` say both.
+  engine's `video.export` does neither: `video.source` / `video.info` give both strengths, and `video.info` and the export's
+  answers name the ones set in `notApplied` (`video_export::not_applied`), so a clip written here is not taken for the one that
+  plays steadied in that frontend. Porting them needs motion estimation of this engine's own (image registration), which it
+  doesn't have.
 - `video.frame {time?, edits?}`: one picture; with `edits` as an export shows it (develop settings and crop applied, and
   the clip's own film kinds drawn by its time), without as recorded. No `time` is the poster frame the clip was given, else the library's pick; the answer's `time` says which, so a
   frontend that draws a paused clip itself shows the same picture.
@@ -100,7 +106,8 @@ too: they show on its poster frame like on a photo and are applied to every pict
   own, put on a grid of the clip's rate or the frame rate it was given (`video_export::output_time`): a picture that lands where
   the last one did is dropped, a gap holds the last one longer, and one rounded onto the line at the very end is dropped (it would
   make the clip longer). No picture is made between two (`smooth`) and none is blurred
-  (`motion_blur`): those are a frontend's. The sound is left out at volume 0 or at another speed, and copied as recorded at any
+  (`motion_blur`): those are a frontend's, as steadying and temporal noise reduction are (the answer's `notApplied` names
+  those two when set). The sound is left out at volume 0 or at another speed, and copied as recorded at any
   other volume (it is not decoded, so this encoder can neither retime nor level it; a frontend's writer can).
 
 A native (non-Rust) frontend does not have to call `video.export` for every clip. The edit (trim, poster frame, develop
@@ -469,6 +476,7 @@ Photo movies) have not been tried.
 
 | Date | Change |
 |---|---|
+| 2026-12-10 | `video.info` and `video.export` name the clip's edits the export leaves out (`notApplied`: `stabilize`, `denoise`); a native frontend's steadied clip thumbnail is drawn again with `render.redrawThumb` once its motion is measured. |
 | 2026-12-09 | The export and `video.frame {edits}` draw a clip's own film kinds by each picture's time, as the app does. |
 | 2026-12-09 | `video.setStabilize` and `video.setDenoise` (`VideoEdit.stabilize`, `VideoEdit.denoise`: a native frontend steadies a clip and filters its noise over time). |
 | 2026-12-08 | An edited clip's thumbnail can be a native frontend's picture (`media::set_host_clip_drawer`), in the colours the clip plays in. |

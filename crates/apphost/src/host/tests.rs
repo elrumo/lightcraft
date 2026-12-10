@@ -125,6 +125,25 @@ fn a_thumbnail_arrives_as_a_leased_image() {
     assert!(h.leases().take_image(token).is_none());
 }
 
+// A frontend that draws a thumbnail itself and now draws it differently, the photo's settings unchanged (a steadied clip once
+// its camera's motion is measured, HB-809), says so: the thumbnail comes again without the cell asking
+#[test]
+fn a_thumbnail_the_frontend_redraws_comes_again_unasked() {
+    let h = demo();
+    let first = h.call(&req(1, "engine.execute", json!({"command": "catalog.query", "params": {"limit": 1}})), Duration::from_secs(30));
+    let photo = first["result"]["photos"][0]["id"].as_u64().unwrap();
+    let slot = format!("thumb:{photo}");
+    h.submit(&req(2, "render.thumb", json!({"photo": photo, "edge": 128}))).unwrap();
+    let img = h.wait_for(|e| e["kind"] == "image" && e["slot"] == slot);
+    h.leases().release(img["token"].as_u64().unwrap());
+    let r = h.call(&req(3, "render.redrawThumb", json!({"photos": [photo]})), Duration::from_secs(30));
+    assert!(r["error"].is_null(), "{r}");
+    let again = h.wait_for(|e| e["kind"] == "image" && e["slot"] == slot);
+    h.leases().release(again["token"].as_u64().unwrap());
+    let r = h.call(&req(4, "render.redrawThumb", json!({})), Duration::from_secs(30));
+    assert_eq!(r["error"]["code"], "badParams", "{r}");
+}
+
 // A frontend that lets thumbnails go says so (`render.retain` with `max`): asked for again, they come again. Without
 // it the host takes them for still shown and sends nothing (a native grid's cells stayed blank zoomed out)
 #[test]
