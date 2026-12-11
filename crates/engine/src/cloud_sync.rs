@@ -20,8 +20,8 @@
 //!   device leaves out of the server's document (past the most it holds, or not readable as a preset)
 //!   goes back with what it sends, so leaving something out never deletes it on the other devices.
 //!
-//! Files in the library: `sync.json` ([`SyncConfig`]), `sync.queue` (changes the server hasn't
-//! acknowledged; written before the op log; [`OLD_OUTBOX`] before HB-279), `sync.uploaded`
+//! Files in the library: `sync.json` ([`SyncConfig`]), `sync.changes` (changes the server hasn't
+//! acknowledged; written before the op log; [`OUTBOX`] before HB-629, [`OLD_OUTBOX`] before HB-279), `sync.uploaded`
 //! (content hashes the server has) and `sync.presets` (the user presets as last synced).
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -52,13 +52,21 @@ pub(crate) use docs::{shared_doc_key, shared_doc_names};
 pub use shares::{SHARE_PASSWORD_MAX, SHARE_PASSWORD_MIN, ShareOptions};
 
 pub const CONFIG: &str = "sync.json";
-/// The queue of changes waiting for the server. Builds from before HB-279 keep theirs in [`OLD_OUTBOX`];
-/// those from before HB-270 call its form (a photo as `[id, rev]`) damaged, which reloads the library and drops
-/// the photos waiting to go (HB-279): under its own name, no such build reads it.
+/// The queue of changes waiting for the server ([`Outbox::read_file`]): the queue whole as its first line, then a
+/// line for each save of what it changed, so a change costs a line, not the whole queue written again (HB-629: a big
+/// batch of changes in a big queue rewrote all of it for each one). Written whole again once the lines outweigh it
+/// (and 1 MiB), or after a save cut short. Builds from before HB-629 keep their queue whole in
+/// [`OUTBOX`], those from before HB-279 in [`OLD_OUTBOX`]: neither reads this file.
+pub const QUEUE: &str = "sync.changes";
+/// The lines appended to [`QUEUE`] grow to at least this before it is written whole again.
+const QUEUE_LINES_MIN: u64 = 1 << 20;
+/// Where builds from HB-279 to HB-629 keep the queue, whole. Read once, its changes going after [`QUEUE`]'s (a device
+/// back from such a build), then left empty, which such a build reads as nothing waiting: the changes waiting stay in
+/// its library, and go once a later build runs again. Builds from before HB-270 call its form (a photo as `[id, rev]`)
+/// damaged, which reloads the library and drops the photos waiting to go (HB-279): under its own name, no such build
+/// reads it.
 pub const OUTBOX: &str = "sync.queue";
-/// Where builds from before HB-279 keep the queue. Read once, its changes going after [`OUTBOX`]'s (a
-/// device back from such a build), then left empty, which such a build reads as nothing waiting: the photos
-/// waiting stay in its library, and go once a later build runs again.
+/// Where builds from before HB-279 keep the queue, read and left empty as [`OUTBOX`] is.
 pub const OLD_OUTBOX: &str = "sync.outbox";
 /// An empty queue in the form every build reads.
 const EMPTY_OUTBOX: &[u8] = br#"{"entries":[],"rev":0}"#;
@@ -446,10 +454,12 @@ impl Resolution {
 /// Sync state of an open library (signed in, or signed out after syncing).
 pub struct SyncState {
     pub config: SyncConfig,
+    /// What [`QUEUE`] lacks of it, the outbox knows ([`Outbox::unsaved`]).
     pub outbox: Outbox,
-    /// The outbox changed since it was last written.
-    outbox_dirty: bool,
-    /// [`OLD_OUTBOX`] still holds changes (they are in `outbox` now): emptied once the outbox is written.
+    /// [`QUEUE`]'s first line (the queue whole) and the lines appended after it, in bytes. `None`: it is written
+    /// whole next (it wasn't written yet, ends in a save cut short, or an append failed part way).
+    queue_size: Option<(u64, u64)>,
+    /// [`OUTBOX`] or [`OLD_OUTBOX`] still hold changes (they are in `outbox` now): emptied once [`QUEUE`] is written.
     old_outbox_left: bool,
     /// Content hashes the server has (all three files).
     pub(crate) uploaded: HashSet<String>,
@@ -668,7 +678,7 @@ impl SyncState {
         SyncState {
             config,
             outbox: Outbox::default(),
-            outbox_dirty: false,
+            queue_size: None,
             old_outbox_left: false,
             uploaded: HashSet::new(),
             login: None,
@@ -786,30 +796,32 @@ impl SyncState {
         let mut st = SyncState::new(config);
         st.config.space = st.config.space.min(MAX_SPACE);
         st.written_config = serde_json::to_string_pretty(&st.config).unwrap_or_default();
-        // (a queue that can't be read is rebuilt from the server's library, see `requeue`; the old file's changes go
+        // (a queue that can't be read is rebuilt from the server's library, see `requeue`; the older files' changes go
         // after the queue's)
-        for name in [OUTBOX, OLD_OUTBOX] {
-            match files.read(name).ok().flatten().map(|b| serde_json::from_slice::<Outbox>(&b)) {
-                Some(Ok(o)) if o.is_empty() => {}
-                Some(Ok(o)) => {
-                    st.outbox.append(o);
-                    st.old_outbox_left |= name == OLD_OUTBOX;
+        for name in [QUEUE, OUTBOX, OLD_OUTBOX] {
+            let Some(bytes) = files.read(name).ok().flatten() else { continue };
+            match Outbox::read_file(&bytes) {
+                Ok((o, first)) if name == QUEUE => {
+                    st.outbox = o;
+                    st.queue_size = first.map(|w| (w, (bytes.len() as u64).saturating_sub(w)));
                 }
-                Some(Err(e)) => {
+                Ok((o, _)) if o.is_empty() => {}
+                Ok((o, _)) => {
+                    st.outbox.append(o);
+                    st.old_outbox_left = true;
+                }
+                Err(e) => {
                     log::error!("sync: {name} is damaged or from a later version ({e}); the photos the server lacks will be queued again");
                     st.config.requeue = true;
-                    st.old_outbox_left |= name == OLD_OUTBOX;
+                    st.old_outbox_left |= name != QUEUE;
                 }
-                None => {}
             }
         }
-        st.outbox_dirty = st.old_outbox_left;
         // (moves to the current process queued by 0.8.5 builds: bookkeeping, not edits, and a phone's queue of them
         // reached 669 MB, read at every launch and written at every save, HB-627)
         let dropped = st.outbox.drop_process_moves(lightcraft_develop::ProcessVersion::LATEST);
         if dropped > 0 {
             log::info!("sync: {dropped} queued move(s) to the current process dropped, they stay on this device");
-            st.outbox_dirty = true;
         }
         if let Some(b) = files.read(PRESETS).ok().flatten() {
             st.presets_base = serde_json::from_slice(&b).unwrap_or_default();
@@ -919,21 +931,37 @@ impl SyncState {
         }
     }
 
-    fn outbox_changed(&mut self) {
-        self.outbox_dirty = true;
-    }
-
-    /// Write the outbox if it changed (before the op log, so a change is never logged without
-    /// being queued).
+    /// Write what changed in the outbox (before the op log, so a change is never logged without being queued): a line
+    /// appended to [`QUEUE`], or the whole queue once the lines would outweigh it.
     pub(crate) fn save_outbox(&mut self, files: &mut dyn Store) -> std::io::Result<()> {
-        if self.outbox_dirty {
-            let s = serde_json::to_vec(&self.outbox).map_err(std::io::Error::other)?;
-            files.write_atomic(OUTBOX, &s)?;
-            self.outbox_dirty = false;
+        if self.outbox.unsaved() || self.queue_size.is_none() {
+            let lines_max = |whole: u64| whole.max(QUEUE_LINES_MIN);
+            let line = self.queue_size.and_then(|(whole, lines)| {
+                let line = self.outbox.changed_line()?;
+                let lines = lines.saturating_add(line.len() as u64);
+                (lines <= lines_max(whole)).then_some((whole, lines, line))
+            });
+            match line {
+                Some((whole, lines, line)) => {
+                    if let Err(e) = files.append(QUEUE, &line) {
+                        // (part of the line may be there: the next save writes the queue whole over it)
+                        self.queue_size = None;
+                        return Err(e);
+                    }
+                    self.queue_size = Some((whole, lines));
+                }
+                None => {
+                    let whole = files.write_atomic_with(QUEUE, &mut |w| self.outbox.write_whole(w))?;
+                    self.queue_size = Some((whole, 0));
+                }
+            }
+            self.outbox.saved();
         }
-        // (after: a crash between the two reads both again, and the old file's changes are queued again over themselves)
+        // (after: a crash between the two reads both again, and the older files' changes are queued again over themselves)
         if self.old_outbox_left {
-            files.write_atomic(OLD_OUTBOX, EMPTY_OUTBOX)?;
+            for name in [OUTBOX, OLD_OUTBOX] {
+                files.write_atomic(name, EMPTY_OUTBOX)?;
+            }
             self.old_outbox_left = false;
         }
         Ok(())
@@ -1487,7 +1515,6 @@ impl Session {
     pub(crate) fn sync_record(&mut self, op: &Op, inverse: &Op) {
         if let Some(st) = self.sync.as_mut().filter(|st| !st.config.library.is_empty()) {
             st.outbox.record(op, inverse, &self.catalog);
-            st.outbox_changed();
         }
         // (the photos it touches may have an iCloud edit record to send)
         if let Some(ic) = self.icloud.as_mut() {
@@ -2535,14 +2562,12 @@ impl Session {
                     log::warn!("sync: the server refused a change ({r:?}); reloading the library");
                     if let Ok(r) = r {
                         st.outbox.rejected(&pushed, r.index);
-                        st.outbox_changed();
                     }
                     st.needs_snapshot = true;
                 }
                 _ if d.ok() => match decode::<proto::Head>(d) {
                     Ok(h) => {
                         st.outbox.acked(&pushed);
-                        st.outbox_changed();
                         st.config.cursor = h.head;
                         // (someone is working here: the other devices' answers are asked for at the fast rhythm again, from now)
                         let now = Instant::now();
@@ -2721,7 +2746,6 @@ impl Session {
             // what was changed here while it was read, made again on what was read the second time
             let mut c = self.catalog.clone();
             let dropped = st.outbox.rebase(&self.catalog, &mut c);
-            st.outbox_changed();
             if dropped > 0 {
                 log::info!("sync: {dropped} change(s) made here no longer apply to the server's library");
             }
@@ -2758,7 +2782,6 @@ impl Session {
                 continue;
             }
             let merged = st.outbox.merge_remote(&op);
-            st.outbox_changed();
             if let Some(op) = merged {
                 removed |= is_removal(&op);
                 // (an edit of the photo shown here, made on a device that shows it too: the frontend may say so)
@@ -2811,7 +2834,6 @@ impl Session {
                 st.config.library = snap.library;
                 st.config.cursor = 0;
                 st.outbox.seed(&self.catalog);
-                st.outbox_changed();
                 return Ok(());
             }
             if has_photos {
@@ -2847,7 +2869,6 @@ impl Session {
             log::info!("sync: the queue that couldn't be read is rebuilt: {n} photo(s) the server lacks queued again");
         }
         let dropped = st.outbox.rebase(&self.catalog, &mut c);
-        st.outbox_changed();
         if dropped > 0 {
             log::info!("sync: {dropped} change(s) made here no longer apply to the server's library");
         }
@@ -2903,7 +2924,6 @@ impl Session {
         st.config.library = snap.library;
         st.config.cursor = snap.seq;
         st.outbox = merged.outbox;
-        st.outbox_changed();
         // what this device keeps offline is named by the new ids
         st.config.offline_photos = st.config.offline_photos.iter().filter_map(|id| merged.photos.get(id).copied()).collect();
         st.config.offline_excluded = st.config.offline_excluded.iter().filter_map(|id| merged.photos.get(id).copied()).collect();
@@ -2980,7 +3000,6 @@ impl Session {
         let joined = match how {
             Resolution::Upload => {
                 let joined = join::join_libraries(&same_files_joined(&self.catalog, &same), &mut c, st.config.space, &mut st.outbox);
-                st.outbox_changed();
                 Some(joined)
             }
             _ => {

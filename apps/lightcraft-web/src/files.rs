@@ -196,7 +196,7 @@ impl Store for FilesStore {
 }
 
 /// Names of the library files read at start-up.
-pub const LIBRARY_FILES: [&str; 10] = [
+pub const LIBRARY_FILES: [&str; 12] = [
     "catalog.snap",
     "catalog.log",
     "presets.json",
@@ -204,6 +204,8 @@ pub const LIBRARY_FILES: [&str; 10] = [
     "prefs.json",
     "ui.json",
     "sync.json",
+    "sync.changes",
+    "sync.queue",
     "sync.outbox",
     "sync.uploaded",
     "sync.presets",

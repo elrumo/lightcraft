@@ -1121,3 +1121,108 @@ fn queued_process_moves_are_dropped_and_edits_kept() {
     assert_eq!(there(ids[2]).light.exposure, 1.0);
     assert_eq!((there(ids[3]).process, there(ids[3]).light.contrast), (latest, 10.0));
 }
+
+/// The queue's file as the engine keeps it ([`Outbox::read_file`]): a line appended for each save, the whole queue once
+/// the lines outweigh it (`min`: at least this many bytes of lines). Says whether it was written whole.
+fn save_queue(out: &mut Outbox, file: &mut Vec<u8>, first: &mut Option<u64>, min: u64) -> bool {
+    if !out.unsaved() && first.is_some() {
+        return false;
+    }
+    let line = first.and_then(|w| out.changed_line().filter(|l| file.len() as u64 - w + l.len() as u64 <= w.max(min)));
+    let whole = line.is_none();
+    match line {
+        Some(l) => file.extend_from_slice(&l),
+        None => {
+            file.clear();
+            out.write_whole(file).unwrap();
+            *first = Some(file.len() as u64);
+        }
+    }
+    out.saved();
+    whole
+}
+
+/// Rate `id` here and queue the change.
+fn rate(c: &mut Catalog, out: &mut Outbox, id: PhotoId, rating: u8) {
+    let op = Op::SetRating { id, rating };
+    let inv = c.apply(op.clone()).unwrap();
+    out.record(&op, &inv, c);
+}
+
+/// Add a photo here and queue it.
+fn add_queued(c: &mut Catalog, out: &mut Outbox) -> PhotoId {
+    let id = c.alloc_photo_id();
+    let op = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 1 }, "a.jpg", "JPEG", 60, 40, "2026-01-01T00:00:00")) };
+    let inv = c.apply(op.clone()).unwrap();
+    out.record(&op, &inv, c);
+    id
+}
+
+/// The queue's file read back is the queue after every save, through changes, photos added, pushes, acknowledgements,
+/// merges, the squeezes that move its changes and restarts; most saves append a line instead of writing it whole
+/// (HB-629).
+#[test]
+fn a_queue_file_reads_back_as_the_queue_after_every_save() {
+    let mut c = Catalog::new();
+    let mut out = Outbox::default();
+    let mut ids: Vec<PhotoId> = (0..40).map(|_| add_queued(&mut c, &mut out)).collect();
+    let (mut file, mut first) = (Vec::new(), None);
+    let mut pushes: Vec<Pushed> = Vec::new();
+    let (mut wholes, mut x) = (0, 7u64);
+    for step in 0..3000 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let r = (x >> 33) as usize;
+        let id = ids[r % ids.len()];
+        match r / 64 % 10 {
+            0..=3 => rate(&mut c, &mut out, id, (r % 5) as u8),
+            4 => ids.push(add_queued(&mut c, &mut out)),
+            5 => pushes.push(out.take_push(1 + r % 6, &c).1),
+            6 | 7 if !pushes.is_empty() => out.acked(&pushes.swap_remove(r % pushes.len())),
+            8 => {
+                out.merge_remote(&Op::SetRating { id, rating: 5 });
+            }
+            _ => {}
+        }
+        wholes += usize::from(save_queue(&mut out, &mut file, &mut first, 512));
+        let (back, at) = Outbox::read_file(&file).unwrap();
+        assert_eq!(back, out, "step {step}");
+        assert_eq!(at, first, "step {step}");
+        // a restart: the queue as the file has it, nothing on its way
+        if step % 500 == 499 {
+            out = back;
+            pushes.clear();
+        }
+    }
+    assert!(wholes < 3000 / 4, "{wholes} of 3000 saves wrote the queue whole");
+}
+
+/// A save cut short (a crash, a full disk) leaves its line unfinished: the queue reads back as the saves before it left
+/// it, and the file is to be written whole before another line goes after it (HB-629).
+#[test]
+fn a_queue_file_cut_short_reads_as_the_saves_before_it() {
+    let mut c = Catalog::new();
+    let mut out = Outbox::default();
+    let ids: Vec<PhotoId> = (0..5).map(|_| add_queued(&mut c, &mut out)).collect();
+    let (mut file, mut first) = (Vec::new(), None);
+    save_queue(&mut out, &mut file, &mut first, 512);
+    rate(&mut c, &mut out, ids[0], 2);
+    assert!(!save_queue(&mut out, &mut file, &mut first, 512), "a line appended");
+    let before = out.clone();
+    let len = file.len();
+    // one save of two changes, one of them to a value already waiting (taken out and queued last)
+    rate(&mut c, &mut out, ids[0], 3);
+    rate(&mut c, &mut out, ids[1], 4);
+    assert!(!save_queue(&mut out, &mut file, &mut first, 512));
+    for cut in len + 1..file.len() {
+        let (back, at) = Outbox::read_file(&file[..cut]).unwrap();
+        assert_eq!(back, before, "cut at {cut} of {}", file.len());
+        assert_eq!(at, None, "written whole before another line");
+    }
+    assert_eq!(Outbox::read_file(&file[..len]).unwrap(), (before, first));
+    assert_eq!(Outbox::read_file(&file).unwrap(), (out.clone(), first));
+    // a line that isn't one (damaged, or a later version's) is an error, not a queue that lacks changes
+    let bad = [&file[..len], b"{\"rev\":9}\n", &file[len..]].concat();
+    assert!(Outbox::read_file(&bad).is_err());
+    // the queue whole, as builds before HB-629 wrote it, reads as it is, to be written whole
+    assert_eq!(Outbox::read_file(&serde_json::to_vec(&out).unwrap()).unwrap(), (out, None));
+}

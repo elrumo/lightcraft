@@ -295,3 +295,34 @@ fn a_slow_write_is_logged() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A file appended to before the log (the sync queue, written before the log, HB-629) is written and synced before
+/// its append returns, and the log keeps its thread: the first append took the thread whatever its file, so the queue
+/// then reached the disk after the log, and the log waited for every sync.
+#[test]
+fn another_file_appended_first_is_synced_at_once_and_the_log_keeps_its_thread() {
+    let dir = temp_dir("other-first");
+    let mut store = FsStore::open(&dir).unwrap();
+    let slow = Duration::from_millis(300);
+    fault::install(
+        &dir,
+        Arc::new(move |step| {
+            if step == Step::Sync {
+                std::thread::sleep(slow);
+            }
+            Ok(())
+        }),
+    );
+    let t = Instant::now();
+    store.append("sync.changes", b"queued\n").unwrap();
+    assert!(t.elapsed() >= slow, "the queue's append waits for its sync");
+    assert_eq!(std::fs::read(dir.join("sync.changes")).unwrap(), b"queued\n");
+    let t = Instant::now();
+    store.append(LOG, b"logged\n").unwrap();
+    assert!(t.elapsed() < slow, "the log's append is its thread's to write: it waited {:?}", t.elapsed());
+    store.flush().unwrap();
+    assert_eq!(std::fs::read(dir.join(LOG)).unwrap(), b"logged\n");
+    fault::remove(&dir);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

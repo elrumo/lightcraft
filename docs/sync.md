@@ -850,7 +850,7 @@ another device got there first it pulls, merges, and sends again. What the merge
 Ids never collide: the server gives each device an id space at sign-in, and ids a device hands out are
 `space · 2³² + n` (still exact in JavaScript). The library uploaded first keeps the ids it had.
 
-**Never lose a change:** every change is queued in the library's `sync.queue` *before* it is written to the catalog
+**Never lose a change:** every change is queued in the library's `sync.changes` *before* it is written to the catalog
 log, and the position in the server's order (`sync.json`) only *after*; a crash in between re-sends or re-pulls, and
 both end up the same. A library that opens with changes still waiting makes them again on the catalog it read (one
 the log lost in a crash is back) and pulls what the other devices changed since, merged with them as while it is open;
@@ -860,12 +860,21 @@ ahead of what the log got, and a log found shorter than `logged` reads the serve
 refuses (it no longer applies there) is dropped and the device reloads the
 server's state, replaying its other pending changes on top.
 
-**A queue that can't be read is rebuilt, not dropped.** The queue lives in `sync.queue` (since 2026-11-08; before, in
-`sync.outbox`). Builds from before HB-270 can't read its form (a photo waiting to go is `[id, rev]`) and would reload
-the server's library, dropping the photos still waiting to go, so they never see it: a newer build reads `sync.outbox` once (its changes go
-after `sync.queue`'s, for a device coming back from an older build) and leaves it empty, which an older build reads as
-nothing waiting; the photos stay in its library and go once a newer build runs again. A `sync.queue` that is damaged or
-from a later version is rebuilt: the device pulls up to the server's head (so photos removed on other devices are gone
+**The queue is written a line at a time.** It lives in `sync.changes` (since HB-629): its first line is the queue
+whole, then each save appends a line of what it changed (the places in the queue it changed, each with what is there
+now), so a change costs its own few hundred bytes however many wait. The queue is written whole again once those lines
+outweigh it (and 1 MiB), once the gaps that changes taken out leave are squeezed out, and once nothing waits. A line
+that a crash or a full disk cut short is left out when the library opens (its change never reached the catalog log
+either, since the queue is written first), and the next save writes the queue whole, so no line ever follows it.
+Before HB-629 every save wrote the whole queue again, in `sync.queue` (from 2026-11-08; before that in `sync.outbox`):
+a big batch of changes in a big queue rewrote all of it for each one.
+
+**A queue that can't be read is rebuilt, not dropped.** Builds from before HB-270 can't read the queue's form (a photo
+waiting to go is `[id, rev]`) and would reload the server's library, dropping the photos still waiting to go, so they
+never see it, and builds from before HB-629 don't read `sync.changes`. A newer build reads `sync.queue` and
+`sync.outbox` once (their changes go after `sync.changes`'s, for a device coming back from an older build) and leaves
+them empty, which an older build reads as nothing waiting; the changes stay in its library and go once a newer build
+runs again. A `sync.changes` that is damaged or from a later version is rebuilt: the device pulls up to the server's head (so photos removed on other devices are gone
 here too), reads the server's library and queues again every photo it has that the server lacks (`requeue` in
 `sync.json` keeps that across a restart). Edits, ratings and album changes that were waiting are not rebuilt; the
 server's values stay.

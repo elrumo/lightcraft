@@ -375,7 +375,9 @@ impl Store for FsStore {
         use std::io::Write;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.log.is_none() && self.sync_log.is_none() && !crate::fault::on_caller(&self.dir) {
+            // (only the log's: another file appended first, a sync queue written before the log, would take the
+            // thread, and then reach the disk after the log)
+            if name == crate::journal::LOG && self.log.is_none() && self.sync_log.is_none() && !crate::fault::on_caller(&self.dir) {
                 self.folder.check()?;
                 check_regular_directory_entry(&self.path(name))?;
                 if !self.path(name).exists() {

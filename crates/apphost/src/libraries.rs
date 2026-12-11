@@ -239,12 +239,12 @@ pub fn sync_config(dir: &Path) -> Option<lightcraft_engine::cloud_sync::SyncConf
 
 /// The changes a library's device hasn't sent to its server yet (0: none, or it never synced).
 pub fn unsent(dir: &Path) -> usize {
-    use lightcraft_engine::cloud_sync::{OLD_OUTBOX, OUTBOX};
-    [OUTBOX, OLD_OUTBOX]
+    use lightcraft_engine::cloud_sync::{OLD_OUTBOX, OUTBOX, QUEUE};
+    [QUEUE, OUTBOX, OLD_OUTBOX]
         .iter()
         .filter_map(|name| std::fs::read(dir.join(name)).ok())
-        .filter_map(|b| serde_json::from_slice::<lightcraft_catalog::sync::Outbox>(&b).ok())
-        .map(|o| o.len())
+        .filter_map(|b| lightcraft_catalog::sync::Outbox::read_file(&b).ok())
+        .map(|(o, _)| o.len())
         .sum()
 }
 

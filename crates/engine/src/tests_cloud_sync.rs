@@ -80,6 +80,7 @@ mod content_hash;
 mod keep_in_place;
 mod old_builds;
 mod presence;
+mod queue_file;
 mod sign_out;
 mod tracks;
 mod trips;
@@ -550,7 +551,7 @@ fn changes_made_offline_survive_a_restart() {
     // a crash: nothing but what's on disk is left
     drop(a);
     let mut a = open(&root.join("a"));
-    assert_eq!(a.sync_state().unwrap().outbox.len(), 1, "the change waits in sync.queue");
+    assert_eq!(a.sync_state().unwrap().outbox.len(), 1, "the change waits in sync.changes");
     f.down = false;
     let st = sync(&mut a, &mut f);
     assert_eq!(st["state"], "idle", "{st}");
