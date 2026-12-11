@@ -465,7 +465,7 @@ controls! {
     "glow.range" => glow.range, "Range", Glow, 0, 100, 50, 1, 0, Gradient { from: "#f0f0f0", to: "#303030" };
     "glow.spread" => glow.spread, "Spread", Glow, 0, 100, 50, 1, 0, Plain;
     "glow.warmth" => glow.warmth, "Warmth", Glow, -100, 100, 0, 1, 0, Temp;
-    "glow.angle" => glow.angle, "Angle", Glow, -90, 90, 0, 1, 0, Centered;
+    "glow.angle" => glow.angle, "Angle", Glow, -180, 180, 0, 1, 0, Centered;
     "blur.amount" => blur.amount, "Blur", Blur, 0, 100, 0, 1, 0, Plain;
     "blur.angle" => blur.angle, "Angle", Blur, -90, 90, 0, 1, 0, Centered;
     "blur.centerX" => blur.center_x, "Center X", Blur, 0, 100, 50, 1, 0, Plain;
@@ -1035,10 +1035,10 @@ pub fn prepare_to_show(s: &mut DevelopSettings, id: &str) {
         "grain.size" | "grain.roughness" => put(s, "grain.amount", 60.0),
         "film.border" => s.film.frame = crate::settings::FilmFrame::Filed,
         "glow.range" | "glow.spread" | "glow.warmth" => put(s, "glow.amount", 60.0),
-        // (the angle turns only the styles that spread along a line)
+        // (the angle turns only the styles that spread along a line; Motion's light trails one way, so the whole turn shows)
         "glow.angle" => {
             put(s, "glow.amount", 60.0);
-            s.glow.style = crate::settings::GlowStyle::Streak;
+            s.glow.style = crate::settings::GlowStyle::Motion;
         }
         // (the angle turns Motion; the centre moves Spin and Zoom, off the middle)
         "blur.angle" => {

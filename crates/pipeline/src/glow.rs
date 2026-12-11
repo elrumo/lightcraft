@@ -39,7 +39,8 @@ pub struct Setup {
     pub tint: [f32; 3],
     /// The base blur size, output pixels: each style's blurs are multiples of it (`blurs`).
     pub sigma: f32,
-    /// Unit direction of Motion and Streak in output pixels (y down), from Angle (counter-clockwise, 0: horizontal).
+    /// Unit direction of Motion and Streak in output pixels (y down), from Angle (counter-clockwise, 0: horizontal; a whole
+    /// turn, -180..180, for Motion's trail, which runs one way: card #855).
     pub dir: [f32; 2],
     /// How much of the spread light is screened over the picture.
     pub add: f32,
@@ -122,7 +123,7 @@ impl Setup {
             let y = luma(c).max(1e-6);
             c.map(|v| v / y)
         };
-        let a = (g.angle.clamp(-90.0, 90.0) as f32).to_radians();
+        let a = (g.angle.clamp(-180.0, 180.0) as f32).to_radians();
         Some(Setup {
             style: g.style,
             amount: (g.amount / 100.0).clamp(0.0, 1.0) as f32,
@@ -519,6 +520,34 @@ mod tests {
         };
         assert!(at(90.0, 50) > 0.02 && at(90.0, 70) < 0.2 * at(90.0, 50), "90 degrees trails up");
         assert!(at(-90.0, 70) > 0.02 && at(-90.0, 50) < 0.2 * at(-90.0, 70), "-90 degrees trails down");
+    }
+
+    /// Card #855: the angle goes all the way round, so Motion trails left too (180 and -180 alike, the mirror of 0), and
+    /// up-left at 135; Streak, which runs both ways, is the same at 180 as at 0.
+    #[test]
+    fn the_angle_turns_all_the_way_round() {
+        // (121 pixels across: the lamp, columns 58..=62, is its own mirror about the middle column)
+        let img = lamp(121, 121);
+        let out = |style: GlowStyle, angle: f64| {
+            let g = Setup::new(&settings(Glow { amount: 80.0, style, angle, ..Default::default() }), 120.0).unwrap();
+            apply(&img, &g)
+        };
+        let at = |o: &Rgb32f, x: usize, y: usize| o.get(x, y)[1] - 0.02;
+        for angle in [180.0, -180.0] {
+            let left = out(GlowStyle::Motion, angle);
+            assert!(at(&left, 50, 60) > 0.02 && at(&left, 70, 60) < 0.2 * at(&left, 50, 60), "Motion at {angle} trails to the left");
+        }
+        let (right, left) = (out(GlowStyle::Motion, 0.0), out(GlowStyle::Motion, 180.0));
+        let mirrored = (0..121).all(|y| (0..121).all(|x| (left.get(x, y)[1] - right.get(120 - x, y)[1]).abs() < 1e-3));
+        assert!(mirrored, "180 is 0 mirrored");
+        let up_left = out(GlowStyle::Motion, 135.0);
+        assert!(at(&up_left, 53, 53) > 0.02 && at(&up_left, 67, 67) < 0.2 * at(&up_left, 53, 53), "135 degrees trails up and to the left");
+        let (a, b) = (out(GlowStyle::Streak, 0.0), out(GlowStyle::Streak, 180.0));
+        let worst = a.data.iter().flatten().zip(b.data.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-3, "Streak runs both ways: 180 is 0 ({worst})");
+        // (past a whole turn it stops there)
+        let dir = |angle: f64| Setup::new(&settings(Glow { amount: 80.0, angle, ..Default::default() }), 120.0).unwrap().dir;
+        assert_eq!(dir(400.0), dir(180.0));
     }
 
     #[test]
