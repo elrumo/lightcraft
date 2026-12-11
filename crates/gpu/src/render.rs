@@ -1096,7 +1096,7 @@ fn denoise(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, colour_noise: Option<&lig
     if joint && let Some(p) = local::nrc_params(s, plan.detail_scale) {
         let d = &s.detail;
         let (detail, amount) = ((d.nr_color_detail / 100.0) as f32, (d.nr_color / 100.0) as f32);
-        match crate::nrcj::denoise(cx, &img, (w, h), &p, detail, amount, colour_noise) {
+        match crate::nrcj::denoise(cx, &img, (w, h), &p, (detail, amount), colour_noise) {
             Some(out) => img = out,
             None => {
                 let mut cpu = cx.read_rgb(&img, w, h);
@@ -1605,6 +1605,8 @@ mod tests {
     /// `pow` to a few ulps) and in the box blur's running sums (`gaussian_matches_cpu` allows 1e-5). Every step is a
     /// continuous function of the last (the weights fade, the decisions fade in, the diffusion is a contraction), so
     /// these stay rounding (3e-7 on an Apple GPU): the bound is 5e-5, a sixth of one 8-bit sRGB step in linear light at the dark end (3e-4) and far below it above.
+    /// Each case also runs in the smallest bands of rows the driver makes (`nrcj::band_shape`), which must give the
+    /// whole picture's result: a halo too small for a step's reach is off by far more than rounding there.
     #[test]
     fn joint_colour_nr_matches_cpu() {
         let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1615,29 +1617,37 @@ mod tests {
             ymax: [0.6; 3],
             tolerance: 1.0,
         };
-        let mut worst_overall = 0.0f32;
-        // sizes that do and don't fill a workgroup, rows and columns a few pixels thick, and just big enough for the brake
-        for (w, h) in [(211, 137), (96, 7), (7, 96), (5, 5), (4, 9)] {
+        let (mut worst_overall, mut banded_cases) = (0.0f32, 0);
+        // sizes that do and don't fill a workgroup, rows and columns a few pixels thick, just big enough for the brake,
+        // and tall enough for several bands at every setting
+        for (w, h) in [(211, 137), (96, 7), (7, 96), (5, 5), (4, 9), (48, 1100)] {
             for (amount, detail, smoothness) in [(25.0, 50.0, 0.0), (60.0, 0.0, 50.0), (100.0, 100.0, 100.0)] {
                 let mut s = DevelopSettings::default();
                 (s.detail.nr_color, s.detail.nr_color_detail, s.detail.nr_color_smoothness) = (amount, detail, smoothness);
                 let params = local::nrc_params(&s, 1.0).expect("Color above 0");
                 let (amount, detail) = ((amount / 100.0) as f32, (detail / 100.0) as f32);
+                let plan = lightcraft_pipeline::nrc_joint::scale_plan(params.passes.last().map_or(0.0, |p| p.sigma), w, h);
+                let (rows, _) = crate::nrcj::band_shape(w, h, crate::nrcj::halo(&plan), 1);
+                banded_cases += usize::from(rows < h);
                 let scene = noisy_scene(w, h);
                 for noise in [Some(model), None] {
                     let mut cx = Cx::new(gpu);
                     let src = gpu.upload(rgb_words(&scene));
-                    let out = crate::nrcj::denoise(&mut cx, &src, (w, h), &params, detail, amount, noise.as_ref()).expect("the device runs it");
-                    let got: Vec<f32> = cx.read(&out, w * h * 3);
+                    let out = crate::nrcj::denoise(&mut cx, &src, (w, h), &params, (detail, amount), noise.as_ref()).expect("the device runs it");
+                    let whole: Vec<f32> = cx.read(&out, w * h * 3);
+                    let out = crate::nrcj::denoise_in_bands(&mut cx, &src, (w, h), &params, (detail, amount), noise.as_ref(), 1)
+                        .expect("the device runs it");
+                    let banded: Vec<f32> = cx.read(&out, w * h * 3);
                     let mut want = scene.clone();
                     lightcraft_pipeline::nrc_joint::denoise(&mut want, &params, detail, amount, noise.as_ref());
-                    let (mut worst, mut changed) = (0.0f32, 0.0f32);
-                    for ((g, c), o) in got.iter().zip(want.data.iter().flatten()).zip(scene.data.iter().flatten()) {
-                        worst = worst.max((g - c).abs());
+                    let (mut worst, mut bands_off, mut changed) = (0.0f32, 0.0f32, 0.0f32);
+                    for (((g, b), c), o) in whole.iter().zip(&banded).zip(want.data.iter().flatten()).zip(scene.data.iter().flatten()) {
+                        worst = worst.max((g - c).abs()).max((b - c).abs());
+                        bands_off = bands_off.max((b - g).abs());
                         changed = changed.max((c - o).abs());
                     }
                     eprintln!(
-                        "joint NR {w}×{h} Color {amount} Detail {detail} measured: {}: worst {worst:.2e} (the CPU moved a value by up to {changed:.2e})",
+                        "joint NR {w}×{h} Color {amount} Detail {detail} measured: {}: worst {worst:.2e}, bands {bands_off:.2e} from whole (the CPU moved a value by up to {changed:.2e})",
                         noise.is_none()
                     );
                     // (a handful of pixels has no noise to fit: the stage then leaves the picture alone)
@@ -1647,10 +1657,12 @@ mod tests {
                         "{w}×{h} Color {amount} Detail {detail} measured {}: the device is {worst:.2e} from the CPU",
                         noise.is_none()
                     );
+                    assert!(bands_off <= 1e-5, "{w}×{h} Color {amount} Detail {detail}: in bands {bands_off:.2e} from the whole picture");
                     worst_overall = worst_overall.max(worst);
                 }
             }
         }
+        assert!(banded_cases >= 3, "only {banded_cases} case(s) ran in more than one band");
         eprintln!("joint NR: worst difference {worst_overall:.2e}");
     }
 
@@ -1666,10 +1678,10 @@ mod tests {
         let params = local::nrc_params(&s, 1.0).expect("Color above 0");
         let src = gpu.upload(&vec![0.5f32; 2 * 9 * 3]);
         let mut cx = Cx::new(gpu);
-        assert!(crate::nrcj::denoise(&mut cx, &src, (2, 9), &params, 0.5, 0.25, None).is_none(), "2 px wide: no noise to measure");
+        assert!(crate::nrcj::denoise(&mut cx, &src, (2, 9), &params, (0.5, 0.25), None).is_none(), "2 px wide: no noise to measure");
         let src = gpu.upload(&vec![0.5f32; 40 * 30 * 3]);
-        assert!(crate::nrcj::denoise(&mut cx, &src, (40, 30), &params, 0.5, 0.0, None).is_none(), "Color 0: nothing to do");
-        assert!(crate::nrcj::denoise(&mut cx, &src, (40, 30), &params, 0.5, 0.25, None).is_some());
+        assert!(crate::nrcj::denoise(&mut cx, &src, (40, 30), &params, (0.5, 0.0), None).is_none(), "Color 0: nothing to do");
+        assert!(crate::nrcj::denoise(&mut cx, &src, (40, 30), &params, (0.5, 0.25), None).is_some());
     }
 
     /// Kernel timings on a 24 MP plane: `cargo test --release -p lightcraft-gpu -- --ignored --nocapture`.
