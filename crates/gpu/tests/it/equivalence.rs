@@ -517,6 +517,22 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 ..Default::default()
             }];
         }),
+        // (card #856: under the photo's Blur a mask's alpha is spread by it, on both renderers; a hard edge shows a miss)
+        ("masks under the photo's blur", |s| {
+            s.blur.style = lightcraft_develop::BlurStyle::Motion;
+            s.blur.amount = 80.0;
+            s.blur.angle = 20.0;
+            s.masks = vec![Mask {
+                components: vec![MaskComponent {
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Radial { center: Point::new(0.4, 0.5), rx: 0.2, ry: 0.3, angle: 0.0, feather: 0.0, invert: false },
+                }],
+                adjust: lightcraft_develop::LocalAdjustments { exposure: 1.2, saturation: -40.0, ..Default::default() },
+                ..Default::default()
+            }];
+        }),
         ("calibration", |s| {
             s.calibration.shadows_tint = 40.0;
             s.calibration.red_hue = 50.0;

@@ -878,8 +878,13 @@ pub fn after_denoise(img: &mut Rgb32f, p: &Plan<'_>, draft: bool) {
         blur::apply(img, b, &p.frame, p.origin, p.full, p.settings.light.exposure as f32, p.mattes.as_deref());
     }
     if let Some(m) = &p.smooth {
-        smooth::apply(img, m, &p.frame, p.settings.light.exposure as f32, p.mattes.as_deref());
+        smooth::apply(img, m, &p.frame, p.settings.light.exposure as f32, p.mattes.as_deref(), mask_spread(p).as_ref());
     }
+}
+
+/// The photo's Blur as it spreads the alphas of the masks drawn after it ([`blur::Spread`]); `None` without one.
+pub fn mask_spread(p: &Plan<'_>) -> Option<blur::Spread> {
+    p.fx_blur.as_ref().and_then(|b| b.spread(p.origin, p.full))
 }
 
 /// Whether anything follows noise reduction in the scene-linear stage ([`after_denoise`]).
@@ -1018,7 +1023,9 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     };
     let capture = local::capture_sharpen(s, detail_scale);
     let keys = masks::AlphaKeys { geo, image: lin_key };
-    let mut prep = local::prepare(lin.clone(), s, frame, px_per_long, req.quality, capture, &mut planes, plan.mattes.as_ref(), (&mut alphas, keys));
+    let (spread, mattes) = (mask_spread(&plan), plan.mattes.as_ref());
+    let mut prep =
+        local::prepare(lin.clone(), s, frame, px_per_long, req.quality, capture, &mut planes, mattes, (&mut alphas, keys), spread.as_ref());
     if let Some(a) = plan.fixed_air {
         prep.air = a;
     }
@@ -1113,14 +1120,15 @@ pub fn color_range_sample<'a>(
 }
 
 /// The plane an overlay shows: a sharpening view's detail plane, or the alpha of a mask overlay
-/// (the one the render evaluated, or for a hidden mask a fresh evaluation).
+/// (the one the render evaluated, or for a hidden mask a fresh evaluation). A mask shows as drawn: under the photo's
+/// Blur, whose spread the render's alphas have had ([`blur::Spread`]), it is evaluated again.
 fn overlay_alpha(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Plane> {
     if o.reads_detail() {
         let capture = prep.sharpen.as_ref().map(|(c, b)| (c, &**b));
         return visualize::sharpen_plane(o, plan, &prep.log_l, prep.texture_blur.as_deref(), capture);
     }
     let m = o.mask(&plan.settings)?;
-    if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
+    if let Some(e) = prep.masks.iter().find(|e| e.id == m.id).filter(|_| mask_spread(plan).is_none()) {
         return Some((*e.alpha).clone());
     }
     let ev = plan.settings.light.exposure as f32;
@@ -1128,15 +1136,17 @@ fn overlay_alpha(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Plane> 
 }
 
 /// The alpha planes an `Overlay::AllMasks` shows: one per visible mask that has components,
-/// reusing the render's own evaluation where available (a fresh evaluation otherwise).
+/// reusing the render's own evaluation where available (a fresh evaluation otherwise, and under the photo's Blur: the
+/// masks show as drawn, as in [`overlay_alpha`]).
 fn overlay_alphas_all(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Vec<Plane>> {
     if !matches!(o, Overlay::AllMasks { .. }) {
         return None;
     }
     let ev = plan.settings.light.exposure as f32;
+    let spreads = mask_spread(plan).is_some();
     let mut out = Vec::new();
     for m in plan.settings.masks.iter().filter(|m| m.visible && !m.components.is_empty()) {
-        if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
+        if let Some(e) = prep.masks.iter().find(|e| e.id == m.id).filter(|_| !spreads) {
             out.push((*e.alpha).clone());
         } else {
             out.push(masks::evaluate_one(m, &plan.frame, plan.w, plan.h, &prep.img, &prep.log_l, ev, plan.mattes.as_deref()));

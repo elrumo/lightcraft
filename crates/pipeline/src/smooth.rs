@@ -101,8 +101,8 @@ impl Setup {
 }
 
 /// Smooth `img` (scene-linear, at output resolution through `frame`) as `setup` says; `ev` and `mattes` are what the
-/// masks are evaluated with.
-pub fn apply(img: &mut Rgb32f, setup: &Setup, frame: &Frame, ev: f32, mattes: Option<&Mattes>) {
+/// masks are evaluated with, and `spread` the photo's Blur their alphas are spread by ([`crate::blur::Spread`]).
+pub fn apply(img: &mut Rgb32f, setup: &Setup, frame: &Frame, ev: f32, mattes: Option<&Mattes>, spread: Option<&crate::blur::Spread>) {
     let (w, h) = (img.width, img.height);
     if w == 0 || h == 0 || img.data.len() != w.saturating_mul(h) {
         return;
@@ -114,6 +114,10 @@ pub fn apply(img: &mut Rgb32f, setup: &Setup, frame: &Frame, ev: f32, mattes: Op
             if alpha.data.len() != img.data.len() {
                 continue;
             }
+            let alpha = match spread {
+                Some(s) => s.apply(&alpha),
+                None => alpha,
+            };
             smooth(img, &alpha, *p, setup.px_per_long);
         }
     });
@@ -225,7 +229,7 @@ mod tests {
     fn run(s: &DevelopSettings, img: &Rgb32f, ppl: f64) -> Rgb32f {
         let mut out = img.clone();
         let setup = Setup::new(s, ppl).expect("a smoothing mask");
-        apply(&mut out, &setup, &Frame::new(N, N, s, true), 0.0, None);
+        apply(&mut out, &setup, &Frame::new(N, N, s, true), 0.0, None, None);
         out
     }
 
@@ -342,7 +346,7 @@ mod tests {
         assert!(out.data.iter().skip(7).all(|p| p.iter().all(|v| v.is_finite())));
         let mut empty = Rgb32f::new(0, 0);
         let setup = Setup::new(&settings(LocalAdjustments { smooth: 10.0, ..Default::default() }), 100.0).expect("a setup");
-        apply(&mut empty, &setup, &Frame::new(1, 1, &DevelopSettings::default(), true), 0.0, None);
+        apply(&mut empty, &setup, &Frame::new(1, 1, &DevelopSettings::default(), true), 0.0, None, None);
         let mut small = Rgb32f::new(4, 4);
         smooth(&mut small, &Plane::new(3, 3), Params { tone: 1.0, detail: 0.0, size: 0.01 }, 100.0);
     }

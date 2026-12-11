@@ -312,7 +312,8 @@ pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
 }
 
 /// [`evaluate`], reusing the alphas `cache` holds for masks whose inputs are unchanged and keeping
-/// this render's there. The result is identical to [`evaluate`]'s.
+/// this render's there, each spread by `spread` (the photo's Blur, which `img` has had: [`crate::blur::Spread`]). Without
+/// a spread the result is identical to [`evaluate`]'s.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_cached(
     masks: &[Mask],
@@ -325,6 +326,7 @@ pub fn evaluate_cached(
     mattes: Option<&Arc<Mattes>>,
     keys: AlphaKeys,
     cache: &mut AlphaCache,
+    spread: Option<&crate::blur::Spread>,
 ) -> Vec<Evaluated> {
     let old = cache.take(mattes);
     let mut used = Vec::new();
@@ -333,9 +335,16 @@ pub fn evaluate_cached(
         .filter(|m| m.visible && !m.components.is_empty())
         .map(|m| {
             let key = alpha_key(m, keys, ev);
+            let key = spread.map_or(key, |s| s.keyed(key));
             let alpha = match old.iter().find(|(k, _)| *k == key) {
                 Some((_, a)) => a.clone(),
-                None => Arc::new(evaluate_one(m, frame, w, h, img, log_l, ev, mattes.map(|a| &**a))),
+                None => {
+                    let a = evaluate_one(m, frame, w, h, img, log_l, ev, mattes.map(|a| &**a));
+                    Arc::new(match spread {
+                        Some(s) => s.apply(&a),
+                        None => a,
+                    })
+                }
             };
             used.push((key, alpha.clone()));
             Evaluated { id: m.id, alpha, adjust: m.adjust }

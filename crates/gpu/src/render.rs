@@ -858,11 +858,13 @@ pub fn render(
             groups2(w, rows.min(h - y0), [16, 16]),
         );
     }
-    // the alpha a mask overlay shows: copied out before the readback below submits
+    // the alpha a mask overlay shows: copied out before the readback below submits. A mask shows as drawn: under the
+    // photo's Blur, whose spread the render's alphas have had (`blur::Spread`), it is evaluated again on the CPU.
+    let spreads = lightcraft_pipeline::mask_spread(&plan).is_some();
     let overlay_mask = req.overlay.mask(s).map(|m| {
         let list = s.masks.iter().filter(|m| m.visible && !m.components.is_empty());
         match (list.map(|m| m.id).position(|id| id == m.id), masks.as_ref()) {
-            (Some(mi), Some(all)) => Ok(cx.slice(all, mi * n, n)),
+            (Some(mi), Some(all)) if !spreads => Ok(cx.slice(all, mi * n, n)),
             _ => Err(m),
         }
     });
@@ -875,6 +877,13 @@ pub fn render(
             let list: Vec<_> = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).collect();
             if list.is_empty() {
                 return Vec::new();
+            }
+            // (as drawn, under the photo's Blur: see `overlay_mask`)
+            if spreads {
+                let img = host.lin.get_or_insert_with(|| Arc::new(cx.read_rgb(&lin, w, h))).clone();
+                let l = host.log_l.get_or_insert_with(|| Arc::new(cx.read_plane(&prep.log_l, w, h))).clone();
+                let (ev, mattes) = (s.light.exposure as f32, plan.mattes.as_deref());
+                return list.iter().map(|m| lightcraft_pipeline::masks::evaluate_one(m, &plan.frame, w, h, &img, &l, ev, mattes)).collect();
             }
             let raw: Vec<f32> = cx.read(all, n * list.len());
             let mut alphas = Vec::with_capacity(list.len());
@@ -1243,6 +1252,8 @@ fn masks(
         return (None, Vec::new());
     }
     let keys = AlphaKeys { geo: plan.geo, image: plan.lin_key };
+    // (each alpha spread by the photo's Blur, which `lin` has had: on the CPU, as the CPU renderer spreads it)
+    let spread = lightcraft_pipeline::mask_spread(plan);
     let mut used = Vec::with_capacity(list.len());
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
@@ -1259,6 +1270,7 @@ fn masks(
     let comp_plane = cx.gpu.buffer(n);
     for (mi, m) in list.iter().enumerate() {
         let key = alpha_key(m, keys, ev);
+        let key = spread.as_ref().map_or(key, |s| s.keyed(key));
         if let Some((_, b)) = old.iter().find(|(k, _)| *k == key) {
             cx.copy_into(b, &alpha, mi * n);
             used.push((key, b.clone()));
@@ -1402,6 +1414,14 @@ fn masks(
             &[None, None, None, Some(&comp_plane), Some(&alpha)],
             groups1(n),
         );
+        if let Some(sp) = &spread {
+            let drawn = cx.slice(&alpha, mi * n, n);
+            let spread = sp.apply(&cx.read_plane(&drawn, w, h));
+            if spread.data.len() == n {
+                let b = cx.gpu.upload(&spread.data);
+                cx.copy_into(&b, &alpha, mi * n);
+            }
+        }
         used.push((key, Arc::new(cx.slice(&alpha, mi * n, n))));
     }
     alphas.keep(plan.mattes.as_ref(), used);

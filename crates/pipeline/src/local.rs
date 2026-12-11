@@ -1018,7 +1018,8 @@ pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, q: Quality) -> PlaneS
 
 /// The spatial planes and mask alphas the per-pixel stage needs for `img` (white-balanced, before
 /// exposure), reusing whatever `planes` and `alphas` already hold for it. Missing planes are computed side by side (each
-/// one alone scales poorly: the guided filters work on small subsampled grids).
+/// one alone scales poorly: the guided filters work on small subsampled grids). The alphas are spread by `spread`, the
+/// photo's Blur that `img` has had ([`crate::blur::Spread`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare(
     img: Arc<Rgb32f>,
@@ -1030,6 +1031,7 @@ pub(crate) fn prepare(
     planes: &mut Planes,
     mattes: Option<&Arc<masks::Mattes>>,
     alphas: (&mut masks::AlphaCache, masks::AlphaKeys),
+    spread: Option<&crate::blur::Spread>,
 ) -> Prepared {
     let log_l = planes.log_l.get_or_insert_with(|| Arc::new(timed("log_l", || img.map(log_lum)))).clone();
     let PlaneSigmas {
@@ -1092,7 +1094,7 @@ pub(crate) fn prepare(
     };
     let ev = s.light.exposure as f32;
     let (cache, keys) = alphas;
-    let masks = timed("masks", || masks::evaluate_cached(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes, keys, cache));
+    let masks = timed("masks", || masks::evaluate_cached(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes, keys, cache, spread));
     Prepared { img, log_l, base, clarity_blur, texture_blur, sharpen, dark, chroma_blur, air, key: None, masks, px_per_long }
 }
 
