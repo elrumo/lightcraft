@@ -888,6 +888,8 @@ impl Session {
             files.read(crate::live_photo::LivePhotos::FILE).ok().flatten().map(|b| crate::live_photo::LivePhotos::from_json(&b)).unwrap_or_default();
         // sync: its state, and the id space this device allocates new ids in
         self.sync = crate::cloud_sync::SyncState::load(files.as_mut());
+        // (its pending changes made again on the catalog read; a log that lost what was pulled reads the server's library)
+        self.sync_opened(journal.seq());
         // iCloud sync (on for this library, or not)
         self.icloud = crate::icloud::ICloud::load(files.as_mut());
         // (the trips' album references are as this library last wrote them)
@@ -1200,7 +1202,7 @@ impl Session {
                 log::error!("library: {}: {e}", crate::cloud_sync::DOCS);
             }
             if self.pending_log.is_empty()
-                && let Err(e) = st.save_config(lib.files.as_mut())
+                && let Err(e) = st.save_config(lib.files.as_mut(), Some(lib.journal.seq()))
             {
                 log::error!("library: {}: {e}", crate::cloud_sync::CONFIG);
             }

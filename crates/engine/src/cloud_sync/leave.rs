@@ -197,7 +197,7 @@ impl Session {
     fn stop_leaving_saved(&mut self, st: &mut SyncState) {
         st.stop_leaving();
         if let Some(lib) = self.library.as_mut()
-            && let Err(e) = st.save_config(lib.files_mut())
+            && let Err(e) = st.save_config(lib.files_mut(), None)
         {
             log::warn!("sync: {CONFIG}: {e}");
         }
@@ -243,7 +243,7 @@ impl Session {
         let lib = self.library.as_mut().ok_or_else(|| other("sync needs a library that is saved (open or create one first)"))?;
         let (token, leaving) = (std::mem::take(&mut st.config.token), std::mem::take(&mut st.config.leaving));
         st.config.wiping = true;
-        if let Err(e) = st.save_config(lib.files_mut()) {
+        if let Err(e) = st.save_config(lib.files_mut(), None) {
             st.config.token = token;
             st.config.leaving = leaving;
             st.config.wiping = false;

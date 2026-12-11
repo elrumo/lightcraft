@@ -852,7 +852,12 @@ Ids never collide: the server gives each device an id space at sign-in, and ids 
 
 **Never lose a change:** every change is queued in the library's `sync.queue` *before* it is written to the catalog
 log, and the position in the server's order (`sync.json`) only *after*; a crash in between re-sends or re-pulls, and
-both end up the same. A change the server refuses (it no longer applies there) is dropped and the device reloads the
+both end up the same. A library that opens with changes still waiting makes them again on the catalog it read (one
+the log lost in a crash is back) and pulls what the other devices changed since, merged with them as while it is open;
+it doesn't read the server's whole library for that (it did before HB-630). `sync.json` also keeps the log's length
+(`logged`) as it was written: natively the log is written by a thread of its own, so a crash can leave the position
+ahead of what the log got, and a log found shorter than `logged` reads the server's library again. A change the server
+refuses (it no longer applies there) is dropped and the device reloads the
 server's state, replaying its other pending changes on top.
 
 **A queue that can't be read is rebuilt, not dropped.** The queue lives in `sync.queue` (since 2026-11-08; before, in

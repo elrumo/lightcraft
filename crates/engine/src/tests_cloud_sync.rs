@@ -3384,8 +3384,8 @@ fn older_photos_move_once_a_tick_and_never_when_a_request_ends() {
 }
 
 /// Photos of a synced library on an older rendering process (HB-621) are not moved while it opens: 0.8.5 moving a whole
-/// server library at once kept a phone on "Opening your library…". They move a piece at a time once the server's library
-/// is read, all of them get there, and none is queued for the server (HB-627).
+/// server library at once kept a phone on "Opening your library…". They move a piece a sync tick once it is open, all of
+/// them get there, and none is queued for the server (HB-627).
 #[test]
 fn a_synced_librarys_older_photos_move_in_pieces_after_it_opens() {
     use crate::process_update::CHUNK;
@@ -3407,11 +3407,13 @@ fn a_synced_librarys_older_photos_move_in_pieces_after_it_opens() {
 
     let mut a = open(&root.join("a"));
     assert_eq!(outdated(&a), 2 * CHUNK + 500, "nothing moves while the library opens");
-    // nor while the server's library is read again (the photos added are still to be sent): it would bring them back
+    // a piece a tick, with the server down too: the photos added, still to be sent, don't read its library again (HB-630)
     f.down = true;
-    let st = sync(&mut a, &mut f);
-    assert_eq!(st["state"], "error");
-    assert_eq!(outdated(&a), 2 * CHUNK + 500, "nothing moves before the server's library is read");
+    for t in a.sync_tasks() {
+        let d = f.handle(&t);
+        a.sync_done(d);
+    }
+    assert_eq!(outdated(&a), 2 * CHUNK + 500 - crate::process_update::PIECE, "a piece at a time");
     f.down = false;
     let st = sync(&mut a, &mut f);
     assert_eq!(st["state"], "idle", "{st}");
@@ -3469,5 +3471,120 @@ fn queued_moves_to_the_current_process_are_dropped_when_the_library_opens() {
     let server = f.core.catalog();
     assert_eq!(server.photo(ids[1]).unwrap().rating, 4, "the edit reached the server");
     assert_eq!(server.photo(ids[0]).unwrap().develop.process, ProcessVersion(5), "the server's copy keeps its process");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A library closed with changes still waiting opens without reading the server's library again (HB-630: every such
+/// open read it all, which on a big library kept the engine busy for long): its first pull brings what changed since,
+/// merged with what waits, as while it is open. Another device's edit of the same photo meanwhile is kept beside this
+/// device's.
+#[test]
+fn a_library_closed_with_changes_waiting_pulls_what_changed_instead_of_reading_it_all_again() {
+    let mut f = Fake::new();
+    let (mut a, root, ids) = first_device("pending-open", &mut f);
+    let mut b = open(&root.join("b"));
+    sign_in(&mut b);
+    sync(&mut b, &mut f);
+    // B edits while the server is away, and closes with both changes waiting
+    f.down = true;
+    b.selection = crate::Selection::single(ids[0]);
+    b.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    b.selection = crate::Selection::single(ids[1]);
+    b.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    assert_eq!(sync(&mut b, &mut f)["state"], "error");
+    b.close_library().unwrap();
+    drop(b);
+    f.down = false;
+    // meanwhile A edits the same photo, and rates it
+    a.selection = crate::Selection::single(ids[0]);
+    a.execute("develop.set", &json!({"control": "light.contrast", "value": 25.0})).unwrap();
+    a.execute("photo.rate", &json!({"rating": 5})).unwrap();
+    sync(&mut a, &mut f);
+
+    let reads = snapshots(&f);
+    let mut b = open(&root.join("b"));
+    assert_eq!(b.sync_state().unwrap().outbox.len(), 2, "both changes wait");
+    assert_eq!(sync(&mut b, &mut f)["state"], "idle");
+    assert_eq!(snapshots(&f), reads, "the server's library wasn't read again: {:?}", f.requests);
+    sync(&mut a, &mut f);
+    for s in [&a, &b] {
+        let p = s.catalog.photo(ids[0]).unwrap();
+        assert_eq!((p.develop.light.exposure, p.develop.light.contrast, p.rating), (1.0, 25.0, 5), "both edits of the photo");
+        assert_eq!(s.catalog.photo(ids[1]).unwrap().rating, 2);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The length of a library's catalog log once its thread wrote all it was handed (what a crash leaves on disk then).
+fn log_len(s: &mut Session, dir: &Path) -> u64 {
+    s.library.as_mut().unwrap().journal_mut().flush().unwrap();
+    std::fs::metadata(dir.join(lightcraft_catalog::journal::LOG)).map_or(0, |m| m.len())
+}
+
+/// A crash that cut the catalog log of `dir` back to `len` bytes.
+fn cut_log(dir: &Path, len: u64) {
+    std::fs::OpenOptions::new().write(true).open(dir.join(lightcraft_catalog::journal::LOG)).unwrap().set_len(len).unwrap();
+}
+
+/// The queue is written before the catalog log, so a crash in between leaves a change in the queue that the library
+/// read back lacks: it is made again as the library opens, without reading the server's library for it (HB-630).
+#[test]
+fn a_change_the_queue_holds_and_the_catalog_log_lost_is_made_again_at_open() {
+    let mut f = Fake::new();
+    let (_a, root, ids) = first_device("lost-change", &mut f);
+    let dir = root.join("b");
+    let mut b = open(&dir);
+    sign_in(&mut b);
+    sync(&mut b, &mut f);
+    let before = log_len(&mut b, &dir);
+    f.down = true;
+    b.selection = crate::Selection::single(ids[1]);
+    b.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    sync(&mut b, &mut f);
+    assert!(log_len(&mut b, &dir) > before);
+    drop(b);
+    cut_log(&dir, before);
+    f.down = false;
+
+    let reads = snapshots(&f);
+    let mut b = open(&dir);
+    assert_eq!(b.catalog.photo(ids[1]).unwrap().rating, 2, "made again from the queue");
+    assert_eq!(sync(&mut b, &mut f)["state"], "idle");
+    assert_eq!(snapshots(&f), reads, "{:?}", f.requests);
+    assert_eq!(f.core.catalog().photo(ids[1]).unwrap().rating, 2, "and sent");
+    // (logged now: it outlives the next restart)
+    b.close_library().unwrap();
+    drop(b);
+    assert_eq!(open(&dir).catalog.photo(ids[1]).unwrap().rating, 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Natively the catalog log is written by a thread of its own, so a crash can leave `sync.json` saying changes were
+/// pulled that the log never got. That log is shorter than when `sync.json` was written: the server's library is read
+/// again, and the changes are here.
+#[test]
+fn a_catalog_log_that_lost_pulled_changes_reads_the_library_again() {
+    let mut f = Fake::new();
+    let (mut a, root, ids) = first_device("lost-pull", &mut f);
+    let dir = root.join("b");
+    let mut b = open(&dir);
+    sign_in(&mut b);
+    sync(&mut b, &mut f);
+    let before = log_len(&mut b, &dir);
+    a.selection = crate::Selection::single(ids[0]);
+    a.execute("photo.rate", &json!({"rating": 5})).unwrap();
+    sync(&mut a, &mut f);
+    sync(&mut b, &mut f);
+    assert_eq!(b.catalog.photo(ids[0]).unwrap().rating, 5);
+    assert!(log_len(&mut b, &dir) > before);
+    drop(b);
+    cut_log(&dir, before);
+
+    let reads = snapshots(&f);
+    let mut b = open(&dir);
+    assert_eq!(b.catalog.photo(ids[0]).unwrap().rating, 0, "the log lost it");
+    assert_eq!(sync(&mut b, &mut f)["state"], "idle");
+    assert!(snapshots(&f) > reads, "read again: {:?}", f.requests);
+    assert_eq!(b.catalog.photo(ids[0]).unwrap().rating, 5);
     let _ = std::fs::remove_dir_all(&root);
 }

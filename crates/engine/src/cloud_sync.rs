@@ -133,6 +133,10 @@ pub struct SyncConfig {
     pub library: String,
     /// The newest server op applied here.
     pub cursor: u64,
+    /// How long the catalog log was (its op count) when this file was last written: everything pulled up to
+    /// `cursor` was in it. A log found shorter at the next open lost changes the cursor counts as here, and the
+    /// server's library is read again (`Session::sync_opened`). 0: not known (an older build wrote the file).
+    pub logged: u64,
     /// Kept on this device even offline: smart previews (and originals with
     /// [`SyncConfig::store_originals`]).
     pub offline_albums: Vec<AlbumId>,
@@ -815,10 +819,8 @@ impl SyncState {
         if let Some(b) = files.read(UPLOADED).ok().flatten() {
             st.uploaded = String::from_utf8_lossy(&b).lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
         }
-        // pending changes made before the library closed: reload the server's state once and
-        // replay them on top (merged), in case other devices changed what they touch (a queue being rebuilt
-        // reloads once pulled up to the server's head, which does that too)
-        st.needs_snapshot |= !st.config.library.is_empty() && !st.outbox.is_empty() && !st.config.requeue;
+        // (pending changes made before the library closed don't read the server's library again: the first pull
+        // merges what other devices changed since with them, see `Session::sync_opened`, HB-630)
         // signed in but never joined to the server's library (closed while the choice at sign-in waited):
         // fetch it again, which asks again
         st.needs_snapshot |= st.config.library.is_empty() && !st.config.token.is_empty();
@@ -957,10 +959,15 @@ impl SyncState {
         Ok(())
     }
 
-    /// Write `sync.json` if it changed (after the op log: the cursor never runs ahead of it).
-    pub(crate) fn save_config(&mut self, files: &mut dyn Store) -> std::io::Result<()> {
-        let s = serde_json::to_string_pretty(&self.config).map_err(std::io::Error::other)?;
+    /// Write `sync.json` if it changed (after the op log: the cursor never runs ahead of it). `logged`: the log's
+    /// length now, every change applied here handed to it ([`SyncConfig::logged`]); written with the file, never alone.
+    pub(crate) fn save_config(&mut self, files: &mut dyn Store, logged: Option<u64>) -> std::io::Result<()> {
+        let mut s = serde_json::to_string_pretty(&self.config).map_err(std::io::Error::other)?;
         if s != self.written_config {
+            if let Some(n) = logged.filter(|n| *n != self.config.logged) {
+                self.config.logged = n;
+                s = serde_json::to_string_pretty(&self.config).map_err(std::io::Error::other)?;
+            }
             files.write_atomic(CONFIG, s.as_bytes())?;
             self.written_config = s;
         }
@@ -2853,6 +2860,32 @@ impl Session {
         st.planned = None;
         self.replace_catalog(c);
         Ok(())
+    }
+
+    /// A synced library was just read (`logged`: its catalog log's length, [`SyncConfig::logged`]). Its pending
+    /// changes are made again on it: the queue is written before the log, so a crash in between leaves a change in
+    /// the queue the catalog lacks. The first pull then merges what other devices changed since the cursor with them,
+    /// as while the library is open (every open with a change waiting read the server's whole library again, HB-630).
+    /// Only a log shorter than when `sync.json` was written reads it again: it lost changes pulled before the cursor
+    /// (natively the log is written by a thread of its own, after `sync.json` may be).
+    pub(crate) fn sync_opened(&mut self, logged: u64) {
+        let Some(st) = self.sync.as_mut().filter(|st| !st.config.library.is_empty()) else { return };
+        if logged < st.config.logged {
+            log::warn!("sync: the catalog log holds {logged} changes, {} when last synced: reading the server's library again", st.config.logged);
+            st.needs_snapshot = true;
+        }
+        if st.outbox.is_empty() {
+            return;
+        }
+        let revision = self.catalog.revision;
+        let made = st.outbox.replay(&mut self.catalog);
+        if made.is_empty() {
+            // (nothing changed: the catalog is still the one its snapshot holds, and closing doesn't write it again)
+            self.catalog.revision = revision;
+        } else {
+            log::info!("sync: {} pending change(s) the catalog log lacked made again", made.len());
+            self.pending_log.extend(made);
+        }
     }
 
     /// This library has photos and the server already has a library: without the person's say-so say what a merge

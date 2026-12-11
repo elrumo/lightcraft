@@ -860,6 +860,23 @@ impl Outbox {
         });
         before.saturating_sub(self.len())
     }
+
+    /// Make the pending changes again on `catalog`, the library they were made in, in order; returns those that
+    /// changed it (to be logged). The queue is written before the catalog's log, so a catalog read back after a
+    /// crash can lack a change the queue holds; one it holds already changes nothing, and an addition already there
+    /// or a removal already made is refused. A photo waiting to be added is the catalog's own (one that isn't there
+    /// is dropped when the queue is pushed, [`Outbox::take_push`]).
+    pub fn replay(&self, catalog: &mut Catalog) -> Vec<Op> {
+        let mut made = Vec::new();
+        for s in self.slots.iter().flatten() {
+            let Slot::Change(e) = s else { continue };
+            // (applying it hands back the value it replaced: the same one, nothing changed)
+            if catalog.apply(e.latest.clone()).is_ok_and(|before| before != e.latest) {
+                made.push(e.latest.clone());
+            }
+        }
+        made
+    }
 }
 
 /// Bring this device's local state from `from` (the catalog it had) into `to` (the server's
