@@ -175,6 +175,10 @@ pub struct DevelopSettings {
     /// is the default, so settings without one keep their JSON and `hash64`.
     #[serde(skip_serializing_if = "Blur::is_default")]
     pub blur: Blur,
+    /// Smooth (its own Edit group; card #793): frequency separation over the whole photo, before the masks' own. Not written
+    /// while it is the default, so settings without it keep their JSON and `hash64`.
+    #[serde(skip_serializing_if = "Smooth::is_default")]
+    pub smooth: Smooth,
     /// Film effects: a frame and a stack of film marks over the finished picture. Not written while it is the default.
     #[serde(skip_serializing_if = "Film::is_default")]
     pub film: Film,
@@ -246,6 +250,7 @@ impl Default for DevelopSettings {
             grain: Grain::default(),
             glow: Glow::default(),
             blur: Blur::default(),
+            smooth: Smooth::default(),
             film: Film::default(),
             exposure_layers: Vec::new(),
             detail: Detail::default(),
@@ -947,6 +952,34 @@ impl Blur {
     /// Whether these are a fresh photo's blur settings (none, nothing changed).
     pub fn is_default(&self) -> bool {
         *self == Blur::default()
+    }
+}
+
+/// Smooth (frequency separation) over the whole photo, as a mask's Smooth does where the mask selects
+/// (`lightcraft_pipeline::smooth`, [`LocalAdjustments::smooth`]): Smooth Tone evens out the tone (light and colour) and keeps
+/// the fine detail on top of it, Fine Detail softens or brings out that detail, Detail Size says where one ends and the
+/// other starts, as a fraction of the long edge, so previews and exports match.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Smooth {
+    /// Smooth Tone, 0..100 (0: none).
+    pub tone: f64,
+    /// Fine Detail, -100..100 (0: as it is).
+    pub detail: f64,
+    /// Detail Size, 0..100 (50: about 0.11 % of the long edge, `lightcraft_pipeline::smooth::size_of`).
+    pub size: f64,
+}
+
+impl Default for Smooth {
+    fn default() -> Self {
+        Self { tone: 0.0, detail: 0.0, size: 50.0 }
+    }
+}
+
+impl Smooth {
+    /// Whether these are a fresh photo's Smooth settings (nothing changed).
+    pub fn is_default(&self) -> bool {
+        *self == Smooth::default()
     }
 }
 

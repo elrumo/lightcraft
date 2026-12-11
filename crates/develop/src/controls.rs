@@ -23,6 +23,8 @@ pub enum Section {
     Grain,
     Glow,
     Blur,
+    /// Smooth over the whole photo (`smooth.*`).
+    Smooth,
     Film,
     FilmLayer,
     /// A double exposure's layer (`exposureLayer.<i>.*`).
@@ -56,6 +58,7 @@ impl Section {
             Section::Grain => "Grain",
             Section::Glow => "Glow",
             Section::Blur => "Blur",
+            Section::Smooth => "Smooth",
             Section::Film => "Film",
             Section::FilmLayer => "Film Effect",
             Section::ExposureLayer => "Layer",
@@ -470,6 +473,9 @@ controls! {
     "blur.angle" => blur.angle, "Angle", Blur, -90, 90, 0, 1, 0, Centered;
     "blur.centerX" => blur.center_x, "Center X", Blur, 0, 100, 50, 1, 0, Plain;
     "blur.centerY" => blur.center_y, "Center Y", Blur, 0, 100, 50, 1, 0, Plain;
+    "smooth.tone" => smooth.tone, "Smooth Tone", Smooth, 0, 100, 0, 1, 0, Plain;
+    "smooth.detail" => smooth.detail, "Fine Detail", Smooth, -100, 100, 0, 1, 0, Centered;
+    "smooth.size" => smooth.size, "Detail Size", Smooth, 0, 100, 50, 1, 0, Plain;
     "film.border" => film.border, "Border", Film, 0, 100, 30, 1, 0, Plain;
     "enhance.denoise" => enhance.denoise, "Amount", Detail, 0, 100, 0, 1, 0, Plain;
     "detail.sharpenAmount" => detail.sharpen_amount, "Sharpening", Detail, 0, 150, 0, 1, 0, Plain;
@@ -1049,6 +1055,8 @@ pub fn prepare_to_show(s: &mut DevelopSettings, id: &str) {
             put(s, "blur.amount", 60.0);
             s.blur.style = crate::settings::BlurStyle::Zoom;
         }
+        // (Detail Size moves only a smoothing that is on)
+        "smooth.size" => put(s, "smooth.tone", 60.0),
         "detail.sharpenRadius" | "detail.sharpenDetail" | "detail.sharpenMasking" => put(s, "detail.sharpenAmount", 80.0),
         "detail.nrDetail" | "detail.nrContrast" => put(s, "detail.nrLuminance", 50.0),
         "detail.nrColorDetail" | "detail.nrColorSmoothness" => put(s, "detail.nrColor", 50.0),

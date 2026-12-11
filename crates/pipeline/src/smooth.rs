@@ -13,10 +13,13 @@
 //! plane becomes `x · (S / T)^s · (x / T)^d`, mixed in by the mask's strength: at Smooth Tone 100 and Fine Detail -100
 //! it is `S`, the evened tone alone.
 //!
+//! The photo has a Smooth of its own too ([`DevelopSettings::smooth`], the `smooth.*` controls): the same steps over the
+//! whole picture, as a mask that selects everything, before the masks' own. The Smooth eye (section `smooth`) switches it off.
+//!
 //! It runs on the scene-linear image after Blur ([`crate::after_denoise`]), on the CPU, for both renderers; the Apple
 //! renderer of the native frontend draws the same steps (`SmoothStage`).
 
-use lightcraft_develop::{DevelopSettings, LocalAdjustments, Mask};
+use lightcraft_develop::{DevelopSettings, LocalAdjustments, Mask, Smooth};
 use lightcraft_raster::resample::Pixel;
 use lightcraft_raster::{Image, Plane, Rgb32f, blur};
 
@@ -42,7 +45,7 @@ pub fn size_of(v: f64) -> f64 {
     SIZE_MIN * (v / SIZE_DOUBLING).exp2()
 }
 
-/// One mask's smoothing, resolved.
+/// One smoothing (the photo's or a mask's), resolved.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Params {
     /// Smooth Tone, 0..1.
@@ -56,9 +59,19 @@ pub struct Params {
 impl Params {
     /// `None` when the mask's sliders change nothing.
     pub fn of(a: &LocalAdjustments) -> Option<Params> {
-        let tone = if a.smooth.is_finite() { (a.smooth / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
-        let detail = if a.smooth_detail.is_finite() { (a.smooth_detail / 100.0).clamp(-1.0, 1.0) as f32 } else { 0.0 };
-        (tone > 0.0 || detail != 0.0).then(|| Params { tone, detail, size: size_of(a.smooth_size) })
+        Params::new(a.smooth, a.smooth_detail, a.smooth_size)
+    }
+
+    /// The photo's own Smooth; `None` when its sliders change nothing.
+    pub fn whole(s: &Smooth) -> Option<Params> {
+        Params::new(s.tone, s.detail, s.size)
+    }
+
+    /// Smooth Tone (0..100), Fine Detail (-100..100) and Detail Size (0..100); `None` when they change nothing.
+    fn new(tone: f64, detail: f64, size: f64) -> Option<Params> {
+        let tone = if tone.is_finite() { (tone / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let detail = if detail.is_finite() { (detail / 100.0).clamp(-1.0, 1.0) as f32 } else { 0.0 };
+        (tone > 0.0 || detail != 0.0).then(|| Params { tone, detail, size: size_of(size) })
     }
 
     /// The two sigmas in pixels at `px_per_long`: the detail's and the evened tone's.
@@ -68,23 +81,29 @@ impl Params {
     }
 }
 
-/// What a render's smoothing does: each smoothing mask's, in mask order.
+/// What a render's smoothing does: the photo's own (no mask), then each smoothing mask's, in mask order.
 #[derive(Clone, Debug)]
 pub struct Setup {
-    masks: Vec<(Mask, Params)>,
+    masks: Vec<(Option<Mask>, Params)>,
     px_per_long: f64,
     /// Stage-cache key of all of the above.
     pub key: u64,
 }
 
 impl Setup {
-    /// The smoothing of `s` at `px_per_long` output pixels per long edge; `None` when no visible mask smooths.
+    /// The smoothing of `s` at `px_per_long` output pixels per long edge; `None` when neither the photo (with its Smooth eye on)
+    /// nor a visible mask smooths.
     pub fn new(s: &DevelopSettings, px_per_long: f64) -> Option<Setup> {
         if !(px_per_long.is_finite() && px_per_long > 0.0) {
             return None;
         }
-        let masks: Vec<(Mask, Params)> =
-            s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).filter_map(|m| Params::of(&m.adjust).map(|p| (m.clone(), p))).collect();
+        let whole = s.section_enabled("smooth").then(|| Params::whole(&s.smooth)).flatten().map(|p| (None, p));
+        let masks: Vec<(Option<Mask>, Params)> = whole
+            .into_iter()
+            .chain(
+                s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).filter_map(|m| Params::of(&m.adjust).map(|p| (Some(m.clone()), p))),
+            )
+            .collect();
         if masks.is_empty() {
             return None;
         }
@@ -109,14 +128,25 @@ pub fn apply(img: &mut Rgb32f, setup: &Setup, frame: &Frame, ev: f32, mattes: Op
     }
     crate::timed("smooth", || {
         for (m, p) in &setup.masks {
-            let log_l = img.map(crate::local::log_lum);
-            let alpha = masks::evaluate_one(m, frame, w, h, img, &log_l, ev, mattes);
+            let alpha = match m {
+                Some(m) => {
+                    let log_l = img.map(crate::local::log_lum);
+                    masks::evaluate_one(m, frame, w, h, img, &log_l, ev, mattes)
+                }
+                // (the photo's own: everywhere)
+                None => {
+                    let mut all = Plane::new(w, h);
+                    all.data.fill(1.0);
+                    all
+                }
+            };
             if alpha.data.len() != img.data.len() {
                 continue;
             }
+            // (the photo's own covers everything, so a spread leaves it as it is)
             let alpha = match spread {
-                Some(s) => s.apply(&alpha),
-                None => alpha,
+                Some(s) if m.is_some() => s.apply(&alpha),
+                _ => alpha,
             };
             smooth(img, &alpha, *p, setup.px_per_long);
         }
@@ -255,9 +285,50 @@ mod tests {
     // (at 1800 px a long edge, Detail Size 50 is a 2-px sigma: the 2-px pores are detail, the 48-px blotches tone)
     const PPL: f64 = 1800.0;
 
+    /// The photo's own Smooth, over the whole picture.
+    fn whole(smooth: Smooth) -> DevelopSettings {
+        DevelopSettings { smooth, ..Default::default() }
+    }
+
+    #[test]
+    fn the_whole_photo_smooths_without_a_mask() {
+        let img = skin();
+        let (spread0, pores0) = measure(&img);
+        let out = run(&whole(Smooth { tone: 100.0, ..Default::default() }), &img, PPL);
+        let (spread, pores) = measure(&out);
+        assert!(spread < spread0 * 0.5, "the blotches are evened ({spread0:.4} -> {spread:.4})");
+        assert!((pores / pores0 - 1.0).abs() < 0.15, "the pores stay ({pores0:.4} -> {pores:.4})");
+        let soft = run(&whole(Smooth { detail: -100.0, ..Default::default() }), &img, PPL);
+        assert!(measure(&soft).1 < pores0 * 0.4, "Fine Detail -100 takes the pores away");
+        // (the same as a mask over everything)
+        let masked = run(&settings(LocalAdjustments { smooth: 100.0, ..Default::default() }), &img, PPL);
+        let worst = out.data.iter().zip(&masked.data).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs())).fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "as a mask that selects everything ({worst})");
+    }
+
+    #[test]
+    fn the_photos_smooth_comes_before_the_masks_and_its_eye_switches_it_off() {
+        let mut s = settings(LocalAdjustments { smooth_detail: -50.0, ..Default::default() });
+        s.smooth.tone = 40.0;
+        let setup = Setup::new(&s, PPL).expect("a smoothing");
+        assert_eq!(setup.masks.len(), 2);
+        assert!(setup.masks[0].0.is_none() && setup.masks[1].0.is_some(), "the photo's first");
+        s.set_section_enabled("smooth", false);
+        let setup = Setup::new(&s, PPL).expect("the mask's");
+        assert_eq!(setup.masks.len(), 1);
+        assert!(setup.masks[0].0.is_some());
+        let mut off = whole(Smooth { tone: 40.0, ..Default::default() });
+        off.set_section_enabled("smooth", false);
+        assert!(Setup::new(&off, PPL).is_none());
+        // (left out of the settings while it is the default, so their JSON and hash stay as they were)
+        assert!(DevelopSettings::default().to_json().get("smooth").is_none());
+        assert!(whole(Smooth { size: 70.0, ..Default::default() }).to_json().get("smooth").is_some());
+    }
+
     #[test]
     fn nothing_smooths_at_the_defaults() {
         assert!(Setup::new(&DevelopSettings::default(), 100.0).is_none());
+        assert!(Setup::new(&whole(Smooth { size: 90.0, ..Default::default() }), 100.0).is_none(), "Detail Size alone changes nothing");
         assert!(Setup::new(&settings(LocalAdjustments::default()), 100.0).is_none());
         assert!(Setup::new(&settings(LocalAdjustments { smooth_size: 80.0, ..Default::default() }), 100.0).is_none());
         assert!(Setup::new(&settings(LocalAdjustments { smooth: 50.0, ..Default::default() }), f64::NAN).is_none());

@@ -37,7 +37,7 @@ impl DevelopSettings {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
-    /// [`Self::to_json`] with the groups left out while they are the default (HDR, Glow, Blur, Film, Relight, Depth Map, Colorize, Negative)
+    /// [`Self::to_json`] with the groups left out while they are the default (HDR, Glow, Blur, Smooth, Film, Relight, Depth Map, Colorize, Negative)
     /// written out, and Remove Hot Pixels stated ([`Self::to_json_for_merge`]): what a value is interpolated from or
     /// compared with needs every leaf, not a missing key.
     pub fn to_json_full(&self) -> Value {
@@ -47,6 +47,7 @@ impl DevelopSettings {
                 ("hdr", serde_json::to_value(self.hdr)),
                 ("glow", serde_json::to_value(self.glow)),
                 ("blur", serde_json::to_value(self.blur)),
+                ("smooth", serde_json::to_value(self.smooth)),
                 ("film", serde_json::to_value(&self.film)),
                 ("relight", serde_json::to_value(&self.relight)),
                 ("flash", serde_json::to_value(&self.flash)),

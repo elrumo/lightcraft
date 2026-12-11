@@ -561,7 +561,7 @@ pub struct Plan<'a> {
     pub blur: Option<lensblur::Setup>,
     /// Blur (Effects panel: Gaussian, lens, motion, spin, zoom; the photo's and the masks'), when it blurs anything.
     pub fx_blur: Option<blur::Setup>,
-    /// Smooth (frequency separation in masks), when a mask smooths.
+    /// Smooth (frequency separation, the photo's and the masks'), when anything smooths.
     pub smooth: Option<smooth::Setup>,
     /// Depth Map, when it draws the depth.
     pub depth_look: Option<relight::Look>,
