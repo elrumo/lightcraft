@@ -438,11 +438,11 @@ pub struct Photo {
     pub origin: Option<Origin>,
     /// The file the person keeps, when [`Photo::source`] is a stand-in made from it (`photo.attachDecoded`: a DNG in the library's
     /// `Derived` folder, the host's development of a raw this build cannot decode). What the photo's place in a folder, a Local
-    /// record's identity and "already imported" go by is that file ([`Photo::kept_path`]), not the stand-in. Never saved: a
-    /// serialized field is a new catalog format, which the sync peers' readers have to follow. The engine keeps it in the
-    /// library's `stand-ins.json` and notes it again when the library opens ([`crate::Catalog::note_stand_ins`]).
-    /// (Boxed: the record is held to a small allocation, see the catalog's tests.)
-    #[serde(skip)]
+    /// record's identity, "already imported", a folder move and the photo's XMP sidecar go by is that file
+    /// ([`Photo::kept_path`]), not the stand-in. Set by [`crate::Op::SetStandIn`] (catalog format 24; before, the engine kept it
+    /// in the library's `stand-ins.json`). A path on this device, like [`Photo::source`]'s: never sent to the sync server
+    /// ([`crate::sync::portable`]). (Boxed: the record is held to a small allocation, see the catalog's tests.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stand_in_for: Option<Box<String>>,
 }
 

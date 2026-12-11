@@ -104,6 +104,7 @@ pub fn key_of(op: &Op) -> Option<String> {
         | Op::SetHistoryCursor { .. }
         | Op::SetFile { .. }
         | Op::Relink { .. }
+        | Op::SetStandIn { .. }
         | Op::SetBrowsed { .. }
         | Op::Batch { .. } => None,
     }
@@ -191,6 +192,8 @@ pub fn portable(p: &Photo) -> Photo {
     p.history_cursor = None;
     p.local = false;
     p.local_baseline = None;
+    // (a path on this disk, as the source's was)
+    p.stand_in_for = None;
     p
 }
 
@@ -899,6 +902,7 @@ fn carry_photo(old: &Arc<Photo>, p: &mut Arc<Photo>) {
     q.history = old.history.clone();
     q.history_cursor = cursor_kept(old, q);
     q.local_baseline = old.local_baseline;
+    q.stand_in_for = old.stand_in_for.clone();
     // (`==` takes `0.0` for `-0.0`: such a photo keeps this device's zero, which renders the same)
     if **p == **old {
         *p = old.clone();

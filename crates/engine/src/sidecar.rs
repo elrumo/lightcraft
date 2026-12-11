@@ -38,7 +38,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lightcraft_catalog::{ColorLabel, Flag, MediaKind, Op, Photo, PhotoId, Source};
+use lightcraft_catalog::{ColorLabel, Flag, MediaKind, Op, Photo, PhotoId};
+// (the tests' modules take it from here)
+#[cfg(test)]
+use lightcraft_catalog::Source;
 use lightcraft_develop::DevelopSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1159,12 +1162,11 @@ fn stem_key_into(key: &mut String, original: &str) {
     }
 }
 
-/// The photo's file on this disk (not a demo scene, nor a synced photo stored by content).
+/// The file on this disk whose sidecar is the photo's (not a demo scene, nor a synced photo stored by content): the photo's
+/// own, or the original a stand-in DNG was developed from ([`Photo::kept_path`]: the sidecar stays beside the file the person
+/// keeps, where Lightroom and the folder's other readers look, not in the library's Derived folder; card #573).
 fn file_path(p: &Photo) -> Option<&str> {
-    match &p.source {
-        Source::File { path } if !path.starts_with(lightcraft_catalog::sync::PATH_PREFIX) => Some(path),
-        _ => None,
-    }
+    p.kept_path().filter(|path| !path.starts_with(lightcraft_catalog::sync::PATH_PREFIX))
 }
 
 /// The XMP packet that describes a photo on disk: its sidecar, else embedded raw/DNG or JPEG XMP.

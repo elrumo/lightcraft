@@ -347,7 +347,8 @@ impl Op {
             | Op::SetContent { id, .. }
             | Op::SetEmbeddedLens { id, .. }
             | Op::SetAsShotWb { id, .. }
-            | Op::SetServerPath { id, .. } => out(*id),
+            | Op::SetServerPath { id, .. }
+            | Op::SetStandIn { id, .. } => out(*id),
             Op::AddAlbum { album } => {
                 album.photos.iter().for_each(|p| out(*p));
                 album.cover.into_iter().for_each(&mut *out);

@@ -168,12 +168,12 @@ are not a concern for it, so the file never has to be re-derived elsewhere. Sync
 - The photo stays in the folder of its original (card #556: a Local folder showed "No Photos" once its raw was exported,
   the photo being linked to the DNG in `Derived`). `Photo::stand_in_for` names the original and `Photo::kept_path` is what a
   photo's place in a folder goes by (the folder views, the Folders panel, a Local record's folder, "already imported" in a
-  browse or an import); where the pixels are read from and whether the disk is there still go by the source. The catalog has
-  no field for it, so it is not saved there: the library's `stand-ins.json` (DNG path below `Derived` → original) holds it, and
-  `stand_in::note_stand_ins` notes it again when the library opens, for the photos whose source is still the DNG the file
-  lists (one linked elsewhere since, by Locate, goes by its source). Not followed yet: `folder.updateLocation`, a
-  folder rename or move (they relink by the source), and the XMP sidecar, which a Local stand-in still writes beside its DNG.
-  Next catalog format: make it a field.
+  browse or an import, a folder rename, move or `folder.updateLocation`, which carry it along: `Catalog::stand_ins_moved`)
+  and so does its XMP sidecar, written and read again beside the original (card #573); where the pixels are read from and
+  whether the disk is there still go by the source. It is a catalog field since format 24 (`Op::SetStandIn`, set by
+  `photo.attachDecoded`; this device's, like the source path, so never synced). Libraries of older builds kept it in the
+  library's `stand-ins.json` (DNG path below `Derived` → original): `stand_in::note_stand_ins` moves what it lists into the
+  catalog when such a library opens, for the photos whose source is still that DNG and that don't say yet.
 - The host also sends its default rendering as `previewPath`. With it the engine's existing DNG tone fit
   (`fit_dng_tone`, "DNGTONE accepted") gives the raw Apple's starting look; without it the raw renders flat and dark
   (mean luma 108 against 135 on an OM-1 file).

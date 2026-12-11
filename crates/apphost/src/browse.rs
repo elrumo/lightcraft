@@ -292,7 +292,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.visible().len(), 1, "linked to its stand-in alone, the photo has left the folder");
-        s.catalog.note_stand_ins([(a, Some(original))]);
+        s.catalog.apply(lightcraft_catalog::Op::SetStandIn { id: a, path: Some(original) }).unwrap();
         assert_eq!(s.visible().len(), 2, "the folder has it back once it is a stand-in of the file in it");
 
         let mut b = Browse::start(&mut s, &trip, Some(false)).unwrap();

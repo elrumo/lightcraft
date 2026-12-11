@@ -223,6 +223,36 @@ fn origin_round_trips() {
     assert_eq!(snap.photo(photo.id).and_then(|p| p.origin.clone()), photo.origin);
 }
 
+/// v24 (card #573): the file a photo developed through a stand-in DNG was developed from is kept in the catalog (before, only
+/// in the engine's `stand-ins.json`): it lasts through the log and the snapshot, undo takes it back, and it stays on this
+/// device (a path, like the photo's file), out of what is synced.
+#[test]
+fn v24_keeps_the_original_of_a_stand_in() {
+    let m = MemStore::new();
+    let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
+    let add = photo(&mut c);
+    let Op::AddPhoto { photo: added } = &add else { panic!("photo() adds a photo") };
+    let id = added.id;
+    c.apply(add.clone()).unwrap();
+    let kept = "/Trip/DSC_0001.ORF";
+    let op = Op::SetStandIn { id, path: Some(kept.into()) };
+    assert_eq!(c.apply(op.clone()).unwrap(), Op::SetStandIn { id, path: None }, "undo forgets it");
+    assert_eq!(c.photo(id).unwrap().kept_path(), Some(kept));
+    j.append(&[add, op]).unwrap();
+    drop(j);
+    let (mut j, from_log, _) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(from_log.photo(id).unwrap().kept_path(), Some(kept), "from the log");
+    j.snapshot(&from_log).unwrap();
+    drop(j);
+    let (_, from_snapshot, _) = Journal::open(Box::new(m.clone())).unwrap();
+    let p = from_snapshot.photo(id).unwrap();
+    assert_eq!(p.kept_path(), Some(kept), "from the snapshot");
+    assert!(crate::sync::portable(p).stand_in_for.is_none(), "not sent to the server");
+    assert!(crate::sync::key_of(&Op::SetStandIn { id, path: None }).is_none(), "nor is the op");
+    // a photo of no stand-in writes nothing of it
+    assert!(!serde_json::to_string(&photo(&mut Catalog::new())).unwrap().contains("stand_in_for"));
+}
+
 /// Before upstream's own format 9 (the preview-only stamp), this fork wrote `SetServerPath` as format 9:
 /// such a library opens with its server paths and is rewritten as format 10.
 #[test]
@@ -441,6 +471,7 @@ fn op_variants_are_versioned() {
             Op::SetServerPath { .. } => 10,
             Op::SetHidden { .. } => 11,
             Op::SetAlbumHidden { .. } | Op::SetAlbumLeftOut { .. } => 22,
+            Op::SetStandIn { .. } => 24,
         }
     }
     /// v15 merged upstream's formats 10 to 13 into this fork, fields only: `Mask.on_photo`, `EmbeddedLens.source`,
@@ -450,10 +481,13 @@ fn op_variants_are_versioned() {
     /// `drawing`, v18 `LayerText`'s type options, v19 `ExposureLayer.style`, v20 `ExposureLayer.subject` and `name`, v21 `ExposureLayer.group` and `parent` and v23 `ExposureLayer.edits`: none has an op of its own
     /// (v9 was upstream's `Photo.preview_checked`).
     const NEWEST_FIELDS: u32 = 23;
-    let newest = since(&Op::SetAlbumHidden { id: AlbumId(1), hidden: true });
+    let newest = since(&Op::SetStandIn { id: PhotoId(1), path: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
+    // (v24's `SetStandIn` is this device's, like `Relink`: never synced, so it doesn't count for the sync protocol)
+    assert!(crate::sync::key_of(&Op::SetStandIn { id: PhotoId(1), path: None }).is_none());
+    let newest_synced = since(&Op::SetAlbumHidden { id: AlbumId(1), hidden: true });
     /// The newest version whose ops or fields go over the sync protocol (v23's layer edits, v21's layer groups, v20's layer subjects and names, v19's layer styles, v18's type options, v17's shape and drawing layers, v16's text and behind-the-subject layers; v13
     /// is only how `catalog.snap` is written, and so is v15's shared grid table).
     const NEWEST_SYNCED_FIELDS: u32 = 23;
-    assert_eq!(newest.max(NEWEST_SYNCED_FIELDS), crate::journal::SYNC_VERSION, "a new op or synced field raises SYNC_VERSION");
+    assert_eq!(newest_synced.max(NEWEST_SYNCED_FIELDS), crate::journal::SYNC_VERSION, "a new op or synced field raises SYNC_VERSION");
 }

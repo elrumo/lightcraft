@@ -296,6 +296,12 @@ pub enum Op {
         id: PhotoId,
         path: Option<String>,
     },
+    /// The file the person keeps of a photo whose file is a stand-in developed from it ([`Photo::stand_in_for`]; `None`: the
+    /// photo is its own file). Device-local, like [`Op::Relink`]: never synced. Format version 24.
+    SetStandIn {
+        id: PhotoId,
+        path: Option<String>,
+    },
     /// Several ops as one step (undo applies the inverses in reverse).
     Batch {
         ops: Vec<Op>,
@@ -846,28 +852,24 @@ impl Catalog {
         }
     }
 
-    /// Note, for each of `kept`, the file the person keeps of a photo whose source is a stand-in made from it
-    /// ([`Photo::stand_in_for`]); `None` forgets it. Not an op: the catalog format has no field for it, so nothing is journaled
-    /// (the engine keeps it in the library's `stand-ins.json` and notes it again when the library opens). The photo's place
-    /// in its folder changes with it, so whatever is derived from the library is out of date, as after an op of a wider reach.
-    pub fn note_stand_ins(&mut self, kept: impl IntoIterator<Item = (PhotoId, Option<String>)>) {
-        let mut changed = false;
-        for (id, path) in kept {
-            if let Some(p) = self.photos.get_mut(&id).filter(|p| p.stand_in_for.as_deref() != path.as_ref()) {
-                Arc::make_mut(p).stand_in_for = path.map(Box::new);
-                changed = true;
-            }
-        }
-        if changed {
-            if self.changes.seen != self.revision {
-                self.changes = Changes { floor: self.revision, seen: self.revision, ..Default::default() };
-            }
-            let made = self.revision.saturating_add(1);
-            self.changes.broad = made;
-            self.revision = made;
-            self.library_revision += 1;
-            self.changes.seen = made;
-        }
+    /// The ops that point the stand-ins whose originals are in folder `from` (or below it) at the same place below `to`
+    /// ([`Photo::stand_in_for`]), for a folder renamed, moved or located elsewhere: the photos' own files are in the library's
+    /// Derived folder, so relinking by their paths leaves them behind. A folder located below itself: what is already at or
+    /// below `to` is the folder there, and stays.
+    pub fn stand_ins_moved(&self, from: &str, to: &str) -> Vec<Op> {
+        let nested = query::folder_within(to, from);
+        self.photos
+            .values()
+            .filter_map(|p| {
+                let kept = p.stand_in_for.as_deref()?;
+                if nested && query::folder_within(kept, to) {
+                    return None;
+                }
+                let rest = query::folder_rest(kept, from)?;
+                let path = rest.iter().fold(std::path::PathBuf::from(to), |d, n| d.join(n)).to_string_lossy().to_string();
+                Some(Op::SetStandIn { id: p.id, path: Some(path) })
+            })
+            .collect()
     }
 
     /// What of its photos the ops since `revision` changed, taken together ([`Aspects::NONE`] when there were
@@ -1010,7 +1012,7 @@ impl Catalog {
             Op::SetLabel { .. } => self.changes.now = Aspects::LABEL,
             Op::SetMeta { .. } => self.changes.now = Aspects::META,
             Op::SetCaptured { .. } => self.changes.now = Aspects::CAPTURED,
-            Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
+            Op::SetFile { .. } | Op::Relink { .. } | Op::SetStandIn { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
@@ -1284,6 +1286,10 @@ impl Catalog {
             Op::SetServerPath { id, path } => {
                 let p = self.photo_mut(id)?;
                 Op::SetServerPath { id, path: std::mem::replace(&mut p.server_path, path) }
+            }
+            Op::SetStandIn { id, path } => {
+                let p = self.photo_mut(id)?;
+                Op::SetStandIn { id, path: std::mem::replace(&mut p.stand_in_for, path.map(Box::new)).map(|b| *b) }
             }
             Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked } => {
                 let p = self.photo_mut(id)?;
@@ -1628,7 +1634,8 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetKeyword { .. }
         | Op::SetFolderRecord { .. }
         | Op::SetHidden { .. }
-        | Op::SetServerPath { .. } => false,
+        | Op::SetServerPath { .. }
+        | Op::SetStandIn { .. } => false,
     }
 }
 

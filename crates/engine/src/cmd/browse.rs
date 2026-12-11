@@ -142,17 +142,15 @@ fn reread_sidecars(s: &mut Session, files: &[String]) -> Result<usize> {
         .catalog
         .photos()
         .filter(|p| p.copy_of.is_none() && !p.deleted)
-        .filter(|p| matches!(&p.source, Source::File { path } if wanted.contains(path.as_str())))
+        // (a stand-in's sidecar is its original's, beside it: card #573)
+        .filter(|p| p.kept_path().is_some_and(|path| wanted.contains(path)))
         .map(|p| p.id)
         .collect();
     let owners = StemOwners::among(&s.catalog, &ids);
     let mut ops = Vec::new();
     let mut seen = Vec::new();
     for p in s.catalog.photos().filter(|p| p.copy_of.is_none() && !p.deleted) {
-        let Source::File { path } = &p.source else { continue };
-        if !wanted.contains(path.as_str()) {
-            continue;
-        }
+        let Some(path) = p.kept_path().filter(|path| wanted.contains(path)) else { continue };
         let Some(sc_path) = sidecar::find_sidecar(path, owners.naming(p, s.xmp.naming)) else { continue };
         let t = sidecar::modified(&sc_path);
         match s.sidecar_times.get(&sc_path) {
@@ -364,6 +362,8 @@ fn update_location(s: &mut Session, p: &Value) -> Result<Value> {
     let mut ops: Vec<Op> = untouched.iter().map(|id| Op::RemovePhoto { id: *id }).collect();
     ops.extend(relinked.iter().map(|(id, path)| super::missing::relink_op(*id, path)));
     ops.extend(s.catalog.folder_records_located(&from, &to));
+    // (a photo developed through a stand-in DNG keeps its place by its original, which is in the folder: card #573)
+    ops.extend(s.catalog.stand_ins_moved(&from, &to));
     let n = relinked.len();
     let out = json!({"from": from, "to": to, "relinked": n, "forgotten": untouched.len(), "kept": kept});
     if !ops.is_empty() {
@@ -700,8 +700,10 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
         })
         .collect();
     let n = ops.len();
-    // what the library knows about the folder (and those inside it) goes along, in the same step
+    // what the library knows about the folder (and those inside it) goes along, in the same step, and so do the photos whose
+    // files are stand-ins (in the library's Derived folder) developed from originals in it (card #573)
     ops.extend(s.catalog.folder_records_follow(from, to));
+    ops.extend(s.catalog.stand_ins_moved(from, to));
     let name = Path::new(to).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let renamed = src.parent() == dst.parent();
     let label = if renamed { format!("Rename Folder to “{name}”") } else { format!("Move Folder “{name}”") };
