@@ -423,7 +423,9 @@ cargo xtask ci --quick                                  # only what your branch'
 `cargo xtask ci --quick` compares with the merge base of `origin/main` (`--base REF` for another)
 and runs fmt, clippy, the tests of the changed packages, layers and assets, plus HEIF, parity and
 the wasm check when the changes touch them; a change to `Cargo.toml`, `Cargo.lock` or the lint
-config tests everything. GitHub runs the full `cargo xtask ci` on every pull request
+config tests everything (a `Cargo.lock` changed only in the working tree does not). `--only PKG[,PKG]`
+runs fmt, clippy and the tests of just those packages, whatever else changed: for a checkout that
+several people or agents edit at once. GitHub runs the full `cargo xtask ci` on every pull request
 (`.github/workflows/ci.yml`). Only one `ci` runs at a time per machine: a second one, from another
 worktree say, waits for the first and names it, since several at once take longer in total than in
 turn. `LIGHTCRAFT_CI_SLOTS=2` allows two; `LIGHTCRAFT_CI_LOCK=off` skips the lock.

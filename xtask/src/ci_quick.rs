@@ -15,7 +15,10 @@
 //! A file outside any package that a crate compiles in (`include_str!` of `docs/whats-new.md`,
 //! fonts and camera profiles under `assets/`, ...) counts as a change to that crate (`EMBEDDED`).
 //! A change to a workspace-wide file (root `Cargo.toml`, `Cargo.lock`, lint or toolchain config)
-//! tests everything. The full `ci` (GitHub's CI on every PR) stays the merge gate.
+//! tests everything; a `Cargo.lock` changed only in the working tree does not (in a checkout that
+//! several sessions share it is most often another's, or cargo's rewrite after a manifest change,
+//! which already counts for its package). `--only PKG[,PKG]` tests just the named packages, whatever
+//! else changed. The full `ci` (GitHub's CI on every PR) stays the merge gate.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -73,6 +76,9 @@ pub struct Plan {
     /// What the changes were measured against, for the log and the report.
     pub base: String,
     pub files: usize,
+    /// `--only`: `packages` were named, not found from the changes; fmt, clippy and the tests
+    /// look at them alone (`-p`).
+    pub only: bool,
 }
 
 impl Plan {
@@ -110,6 +116,24 @@ pub fn plan(changed: &[Changed], packages: &[(String, String)], base: String) ->
     p.heif = p.workspace_wide || HEIF_PACKAGES.iter().any(|h| p.packages.contains(*h));
     p.parity |= p.workspace_wide || PARITY_PACKAGES.iter().any(|h| p.packages.contains(*h));
     p
+}
+
+/// `--only a,b`: test just the named packages, whatever else changed (in a checkout that several
+/// sessions share, the other changes are theirs). heif and parity follow the named packages.
+pub fn only(plan: Plan, names: &[&str], packages: &[(String, String)]) -> Result<Plan, String> {
+    let unknown: Vec<&str> = names.iter().copied().filter(|n| !packages.iter().any(|(p, _)| p == n)).collect();
+    if !unknown.is_empty() {
+        return Err(format!("ci: --only: no workspace package named `{}`", unknown.join("`, `")));
+    }
+    let packages: BTreeSet<String> = names.iter().map(|n| (*n).to_owned()).collect();
+    Ok(Plan {
+        heif: HEIF_PACKAGES.iter().any(|h| packages.contains(*h)),
+        parity: PARITY_PACKAGES.iter().any(|h| packages.contains(*h)),
+        packages,
+        workspace_wide: false,
+        only: true,
+        ..plan
+    })
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -162,6 +186,11 @@ pub fn changed_files(root: &Path, base: Option<&str>) -> Result<(String, Vec<Cha
     let merge_base = git(root, &["merge-base", "HEAD", &base])?.trim().to_owned();
     let mut files = parse_name_status(&git(root, &["diff", "--name-status", "-z", "-M", &merge_base])?);
     files.extend(parse_paths_z(&git(root, &["ls-files", "-z", "--others", "--exclude-standard"])?));
+    // a Cargo.lock changed only in the working tree doesn't make the run test everything (the module docs)
+    if files.iter().any(|f| f.path == "Cargo.lock") && git(root, &["diff", "--quiet", &merge_base, "HEAD", "--", "Cargo.lock"]).is_ok() {
+        files.retain(|f| f.path != "Cargo.lock");
+        eprintln!("  Cargo.lock has uncommitted changes only: they don't make --quick test every package (commit it, or run the full ci)");
+    }
     let short: String = merge_base.chars().take(10).collect();
     Ok((format!("{base} (merge base {short})"), files))
 }
@@ -230,6 +259,56 @@ mod tests {
         assert!(p.parity && !p.heif);
         let p = plan(&[Changed { path: "crates/raw/src/old.rs".into(), gone: true }], &pkgs(), "b".into());
         assert!(p.parity, "a removed path may be cited by the tracker");
+    }
+
+    #[test]
+    fn only_tests_the_named_packages_whatever_else_changed() {
+        let changed = plan(&[ch("Cargo.toml"), ch("crates/engine/src/commands.rs")], &pkgs(), "b".into());
+        assert!(changed.workspace_wide && changed.parity);
+        let p = only(changed, &["lightcraft-raw"], &pkgs()).expect("a workspace package");
+        assert_eq!(p.packages.iter().map(String::as_str).collect::<Vec<_>>(), ["lightcraft-raw"]);
+        assert!(p.only && p.rust() && !p.workspace_wide && !p.heif && !p.parity);
+        assert_eq!(p.base, "b", "the rest of the plan stays");
+        let p = only(plan(&[], &pkgs(), "b".into()), &["lightcraft-codecs", "lightcraft-engine"], &pkgs()).expect("workspace packages");
+        assert!(p.heif && p.parity, "heif and parity follow the named packages");
+        let err = only(Plan::default(), &["lightcraft-raw", "nope"], &pkgs()).expect_err("not a package");
+        assert!(err.contains("`nope`"), "{err}");
+    }
+
+    /// A Cargo.lock changed in the working tree only (another session's, in a shared checkout)
+    /// doesn't widen the run; one committed on the branch does.
+    #[test]
+    fn a_cargo_lock_changed_only_in_the_working_tree_tests_no_more() {
+        let dir = std::env::temp_dir().join(format!("xtask-ci-quick-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crates/raw/src")).expect("a temporary folder");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .current_dir(&dir)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).expect("a file");
+        git(&["init", "-q", "-b", "main"]);
+        write("Cargo.lock", "one");
+        write("crates/raw/src/lib.rs", "one");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "one"]);
+        write("Cargo.lock", "two");
+        write("crates/raw/src/lib.rs", "two");
+        let (_, files) = changed_files(&dir, Some("main")).expect("the changed files");
+        let p = plan(&files, &pkgs(), "b".into());
+        assert!(!p.workspace_wide, "{files:?}");
+        assert_eq!(p.packages.iter().map(String::as_str).collect::<Vec<_>>(), ["lightcraft-raw"]);
+        git(&["commit", "-qam", "two"]);
+        let (_, files) = changed_files(&dir, Some("main~1")).expect("the changed files");
+        assert!(plan(&files, &pkgs(), "b".into()).workspace_wide, "committed, it is the branch's own: {files:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

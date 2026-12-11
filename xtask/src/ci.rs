@@ -195,32 +195,50 @@ fn translation_gaps() {
     }
 }
 
+/// `ci`'s options with a value: `--base REF` and `--only PKG[,PKG]` (repeatable), both for `--quick`.
+fn options<'a>(args: &[&'a str]) -> Result<(Option<&'a str>, Vec<&'a str>), String> {
+    let (mut base, mut only) = (None, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "--hardware" | "--summary-md" | "--quick" => {}
+            "--base" => base = Some(*it.next().ok_or("ci: --base needs a ref")?),
+            "--only" => only.extend(it.next().ok_or("ci: --only needs a package")?.split(',')),
+            other => return Err(format!("ci: unknown option `{other}`\n\n{USAGE}")),
+        }
+    }
+    let quick = args.contains(&"--quick");
+    if base.is_some() && !quick {
+        return Err("ci: --base only applies to --quick".into());
+    }
+    if !only.is_empty() && !quick {
+        return Err("ci: --only only applies to --quick".into());
+    }
+    Ok((base, only))
+}
+
 pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let hardware = args.contains(&"--hardware");
     let print_md = args.contains(&"--summary-md");
     let quick = args.contains(&"--quick");
-    let base_at = args.iter().position(|a| *a == "--base");
-    let base = base_at.map(|i| args.get(i + 1).copied().ok_or("ci: --base needs a ref")).transpose()?;
-    let unknown = args
-        .iter()
-        .enumerate()
-        .find(|(i, a)| !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base") && base_at.is_none_or(|b| *i != b + 1));
-    if let Some((_, other)) = unknown {
-        return Err(format!("ci: unknown option `{other}`\n\n{USAGE}"));
-    }
-    if base.is_some() && !quick {
-        return Err("ci: --base only applies to --quick".into());
-    }
+    let (base, only) = options(args)?;
     let root = root();
     let command = std::iter::once("cargo xtask ci").chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
     // held until ci returns: one run at a time per machine (ci_lock.rs)
     let _slot = ci_lock::acquire(&root, &command)?;
     let plan = if quick {
         let (base, files) = ci_quick::changed_files(&root, base)?;
-        let plan = ci_quick::plan(&files, &ci_quick::packages(&root, &metadata()?), base);
+        let workspace = ci_quick::packages(&root, &metadata()?);
+        let mut plan = ci_quick::plan(&files, &workspace, base);
+        if !only.is_empty() {
+            plan = ci_quick::only(plan, &only, &workspace)?;
+        }
         let packages: Vec<&str> = plan.packages.iter().map(String::as_str).collect();
         eprintln!("=== ci --quick: {} changed file(s) since {} ===", plan.files, plan.base);
         eprintln!("  packages: {}", if packages.is_empty() { "none".to_owned() } else { packages.join(", ") });
+        if plan.only {
+            eprintln!("  --only: fmt, clippy and the tests of these packages alone, whatever else changed");
+        }
         if plan.workspace_wide {
             eprintln!("  a workspace-wide file changed: testing every package");
         }
@@ -251,6 +269,14 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         }
     };
 
+    // `--only`: fmt, clippy and the tests take the named packages (`-p`) instead of the workspace
+    let named: Vec<String> = match &plan {
+        Some(p) if p.only => p.packages.iter().flat_map(|n| ["-p".to_owned(), n.clone()]).collect(),
+        _ => Vec::new(),
+    };
+    let named: Vec<&str> = named.iter().map(String::as_str).collect();
+    let scope = |all: &'static str| if named.is_empty() { vec![all] } else { named.clone() };
+
     type Step<'a> = (&'static str, Box<dyn Fn() -> Result<(), String> + 'a>);
     // `--quick`: which steps apply (all of them in a full run) and the packages to test
     let wants = |step: &str| match &plan {
@@ -266,17 +292,19 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         (
             "fmt",
             Box::new(|| {
+                let args = [&["fmt"][..], &scope("--all")[..], &["--", "--check"][..]].concat();
                 let mut c = cargo();
-                c.args(["fmt", "--all", "--", "--check"]);
-                run(c, "cargo fmt --all -- --check")
+                c.args(&args);
+                run(c, &format!("cargo {}", args.join(" ")))
             }),
         ),
         (
             "clippy",
             Box::new(|| {
+                let args = [&["clippy"][..], &scope("--workspace")[..], &["--all-targets", "--keep-going", "--", "-D", "warnings"][..]].concat();
                 let mut c = cargo();
-                c.args(["clippy", "--workspace", "--all-targets", "--keep-going", "--", "-D", "warnings"]);
-                run(c, "cargo clippy --workspace --all-targets --keep-going -- -D warnings")
+                c.args(&args);
+                run(c, &format!("cargo {}", args.join(" ")))
             }),
         ),
         (
@@ -294,6 +322,9 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         (
             "test",
             Box::new(|| match &plan {
+                // `-p` alone, so another session's broken crate doesn't stop this build; `--tests` takes the
+                // lib, bins and test targets without `--lib`'s error on a package that has no lib
+                Some(p) if p.only => test(tests(&[&named[..], &["--tests"][..]].concat()), "test"),
                 Some(p) if !p.workspace_wide => test_selected(&root, &p.packages, &ci_report::skip_log(&root, "test")),
                 _ => test(tests(&with_test_targets(&["--workspace"])), "test").and_then(|()| test(doctests(), "test")),
             }),
@@ -395,7 +426,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let report = serde_json::json!({
         "schema": ci_report::SCHEMA,
         "command": command,
-        "quick": plan.as_ref().map(|p| serde_json::json!({"base": p.base, "files": p.files, "packages": p.packages, "workspace_wide": p.workspace_wide})),
+        "quick": plan.as_ref().map(|p| serde_json::json!({"base": p.base, "files": p.files, "packages": p.packages, "workspace_wide": p.workspace_wide, "only": p.only})),
         "result": if failure.is_some() { "fail" } else { "pass" },
         "failed_step": failure.as_ref().map(|(n, _)| *n),
         "started_unix": started_unix,
@@ -451,7 +482,18 @@ fn probe_gpu(backend: Option<&str>) -> Result<String, String> {
 
 #[cfg(test)]
 mod ci_jobs_tests {
-    use super::ci_jobs;
+    use super::{ci_jobs, options};
+
+    #[test]
+    fn only_names_packages_for_quick() {
+        assert_eq!(options(&["--quick", "--only", "a,b", "--only", "c"]), Ok((None, vec!["a", "b", "c"])));
+        assert_eq!(options(&["--only", "a", "--base", "x", "--quick"]), Ok((Some("x"), vec!["a"])));
+        assert_eq!(options(&["--hardware", "--summary-md"]), Ok((None, vec![])));
+        assert!(options(&["--only", "a"]).is_err_and(|e| e.contains("only applies to --quick")));
+        assert!(options(&["--quick", "--only"]).is_err_and(|e| e.contains("needs a package")));
+        assert!(options(&["--quick", "--base"]).is_err());
+        assert!(options(&["--quick", "--bogus"]).is_err_and(|e| e.contains("`--bogus`")));
+    }
 
     #[test]
     fn jobs_follow_available_ram_and_never_exceed_the_cpus() {

@@ -95,8 +95,10 @@ tool list, for the current parameters instead of trusting this file. Use the adm
     `slot.sh`) into a `batch/` folder in the coordinator's scratchpad, with the children's names in `children.txt`.
   - **Rust and Swift builds run one at a time and as few as possible.** Children write all their code before any build;
     every heavy command (cargo, xcodebuild, swift build/test, `run.sh`, `tools`, `looks.sh`, the app on the simulator)
-    runs while holding `slot.sh take <name>` (the `/tmp/lightbites-xcode.lock` that `ci/once.sh` uses), which the batch's
-    first build holds back until every child's code is written (max 45 min), so one build carries everyone's edits.
+    runs while holding `slot.sh take <name>`: the machine's first-come-first-served build line, which `ci/once.sh` joins
+    too, freed when given back, at a 90-minute wall-clock deadline or when the taker's session ends, and kept outside
+    `/tmp` (`slot.sh status` shows who holds, who waits and whose session is gone). The batch's first build is held back
+    until every child's code is written (max 45 min), so one build carries everyone's edits.
     Builds use the shared warm caches ("Queued builds share one warm cache" in the app's CLAUDE.md), one target each.
   - As each child finishes, it commits its own hunks to `main` in both repos (never push), removes any worktree it made
     once its commits are on main, comments on and moves its cards (above), and adds the HelpBites changelog entries for
@@ -179,7 +181,9 @@ of it.
 - **Quality gates** before every commit: `cargo xtask ci --quick` (fmt, clippy -D warnings, the changed packages'
   tests, layers, assets, roots, and heif / parity / wasm / ios when touched). The `ios` step is a type-check for `aarch64-apple-ios` (`rustup target add aarch64-apple-ios`); see `docs/ios.md`. GitHub runs the full `cargo xtask ci` on every PR
   (`.github/workflows/ci.yml`); run the full one locally before merging branches (below) or when `--quick` can't see
-  the risk. One `ci` runs at a time per machine; others wait their turn (`xtask/src/ci_lock.rs`).
+  the risk. One `ci` runs at a time per machine; others wait their turn (`xtask/src/ci_lock.rs`). In a checkout other
+  sessions edit at the same time, `ci --quick --only <package>[,…]` runs fmt, clippy and the tests of your packages alone
+  (their dirty files don't widen it; nor does a `Cargo.lock` changed only in the working tree, even without `--only`).
 - **Commits:** one task id per commit (`M2.3: local Laplacian highlights/shadows`). Only green states. End messages with the attribution line required by the environment.
 
 ## Assets: icons, images, fonts (ABSOLUTE RULE — never violate)
