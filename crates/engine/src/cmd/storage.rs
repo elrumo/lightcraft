@@ -156,9 +156,9 @@ pub fn duplicates(cat: &Catalog, limit: usize) -> Value {
 }
 
 /// `library.mergeDuplicates`: the copies `ids` go to Recently Deleted and the photo `id` takes their place: it joins the
-/// albums they were in and keeps the best rating among them. One undo step. Every copy must have the same stored content
-/// hash as the kept photo (a call that names an unrelated photo is refused and nothing changes). The files stay where
-/// they are, as with any deletion from the library.
+/// albums they were in, becomes the cover where a copy was, and keeps the best rating among them. One undo step. Every
+/// copy must have the same stored content hash as the kept photo (a call that names an unrelated photo is refused and
+/// nothing changes). The files stay where they are, as with any deletion from the library.
 fn merge(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.mergeDuplicates";
     let keep = super::photo_id(p, C)?.ok_or_else(|| bad(C, "missing `id`, the photo to keep"))?;
@@ -186,19 +186,26 @@ fn merge(s: &mut Session, p: &Value) -> Result<Value> {
     if rating != kept_rating {
         ops.push(Op::SetRating { id: keep, rating });
     }
-    // the kept photo joins the regular albums its copies were in
+    // the kept photo joins the regular albums its copies were in, and is the cover where a copy was
     let mut joined = 0usize;
     let mut albums: Vec<_> = copies.iter().flat_map(|c| s.catalog.albums_of(*c)).collect();
     albums.sort_by_key(|a| a.0);
     albums.dedup();
     for id in albums {
         let Some(al) = s.catalog.album(id) else { continue };
-        if al.is_smart() || al.folder || al.photos.contains(&keep) {
+        if al.is_smart() || al.folder {
+            continue;
+        }
+        let was_copy = al.cover.is_some_and(|c| copies.contains(&c));
+        if al.photos.contains(&keep) {
+            if was_copy {
+                ops.push(Op::SetAlbumCover { id, cover: Some(keep) });
+            }
             continue;
         }
         let mut photos = al.photos.clone();
         photos.push(keep);
-        let cover = al.cover.or(photos.first().copied());
+        let cover = if was_copy { Some(keep) } else { al.cover.or(photos.first().copied()) };
         ops.push(Op::SetAlbumPhotos { id, photos });
         ops.push(Op::SetAlbumCover { id, cover });
         joined += 1;
@@ -229,7 +236,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge Duplicates",
             [],
             None,
-            "{id: photoToKeep, ids: [exact copies]} → {removed, albumsJoined, rating} — moves the copies to Recently Deleted (the files stay), adds the kept photo to their albums and gives it their best rating; every copy must have the kept photo's content hash",
+            "{id: photoToKeep, ids: [exact copies]} → {removed, albumsJoined, rating} — moves the copies to Recently Deleted (the files stay), adds the kept photo to their albums (it becomes the cover where a copy was) and gives it their best rating; every copy must have the kept photo's content hash",
             always,
             merge
         ),
@@ -368,6 +375,27 @@ mod tests {
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(!s.catalog.photo(PhotoId(2)).unwrap().deleted);
         assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().rating, 0);
+    }
+
+    #[test]
+    fn the_kept_photo_becomes_the_cover_where_a_copy_was() {
+        let mut s = Session::new();
+        hashed(&mut s, 1, "aa", 0);
+        hashed(&mut s, 2, "aa", 0);
+        hashed(&mut s, 3, "bb", 0);
+        let album = |s: &mut Session, name: &str, ids: Value| {
+            let id = s.execute("album.create", &json!({ "name": name })).unwrap()["id"].as_u64().unwrap();
+            s.execute("album.addPhotos", &json!({"id": id, "ids": ids})).unwrap();
+            lightcraft_catalog::AlbumId(id)
+        };
+        // the copy is the cover: of an album the kept photo joins, of one it is in already, and of neither
+        let (trip, both, other) = (album(&mut s, "Trip", json!([2])), album(&mut s, "Both", json!([2, 1])), album(&mut s, "Other", json!([3, 2])));
+        let cover = |s: &Session, a| s.catalog.album(a).unwrap().cover;
+        assert_eq!((cover(&s, trip), cover(&s, both), cover(&s, other)), (Some(PhotoId(2)), Some(PhotoId(2)), Some(PhotoId(3))));
+        s.execute("library.mergeDuplicates", &json!({"id": 1, "ids": [2]})).unwrap();
+        assert_eq!((cover(&s, trip), cover(&s, both), cover(&s, other)), (Some(PhotoId(1)), Some(PhotoId(1)), Some(PhotoId(3))));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((cover(&s, trip), cover(&s, both)), (Some(PhotoId(2)), Some(PhotoId(2))));
     }
 
     #[test]
