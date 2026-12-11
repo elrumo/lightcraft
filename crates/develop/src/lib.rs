@@ -120,8 +120,10 @@ impl DevelopSettings {
     /// What crs XMP import does to the values it reads, for settings that arrive as JSON (presets, `develop.merge`,
     /// `render --settings`; issue #1946): every slider clamped through its control spec, point curves in 0..1, and a
     /// crop with no area left as it was in `before`. The angle is kept within ±45° (not finite: 0). Unrotated, the crop
-    /// is clipped to the photo first; a turned crop may reach past 0..1 and is bounded where the photo's size is known
-    /// (`CropGeometry::bounded`, applied by the pipeline).
+    /// is clipped to the photo first (with Generative Expand on, to the photo grown by `EXPAND_MAX`, where a drag may
+    /// take it: clipped to the photo, an expanded crop fell back inside it at the next merge or sidecar read); a turned
+    /// crop may reach past 0..1 and is bounded where the photo's size is known (`CropGeometry::bounded`, applied by the
+    /// pipeline).
     fn keep_in_range(&mut self, before: &DevelopSettings) {
         for c in controls::CONTROLS {
             if let Some(v) = controls::get(self, c.id) {
@@ -134,10 +136,11 @@ impl DevelopSettings {
         for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().flatten() {
             *p = lightcraft_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
         }
+        let e = if self.crop.expand { lightcraft_geom::EXPAND_MAX } else { 0.0 };
         let g = &mut self.crop.geometry;
         g.angle = if g.angle.is_finite() { g.angle.clamp(-45.0, 45.0) } else { 0.0 };
         if g.angle == 0.0 {
-            g.rect = g.rect.intersect(&lightcraft_geom::Rect::UNIT);
+            g.rect = g.rect.intersect(&lightcraft_geom::Rect::new(-e, -e, 1.0 + e, 1.0 + e));
         }
         if g.rect.is_empty() {
             let old = before.crop.geometry.rect;
@@ -682,6 +685,16 @@ mod tests {
         // unrotated, the crop stays inside the photo
         let m = base.merged(&json!({"crop": {"geometry": {"rect": {"x0": -1e308, "y0": 0.25, "x1": 1e308, "y1": 0.75}}}})).unwrap();
         assert_eq!(m.crop.geometry.rect, lightcraft_geom::Rect::new(0.0, 0.25, 1.0, 0.75));
+        // with Expand on an unrotated crop keeps the area past the photo (a merge of another group, or the sidecar read
+        // again, pulled it back inside: card #861), and stays within the photo grown by `EXPAND_MAX`
+        base.crop.expand = true;
+        base.crop.geometry.rect = lightcraft_geom::Rect::new(-0.3, 0.0, 1.0, 1.2);
+        let m = base.merged(&json!({"glow": {"amount": 40}})).unwrap();
+        assert_eq!(m.crop.geometry.rect, lightcraft_geom::Rect::new(-0.3, 0.0, 1.0, 1.2));
+        let read = DevelopSettings::from_untrusted_json(&base.to_json()).unwrap();
+        assert_eq!(read.crop.geometry.rect, base.crop.geometry.rect);
+        let m = base.merged(&json!({"crop": {"geometry": {"rect": {"x0": -1e308, "y0": 0.25, "x1": 1e308, "y1": 0.75}}}})).unwrap();
+        assert_eq!(m.crop.geometry.rect, lightcraft_geom::Rect::new(-1.0, 0.25, 2.0, 0.75));
     }
 
     #[test]
