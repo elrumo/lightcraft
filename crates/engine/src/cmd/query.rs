@@ -291,7 +291,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         v["live"] = json!(true);
                     }
                     if let Some(st) = s.catalog.stack_of(p.id)
-                        && (stacks_on || s.catalog.stack_holds_copy(st))
+                        && (stacks_on || s.catalog.stack_of_copies(st))
                         && let Some(pos) = st.photos.iter().position(|x| *x == p.id)
                     {
                         v["stack"] = json!({"count": st.photos.len(), "position": pos, "collapsed": st.collapsed});

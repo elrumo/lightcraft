@@ -1692,7 +1692,7 @@ impl Session {
             if self.source != LibrarySource::RecentlyDeleted {
                 // (with View ▸ Stacks off, a virtual copy's stack still shows: a copy is always with its original)
                 (visible, stacked) = if self.stacks_off {
-                    self.catalog.arrange_stacks_counted_if(&visible, |st| self.catalog.stack_holds_copy(st))
+                    self.catalog.arrange_stacks_counted_if(&visible, |st| self.catalog.stack_of_copies(st))
                 } else {
                     self.catalog.arrange_stacks_counted(&visible)
                 };
@@ -1723,7 +1723,7 @@ impl Session {
             let ids: Vec<PhotoId> = self.catalog.query(&f, &self.sort).into_iter().filter(|id| seen.insert(*id)).collect();
             view.photos += ids.len();
             let (ids, stacked) = if self.stacks_off {
-                self.catalog.arrange_stacks_counted_if(&ids, |st| self.catalog.stack_holds_copy(st))
+                self.catalog.arrange_stacks_counted_if(&ids, |st| self.catalog.stack_of_copies(st))
             } else {
                 self.catalog.arrange_stacks_counted(&ids)
             };

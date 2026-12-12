@@ -24,10 +24,13 @@ impl Catalog {
     pub fn stack_of(&self, photo: PhotoId) -> Option<&Stack> {
         self.stack_id_of(photo).and_then(|id| self.stacks.get(&id))
     }
-    /// Whether `stack` holds a virtual copy. Such a stack shows even with View ▸ Stacks off: a copy is always shown with
-    /// its original.
-    pub fn stack_holds_copy(&self, stack: &Stack) -> bool {
-        stack.photos.iter().any(|p| self.photos.get(p).is_some_and(|ph| ph.copy_of.is_some()))
+    /// Whether `stack` is a photo and its virtual copies, and nothing else. Such a stack shows even with View ▸ Stacks
+    /// off: a copy is always shown with its original. A copy that joined a stack of other photos too (a burst, an
+    /// auto-stack) shows in it with Stacks on only; with Stacks off that stack's photos show one by one, as any stack's.
+    pub fn stack_of_copies(&self, stack: &Stack) -> bool {
+        let mut masters = stack.photos.iter().map(|p| self.photos.get(p).map(|ph| ph.copy_of.unwrap_or(*p)));
+        let first = masters.next().flatten();
+        first.is_some() && masters.all(|m| m == first) && stack.photos.iter().any(|p| self.photos.get(p).is_some_and(|ph| ph.copy_of.is_some()))
     }
     /// Photo → (stack, position in the stack), for every stacked photo.
     pub fn stack_index(&self) -> HashMap<PhotoId, (StackId, usize)> {
