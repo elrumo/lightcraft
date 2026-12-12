@@ -545,6 +545,7 @@ mod tests {
                     seg: seg.clone(),
                     detail: vec![],
                     edge: 0.0,
+                    people: None,
                 }),
                 comp(crate::MaskShape::Prompt { text: "the red car".into(), seg, detail: vec![], edge: 0.0 }),
             ],

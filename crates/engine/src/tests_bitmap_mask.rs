@@ -4,7 +4,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lightcraft_develop::{MaskShape, SegMask};
+use lightcraft_develop::{MaskShape, PeopleSource, SegMask};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -306,4 +306,29 @@ fn selections_made_again_after_another_edit_are_their_own_step() {
     assert!(first_seg(&s, b).is_none() && first_seg(&s, c).is_none(), "Undo takes back the answers");
     assert_eq!(s.develop_of(b).unwrap().light.exposure, 0.5, "and leaves the edit");
     assert_eq!(s.develop_of(b).unwrap().masks.len(), 1, "and the paste");
+}
+
+/// A People part keeps what it selects (`people`: its parts and person) through a paste, which leaves its picture to be
+/// made again, and through the selection made again, so a native frontend can ask its people models for the same (#909).
+#[test]
+fn a_people_part_keeps_what_it_selects_through_a_paste() {
+    let mut s = Session::with_demo();
+    let ids = s.visible().to_vec();
+    let (a, b) = (ids[0], ids[1]);
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    let who = json!({"person": 1, "parts": ["hair", "", "x".repeat(65)]});
+    s.execute("mask.add", &json!({"kind": "object", "bitmap": bitmap(32, 32, 8), "name": "Hair", "people": who})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["masks"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+    let work = s.execute("develop.paste", &json!({})).unwrap()["ai"].as_array().unwrap().clone();
+    let part = |s: &Session| match &s.develop_of(b).unwrap().masks[0].components[0].shape {
+        MaskShape::Object { people, seg, .. } => (people.clone(), seg.is_some()),
+        other => panic!("not an Object part: {other:?}"),
+    };
+    let hair = Some(PeopleSource { person: Some(1), parts: vec!["hair".into()] });
+    assert_eq!(part(&s), (hair.clone(), false), "pasted with what it selects (empty and overlong names dropped), its picture left");
+    make_again(&mut s, &work);
+    assert_eq!(part(&s), (hair, true), "made again, it still says what it selects");
+    let got = s.execute("develop.get", &json!({"id": b.0})).unwrap();
+    assert_eq!(got["masks"][0]["components"][0]["shape"]["people"], json!({"person": 1, "parts": ["hair"]}), "as a frontend reads it");
 }

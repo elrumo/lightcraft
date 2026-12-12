@@ -2558,6 +2558,10 @@ pub enum MaskShape {
         /// Edge −100..100: below 0 harder (a steeper transition), above 0 softer (feathered).
         #[serde(default, skip_serializing_if = "is_zero")]
         edge: f64,
+        /// What a native frontend's people models selected (its People: parts of one person, or of everyone), kept
+        /// so a paste can make the selection again on another photo. The core reads only `seg`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        people: Option<PeopleSource>,
     },
     /// Everything a description names ("sky", "the red car": SAM 3 concept prompts); `seg` is
     /// the segmentation computed for it.
@@ -2578,6 +2582,19 @@ pub enum MaskShape {
     Landscape {
         class: String,
     },
+}
+
+/// The people an Object selection was made of ([`MaskShape::Object`]'s `people`): a frontend's own names for the
+/// parts (`hair`, `face`…), at most [`PeopleSource::MAX_PARTS`], and the person, counted from the left (`None`: everyone).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PeopleSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<u32>,
+    pub parts: Vec<String>,
+}
+
+impl PeopleSource {
+    pub const MAX_PARTS: usize = 32;
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

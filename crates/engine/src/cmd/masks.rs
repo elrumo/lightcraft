@@ -4,8 +4,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lightcraft_codecs::{EncodeImage, EncodeMeta};
 use lightcraft_develop::{
-    BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, RedEye, Spot, SpotMode, controls,
-    mask_handles,
+    BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, PeopleSource, RedEye, Spot,
+    SpotMode, controls, mask_handles,
 };
 use lightcraft_geom::Point;
 use serde_json::{Value, json};
@@ -96,7 +96,14 @@ fn shape_from(kind: &str, p: &Value, c: &str, shown: Option<&Shown>) -> Result<M
                 .unwrap_or_default();
             MaskShape::ColorRange { samples, refine: f64_or(p, "refine", 50.0) }
         }
-        "object" => MaskShape::Object { hint: points(p, "points"), exclude: points(p, "exclude"), seg: seg_param(p, c)?, detail: vec![], edge: 0.0 },
+        "object" => MaskShape::Object {
+            hint: points(p, "points"),
+            exclude: points(p, "exclude"),
+            seg: seg_param(p, c)?,
+            detail: vec![],
+            edge: 0.0,
+            people: people_param(p),
+        },
         "prompt" => {
             MaskShape::Prompt { text: str_param(p, "text").unwrap_or_default().trim().to_string(), seg: seg_param(p, c)?, detail: vec![], edge: 0.0 }
         }
@@ -117,6 +124,15 @@ fn points(p: &Value, key: &str) -> Vec<Point> {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?, q.get(1)?.as_f64()?))).collect())
         .unwrap_or_default()
+}
+
+/// `people: {person?, parts: [name, …]}`: what a native frontend's people models selected, kept on the Object part so
+/// a paste can have it made again (`MaskShape::Object`'s `people`). At most `PeopleSource::MAX_PARTS` names, each short.
+fn people_param(p: &Value) -> Option<PeopleSource> {
+    let mut src: PeopleSource = serde_json::from_value(p.get("people")?.clone()).ok()?;
+    src.parts.retain(|n| !n.is_empty() && n.len() <= 64);
+    src.parts.truncate(PeopleSource::MAX_PARTS);
+    (!src.parts.is_empty()).then_some(src)
 }
 
 /// A segmentation passed in (`seg`: a stored or replayed AI mask; or `bitmap`, see [`bitmap_seg`]);
@@ -422,7 +438,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create New Mask",
             [],
             None,
-            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|depthRange|colorRange|object|prompt, invert?: bool (the part is taken inverted: Select Background from an object selection), ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; depthRange: lo/hi 0 near … 1 far, feather, needs the photo's depth (its own or Lens Blur's estimate); object: points/exclude [[x,y],…]; prompt: text; object/prompt: seg? a stored segmentation, or bitmap? {width, height, data} a system segmenter's coverage picture, no model needed), name?} — AI kinds need the SAM 3 model; in the app a prompt returns {pending} and the mask appears when found",
+            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|depthRange|colorRange|object|prompt, invert?: bool (the part is taken inverted: Select Background from an object selection), ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; depthRange: lo/hi 0 near … 1 far, feather, needs the photo's depth (its own or Lens Blur's estimate); object: points/exclude [[x,y],…]; prompt: text; object/prompt: seg? a stored segmentation, or bitmap? {width, height, data} a system segmenter's coverage picture, no model needed; object: people? {person?, parts: [name, …]}, what a native frontend's people models selected, kept so a paste can make it again), name?} — AI kinds need the SAM 3 model; in the app a prompt returns {pending} and the mask appears when found",
             has_active,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("radial").to_string();
@@ -798,7 +814,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 masks_edit(s, c, "Object Mask", |masks, _| {
                     let i = find(masks, mid, c)?;
                     if let Some(comp) = masks[i].components.get_mut(k) {
-                        comp.shape = MaskShape::Object { hint, exclude: ex, seg, detail: vec![], edge };
+                        comp.shape = MaskShape::Object { hint, exclude: ex, seg, detail: vec![], edge, people: None };
                     }
                     Ok(())
                 })?;

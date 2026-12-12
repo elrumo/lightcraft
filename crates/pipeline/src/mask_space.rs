@@ -276,7 +276,7 @@ mod tests {
     }
 
     fn object_at(p: Point) -> MaskShape {
-        MaskShape::Object { hint: vec![p], exclude: Vec::new(), seg: Some(seg_at(p)), detail: Vec::new(), edge: 0.0 }
+        MaskShape::Object { hint: vec![p], exclude: Vec::new(), seg: Some(seg_at(p)), detail: Vec::new(), edge: 0.0, people: None }
     }
 
     /// The centre of what `s` selects (sampled on a fine grid).
@@ -359,6 +359,7 @@ mod tests {
             seg: Some(SegMask { side: 1024, data: "not base64".into(), rect: Some([f64::NAN, 0.0, 2.0, -1.0]), grid: None }),
             detail: vec![SegMask { side: 0, data: "".into(), rect: None, grid: None }],
             edge: 0.0,
+            people: None,
         }));
         m.on_photo = false;
         let mut s = DevelopSettings::default();
@@ -431,8 +432,14 @@ mod tests {
         for whole in [8.0f32, -8.0] {
             let detail = SegMask::from_logits_in(SIDE, &[8.0; SIDE * SIDE], [0.4, 0.4, 0.6, 0.6]);
             let coarse = SegMask::from_logits(SIDE, &[whole; SIDE * SIDE]);
-            let mut m =
-                mask(MaskShape::Object { hint: vec![Point::new(0.5, 0.5)], exclude: Vec::new(), seg: Some(coarse), detail: vec![detail], edge: 0.0 });
+            let mut m = mask(MaskShape::Object {
+                hint: vec![Point::new(0.5, 0.5)],
+                exclude: Vec::new(),
+                seg: Some(coarse),
+                detail: vec![detail],
+                edge: 0.0,
+                people: None,
+            });
             m.on_photo = false;
             attach(&mut m, &frame);
             let MaskShape::Object { detail, .. } = &m.components[0].shape else { panic!() };

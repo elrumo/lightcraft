@@ -585,7 +585,7 @@ fn paste_lists_the_model_work_to_make_again() {
             name: None,
             op: Default::default(),
             invert: false,
-            shape: MaskShape::Object { hint: vec![Point::new(0.5, 0.5)], exclude: vec![], seg, detail: vec![], edge: 0.0 },
+            shape: MaskShape::Object { hint: vec![Point::new(0.5, 0.5)], exclude: vec![], seg, detail: vec![], edge: 0.0, people: None },
         }],
         ..Default::default()
     });

@@ -35,6 +35,7 @@ fn settings_with_seg(seg: SegMask, exposure: f64) -> DevelopSettings {
                 seg: Some(seg),
                 detail: vec![],
                 edge: 0.0,
+                people: None,
             },
         }],
         ..Default::default()
@@ -56,6 +57,7 @@ fn object_mask(id: u32, seg: SegMask) -> Mask {
                 seg: Some(seg),
                 detail: vec![],
                 edge: 0.0,
+                people: None,
             },
         }],
         ..Default::default()
