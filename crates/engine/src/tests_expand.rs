@@ -107,12 +107,55 @@ fn classic_generate_fills_the_new_area_as_one_undo_step() {
     assert!(!has_fill(&s));
     s.execute("edit.redo", &json!({})).unwrap();
     assert!(has_fill(&s));
-    // Expand off drops it; Reset Crop too
+    // Expand off drops it
     s.execute("crop.expand", &json!({"on": false})).unwrap();
     assert!(!has_fill(&s));
     s.execute("edit.undo", &json!({})).unwrap();
+    assert!(has_fill(&s));
+}
+
+/// Regenerate (`crop.generate` with a `seed`): another fill for the same crop. The same request paints the same fill, and the
+/// seed is for one Generate: the next one without it paints the fill a crop always got.
+#[test]
+fn a_seed_paints_another_fill_for_the_same_crop() {
+    let mut s = session();
+    let id = s.active().unwrap();
+    s.execute("crop.expand", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [-0.15, 0.0, 1.15, 1.0]})).unwrap();
+    let mut fill = |p: serde_json::Value| {
+        s.execute("crop.generate", &p).unwrap();
+        s.develop_of(id).unwrap().expand_fill.clone().unwrap().fill.data
+    };
+    let first = fill(json!({"model": "classic"}));
+    let again = fill(json!({"model": "classic"}));
+    let other = fill(json!({"model": "classic", "seed": 7}));
+    let back = fill(json!({"model": "classic"}));
+    assert_eq!(first, again, "the same request paints the same fill");
+    assert_ne!(first, other, "another seed paints another fill");
+    assert_eq!(first, back, "the seed is for one Generate");
+    assert_eq!(crop(&s).rect, Rect::new(-0.15, 0.0, 1.15, 1.0));
+}
+
+/// Reset Crop brings the crop back to the whole photo and keeps Expand on with what it painted: a crop drawn past the photo
+/// again shows the painted area with no new Generate (a double tap in the crop tool lost the fill).
+#[test]
+fn reset_crop_keeps_the_painted_area_for_a_crop_drawn_out_again() {
+    let mut s = session();
+    let id = s.active().unwrap();
+    s.execute("crop.expand", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [-0.15, 0.0, 1.15, 1.0]})).unwrap();
+    s.execute("crop.generate", &json!({"model": "classic"})).unwrap();
+    let fill = s.develop_of(id).unwrap().expand_fill.clone();
+    assert!(fill.is_some());
     s.execute("crop.reset", &json!({})).unwrap();
-    assert!(!has_fill(&s) && !s.develop_of(id).unwrap().crop.expand);
+    let d = s.develop_of(id).unwrap();
+    assert_eq!(d.crop.geometry.rect, Rect::UNIT);
+    assert!(d.crop.expand && d.expand_fill == fill, "Expand and its fill stay");
+    assert_eq!(s.catalog.photo(id).unwrap().history.last().map(|h| h.label.as_str()), Some("Reset Crop"));
+    // drawn out again: the painted area is there, nothing transparent
+    s.execute("crop.set", &json!({"rect": [-0.1, 0.0, 1.1, 1.0]})).unwrap();
+    let again = s.render_now(id, 400, 400).unwrap().image;
+    assert!(again.data.iter().all(|p| p[3] == 255), "the kept fill covers the crop drawn out again");
 }
 
 /// The Before side keeps the framing, the area painted past the photo's edges included (it is part of the crop, not

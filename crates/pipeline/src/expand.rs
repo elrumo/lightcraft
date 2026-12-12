@@ -46,6 +46,9 @@ pub const VIEW_MARGIN: f64 = 0.25;
 const CONTEXT: f64 = 0.03;
 /// Pixels of the photo kept in a stored fill inside its edge (for the lookup and blend there).
 const RING: usize = 3;
+/// How far past the photo's edge a stored fill's tone is drawn to the photo's, as a fraction of the canvas's longest
+/// side ([`ExpandInput::joined`]).
+const JOIN: f32 = 0.04;
 
 /// Generative Expand on a frame: the stored fill, if any (decoded once, on first use).
 #[derive(Clone)]
@@ -298,6 +301,8 @@ pub struct ExpandInput {
     rect: [f64; 4],
     /// The canvas's longest side in pixels of the source it was rendered from.
     pub native: f64,
+    /// The variation of the texture synthesized from the photo (0: the one it always was; Regenerate gives another).
+    pub seed: u64,
 }
 
 /// The canvas a model needs to fill the area past the photo under `s`'s crop: the crop's bounding
@@ -344,7 +349,7 @@ pub fn expand_input<'a>(src: impl Into<PixelView<'a>>, info: &crate::SourceInfo,
             *o = [0.0; 3];
         }
     }
-    Some(ExpandInput { image, known, lin, scale, rect: [r.x0, r.y0, r.x1, r.y1], native })
+    Some(ExpandInput { image, known, lin, scale, rect: [r.x0, r.y0, r.x1, r.y1], native, seed: 0 })
 }
 
 impl ExpandInput {
@@ -361,6 +366,7 @@ impl ExpandInput {
         if filled.width != w || filled.height != h || filled.data.len() != w * h {
             return None;
         }
+        let filled = &self.joined(filled);
         let near = near_new(&self.known, w, h, RING);
         let px: Vec<[f32; 3]> = (0..w * h)
             .map(|i| {
@@ -374,6 +380,43 @@ impl ExpandInput {
             })
             .collect();
         SpotFill::from_linear(w, h, self.rect, &px).map(|fill| ExpandFill { fill: SpotFill { plain: true, ..fill }, model: model.to_string() })
+    }
+
+    /// `filled` (the canvas, display-encoded) with its tone along the photo's edge drawn to the photo's: within [`JOIN`]
+    /// of the canvas past the edge, the fill's local mean (a Gaussian a quarter of that wide, over the new area only)
+    /// moves to that of the photo's edge colours diffused outward ([`Self::diffused`]), all the way at the edge and not
+    /// at all past the band (smoothstep); then again over the band's first third with a blur a third as wide. What is finer than the blur, a model's detail and the photo's grain, stays.
+    /// A fill whose tone just past the edge differs from the photo's (a model's answer, Classic's synthesized texture)
+    /// drew a seam along it: on a raw with the Classic fill, the step in Lab across the edge went from a median of 3.5
+    /// (p95 14) to 1.8 (p95 5.0), against 1.2 (p95 6.9) across a line inside the photo.
+    fn joined(&self, filled: &Rgb32f) -> Rgb32f {
+        let (w, h) = self.size();
+        let new = |i: usize| !self.known.get(i).copied().unwrap_or(true);
+        let only_new = |img: &Rgb32f| Rgb32f::from_fn(w, h, |x, y| if new(y * w + x) { img.get(x, y) } else { [0.0; 3] });
+        let mask = Rgb32f::from_fn(w, h, |x, y| [if new(y * w + x) { 1.0 } else { 0.0 }; 3]);
+        let edge = only_new(&self.diffused());
+        let from_photo = crate::spots::distance_to_inside(w, h, &self.known);
+        let mut out = filled.clone();
+        // (the whole band at a quarter of its width, then its first third at a twelfth: a thin layer of another tone
+        // right at the edge is finer than the first blur)
+        let band = (w.max(h) as f32 * JOIN).max(8.0);
+        for (reach, sigma) in [(band, band / 4.0), (band / 3.0, band / 12.0)] {
+            let blur = |img: &Rgb32f| lightcraft_raster::blur::gaussian(img, sigma);
+            let (weight, fill, photo) = (blur(&mask), blur(&only_new(&out)), blur(&edge));
+            for (i, o) in out.data.iter_mut().enumerate() {
+                let d = from_photo.get(i).copied().unwrap_or(f32::MAX);
+                if !new(i) || d >= reach {
+                    continue;
+                }
+                let t = (d / reach).clamp(0.0, 1.0);
+                let t = 1.0 - t * t * (3.0 - 2.0 * t);
+                if let (Some(n), Some(f), Some(p)) = (weight.data.get(i), fill.data.get(i), photo.data.get(i)) {
+                    let n = n[0].max(1e-6);
+                    *o = std::array::from_fn(|c| (o[c] + (p[c] - f[c]) / n * t).clamp(0.0, 1.0));
+                }
+            }
+        }
+        out
     }
 
     /// A model's answer `ai` (the canvas, display-encoded, with the network's 512 pixels of
@@ -490,7 +533,7 @@ impl ExpandInput {
     fn synthesized(&self) -> Rgb32f {
         let (w, h) = self.size();
         let hole: Vec<bool> = self.known.iter().map(|k| !k).collect();
-        match crate::inpaint::fill(&self.lin, 0, 0, w, h, &hole, reach(&hole, w, h), (0.0, 0.0), 0) {
+        match crate::inpaint::fill(&self.lin, 0, 0, w, h, &hole, reach(&hole, w, h), (0.0, 0.0), self.seed) {
             Some(data) => self.encode(&Rgb32f { width: w, height: h, data }),
             None => self.diffused(),
         }
@@ -719,6 +762,27 @@ mod tests {
         assert!(expand_input(&src, &SourceInfo::default(), &inside, 512).is_none());
         assert!(expand_input(&src, &SourceInfo::default(), &DevelopSettings::default(), 512).is_none());
         assert!(input.finish(&Rgb32f::new(3, 3), "x").is_none());
+    }
+
+    #[test]
+    fn the_fill_takes_the_photos_tone_along_its_edge() {
+        // a photo and a darker fill with a fine checker: along the edge the stored fill has the photo's tone, past
+        // the band its own, and the checker (finer than the blur) keeps its contrast
+        // (darker towards the new area, so its edge is not the top of the canvas's encoding)
+        let src = Rgb32f::from_fn(200, 100, |x, _| [0.6 - 0.4 * x as f32 / 200.0; 3]);
+        let input = expand_input(&src, &SourceInfo::default(), &expanded(Rect::new(0.0, 0.0, 1.5, 1.0)), 512).unwrap();
+        let (w, h) = input.size();
+        let checker = |x: usize, y: usize| [if (x + y).is_multiple_of(2) { 0.25 } else { 0.35 }; 3];
+        let painted = Rgb32f::from_fn(w, h, |x, y| if input.known[y * w + x] { input.image.get(x, y) } else { checker(x, y) });
+        let px = input.finish(&painted, "test").unwrap().fill.pixels().unwrap();
+        let encoded = |x: usize| (px[h / 2 * w + x][1] / input.scale).clamp(0.0, 1.0).powf(1.0 / 2.2);
+        let edge = (0..w).find(|&x| !input.known[h / 2 * w + x]).unwrap();
+        let photo = input.image.get(edge - 1, h / 2)[1];
+        let near = (encoded(edge) + encoded(edge + 1)) / 2.0;
+        assert!((near - photo).abs() < 0.03, "at the edge {near} against the photo's {photo}");
+        let far = (encoded(w - 3) + encoded(w - 2)) / 2.0;
+        assert!((far - 0.3).abs() < 0.01, "past the band the fill's own tone, {far}");
+        assert!((encoded(edge) - encoded(edge + 1)).abs() > 0.08, "the checker stays at the edge");
     }
 
     #[test]

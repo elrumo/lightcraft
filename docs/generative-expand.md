@@ -25,10 +25,13 @@ never run a model.
    stores it, `apphost` polling the job, and says so).
 4. Every edit after that applies to the new area as to the photo: white balance, tone, colour,
    masks, Remove spots, grain. Moving the crop past what was painted shows the checkerboard again;
-   Generate paints the whole crop afresh.
+   Generate paints the whole crop afresh. Generate paints the same fill for the same crop; to get
+   another, give `crop.generate` a `seed` (a frontend's Regenerate picks a new one each time): it
+   varies a diffusion model's starting noise and the texture taken from the photo.
 
 Turning Expand off brings the crop back inside the photo and drops the painted area (undo brings
-both back). Reset Crop does the same.
+both back). Reset Crop brings the crop back to the whole photo but keeps Expand on and the painted
+area: drawing the crop past the photo again shows it, with no new Generate.
 
 ## What paints the new area
 
@@ -164,6 +167,14 @@ The web and desktop apps do not have this painter.
   a line. Its answer has detail of its own, so no texture is synthesized on it. The weights are
   read a tensor at a time and the text and image encoders a layer at a time, so loading never
   holds a file twice; a model is loaded for each Generate and dropped after it (gigabytes).
+- **The join.** Before it is stored, every answer's tone along the photo's edge is drawn to the
+  photo's (`ExpandInput::joined`): within 4 % of the canvas past the edge, the answer's local mean (a
+  blur over the new area only) moves to that of the photo's edge colours carried outward, fully at
+  the edge and not at all at the band's end, then again over the band's first third with a finer
+  blur; what is finer than the blur (a model's detail, the photo's grain) stays. On a CR3 with the
+  Classic fill at 1600 pixels, the step across the edge (the mean Lab of a strip 2 to 8 pixels
+  outside minus one inside, per twentieth of each side) went from a median of 3.5 (p95 14) to 1.8
+  (p95 5.0); across a line inside the photo it is 1.2 (p95 6.9).
 - **What is stored.** The answer over the new area plus three pixels of the photo inside its edge
   (black elsewhere, which compresses to almost nothing), at most 1024 pixels a side, 8-bit,
   deflated, in the photo's settings (`expand_fill`, in normalized coordinates of the transformed

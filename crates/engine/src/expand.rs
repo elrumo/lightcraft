@@ -274,6 +274,9 @@ pub struct ExpandState {
     task: Mutex<Option<ExpandTask>>,
     /// The model the user chose (`None`: Automatic, the best for this device).
     pub preferred: Option<ExpandModel>,
+    /// The variation the next Generate paints (`crop.generate`'s `seed`, taken by the job it plans): 0 paints the fill a
+    /// crop always got; another number another fill for the same crop (Regenerate).
+    pub seed: u64,
 }
 
 /// A job on its worker thread.
@@ -369,6 +372,8 @@ pub struct ExpandJob {
     pub model: ExpandModel,
     input: ExpandInput,
     brush: Brush,
+    /// The variation it paints ([`ExpandState::seed`]).
+    seed: u64,
 }
 
 /// What a finished Generate did (`crop.generate`'s answer).
@@ -427,7 +432,7 @@ impl ExpandJob {
             Brush::Diffusion(dir) => {
                 status.set_stage(ExpandStage::Loading);
                 let load = |f: f32| progress(0.2 * f);
-                let painter = load_diffusion(self.model, dir, &Monitor { cancelled, progress: &load, step: &|_, _| {} })?;
+                let painter = load_diffusion_seeded(self.model, dir, &Monitor { cancelled, progress: &load, step: &|_, _| {} }, false, self.seed)?;
                 let paint = |f: f32| progress(0.2 + 0.8 * f);
                 outpaint(&*painter, &Monitor { cancelled, progress: &paint, step: &step })?
             }
@@ -438,19 +443,30 @@ impl ExpandJob {
     }
 }
 
-/// Diffusion model `model` from its folder `dir` (on the GPU when there is one).
-fn load_diffusion(model: ExpandModel, dir: &std::path::Path, mon: &Monitor<'_>) -> Result<Box<dyn Painter>, String> {
-    load_diffusion_for(model, dir, mon, false)
+/// Diffusion model `model` from its folder `dir` (on the GPU when there is one), asked to paint what AI Remove needs
+/// (`removal`: the background behind an object, no new object) instead of what Generative Expand needs (more of the scene).
+pub(crate) fn load_diffusion_for(model: ExpandModel, dir: &std::path::Path, mon: &Monitor<'_>, removal: bool) -> Result<Box<dyn Painter>, String> {
+    load_diffusion_seeded(model, dir, mon, removal, 0)
 }
 
-/// [`load_diffusion`], asked to paint what AI Remove needs (`removal`: the background behind an object, no new object)
-/// instead of what Generative Expand needs (more of the scene).
+/// A recipe's noise seed varied by a Generate's `seed` (0 keeps it).
+#[cfg_attr(not(feature = "enhance"), allow(dead_code))]
+fn varied(base: u64, seed: u64) -> u64 {
+    base ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// [`load_diffusion_for`] with its starting noise varied by `seed` ([`ExpandState::seed`]).
 #[cfg(feature = "enhance")]
-pub(crate) fn load_diffusion_for(model: ExpandModel, dir: &std::path::Path, mon: &Monitor<'_>, removal: bool) -> Result<Box<dyn Painter>, String> {
+fn load_diffusion_seeded(model: ExpandModel, dir: &std::path::Path, mon: &Monitor<'_>, removal: bool, seed: u64) -> Result<Box<dyn Painter>, String> {
     use lightcraft_diffuse::{Target, kandinsky, sd};
+    let recipe = |kind| {
+        let mut r = if removal { sd::Recipe::for_removal(kind, true) } else { sd::Recipe::for_kind(kind, true) };
+        r.seed = varied(r.seed, seed);
+        r
+    };
     // the frontend's Core ML copy: its networks are the frontend's, which holds almost no memory of the app's
     if model == ExpandModel::Sd15 && lightcraft_diffuse::coreml::is_host_dir(dir) {
-        let r = if removal { sd::Recipe::for_removal(sd::Kind::Sd15, true) } else { sd::Recipe::for_kind(sd::Kind::Sd15, true) };
+        let r = recipe(sd::Kind::Sd15);
         return lightcraft_diffuse::coreml::HostStableDiffusion::load(dir, r)
             .map(|m| Box::new(m) as Box<dyn Painter>)
             .map_err(|e| e.into_erase(model.label()).to_string());
@@ -462,7 +478,11 @@ pub(crate) fn load_diffusion_for(model: ExpandModel, dir: &std::path::Path, mon:
     }
     let target = Target::best();
     let gpu = target.gpu();
-    let recipe = |kind| if removal { sd::Recipe::for_removal(kind, gpu) } else { sd::Recipe::for_kind(kind, gpu) };
+    let recipe = |kind| {
+        let mut r = if removal { sd::Recipe::for_removal(kind, gpu) } else { sd::Recipe::for_kind(kind, gpu) };
+        r.seed = varied(r.seed, seed);
+        r
+    };
     let r: Result<Box<dyn Painter>, lightcraft_diffuse::Error> = match model {
         ExpandModel::Sd15 => {
             sd::StableDiffusion::load(sd::Kind::Sd15, dir, target, recipe(sd::Kind::Sd15), mon).map(|m| Box::new(m) as Box<dyn Painter>)
@@ -470,7 +490,11 @@ pub(crate) fn load_diffusion_for(model: ExpandModel, dir: &std::path::Path, mon:
         ExpandModel::Sdxl => {
             sd::StableDiffusion::load(sd::Kind::Sdxl, dir, target, recipe(sd::Kind::Sdxl), mon).map(|m| Box::new(m) as Box<dyn Painter>)
         }
-        ExpandModel::Kandinsky => kandinsky::Kandinsky::load(dir, target, kandinsky::Recipe::new(gpu), mon).map(|m| Box::new(m) as Box<dyn Painter>),
+        ExpandModel::Kandinsky => {
+            let mut r = kandinsky::Recipe::new(gpu);
+            r.seed = varied(r.seed, seed);
+            kandinsky::Kandinsky::load(dir, target, r, mon).map(|m| Box::new(m) as Box<dyn Painter>)
+        }
         _ => return Err(format!("{} isn't a diffusion model", model.label())),
     };
     r.map_err(|e| e.into_erase(model.label()).to_string())
@@ -483,7 +507,13 @@ pub(crate) fn load_diffusion_for_test(model: ExpandModel, dir: &std::path::Path)
 }
 
 #[cfg(not(feature = "enhance"))]
-pub(crate) fn load_diffusion_for(model: ExpandModel, _dir: &std::path::Path, _mon: &Monitor<'_>, _removal: bool) -> Result<Box<dyn Painter>, String> {
+fn load_diffusion_seeded(
+    model: ExpandModel,
+    _dir: &std::path::Path,
+    _mon: &Monitor<'_>,
+    _removal: bool,
+    _seed: u64,
+) -> Result<Box<dyn Painter>, String> {
     Err(format!("{} isn't available in this build", model.label()))
 }
 
@@ -763,8 +793,10 @@ impl Session {
                 }
             }
         };
-        let input = self.expand_canvas_input(id, canvas_side(model))?;
-        Ok(ExpandJob { photo: id, model, input, brush })
+        let mut input = self.expand_canvas_input(id, canvas_side(model))?;
+        let seed = std::mem::take(&mut self.expand.seed);
+        input.seed = seed;
+        Ok(ExpandJob { photo: id, model, input, brush, seed })
     }
 
     /// The canvas photo `id` shows for Generative Expand at up to `side` pixels a side: what every

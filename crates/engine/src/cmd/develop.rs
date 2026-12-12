@@ -1225,8 +1225,9 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("crop.reset", "Reset Crop", [], Some("Cmd+Alt+R"), "{}", has_active, |s, _| {
             edit(s, "crop.reset", "Reset Crop", |d| {
-                d.crop = Default::default();
-                d.expand_fill = None;
+                // (Generative Expand stays on and keeps what it painted: a crop drawn past the photo again shows it, with no new
+                // Generate. Turning Expand off drops it)
+                d.crop = lightcraft_develop::Crop { expand: d.crop.expand, ..Default::default() };
                 Ok(())
             })
         }),
@@ -1262,7 +1263,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Generate",
             [],
             None,
-            "{model?: \"migan\"|\"lama\"|\"sd15-inpaint\"|\"kandinsky22-inpaint\"|\"sdxl-inpaint\"|\"classic\" (default: the chosen model when it is downloaded, else the most capable one that is, see crop.expandModels), wait?: bool (default true)} — Generative Expand: paints the area of the crop past the photo's edges on this device and stores it with the photo (one undo step, \"Generative Expand\"). Needs Expand on. The models are optional downloads (models.download, after the user agreed) offered by what this device can run; classic needs none. The diffusion models (sd15-inpaint, kandinsky22-inpaint, sdxl-inpaint) draw new detail and take from tens of seconds on a GPU to minutes on a CPU. With wait: false it runs in the background (a row in the activity stack; activity.cancel stops it, and a stopped Generate stores nothing; crop.expandModels → running says its stage and step)",
+            "{model?: \"migan\"|\"lama\"|\"sd15-inpaint\"|\"kandinsky22-inpaint\"|\"sdxl-inpaint\"|\"classic\" (default: the chosen model when it is downloaded, else the most capable one that is, see crop.expandModels), wait?: bool (default true)} — Generative Expand: paints the area of the crop past the photo's edges on this device and stores it with the photo (one undo step, \"Generative Expand\"). Needs Expand on. The models are optional downloads (models.download, after the user agreed) offered by what this device can run; classic needs none. The diffusion models (sd15-inpaint, kandinsky22-inpaint, sdxl-inpaint) draw new detail and take from tens of seconds on a GPU to minutes on a CPU. With wait: false it runs in the background (a row in the activity stack; activity.cancel stops it, and a stopped Generate stores nothing; crop.expandModels → running says its stage and step). seed?: integer (default 0): another seed paints another fill for the same crop (Regenerate); 0 paints the one a crop always got",
             has_active,
             |s, p| {
                 let id = active(s, "crop.generate")?;
@@ -1281,6 +1282,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             .ok_or_else(|| bad("crop.generate", format!("unknown model `{m}` ({})", expand_ids())))?,
                     ),
                 };
+                s.expand.seed = p.get("seed").and_then(Value::as_u64).unwrap_or(0);
                 if bool_or(p, "wait", true) {
                     let done = s.expand_now(id, model).map_err(|e| bad("crop.generate", e))?;
                     return serde_json::to_value(done).map_err(|e| bad("crop.generate", e.to_string()));
