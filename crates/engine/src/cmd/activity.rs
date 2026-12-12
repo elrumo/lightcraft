@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Report Background Task",
             [],
             None,
-            "{action: start, label, cancellable?: bool} → {id} | {action: progress, id, done, total?: 100} | {action: end, id}. A row in the activity stack for work the app does by itself (a native frontend's Apple model download: kind `download`); the app watches `activity.list` for `cancelling` on its id and ends the row when it stops",
+            "{action: start, label, cancellable?: bool, kind?: download|ai, unit?: percent|count, total?} → {id} | {action: progress, id, done, total?: 100} | {action: end, id}. A row in the activity stack for work the app does by itself: kind `download` (the default: a native frontend's Apple model download) or `ai` (its own models' work, such as selections it makes again); unit `percent` (the default, of 100) or `count` (`done` of `total` things, such as photos). The app watches `activity.list` for `cancelling` on its id and ends the row when it stops",
             always,
             |s, p| {
                 const C: &str = "activity.external";
@@ -53,9 +53,20 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                         let label = p.get("label").and_then(Value::as_str).filter(|l| !l.is_empty()).ok_or_else(|| bad(C, "missing `label`"))?;
                         let cancel = if p.get("cancellable").and_then(Value::as_bool) == Some(true) { Cancel::Yes } else { Cancel::No };
-                        let guard = s.activity.start("download", label, cancel);
-                        guard.set_unit(Unit::Percent);
-                        guard.progress(0, 100);
+                        let kind = match p.get("kind").and_then(Value::as_str) {
+                            None | Some("download") => "download",
+                            Some("ai") => "ai",
+                            Some(k) => return Err(bad(C, format!("unknown kind `{k}` (download|ai)"))),
+                        };
+                        let unit = match p.get("unit").and_then(Value::as_str) {
+                            None | Some("percent") => Unit::Percent,
+                            Some("count") => Unit::Count,
+                            Some(u) => return Err(bad(C, format!("unknown unit `{u}` (percent|count)"))),
+                        };
+                        let total = p.get("total").and_then(Value::as_u64).unwrap_or(if unit == Unit::Percent { 100 } else { 0 });
+                        let guard = s.activity.start(kind, label, cancel);
+                        guard.set_unit(unit);
+                        guard.progress(0, total);
                         let id = guard.id();
                         s.external_tasks.insert(id, guard);
                         Ok(json!({"id": id}))
@@ -87,6 +98,25 @@ mod tests {
 
     use crate::Session;
     use crate::activity::Cancel;
+
+    /// A native frontend's own AI work counts what it is through (photos), under its own kind: not a download's percent
+    /// (#908). An unknown kind or unit is refused.
+    #[test]
+    fn an_external_row_takes_a_kind_and_a_count() {
+        let mut s = Session::new();
+        let start = json!({"action": "start", "label": "Processing pasted AI edits", "kind": "ai", "unit": "count", "total": 3});
+        let id = s.execute("activity.external", &start).unwrap()["id"].clone();
+        s.execute("activity.external", &json!({"action": "progress", "id": id, "done": 1, "total": 3})).unwrap();
+        let row = s.execute("activity.list", &json!({})).unwrap()["tasks"][0].clone();
+        assert_eq!((&row["kind"], &row["unit"], &row["done"], &row["total"]), (&json!("ai"), &json!("count"), &json!(1), &json!(3)));
+        let plain = s.execute("activity.external", &json!({"action": "start", "label": "Downloading"})).unwrap()["id"].clone();
+        let rows = s.execute("activity.list", &json!({})).unwrap()["tasks"].clone();
+        let row = rows.as_array().unwrap().iter().find(|r| r["id"] == plain).unwrap().clone();
+        assert_eq!((&row["kind"], &row["unit"], &row["total"]), (&json!("download"), &json!("percent"), &json!(100)), "the default, as before");
+        for bad in [json!({"action": "start", "label": "x", "kind": "export"}), json!({"action": "start", "label": "x", "unit": "bytes"})] {
+            assert!(s.execute("activity.external", &bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn list_and_cancel_through_execute() {
