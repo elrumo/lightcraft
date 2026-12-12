@@ -290,6 +290,18 @@ pub(crate) fn photo_id(p: &Value, cmd: &str) -> Result<Option<lightcraft_catalog
     }
 }
 
+/// The photo `photo` names, which must exist; the active one when it is missing or null (a command that edits the
+/// active photo by default and another one when told: the AI work a paste makes again on each photo pasted onto).
+pub(crate) fn photo_or_active(s: &Session, p: &Value, cmd: &str) -> Result<lightcraft_catalog::PhotoId> {
+    match p.get("photo") {
+        None | Some(Value::Null) => s.active().ok_or_else(|| bad(cmd, "no active photo")),
+        Some(v) => {
+            let id = v.as_u64().map(lightcraft_catalog::PhotoId).ok_or_else(|| bad(cmd, "`photo` must be a photo id (a whole number)"))?;
+            s.catalog.photo(id).map(|_| id).ok_or_else(|| bad(cmd, "no such photo"))
+        }
+    }
+}
+
 pub(crate) fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
 }

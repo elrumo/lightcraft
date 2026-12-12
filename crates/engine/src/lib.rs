@@ -362,6 +362,9 @@ pub struct Session {
     /// The last step [`Session::join_repeated`] saw: its photo and label, and `commits` and the
     /// history's length right after it.
     repeated: Option<(PhotoId, &'static str, u64, usize)>,
+    /// The step the AI work a paste left to be made again joins (`develop.paste` → `ai`): `commits` and the history's
+    /// length right after the paste, moved on by each edit made [`Session::joining`] it.
+    paste_step: Option<(u64, usize)>,
     pub redo: Vec<UndoEntry>,
     /// Exact filesystem repairs from discarded history; catalog inverses stay discarded.
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
@@ -664,6 +667,7 @@ impl Session {
             undo: Vec::new(),
             commits: 0,
             repeated: None,
+            paste_step: None,
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             interaction: None,
@@ -1045,6 +1049,29 @@ impl Session {
             }
         }
         self.repeated = Some((id, label, self.commits, self.undo.len()));
+    }
+
+    /// The step just committed is a paste whose AI work is made again after it (`develop.paste` → `ai`): the edits that
+    /// make it again ([`Session::joining`]) join its undo step.
+    pub(crate) fn open_paste_step(&mut self) {
+        self.paste_step = Some((self.commits, self.undo.len()));
+    }
+
+    /// Run `edit`, which commits at most one step, as part of the paste whose AI work it makes again (card #898): when
+    /// nothing else was done since the paste (no other step, undo or redo), its step joins the paste's, so one Undo takes
+    /// back the paste and what was made again for it, and one Redo brings both back. Otherwise it stays a step of its
+    /// own, which the next edit made joining joins.
+    pub(crate) fn joining<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let before = (self.commits, self.undo.len());
+        let out = edit(self)?;
+        if self.commits == before.0.wrapping_add(1) {
+            let older = self.undo.len().checked_sub(2).and_then(|i| self.undo.get(i)).map(|e| e.label.clone());
+            if let (true, Some(label)) = (self.paste_step == Some(before), older) {
+                self.merge_undo(2, &label);
+            }
+            self.paste_step = Some((self.commits, self.undo.len()));
+        }
+        Ok(out)
     }
 
     pub fn merge_undo(&mut self, n: usize, label: &str) {

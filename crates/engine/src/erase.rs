@@ -117,6 +117,8 @@ struct EraseTask {
     photo: PhotoId,
     key: SpotKey,
     rx: Receiver<Result<SpotFill, String>>,
+    /// Its step joins a paste's ([`Session::joining`]).
+    join: bool,
 }
 
 /// What paints a fill: a network that is loaded, or a diffusion model's folder (gigabytes: loaded on the worker for the
@@ -133,6 +135,8 @@ pub struct EraseJob {
     key: SpotKey,
     input: EraseInput,
     brush: Brush,
+    /// The fill a paste left to be made again: its step joins the paste's ([`Session::joining`]).
+    join: bool,
 }
 
 #[cfg(test)]
@@ -346,7 +350,7 @@ impl Session {
             input = lightcraft_pipeline::spots::erase_input(&src, &info, d, index).ok_or("the stroke is outside the photo")?;
         }
         let key = SpotKey::of(d.spots.get(index).ok_or("no such spot")?);
-        Ok(EraseJob { photo: id, key, input, brush })
+        Ok(EraseJob { photo: id, key, input, brush, join: false })
     }
 
     /// Fill spot `index` of `d` (photo `id`'s settings) with AI Remove here and now (scripts, agents, the browser):
@@ -365,8 +369,9 @@ impl Session {
 
     /// Paint the fill of spot `index` of `d` on a worker thread, with a row in the activity stack (✕ stops it before
     /// it starts); [`Session::poll_erase`] stores it. In the browser it runs inline.
-    pub fn start_erase(&mut self, id: PhotoId, d: &DevelopSettings, index: usize, quality: RemoveQuality) -> Result<(), String> {
-        let job = self.erase_job(id, d, index, quality)?;
+    /// `join`: a fill a paste left to be made again (`develop.paste` → `ai`), whose step joins the paste's.
+    pub fn start_erase(&mut self, id: PhotoId, d: &DevelopSettings, index: usize, quality: RemoveQuality, join: bool) -> Result<(), String> {
+        let job = EraseJob { join, ..self.erase_job(id, d, index, quality)? };
         let label = match quality {
             RemoveQuality::Fast => "Removing with AI",
             RemoveQuality::High => "Removing with AI (high quality)",
@@ -381,7 +386,7 @@ impl Session {
         guard.set_photo(job.photo.0);
         guard.set_unit(Unit::Percent);
         let (tx, rx) = channel();
-        let (photo, key) = (job.photo, job.key.clone());
+        let (photo, key, join) = (job.photo, job.key.clone(), job.join);
         let turn = self.eraser.turn.clone();
         let work = move || {
             let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
@@ -404,7 +409,7 @@ impl Session {
         std::thread::Builder::new().name("ai-remove".into()).spawn(work).map_err(|e| e.to_string())?;
         #[cfg(target_arch = "wasm32")]
         work();
-        self.eraser.jobs.lock().unwrap_or_else(PoisonError::into_inner).push(EraseTask { photo, key, rx });
+        self.eraser.jobs.lock().unwrap_or_else(PoisonError::into_inner).push(EraseTask { photo, key, rx, join });
         Ok(())
     }
 
@@ -417,27 +422,27 @@ impl Session {
     /// whose stroke was moved, resized or deleted meanwhile, or that was cancelled, is dropped without one.
     pub fn poll_erase(&mut self) -> Vec<String> {
         self.unload_idle_erasers();
-        let done: Vec<(PhotoId, SpotKey, Result<SpotFill, String>)> = {
+        let done: Vec<(PhotoId, SpotKey, bool, Result<SpotFill, String>)> = {
             let mut jobs = self.eraser.jobs.lock().unwrap_or_else(PoisonError::into_inner);
             let mut done = Vec::new();
             jobs.retain(|t| match t.rx.try_recv() {
                 Err(TryRecvError::Empty) => true,
                 Ok(r) => {
-                    done.push((t.photo, t.key.clone(), r));
+                    done.push((t.photo, t.key.clone(), t.join, r));
                     false
                 }
                 Err(TryRecvError::Disconnected) => {
-                    done.push((t.photo, t.key.clone(), Err("AI Remove stopped unexpectedly".into())));
+                    done.push((t.photo, t.key.clone(), t.join, Err("AI Remove stopped unexpectedly".into())));
                     false
                 }
             });
             done
         };
         let mut errors = Vec::new();
-        for (photo, key, r) in done {
+        for (photo, key, join, r) in done {
             match r {
                 Ok(fill) => {
-                    if let Err(e) = self.finish_erase(photo, &key, fill) {
+                    if let Err(e) = self.finish_erase(photo, &key, fill, join) {
                         errors.push(e);
                     }
                 }
@@ -486,10 +491,12 @@ impl Session {
     }
 
     /// Put `fill` in the spot `key` names, if it is still there: one undo step.
-    fn finish_erase(&mut self, photo: PhotoId, key: &SpotKey, fill: SpotFill) -> Result<(), String> {
+    fn finish_erase(&mut self, photo: PhotoId, key: &SpotKey, fill: SpotFill, join: bool) -> Result<(), String> {
         let Some(mut d) = self.develop_of(photo).map(|d| (*d).clone()) else { return Ok(()) };
         let Some(spot) = d.spots.iter_mut().find(|s| key.is(s)) else { return Ok(()) };
         spot.fill = Some(fill);
-        self.set_develop(photo, d, "AI Remove").map_err(|e| e.to_string())
+        let store = |s: &mut Self| s.set_develop(photo, d, "AI Remove");
+        let stored = if join { self.joining(store) } else { store(self) };
+        stored.map_err(|e| e.to_string())
     }
 }

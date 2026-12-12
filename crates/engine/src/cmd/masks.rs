@@ -10,7 +10,7 @@ use lightcraft_develop::{
 use lightcraft_geom::Point;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_active, ok, point, str_param};
+use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_active, ok, photo_or_active, point, str_param};
 use crate::segment::{Click, INPUT_EDGE, MAX_CLICKS};
 use crate::{Result, Session};
 
@@ -300,15 +300,23 @@ pub(crate) fn clicks_of(include: &[Point], exclude: &[Point]) -> Vec<Click> {
 
 fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+    masks_edit_on(s, id, label, f)
+}
+
+/// [`masks_edit`] on photo `id`, which need not be the active one (its selected mask then stays as it is).
+fn masks_edit_on(s: &mut Session, id: crate::PhotoId, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
+    let shown = s.active() == Some(id);
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
-    let mut active = s.active_mask;
+    let mut active = if shown { s.active_mask } else { None };
     // the Lens Blur focus follows its mask: a deleted one stops being the focus, so a new mask
     // that gets its id (the next id is the highest + 1) doesn't turn into it
     let focus = d.lens_blur.focus_mask.filter(|f| d.masks.iter().any(|m| m.id == *f));
     f(&mut d.masks, &mut active)?;
     d.lens_blur.focus_mask = focus.filter(|f| d.masks.iter().any(|m| m.id == *f));
     s.set_develop(id, d, label)?;
-    s.active_mask = active;
+    if shown {
+        s.active_mask = active;
+    }
     Ok(json!({"activeMask": active}))
 }
 
@@ -900,32 +908,40 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Object Selection",
             [],
             None,
-            "{id?: maskId, component?: index (default: the mask's last Object component), bitmap: {width, height, data}, points?, exclude?: [[x,y],…]}. Replaces an Object selection with a bitmap computed outside the engine (see `mask.inputImage`); the taps are kept so their dots show → {activeMask}",
+            "{id?: maskId, component?: index (default: the mask's last Object component), bitmap: {width, height, data}, points?, exclude?: [[x,y],…], photo?: id (default the active photo; another photo's mask needs `id`), join?: bool}. Replaces an Object selection with a bitmap computed outside the engine (see `mask.inputImage`); the taps are kept so their dots show → {activeMask}. `join`: a selection a paste left to be made again (`develop.paste` → `ai`): its step joins the paste's while nothing else was done since, and a part that has its selection already (the paste was undone) is refused",
             has_active,
             |s, p| {
                 let c = "mask.setObject";
                 let seg = bitmap_seg(p, c)?.ok_or_else(|| bad(c, "missing `bitmap`"))?;
-                let mid = mask_id(p, s.active_mask, c)?;
+                let photo = photo_or_active(s, p, c)?;
+                let mid = mask_id(p, if s.active() == Some(photo) { s.active_mask } else { None }, c)?;
                 let (taps, out) = (points(p, "points"), points(p, "exclude"));
-                masks_edit(s, c, "Object Mask", |masks, _| {
-                    let i = find(masks, mid, c)?;
-                    let k = match p.get("component").and_then(Value::as_u64).and_then(|k| usize::try_from(k).ok()) {
-                        Some(k) => k,
-                        None => masks[i]
-                            .components
-                            .iter()
-                            .rposition(|x| matches!(x.shape, MaskShape::Object { .. }))
-                            .ok_or_else(|| bad(c, "the mask has no Object selection (add one first)"))?,
-                    };
-                    match masks[i].components.get_mut(k).map(|x| &mut x.shape) {
-                        Some(MaskShape::Object { hint, exclude, seg: old, detail, .. }) => {
-                            (*hint, *exclude, *old) = (taps, out, Some(seg));
-                            detail.clear();
-                            Ok(())
+                let join = bool_or(p, "join", false);
+                let set = |s: &mut Session| {
+                    masks_edit_on(s, photo, "Object Mask", |masks, _| {
+                        let i = find(masks, mid, c)?;
+                        let k = match p.get("component").and_then(Value::as_u64).and_then(|k| usize::try_from(k).ok()) {
+                            Some(k) => k,
+                            None => masks[i]
+                                .components
+                                .iter()
+                                .rposition(|x| matches!(x.shape, MaskShape::Object { .. }))
+                                .ok_or_else(|| bad(c, "the mask has no Object selection (add one first)"))?,
+                        };
+                        match masks[i].components.get_mut(k).map(|x| &mut x.shape) {
+                            Some(MaskShape::Object { seg: Some(_), .. }) if join => {
+                                Err(bad(c, format!("component {k} has its selection already (the paste was undone, or it was made again)")))
+                            }
+                            Some(MaskShape::Object { hint, exclude, seg: old, detail, .. }) => {
+                                (*hint, *exclude, *old) = (taps, out, Some(seg));
+                                detail.clear();
+                                Ok(())
+                            }
+                            _ => Err(bad(c, format!("component {k} is not an Object selection"))),
                         }
-                        _ => Err(bad(c, format!("component {k} is not an Object selection"))),
-                    }
-                })
+                    })
+                };
+                if join { s.joining(set) } else { set(s) }
             }
         ),
         cmd!(
@@ -1518,7 +1534,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // (started before the spot is stored, so a network that isn't there refuses the whole command)
                 let started = ai && !wait;
                 if started {
-                    s.start_erase(id, &dd, n - 1, quality).map_err(|e| bad("spot.add", e))?;
+                    s.start_erase(id, &dd, n - 1, quality, false).map_err(|e| bad("spot.add", e))?;
                 }
                 s.set_develop(id, dd, if ai && wait { "AI Remove" } else { "Remove" })?;
                 s.active_spot = Some(n - 1);
@@ -1590,23 +1606,32 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Remove Spot",
             [],
             None,
-            "{index? (the selected spot), quality?: \"fast\" | \"high\" | \"ultra\" (as spot.add), wait?: bool (default true; false: the fill follows on a worker, as spot.add)} — (re)fills a Remove spot with the AI Remove model, e.g. after moving or resizing it",
+            "{index? (the selected spot), quality?: \"fast\" | \"high\" | \"ultra\" (as spot.add), wait?: bool (default true; false: the fill follows on a worker, as spot.add), photo?: id (default the active photo; another photo's spot needs `index`), join?: bool (a fill a paste left to be made again, `develop.paste` → `ai`: its step joins the paste's while nothing else was done since)} — (re)fills a Remove spot with the AI Remove model, e.g. after moving or resizing it",
             has_active,
             |s, p| {
                 let c = "spot.erase";
-                let i = spot_index(s, p, c)?;
-                let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+                let id = photo_or_active(s, p, c)?;
+                let i = match s.active() == Some(id) {
+                    true => spot_index(s, p, c)?,
+                    false => optional_index(p, "index", c)?.ok_or_else(|| bad(c, "give `index` for another photo's spot"))?,
+                };
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
                 if dd.spots.get(i).is_none_or(|sp| sp.mode != SpotMode::Remove) {
                     return Err(bad(c, "AI fills Remove spots only"));
                 }
                 let quality = remove_quality(p, c)?;
+                let join = bool_or(p, "join", false);
                 if !bool_or(p, "wait", true) {
-                    s.start_erase(id, &dd, i, quality).map_err(|e| bad(c, e))?;
+                    s.start_erase(id, &dd, i, quality, join).map_err(|e| bad(c, e))?;
                     return Ok(json!({"index": i, "started": true}));
                 }
                 s.erase_spot_with(id, &mut dd, i, quality).map_err(|e| bad(c, e))?;
-                s.set_develop(id, dd, "AI Remove")?;
+                let store = |s: &mut Session| s.set_develop(id, dd, "AI Remove");
+                if join {
+                    s.joining(store)?
+                } else {
+                    store(s)?
+                }
                 Ok(json!({"index": i}))
             }
         ),

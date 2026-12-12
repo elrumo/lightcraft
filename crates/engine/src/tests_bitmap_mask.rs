@@ -238,3 +238,72 @@ fn a_selection_over_most_of_the_photo_or_none_gets_no_zoomed_in_pass() {
     assert!(s.execute("mask.detailRegion", &json!({})).is_err());
     assert!(s.execute("mask.setDetail", &json!({"rect": "x", "bitmap": block(4, 4, [0.0, 0.0, 1.0, 1.0])})).is_err());
 }
+
+/// The selection of photo `id`'s first mask's first part (`None`: no such part, or not selected yet).
+fn first_seg(s: &Session, id: crate::PhotoId) -> Option<SegMask> {
+    match &s.develop_of(id)?.masks.first()?.components.first()?.shape {
+        MaskShape::Object { seg, .. } => seg.clone(),
+        _ => None,
+    }
+}
+
+/// An Object mask on the first photo, copied and pasted onto the next two (the first of them shown): the paste's `ai`.
+fn paste_a_selection(s: &mut Session) -> (crate::PhotoId, crate::PhotoId, Vec<Value>) {
+    let ids = s.visible().to_vec();
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "object", "bitmap": bitmap(32, 32, 8), "points": [[0.1, 0.5]]})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["masks"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [b.0, c.0], "active": b.0})).unwrap();
+    let work = s.execute("develop.paste", &json!({})).unwrap()["ai"].as_array().unwrap().clone();
+    assert_eq!(work.len(), 2, "both photos have a selection to make again");
+    assert!(first_seg(s, b).is_none() && first_seg(s, c).is_none(), "the paste left the pictures behind");
+    (b, c, work)
+}
+
+/// Each photo's selection made again as a native frontend does after a paste: on that photo, joining the paste.
+fn make_again(s: &mut Session, work: &[Value]) {
+    for w in work {
+        let part = &w["masks"][0];
+        let p = json!({"photo": w["photo"], "id": part["mask"], "component": part["component"], "bitmap": bitmap(32, 32, 24), "join": true});
+        s.execute("mask.setObject", &p).unwrap();
+    }
+}
+
+/// The selections a paste left to be made again, made on the photo shown and on another one, are one undo step with the
+/// paste: one Undo takes all of it back (not only the selections, which left them empty), one Redo brings it back (#898).
+#[test]
+fn a_paste_and_its_selections_made_again_are_one_undo_step() {
+    let mut s = Session::with_demo();
+    let (b, c, work) = paste_a_selection(&mut s);
+    let steps = s.undo.len();
+    make_again(&mut s, &work);
+    assert!(first_seg(&s, b).is_some() && first_seg(&s, c).is_some(), "made again on both photos");
+    assert_eq!(s.active(), Some(b), "the other photo was not made the active one for it");
+    assert_eq!((s.undo.len(), s.undo.last().map(|e| e.label.as_str())), (steps, Some("Paste Settings")), "they joined the paste");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.develop_of(b).unwrap().masks.is_empty() && s.develop_of(c).unwrap().masks.is_empty(), "one Undo takes back all of it");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(first_seg(&s, b).is_some() && first_seg(&s, c).is_some(), "one Redo brings all of it back");
+    // a late answer for a part that has its selection (made already, or the paste undone and its mask back) is refused
+    let part = &work[1]["masks"][0];
+    let p = json!({"photo": c.0, "id": part["mask"], "component": part["component"], "bitmap": bitmap(32, 32, 4), "join": true});
+    let e = s.execute("mask.setObject", &p).unwrap_err().to_string();
+    assert!(e.contains("already"), "{e}");
+}
+
+/// An edit between the paste and the answers: they are a step of their own (Undo takes back only them), not folded into
+/// the paste under that edit.
+#[test]
+fn selections_made_again_after_another_edit_are_their_own_step() {
+    let mut s = Session::with_demo();
+    let (b, c, work) = paste_a_selection(&mut s);
+    s.execute("develop.set", &json!({"values": {"light.exposure": 0.5}})).unwrap();
+    let steps = s.undo.len();
+    make_again(&mut s, &work);
+    assert_eq!(s.undo.len(), steps + 1, "one step for both answers, after the edit");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(first_seg(&s, b).is_none() && first_seg(&s, c).is_none(), "Undo takes back the answers");
+    assert_eq!(s.develop_of(b).unwrap().light.exposure, 0.5, "and leaves the edit");
+    assert_eq!(s.develop_of(b).unwrap().masks.len(), 1, "and the paste");
+}

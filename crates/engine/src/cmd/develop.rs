@@ -5,7 +5,9 @@ use lightcraft_develop::{DevelopSettings, Preset, ProcessVersion, Section, Setti
 use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, crop_around, crop_cover_angle, crop_fit_angle, drag_crop_in};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, f64_req, has_active, has_clipboard, has_selection, index_req, ok, str_param};
+use super::{
+    CommandSpec, always, bad, bool_or, cmd, f64_or, f64_req, has_active, has_clipboard, has_selection, index_req, ok, photo_or_active, str_param,
+};
 use crate::{Result, Session, media::SourceLevel};
 
 fn active(s: &Session, c: &str) -> Result<PhotoId> {
@@ -1263,10 +1265,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Generate",
             [],
             None,
-            "{model?: \"migan\"|\"lama\"|\"sd15-inpaint\"|\"kandinsky22-inpaint\"|\"sdxl-inpaint\"|\"classic\" (default: the chosen model when it is downloaded, else the most capable one that is, see crop.expandModels), wait?: bool (default true)} — Generative Expand: paints the area of the crop past the photo's edges on this device and stores it with the photo (one undo step, \"Generative Expand\"). Needs Expand on. The models are optional downloads (models.download, after the user agreed) offered by what this device can run; classic needs none. The diffusion models (sd15-inpaint, kandinsky22-inpaint, sdxl-inpaint) draw new detail and take from tens of seconds on a GPU to minutes on a CPU. With wait: false it runs in the background (a row in the activity stack; activity.cancel stops it, and a stopped Generate stores nothing; crop.expandModels → running says its stage and step). seed?: integer (default 0): another seed paints another fill for the same crop (Regenerate); 0 paints the one a crop always got",
+            "{model?: \"migan\"|\"lama\"|\"sd15-inpaint\"|\"kandinsky22-inpaint\"|\"sdxl-inpaint\"|\"classic\" (default: the chosen model when it is downloaded, else the most capable one that is, see crop.expandModels), wait?: bool (default true)} — Generative Expand: paints the area of the crop past the photo's edges on this device and stores it with the photo (one undo step, \"Generative Expand\"). Needs Expand on. The models are optional downloads (models.download, after the user agreed) offered by what this device can run; classic needs none. The diffusion models (sd15-inpaint, kandinsky22-inpaint, sdxl-inpaint) draw new detail and take from tens of seconds on a GPU to minutes on a CPU. With wait: false it runs in the background (a row in the activity stack; activity.cancel stops it, and a stopped Generate stores nothing; crop.expandModels → running says its stage and step). photo?: id (default the active photo). seed?: integer (default 0): another seed paints another fill for the same crop (Regenerate); 0 paints the one a crop always got. join?: bool: a Generate a paste left to be made again (develop.paste → ai), whose step joins the paste's while nothing else was done since",
             has_active,
             |s, p| {
-                let id = active(s, "crop.generate")?;
+                let id = photo_or_active(s, p, "crop.generate")?;
+                let join = bool_or(p, "join", false);
                 let model = match p.get("model").and_then(Value::as_str) {
                     None | Some("auto") => None,
                     Some(m) if crate::expand::EXTERNAL_MODELS.contains(&m) => {
@@ -1284,10 +1287,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 s.expand.seed = p.get("seed").and_then(Value::as_u64).unwrap_or(0);
                 if bool_or(p, "wait", true) {
-                    let done = s.expand_now(id, model).map_err(|e| bad("crop.generate", e))?;
+                    let now = |s: &mut Session| s.expand_now(id, model).map_err(|e| bad("crop.generate", e));
+                    let done = if join { s.joining(now)? } else { now(s)? };
                     return serde_json::to_value(done).map_err(|e| bad("crop.generate", e.to_string()));
                 }
-                s.start_expand(id, model).map_err(|e| bad("crop.generate", e))?;
+                s.start_expand(id, model, join).map_err(|e| bad("crop.generate", e))?;
                 Ok(json!({"started": true, "photo": id.0}))
             }
         ),
@@ -1520,6 +1524,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let n = ops.len();
                 s.commit("Paste from Previous", Op::Batch { ops })?;
+                s.open_paste_step();
                 Ok(json!({"changed": n, "from": prev.0, "ai": ai_redo(&work, &changed)}))
             }
         ),
@@ -1528,7 +1533,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Edit Settings",
             ["Edit"],
             Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, ai: [{photo, masks: [{mask, component}], spots: [index], expand}]}: what a model made on the copied photo (Object / Describe selections, AI Remove fills, Generative Expand) and is not carried over: make it again on each listed photo (`mask.setObject` / `mask.objectPoint`…, `spot.erase`, `crop.generate`); the selections arrive without their picture, from the same clicks or words",
+            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, ai: [{photo, masks: [{mask, component}], spots: [index], expand}]}: what a model made on the copied photo (Object / Describe selections, AI Remove fills, Generative Expand) and is not carried over: make it again on each listed photo (`mask.setObject` / `mask.objectPoint`…, `spot.erase`, `crop.generate`, each with that `photo` and `join`, so one Undo takes back the paste and what was made again for it); the selections arrive without their picture, from the same clicks or words",
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
@@ -1555,7 +1560,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let n = ops.len();
                 s.commit("Paste Settings", Op::Batch { ops })?;
-                // (`ai`: what the copied photo's models made, to be made again on each of these)
+                s.open_paste_step();
+                // (`ai`: what the copied photo's models made, to be made again on each of these: with `join`, in the
+                // paste's undo step)
                 Ok(json!({"changed": n, "ai": ai_redo(&work, &changed)}))
             }
         ),

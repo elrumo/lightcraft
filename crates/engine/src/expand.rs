@@ -286,6 +286,8 @@ struct ExpandTask {
     cancel: Arc<AtomicBool>,
     rx: Receiver<Result<ExpandFill, String>>,
     status: Arc<ExpandStatus>,
+    /// Its step joins a paste's ([`Session::joining`]).
+    join: bool,
     /// Its row in the activity stack, kept until the result is stored, so a Stop (`activity.cancel`) still reaches a job
     /// that has just finished and keeps its fill out.
     _row: TaskGuard,
@@ -923,7 +925,9 @@ impl Session {
     /// Start Generate for photo `id` on a worker thread, with a row in the activity stack (✕
     /// cancels). The result is stored by [`Session::poll_expand`], and [`Session::expand_state`]
     /// says what it is doing meanwhile. In the browser it runs inline.
-    pub fn start_expand(&mut self, id: PhotoId, model: Option<ExpandModel>) -> Result<(), String> {
+    ///
+    /// `join`: a Generate a paste left to be made again (`develop.paste` → `ai`), whose step joins the paste's.
+    pub fn start_expand(&mut self, id: PhotoId, model: Option<ExpandModel>, join: bool) -> Result<(), String> {
         if self.expand_running().is_some() {
             return Err("Generative Expand is already running".into());
         }
@@ -950,7 +954,7 @@ impl Session {
         std::thread::Builder::new().name("generative-expand".into()).spawn(work).map_err(|e| e.to_string())?;
         #[cfg(target_arch = "wasm32")]
         work();
-        *self.expand.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(ExpandTask { photo, model, cancel, rx, status, _row: guard });
+        *self.expand.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(ExpandTask { photo, model, cancel, rx, status, join, _row: guard });
         Ok(())
     }
 
@@ -983,7 +987,7 @@ impl Session {
     /// failed or was cancelled (the message then starts with "cancelled"). A job stopped after it
     /// had finished (its result not stored yet) stores nothing either: Stop never leaves a fill.
     pub fn poll_expand(&mut self) -> Option<Result<ExpandModel, String>> {
-        let (photo, model, r) = {
+        let done = {
             let mut slot = self.expand.task.lock().unwrap_or_else(PoisonError::into_inner);
             let t = slot.as_ref()?;
             let r = match t.rx.try_recv() {
@@ -993,8 +997,13 @@ impl Session {
             };
             let t = slot.take()?;
             let r = if t.cancel.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { r };
-            (t.photo, t.model, r)
+            (t.photo, t.model, t.join, r)
         };
-        Some(r.and_then(|fill| self.finish_expand(photo, fill)).map(|()| model))
+        let (photo, model, join, r) = done;
+        let store = |s: &mut Self, fill| match join {
+            true => s.joining(|s| s.finish_expand(photo, fill).map_err(crate::EngineError::Other)).map_err(|e| e.to_string()),
+            false => s.finish_expand(photo, fill),
+        };
+        Some(r.and_then(|fill| store(self, fill)).map(|()| model))
     }
 }

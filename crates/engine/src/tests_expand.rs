@@ -204,7 +204,7 @@ fn a_cancelled_generate_stores_nothing() {
     let mut s = session();
     s.execute("crop.expand", &json!({"on": true})).unwrap();
     s.execute("crop.set", &json!({"rect": [-0.3, -0.3, 1.3, 1.3]})).unwrap();
-    s.start_expand(s.active().unwrap(), Some(ExpandModel::Classic)).unwrap();
+    s.start_expand(s.active().unwrap(), Some(ExpandModel::Classic), false).unwrap();
     assert!(s.cancel_expand());
     assert_eq!(s.expand_state().map(|r| r.stopping), Some(true), "the frontend can say it is stopping");
     let res = loop {
@@ -227,7 +227,7 @@ fn a_generate_stopped_after_it_finished_stores_nothing() {
     let mut s = session();
     s.execute("crop.expand", &json!({"on": true})).unwrap();
     s.execute("crop.set", &json!({"rect": [-0.3, 0.0, 1.3, 1.0]})).unwrap();
-    s.start_expand(s.active().unwrap(), Some(ExpandModel::Classic)).unwrap();
+    s.start_expand(s.active().unwrap(), Some(ExpandModel::Classic), false).unwrap();
     // the worker is done once it is finishing and its progress is full; the result waits for poll_expand
     let row = |s: &Session| s.activity.list().into_iter().find(|t| t.kind == "expand");
     let start = std::time::Instant::now();
@@ -623,4 +623,36 @@ fn a_phone_never_loads_the_engines_own_stable_diffusion() {
     assert!(s.expand_job(s.active().unwrap(), Some(ExpandModel::Sd15)).is_ok());
     set_runner(None);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A Generate a paste left to be made again, run on a photo other than the active one, joins the paste's undo step: one
+/// Undo takes back the paste and its fill (card #898).
+#[test]
+fn a_pasted_expand_generated_again_joins_the_paste() {
+    let mut s = session();
+    let ids = s.visible().to_vec();
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    s.execute("crop.expand", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [-0.3, 0.0, 1.3, 1.0]})).unwrap();
+    s.execute("crop.generate", &json!({"model": "classic"})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["crop"]})).unwrap();
+    let r = s.execute("develop.paste", &json!({"ids": [ids[1].0]})).unwrap();
+    assert_eq!(r["ai"][0]["expand"], true, "{r}");
+    let steps = s.undo.len();
+    s.execute("crop.generate", &json!({"photo": ids[1].0, "model": "classic", "wait": false, "join": true})).unwrap();
+    let start = std::time::Instant::now();
+    let res = loop {
+        if let Some(r) = s.poll_expand() {
+            break r;
+        }
+        assert!(start.elapsed().as_secs() < 60, "Classic never finished");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(res, Ok(ExpandModel::Classic));
+    assert_eq!(s.active(), Some(ids[0]));
+    assert!(s.develop_of(ids[1]).unwrap().expand_fill.is_some(), "painted on the photo pasted onto");
+    assert_eq!(s.undo.len(), steps, "its step joined the paste's");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let d = s.develop_of(ids[1]).unwrap();
+    assert!(d.expand_fill.is_none() && !d.crop.expand, "one Undo takes back the paste and its fill");
 }
