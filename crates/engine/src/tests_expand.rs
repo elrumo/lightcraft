@@ -158,6 +158,48 @@ fn reset_crop_keeps_the_painted_area_for_a_crop_drawn_out_again() {
     assert!(again.data.iter().all(|p| p[3] == 255), "the kept fill covers the crop drawn out again");
 }
 
+/// A Generate that finishes while a slider is held (an interaction open on the photo) stores its fill as a step of its
+/// own under the drag: cancelling the drag, as a frontend does when another tool opens, keeps the fill, and ending one
+/// commits only the drag's edit. (The fill went into the drag's preview, and the cancel took it away.)
+#[test]
+fn a_fill_that_comes_during_a_drag_outlives_the_drags_cancel() {
+    let exposure = |s: &Session, id| s.develop_of(id).unwrap().light.exposure;
+    for end in [false, true] {
+        let mut s = session();
+        let id = s.active().unwrap();
+        s.execute("crop.expand", &json!({"on": true})).unwrap();
+        s.execute("crop.set", &json!({"rect": [-0.15, 0.0, 1.15, 1.0]})).unwrap();
+        let steps = s.undo.len();
+        s.start_expand(id, Some(ExpandModel::Classic), false).unwrap();
+        s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.7})).unwrap();
+        let res = loop {
+            if let Some(r) = s.poll_expand() {
+                break r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(res, Ok(ExpandModel::Classic));
+        assert!(has_fill(&s) && exposure(&s, id) == 0.7, "the drag shows the fill and its own edit");
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.9})).unwrap();
+        assert!(has_fill(&s), "the drag goes on with the fill");
+        if end {
+            s.execute("develop.endInteraction", &json!({})).unwrap();
+            assert!(has_fill(&s) && exposure(&s, id) == 0.9);
+            assert_eq!(s.undo.len(), steps + 2, "the fill and the drag, a step each");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(has_fill(&s) && exposure(&s, id) == 0.0, "the drag's undo keeps the fill");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(!has_fill(&s), "the fill's own undo takes it");
+        } else {
+            s.execute("develop.cancelInteraction", &json!({})).unwrap();
+            assert!(has_fill(&s), "the drag's cancel keeps the fill");
+            assert_eq!(exposure(&s, id), 0.0, "and takes back the drag");
+            assert_eq!(s.undo.len(), steps + 1, "the fill is a step of its own");
+        }
+    }
+}
+
 /// The Before side keeps the framing, the area painted past the photo's edges included (it is part of the crop, not
 /// an edit): without it the long press and Before / After showed the new area as empty.
 #[test]

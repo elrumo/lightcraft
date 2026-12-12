@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lightcraft_catalog::PhotoId;
+use lightcraft_catalog::{Op, PhotoId};
 use lightcraft_develop::ExpandFill;
 use lightcraft_erase::Painter;
 use lightcraft_erase::expand::Monitor;
@@ -895,14 +895,32 @@ impl Session {
     }
 
     /// Store a finished fill on photo `id`: one undo step. Refused when Expand was turned off
-    /// meanwhile.
+    /// meanwhile. An interaction open on the photo (a slider or a pinch held) gets the fill as a step
+    /// of its own under it: stored into what the interaction began from as well as into what it shows,
+    /// so its cancel (a frontend's when another tool opens) keeps the fill and its end commits only
+    /// its own edit. (Stored as any edit during an interaction is, into what it shows, a cancel took it
+    /// away.) When the interaction itself turned Expand on, its cancel turns it off and the fill goes.
     pub fn finish_expand(&mut self, id: PhotoId, fill: ExpandFill) -> Result<(), String> {
         let mut d = (*self.develop_of(id).ok_or("the photo is gone")?).clone();
         if !d.crop.expand {
             return Err("Expand was turned off while the new area was painted".into());
         }
-        d.expand_fill = Some(fill);
-        self.set_develop(id, d, "Generative Expand").map_err(|e| e.to_string())
+        d.expand_fill = Some(fill.clone());
+        let Some(mut i) = self.interaction.take_if(|i| i.photo == id && i.original.crop.expand) else {
+            return self.set_develop(id, d, "Generative Expand").map_err(|e| e.to_string());
+        };
+        let mut began = (*i.original).clone();
+        began.expand_fill = Some(fill);
+        // back to where the interaction began (the step's undo goes there), the fill there as a step, then what it showed
+        let stored = self
+            .apply_silent(Op::SetDevelop { id, settings: i.original.clone(), label: i.label.clone(), edited: None })
+            .and_then(|()| self.set_develop(id, began, "Generative Expand"));
+        if stored.is_ok() {
+            i.original = self.develop_of(id).unwrap_or(i.original);
+        }
+        let shown = self.apply_silent(Op::SetDevelop { id, settings: Arc::new(d), label: i.label.clone(), edited: None });
+        self.interaction = Some(i);
+        stored.and(shown).map_err(|e| e.to_string())
     }
 
     /// Generate for photo `id` here and now (scripts, agents, the browser), as one undo step.

@@ -22,7 +22,8 @@ never run a model.
    best model for this device; then press **Generate**. It runs in the background with a row in the
    activity stack; ✕ there (or Cancel in the panel, or a tap on the phone's Generate button) stops
    it. The result lands as one undo step, "Generative Expand" (in a native frontend the engine host
-   stores it, `apphost` polling the job, and says so).
+   stores it, `apphost` polling the job, and says so). One that lands while a slider or a pinch is
+   held is a step of its own under that drag: cancelling the drag keeps the fill.
 4. Every edit after that applies to the new area as to the photo: white balance, tone, colour,
    masks, Remove spots, grain. Moving the crop past what was painted shows the checkerboard again;
    Generate paints the whole crop afresh. Generate paints the same fill for the same crop; to get
