@@ -49,6 +49,8 @@ pub struct Setup {
     pub add: f32,
     /// Where the photo keeps no glow (`Glow::exclude`), drawn through the render's frame ([`apply_in`]).
     pub exclude: Vec<BrushStroke>,
+    /// How much of the glow shows where no stroke is painted, 0..1 (`Glow::opacity`).
+    pub opacity: f32,
 }
 
 /// The constants of a style (`docs/glow.md`, table "Styles"), fitted to Lightroom's renders at Glow 100, Range 50 and
@@ -114,8 +116,8 @@ impl Setup {
     /// the Effects eye off, a value that is not a number).
     pub fn new(s: &DevelopSettings, px_per_long: f64) -> Option<Setup> {
         let g = &s.glow;
-        let finite = [g.amount, g.range, g.spread, g.warmth, g.angle, s.light.exposure, px_per_long].iter().all(|v| v.is_finite());
-        if !finite || g.amount <= 0.0 || !s.section_enabled("effects") || px_per_long <= 0.0 {
+        let finite = [g.amount, g.range, g.spread, g.warmth, g.angle, g.opacity, s.light.exposure, px_per_long].iter().all(|v| v.is_finite());
+        if !finite || g.amount <= 0.0 || g.opacity <= 0.0 || !s.section_enabled("effects") || px_per_long <= 0.0 {
             return None;
         }
         let spec = style_spec(g.style);
@@ -139,6 +141,7 @@ impl Setup {
             dir: [a.cos(), -a.sin()],
             add: spec.add,
             exclude: g.exclude.clone(),
+            opacity: (g.opacity / 100.0).clamp(0.0, 1.0) as f32,
         })
     }
 
@@ -157,8 +160,12 @@ impl Setup {
         let words =
             [self.amount, self.knee[0], self.knee[1], self.gain, self.tint[0], self.tint[1], self.tint[2], self.sigma, self.dir[0], self.dir[1]];
         let key = BuildHasherDefault::<DefaultHasher>::default().hash_one((self.style as u8, words.map(f32::to_bits)));
-        // (a glow without no-glow strokes keeps the key it had before there were any)
-        if self.exclude.is_empty() { key } else { crate::hash_of((key, crate::hash_of(format!("{:?}", self.exclude)))) }
+        // (a glow without no-glow strokes, at full opacity, keeps the key it had before there were either)
+        if self.exclude.is_empty() && self.opacity >= 1.0 {
+            key
+        } else {
+            crate::hash_of((key, self.opacity.to_bits(), crate::hash_of(format!("{:?}", self.exclude))))
+        }
     }
 
     /// How far (output px) the glow reaches: what a windowed render reads around its window, at most an eighth of the
@@ -250,18 +257,24 @@ pub fn apply(img: &Rgb32f, g: &Setup) -> Rgb32f {
     out
 }
 
-/// [`apply`] through the render's `frame`: where the no-glow strokes (`Setup::exclude`) are painted, the picture is as
-/// without the glow (in between, by how much they cover).
+/// [`apply`] through the render's `frame`: the glow shows by `Setup::opacity` where no no-glow stroke (`Setup::exclude`)
+/// is painted, and under the strokes as much less again as they cover (none where they cover fully).
 pub fn apply_in(img: &Rgb32f, g: &Setup, frame: &Frame) -> Rgb32f {
     let mut out = apply(img, g);
-    if g.exclude.is_empty() {
+    let opacity = if g.opacity.is_finite() { g.opacity.clamp(0.0, 1.0) } else { 1.0 };
+    if g.exclude.is_empty() && opacity >= 1.0 {
         return out;
     }
-    let log_l = crate::lensblur::log_luma(img);
-    let alpha = crate::masks::brush_alpha(&g.exclude, frame, img.width, img.height, img, &log_l);
-    for ((o, i), a) in out.data.iter_mut().zip(&img.data).zip(&alpha.data) {
+    let alpha = (!g.exclude.is_empty()).then(|| {
+        let log_l = crate::lensblur::log_luma(img);
+        crate::masks::brush_alpha(&g.exclude, frame, img.width, img.height, img, &log_l)
+    });
+    for (k, (o, i)) in out.data.iter_mut().zip(&img.data).enumerate() {
+        let a = alpha.as_ref().and_then(|p| p.data.get(k)).copied().unwrap_or(0.0);
         let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
-        *o = std::array::from_fn(|c| o[c] * (1.0 - a) + i[c] * a);
+        // (how much of the glow shows here)
+        let shown = opacity * (1.0 - a);
+        *o = std::array::from_fn(|c| i[c] + (o[c] - i[c]) * shown);
     }
     out
 }
@@ -445,6 +458,35 @@ mod tests {
         let back = settings(Glow { exclude: vec![s.glow.exclude[0].clone(), erase], ..s.glow.clone() });
         let out = apply_in(&img, &Setup::new(&back, 96.0).unwrap(), &frame);
         assert!(out.get(52, 32)[1] > img.get(52, 32)[1] + 1e-3, "erased: it glows again");
+    }
+
+    #[test]
+    fn opacity_lets_part_of_the_glow_through_where_nothing_is_painted() {
+        let img = lamp(96, 64);
+        let frame = Frame::new(96, 64, &DevelopSettings::default(), true);
+        let full = Setup::new(&settings(Glow { amount: 80.0, spread: 60.0, ..Default::default() }), 96.0).unwrap();
+        let half = Setup::new(&settings(Glow { amount: 80.0, spread: 60.0, opacity: 40.0, ..Default::default() }), 96.0).unwrap();
+        assert_ne!(full.key(), half.key(), "the opacity is part of the cache key");
+        let (lit, part) = (apply_in(&img, &full, &frame), apply_in(&img, &half, &frame));
+        let added = |o: &Rgb32f| o.get(44, 32)[1] - img.get(44, 32)[1];
+        assert!(added(&lit) > 1e-3);
+        assert!((added(&part) - 0.4 * added(&lit)).abs() < 1e-5, "40 % of the glow ({} of {})", added(&part), added(&lit));
+        // (a stroke at half density takes half of what shows away under it)
+        let stroke = lightcraft_develop::BrushStroke {
+            points: vec![lightcraft_geom::Point::new(0.55, 0.5)],
+            size: 0.05,
+            feather: 0.0,
+            density: 50.0,
+            ..Default::default()
+        };
+        let painted = Setup { exclude: vec![stroke], ..half.clone() };
+        let out = apply_in(&img, &painted, &frame);
+        let under = out.get(52, 32)[1] - img.get(52, 32)[1];
+        let bare = apply_in(&img, &half, &frame).get(52, 32)[1] - img.get(52, 32)[1];
+        assert!((under - 0.5 * bare).abs() < 1e-5, "half of it under the stroke ({under} of {bare})");
+        assert!(Setup::new(&settings(Glow { amount: 80.0, opacity: 0.0, ..Default::default() }), 96.0).is_none(), "none at 0");
+        // (settings from before the opacity keep their JSON)
+        assert!(serde_json::to_value(Glow::default()).unwrap().get("opacity").is_none());
     }
 
     #[test]

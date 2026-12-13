@@ -22,12 +22,14 @@ Effects group of Copy Settings, presets and sync carries it.
 | `glow.spread` (Spread) | 0..100 | 50 | how far the light reaches |
 | `glow.warmth` (Warmth) | −100..100 | 0 | the glow's colour, cool to warm; Halation's runs from yellow-orange to red |
 | `glow.angle` (Angle) | −180..180° | 0 | the direction of Motion and Streak (0: horizontal, positive turns counter-clockwise; a whole turn, for Motion's trail runs one way); shown for those two only |
+| `glow.opacity` (Opacity) | 0..100 | 100 | how much of the glow shows where no no-glow stroke is painted (ours); left out of the JSON at 100 |
 
 Angle is ours: Lightroom's controls for Motion and Streak beyond the four above were not seen.
 
 `glow.exclude` holds brush strokes painted where the photo keeps no glow (ours, not Lightroom's): under them the
-picture is as without the glow, partly so where a stroke's feather or flow covers partly, and an erase stroke takes
-painting back. `glow.brushStroke` (`{points, erase?, size?, feather?, flow?, density?, autoMask?}`, the stroke as Lens
+picture is as without the glow, partly so where a stroke's feather, flow or density covers partly, and an erase stroke
+takes painting back. Where nothing is painted the glow shows by Opacity, and under a stroke by Opacity times what the
+stroke leaves uncovered. `glow.brushStroke` (`{points, erase?, size?, feather?, flow?, density?, autoMask?}`, the stroke as Lens
 Blur's Refine brush takes it) paints one stroke and `glow.clearBrush` removes them all, each an undo step. Left out of
 the JSON while empty. The strokes travel with the Effects group, as Lens Blur's Refine strokes do with Lens Blur.
 

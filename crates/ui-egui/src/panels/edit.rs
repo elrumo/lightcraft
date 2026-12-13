@@ -324,6 +324,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         if d.glow.style.directional() {
             glow.push("glow.angle");
         }
+        glow.push("glow.opacity");
         for c in glow {
             control(app, ui, d, c, d.glow.amount != 0.0);
         }

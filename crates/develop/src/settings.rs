@@ -879,11 +879,15 @@ pub struct Glow {
     /// back. Left out of the JSON while empty, so settings without them keep their JSON (and hash).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<BrushStroke>,
+    /// How much of the glow shows where no stroke is painted, 0..100 (100: all of it); under a stroke it is less again, by
+    /// how much the stroke covers. Left out of the JSON at 100, so settings from before it keep their JSON (and hash).
+    #[serde(skip_serializing_if = "is_hundred")]
+    pub opacity: f64,
 }
 
 impl Default for Glow {
     fn default() -> Self {
-        Self { amount: 0.0, style: GlowStyle::Bloom, range: 50.0, spread: 50.0, warmth: 0.0, angle: 0.0, exclude: Vec::new() }
+        Self { amount: 0.0, style: GlowStyle::Bloom, range: 50.0, spread: 50.0, warmth: 0.0, angle: 0.0, exclude: Vec::new(), opacity: 100.0 }
     }
 }
 
