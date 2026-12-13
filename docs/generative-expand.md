@@ -122,7 +122,7 @@ context at up to 1024 px a side, the photo where it is, the Classic fill as a pl
 needs of it:
 - the picture is resized to the canvas (refused when its proportions are more than 8 % off the canvas's);
 - its tones are matched to the photo's (a mean and a spread per channel over the strip of photo along the new
-  area), and it is faded in from the photo's own edge colours over 4 % of the canvas, so the join does not show;
+  area), and it meets the photo at the join every answer gets (below);
 - the photo's pixels never change, and the photo's grain is added over the new area, as for the other painters;
 - the result is stored like any other fill (`ExpandFill.model` is `appleCloud`), one undo step, so renders and exports
   never contact the platform's service. Turning Expand off, or moving the crop while the frontend's model is working,
@@ -147,9 +147,13 @@ The web and desktop apps do not have this painter.
   takes the network's darkened border. A diffusion model paints a canvas in the picture's own
   proportions (up to 2 : 1, each side a multiple of 64) of about its native size: 512 × 512 pixels'
   worth for Stable Diffusion 1.5, 768 for Kandinsky, 1024 for SDXL.
-- **Detail.** MI-GAN's and LaMa's answer has 512 pixels of detail over the canvas. The photo's grain and
-  fine texture are added on top from LightCraft's content-aware fill (the Remove tool's patch
-  synthesis): `blur(answer) + synthesis − blur(synthesis)`, as AI Remove does for its spots.
+- **Detail.** MI-GAN's and LaMa's answer has 512 pixels of detail over the canvas. It is blurred over
+  the new area alone (by a network pixel and a half; the photo's level doesn't bleed in), and the
+  photo's grain and fine texture go on top: what the photo has finer than that blur around its own
+  local mean, a layer about zero carried over the new area by LightCraft's content-aware fill (the
+  Remove tool's patch synthesis). Until 2026-12-13 the fill copied the photo's pixels and their
+  detail was taken after; the copy meets the photo's level at the edge and that of the patches it
+  brings a few pixels out, and that step read as detail: a line up to 6 levels dark along the edge.
   Painting the canvas again in 512-pixel windows at full scale was tried and dropped: windows far
   from the photo saw too little of it and the networks painted streaks there.
 - **The diffusion models** (`crates/diffuse`, on candle: Metal on macOS and iOS in 16-bit, the CPU
@@ -168,14 +172,22 @@ The web and desktop apps do not have this painter.
   a line. Its answer has detail of its own, so no texture is synthesized on it. The weights are
   read a tensor at a time and the text and image encoders a layer at a time, so loading never
   holds a file twice; a model is loaded for each Generate and dropped after it (gigabytes).
-- **The join.** Before it is stored, every answer's tone along the photo's edge is drawn to the
-  photo's (`ExpandInput::joined`): within 4 % of the canvas past the edge, the answer's local mean (a
-  blur over the new area only) moves to that of the photo's edge colours carried outward, fully at
-  the edge and not at all at the band's end, then again over the band's first third with a finer
-  blur; what is finer than the blur (a model's detail, the photo's grain) stays. On a CR3 with the
-  Classic fill at 1600 pixels, the step across the edge (the mean Lab of a strip 2 to 8 pixels
-  outside minus one inside, per twentieth of each side) went from a median of 3.5 (p95 14) to 1.8
-  (p95 5.0); across a line inside the photo it is 1.2 (p95 6.9).
+- **The join.** Before it is stored, every answer is made to meet the photo in the gradient domain,
+  as Poisson image editing does (Pérez, Gangnet & Blake, 2003; `ExpandInput::joined`). At each
+  pixel along the edge the photo is carried half a pixel outward and the answer half a pixel inward
+  (a line fitted to the last four pixels on each side); their difference, smoothed along the edge
+  over 1/96 of the canvas (colour and light, not grain), is spread over the new area by membrane
+  interpolation and faded out over a fifth of the canvas's long side. Only that difference moves:
+  the answer keeps its own light, shapes and detail, so one that goes on as the photo does (a wall's
+  light, a shape crossing the edge) is left as it was painted. Until 2026-12-13 the answer was
+  instead drawn to the photo's edge colours spread flat over 4 % of the canvas: a gradient across
+  the edge stopped there and drew a band along it (the line people saw on a lit wall), and a
+  perfect answer came back up to 28 levels off where shapes crossed the edge. Measured with
+  `crates/engine/examples/expand_eval.rs` (the top fifth of a portrait cut off and painted back,
+  each answer stored, rendered and compared with the uncut photo; mean of the rows, 8-bit), the
+  step across the edge went from up to 4.4 levels (Classic), 3.2 (MI-GAN), 2.7 (LaMa) and 2.0 (a
+  perfect answer) to at most 0.35 for all of them, and the band a diffusion model's drift drew
+  within 40 rows of the edge from 8.5 levels to 1.0.
 - **What is stored.** The answer over the new area plus three pixels of the photo inside its edge
   (black elsewhere, which compresses to almost nothing), at most 1024 pixels a side, 8-bit,
   deflated, in the photo's settings (`expand_fill`, in normalized coordinates of the transformed
