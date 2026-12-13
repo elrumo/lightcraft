@@ -837,14 +837,14 @@ pub fn lin_needs_cpu(s: &DevelopSettings, info: &SourceInfo) -> bool {
 /// The white-balanced, defringed, retouched image (before noise reduction): the CPU part of the
 /// scene-linear stage, in place.
 pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
+    lin_cpu_around(img, info, p, None);
+}
+
+/// [`lin_cpu`] given the source the render samples, `src`: a spot by the edge of a crop then works on the photo past
+/// it ([`spots::around`]) instead of on a mirror of what the crop shows.
+pub fn lin_cpu_around(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, src: Option<PixelView<'_>>) {
     let s = &*p.settings;
-    // (before the white balance: the gain's input is the as-shot development, as in the file)
-    local_tone::apply(img, info, p);
-    local::white_balance(img, info, s);
-    if let Some(c) = &p.colorize {
-        colorize::apply(img, c, &p.frame);
-    }
-    optics::defringe(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG);
+    before_spots(img, info, p, p.colorize.as_ref());
     // (an AI fill stored in the plain light is given the per-pixel steps the picture just got, in their order)
     let light = if s.spots.iter().any(|sp| sp.fill.as_ref().is_some_and(|f| f.plain)) {
         spots::FillLight {
@@ -855,8 +855,64 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
     } else {
         spots::FillLight::default()
     };
-    spots::apply_lit(img, &s.spots, &p.frame, p.px_per_long, &light);
+    let around = |r: [i64; 4]| src.and_then(|src| spots::around(src, info, p, r));
+    spots::apply_around(img, &s.spots, &p.frame, p.px_per_long, &light, &around);
     redeye::apply(img, &p.eyes);
+}
+
+/// The steps of the scene-linear stage before the retouching, on `img` drawn in `p`'s frame (`colorize`: the render's).
+fn before_spots(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, colorize: Option<&colorize::Setup>) {
+    let s = &*p.settings;
+    // (before the white balance: the gain's input is the as-shot development, as in the file)
+    local_tone::apply(img, info, p);
+    local::white_balance(img, info, s);
+    if let Some(c) = colorize {
+        colorize::apply(img, c, &p.frame);
+    }
+    optics::defringe(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG);
+}
+
+/// The photo over `r` (x0, y0, x1, y1) of `p`'s whole output, which reaches past it, at the retouching stage: sampled
+/// through the whole output's frame and given the steps before the retouching, with whether each pixel shows the photo.
+/// A window of a crop, so past the crop's edge it is the photo the crop leaves out; `None` where none of that shows it.
+pub(crate) fn around_crop(src: PixelView<'_>, info: &SourceInfo, p: &Plan<'_>, r: [i64; 4]) -> Option<(Rgb32f, Vec<bool>)> {
+    let (full, fw, fh) = &p.full_frame;
+    let (w, h) = (usize::try_from(r[2] - r[0]).ok()?, usize::try_from(r[3] - r[1]).ok()?);
+    let frame = full.window_at(*fw, *fh, r.map(|v| v as f64));
+    let shows = frame.shows_photo(w, h);
+    let (fw, fh) = (*fw as i64, *fh as i64);
+    let past = |i: usize| {
+        let (x, y) = (r[0] + (i % w.max(1)) as i64, r[1] + (i / w.max(1)) as i64);
+        x < 0 || y < 0 || x >= fw || y >= fh
+    };
+    if !shows.iter().enumerate().any(|(i, s)| *s && past(i)) {
+        return None;
+    }
+    let mut img = frame.sample(src, w, h);
+    let part = Plan {
+        settings: Cow::Borrowed(&*p.settings),
+        frame,
+        w,
+        h,
+        glow: None,
+        eyes: Vec::new(),
+        fixed_air: None,
+        keep: None,
+        mattes: None,
+        blur: None,
+        fx_blur: None,
+        smooth: None,
+        depth_look: None,
+        relight: None,
+        flash: None,
+        colorize: None,
+        film: None,
+        origin: [0, 0],
+        full_frame: p.full_frame.clone(),
+        ..*p
+    };
+    before_spots(&mut img, info, &part, p.colorize.as_ref());
+    Some((img, shows))
 }
 
 /// What follows noise reduction in the scene-linear stage, in place: Depth Map, Relight, Flash, Lens Blur, Blur, then
@@ -992,7 +1048,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
         None => {
             // Without a cache the resampled buffer is ours: work on it in place.
             let mut img = if shared.is_some() { (*sampled).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
-            lin_cpu(&mut img, info, &plan);
+            lin_cpu_around(&mut img, info, &plan, Some(src_img));
             if colour_noise.is_none() {
                 colour_noise = self::colour_noise(src_img, info, &plan).map(|n| (plan.noise_key, n));
             }
@@ -1097,7 +1153,7 @@ pub fn color_range_sample<'a>(
     let rendition = settings_for(&effective, req);
     let plan = plan(src, info, &rendition, req);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
-    lin_cpu(&mut img, info, &plan);
+    lin_cpu_around(&mut img, info, &plan, Some(src));
     let o = plan.frame.norm_to_out(plan.w, plan.h).apply(p);
     let (cx, cy) = (o.x.floor() as i64, o.y.floor() as i64);
     if cx < 0 || cy < 0 || cx >= plan.w as i64 || cy >= plan.h as i64 {

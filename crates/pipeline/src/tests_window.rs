@@ -394,6 +394,17 @@ fn a_spot_on_the_photos_edge_matches_the_whole_render() {
     }
 }
 
+// Given a spot by a crop's edge, which works on the photo past the crop, a window there takes the same photo
+#[test]
+fn a_spot_by_a_crops_edge_matches_the_whole_render() {
+    use lightcraft_develop::SpotMode;
+    for mode in [SpotMode::Heal, SpotMode::Remove] {
+        let mut s = with_spot(mode, (0.21, 0.5), Some((0.05, 0.1)));
+        s.crop.geometry.rect = lightcraft_geom::Rect::new(0.2, 0.1, 0.9, 0.95);
+        check_whole(&format!("{mode:?}"), &s, PixelWindow { x: 0, y: 220, w: 160, h: 200 }, 1, 0.1);
+    }
+}
+
 // Given a spot with an automatic source, two windows over the same spot choose the same source
 #[test]
 fn an_automatic_spot_source_does_not_depend_on_the_window() {

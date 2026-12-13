@@ -158,5 +158,7 @@ on the part of the spot inside the picture. And a spot on or past the edge works
 edge (the stroke is mirrored with them; a window of a larger render mirrors at the render's edge, not its own), so the
 synthesis, the match and the model's fill see the photo on every side: Remove on the edge 1.09 → 0.45, in a corner
 1.49 → 0.69, past the edge 0.29 → 0.02; MI-GAN in a corner 0.11 → 0.09. Strokes may run past the picture: what lands in
-it is kept. Not yet: the pixels outside a crop (the spot works on the cropped picture, so past the crop's edge it is the
-mirror too).
+it is kept. By a crop's edge the spot works on the photo the crop leaves out instead of the mirror (`spots::around`: the
+whole output's frame grown past the crop, sampled and given the steps before the retouching, with what it covers past the
+warp's blank edge left to the mirror; not with Generative Expand, whose fill is past the photo): a Heal or Remove there
+is the same, pixel for pixel, as on the uncropped photo, where the mirror was up to 0.19 off (Heal) and 0.06 (Remove).

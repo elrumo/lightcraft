@@ -742,10 +742,7 @@ pub fn render(
     // 2. white balance, defringe, spots, noise reduction
     let base = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == plan.base_key) {
         Some((_, b)) => b,
-        None => {
-            let colour_noise = lightcraft_pipeline::colour_noise(src.view(), info, &plan);
-            Arc::new(linear(&mut cx, &sampled, info, &plan, &mut host, req.quality == lightcraft_pipeline::Quality::Draft, colour_noise.as_ref()))
-        }
+        None => Arc::new(linear(&mut cx, &sampled, src.view(), info, &plan, &mut host, req.quality == lightcraft_pipeline::Quality::Draft)),
     };
     lap("wb/nr", &mut t, &mut cx);
     // the glow, on the CPU (as Lens Blur), over the image the cache keeps without it
@@ -1014,17 +1011,18 @@ fn unwritten(data: &[[u8; 4]]) -> usize {
 }
 
 /// The white-balanced, retouched, denoised image, with Depth Map, Relight and Lens Blur (on the CPU;
-/// `draft`: their interactive quality).
-/// `colour_noise`: see `denoise`.
+/// `draft`: their interactive quality). `src`: the source `sampled` was sampled from (the colour noise is measured on
+/// it, and a spot by a crop's edge reads the photo past it).
 fn linear(
     cx: &mut Cx<'_>,
     sampled: &Buf,
+    src: lightcraft_raster::PixelView<'_>,
     info: &SourceInfo,
     plan: &Plan<'_>,
     host: &mut Host,
     draft: bool,
-    colour_noise: Option<&lightcraft_pipeline::nrc_joint::JointNoise>,
 ) -> Buf {
+    let colour_noise = lightcraft_pipeline::colour_noise(src, info, plan);
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
     let s = &*plan.settings;
@@ -1034,7 +1032,7 @@ fn linear(
             Some(i) => i,
             None => cx.read_rgb(sampled, w, h),
         };
-        lightcraft_pipeline::lin_cpu(&mut img, info, plan);
+        lightcraft_pipeline::lin_cpu_around(&mut img, info, plan, Some(src));
         cx.gpu.upload(rgb_words(&img))
     } else {
         let b = local::balance_for(info, s);
@@ -1055,7 +1053,7 @@ fn linear(
             eyed
         }
     };
-    let img = denoise(cx, img, plan, colour_noise);
+    let img = denoise(cx, img, plan, colour_noise.as_ref());
     // (Depth Map, Relight and Lens Blur: on the CPU)
     if lightcraft_pipeline::has_after_denoise(plan) {
         let mut cpu = cx.read_rgb(&img, w, h);

@@ -612,6 +612,43 @@ pub struct FillLight<'a> {
 
 /// [`apply`] on a picture that got `light` before the retouching stage.
 pub fn apply_lit(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, light: &FillLight<'_>) {
+    apply_around(img, spots, frame, ppl, light, &|_| None);
+}
+
+/// The photo around the output, past its edge: what a crop leaves out ([`around`]).
+pub struct Around {
+    /// Its top-left pixel in the whole output's pixels (left of or above the output's where it reaches past it).
+    pub at: (i64, i64),
+    pub img: Rgb32f,
+    /// Whether each of its pixels shows the photo (not the blank canvas past it).
+    pub shows: Vec<bool>,
+}
+
+impl Around {
+    /// Its pixel at (`x`, `y`) of the whole output, where that shows the photo.
+    fn get(&self, x: i64, y: i64) -> Option<[f32; 3]> {
+        let (ax, ay) = (usize::try_from(x - self.at.0).ok()?, usize::try_from(y - self.at.1).ok()?);
+        let i = (ax < self.img.width && ay < self.img.height).then(|| ay * self.img.width + ax)?;
+        self.shows.get(i).copied()?.then(|| self.img.get(ax, ay))
+    }
+}
+
+/// The photo over `r` (x0, y0, x1, y1 in `p`'s whole output's pixels; it reaches past the output) at the retouching
+/// stage, for a spot by the output's edge: where a crop leaves the photo out, the spot works on it there instead of on a
+/// mirror of what the crop shows. `None` when nothing of `r` past the output shows the photo, under Generative Expand
+/// (past the photo is its fill) and past [`MIRROR_MAX`] pixels.
+pub fn around(src: PixelView<'_>, info: &crate::SourceInfo, p: &crate::Plan<'_>, r: [i64; 4]) -> Option<Around> {
+    let (w, h) = (r[2].checked_sub(r[0])?, r[3].checked_sub(r[1])?);
+    if p.full_frame.0.expands() || w < 1 || h < 1 || w.checked_mul(h)? > MIRROR_MAX {
+        return None;
+    }
+    let (img, shows) = crate::around_crop(src, info, p, r)?;
+    Some(Around { at: (r[0], r[1]), img, shows })
+}
+
+/// [`apply_lit`] with the photo past the output's edge: `around` gives it over a rectangle of the whole output's pixels
+/// (asked only for a spot whose work reaches past the output, see [`Around`]).
+pub fn apply_around(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, light: &FillLight<'_>, around: &dyn Fn([i64; 4]) -> Option<Around>) {
     if spots.is_empty() {
         return;
     }
@@ -627,7 +664,7 @@ pub fn apply_lit(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, ligh
         let Some(&first) = lay.pts.first() else { continue };
         let offset = lay.offset.unwrap_or_else(|| auto_source(img, first, lay.r));
         let [x0, y0, x1, y1] = lay.whole;
-        let plain = Mirror { origin: (0, 0), lo, size, img: (w, h) };
+        let plain = Mirror { origin: (0, 0), lo, size, img: (w, h), around: None };
         if x0 >= 0 && y0 >= 0 && x1 <= w as i64 && y1 <= h as i64 {
             retouch(img, spot, &lay, offset, &plain, &to_norm, light);
             continue;
@@ -642,10 +679,16 @@ pub fn apply_lit(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, ligh
             continue;
         };
         let (ww, wh) = ((ox1 - ox) as usize, (oy1 - oy) as usize);
-        let mirror = Mirror { origin: (ox, oy), lo, size, img: (w, h) };
+        // (past the whole output: the photo a crop leaves out, where there is some)
+        let whole = [ox - lo.0, oy - lo.1, ox1 - lo.0, oy1 - lo.1];
+        let past = whole[0] < 0 || whole[1] < 0 || whole[2] > size.0 as i64 || whole[3] > size.1 as i64;
+        let photo = if past { around(whole) } else { None };
+        let mirror = Mirror { origin: (ox, oy), lo, size, img: (w, h), around: photo.as_ref() };
         let mut work = Rgb32f::from_fn(ww, wh, |x, y| {
-            let (px, py) = mirror.pixel(x, y);
-            img.get(px, py)
+            mirror.real(x, y).unwrap_or_else(|| {
+                let (px, py) = mirror.pixel(x, y);
+                img.get(px, py)
+            })
         });
         let local = SpotLayout { bx: (x0 - ox) as usize, by: (y0 - oy) as usize, bw: (x1 - x0) as usize, bh: (y1 - y0) as usize, ..lay.clone() };
         retouch(&mut work, spot, &local, offset, &mirror, &to_norm, light);
@@ -661,17 +704,27 @@ pub fn apply_lit(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, ligh
 }
 
 /// How the pixels a spot works on sit in the image: work pixel (x, y) is image pixel `origin + (x, y)`, and one past
-/// the picture (`size` pixels from `lo`, in the image's pixels: a window's picture is the whole output) is the
-/// picture's pixel mirrored back into it.
-struct Mirror {
+/// the picture (`size` pixels from `lo`, in the image's pixels: a window's picture is the whole output) is the photo
+/// there when `around` shows it, else the picture's pixel mirrored back into it.
+struct Mirror<'a> {
     origin: (i64, i64),
     lo: (i64, i64),
     size: (usize, usize),
     /// The image's size.
     img: (usize, usize),
+    around: Option<&'a Around>,
 }
 
-impl Mirror {
+impl Mirror<'_> {
+    /// Work pixel (`x`, `y`)'s photo past the picture, where `around` shows it.
+    fn real(&self, x: usize, y: usize) -> Option<[f32; 3]> {
+        let a = self.around?;
+        if self.inside(x, y) {
+            return None;
+        }
+        a.get(self.origin.0 + x as i64 - self.lo.0, self.origin.1 + y as i64 - self.lo.1)
+    }
+
     /// Pixel index `i` folded into `lo..lo + n` by mirroring at the edges (…, 1, 0 | 0, 1, …, n − 1 | n − 1, …).
     fn fold(i: i64, lo: i64, n: usize) -> i64 {
         let n = n.max(1) as i64;
@@ -686,9 +739,13 @@ impl Mirror {
         lo + if t > n { 2.0 * n - t } else { t }
     }
 
-    /// The image position (pixel centre, folded into the picture) of work pixel (`x`, `y`).
+    /// The image position (pixel centre) of work pixel (`x`, `y`): folded into the picture, unless it is the photo
+    /// past it ([`Mirror::real`]).
     fn place(&self, x: usize, y: usize) -> (f32, f32) {
         let (px, py) = ((self.origin.0 + x as i64) as f32 + 0.5, (self.origin.1 + y as i64) as f32 + 0.5);
+        if self.real(x, y).is_some() {
+            return (px, py);
+        }
         (Self::fold_f(px, self.lo.0, self.size.0), Self::fold_f(py, self.lo.1, self.size.1))
     }
 
@@ -1117,6 +1174,53 @@ mod tests {
                 .map(|i| (img.data[i][1] - 0.3).abs())
                 .fold(0.0f32, f32::max);
             assert!(worst < 0.02, "{mode:?}: a pixel under the brush is {worst} off the background");
+        }
+    }
+
+    /// A spot by the edge of a crop works on the photo the crop leaves out, not on a mirror of what the crop shows: its
+    /// pixels in the crop are those of the same spot on the uncropped photo. (Mirrored, a Heal there was up to 0.19 off,
+    /// a Remove 0.06.)
+    #[test]
+    fn a_spot_by_a_crops_edge_uses_the_photo_past_it() {
+        let src = Rgb32f::from_fn(400, 300, |x, y| {
+            let (fx, fy) = (x as f32, y as f32);
+            [0.2 + 0.5 * fx / 400.0 + 0.1 * (fy * 0.7).sin(), 0.3 + 0.2 * (fx * 0.31).sin(), 0.25 + 0.15 * ((fx + fy) * 0.13).cos()]
+        });
+        let info = crate::SourceInfo::default();
+        let lin = |s: &DevelopSettings, w: usize, h: usize, around: bool| {
+            let p = crate::plan(&src, &info, s, &crate::RenderRequest::fit(w, h));
+            let mut img = p.frame.sample(&src, p.w, p.h);
+            crate::lin_cpu_around(&mut img, &info, &p, around.then_some(PixelView::F32(&src)));
+            img
+        };
+        for mode in [SpotMode::Heal, SpotMode::Remove] {
+            let mut s = DevelopSettings::default();
+            let spot = Spot {
+                mode,
+                points: vec![Point::new(0.255, 0.5)],
+                size: 0.03,
+                feather: 50.0,
+                source_offset: Some(Point::new(0.02, 0.15)),
+                ..Default::default()
+            };
+            s.spots.push(spot);
+            let whole = lin(&s, 400, 300, true);
+            s.crop.geometry.rect = Rect::new(0.25, 0.25, 0.75, 0.75);
+            let worst = |around: bool| {
+                let cropped = lin(&s, 200, 150, around);
+                assert_eq!((cropped.width, cropped.height), (200, 150));
+                let mut worst = 0f32;
+                for y in 35..115 {
+                    for x in 0..40 {
+                        let (a, b) = (cropped.get(x, y), whole.get(x + 100, y + 75));
+                        worst = (0..3).map(|k| (a[k] - b[k]).abs()).fold(worst, f32::max);
+                    }
+                }
+                worst
+            };
+            let (now, mirrored) = (worst(true), worst(false));
+            assert!(now < 1e-3, "{mode:?}: {now} off the uncropped photo's spot");
+            assert!(mirrored > 20.0 * now.max(1e-4), "{mode:?}: the mirror was {mirrored} off, the photo {now}");
         }
     }
 
