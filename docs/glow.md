@@ -29,7 +29,9 @@ Angle is ours: Lightroom's controls for Motion and Streak beyond the four above 
 `glow.exclude` holds brush strokes painted where the photo keeps no glow (ours, not Lightroom's): under them the
 picture is as without the glow, partly so where a stroke's feather, flow or density covers partly, and an erase stroke
 takes painting back. Where nothing is painted the glow shows by Opacity, and under a stroke by Opacity times what the
-stroke leaves uncovered. `glow.brushStroke` (`{points, erase?, size?, feather?, flow?, density?, autoMask?}`, the stroke as Lens
+stroke leaves uncovered. With `glow.opacityOnStrokes` (ours; left out of the JSON while off) the Opacity is the
+strokes' instead: the glow is whole where nothing is painted, and under a stroke less by Opacity times what the stroke
+covers (at 0 the strokes take nothing away). `glow.brushStroke` (`{points, erase?, size?, feather?, flow?, density?, autoMask?}`, the stroke as Lens
 Blur's Refine brush takes it) paints one stroke and `glow.clearBrush` removes them all, each an undo step. Left out of
 the JSON while empty. The strokes travel with the Effects group, as Lens Blur's Refine strokes do with Lens Blur.
 

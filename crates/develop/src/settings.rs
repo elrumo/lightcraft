@@ -883,11 +883,26 @@ pub struct Glow {
     /// how much the stroke covers. Left out of the JSON at 100, so settings from before it keep their JSON (and hash).
     #[serde(skip_serializing_if = "is_hundred")]
     pub opacity: f64,
+    /// The opacity is how much the strokes take away, not how much glow shows where none is painted: the glow is whole
+    /// where nothing is painted, and under a stroke less by the opacity times how much the stroke covers. Left out of the
+    /// JSON while off.
+    #[serde(rename = "opacityOnStrokes", skip_serializing_if = "std::ops::Not::not")]
+    pub opacity_on_strokes: bool,
 }
 
 impl Default for Glow {
     fn default() -> Self {
-        Self { amount: 0.0, style: GlowStyle::Bloom, range: 50.0, spread: 50.0, warmth: 0.0, angle: 0.0, exclude: Vec::new(), opacity: 100.0 }
+        Self {
+            amount: 0.0,
+            style: GlowStyle::Bloom,
+            range: 50.0,
+            spread: 50.0,
+            warmth: 0.0,
+            angle: 0.0,
+            exclude: Vec::new(),
+            opacity: 100.0,
+            opacity_on_strokes: false,
+        }
     }
 }
 
