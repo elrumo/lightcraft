@@ -45,7 +45,7 @@ impl DevelopSettings {
         if let Some(o) = v.as_object_mut() {
             let groups = [
                 ("hdr", serde_json::to_value(self.hdr)),
-                ("glow", serde_json::to_value(self.glow)),
+                ("glow", serde_json::to_value(&self.glow)),
                 ("blur", serde_json::to_value(self.blur)),
                 ("smooth", serde_json::to_value(self.smooth)),
                 ("film", serde_json::to_value(&self.film)),

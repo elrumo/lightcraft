@@ -14,12 +14,15 @@
 //! 3. **Colour and screen.** The spread light is coloured by Warmth (cool to warm; Halation's glow is the light's
 //!    luminance alone in orange to red, as film's red layer records it) and screened over the picture: it lifts each
 //!    channel by its share of the room left below white, so a dark wall beside a lamp glows and white stays white.
+//! 4. **Kept out.** Where the photo's no-glow strokes are painted (`Glow::exclude`), the picture is as without the glow
+//!    ([`apply_in`]).
 
 use lightcraft_color::{LUMA_2020, REC2020, SRGB};
-use lightcraft_develop::{DevelopSettings, GlowStyle};
+use lightcraft_develop::{BrushStroke, DevelopSettings, GlowStyle};
 use lightcraft_raster::{Image, Rgb32f, blur, par_rows};
 
 use crate::SourceInfo;
+use crate::geometry::Frame;
 
 /// Spread 0 → 100 takes the blur's sigma from `SIGMA_MIN` to `SIGMA_MIN · 2^SIGMA_STOPS` of the long edge.
 pub const SIGMA_MIN: f32 = 0.003;
@@ -44,6 +47,8 @@ pub struct Setup {
     pub dir: [f32; 2],
     /// How much of the spread light is screened over the picture.
     pub add: f32,
+    /// Where the photo keeps no glow (`Glow::exclude`), drawn through the render's frame ([`apply_in`]).
+    pub exclude: Vec<BrushStroke>,
 }
 
 /// The constants of a style (`docs/glow.md`, table "Styles"), fitted to Lightroom's renders at Glow 100, Range 50 and
@@ -133,6 +138,7 @@ impl Setup {
             sigma: sigma.max(0.0),
             dir: [a.cos(), -a.sin()],
             add: spec.add,
+            exclude: g.exclude.clone(),
         })
     }
 
@@ -150,7 +156,9 @@ impl Setup {
         use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
         let words =
             [self.amount, self.knee[0], self.knee[1], self.gain, self.tint[0], self.tint[1], self.tint[2], self.sigma, self.dir[0], self.dir[1]];
-        BuildHasherDefault::<DefaultHasher>::default().hash_one((self.style as u8, words.map(f32::to_bits)))
+        let key = BuildHasherDefault::<DefaultHasher>::default().hash_one((self.style as u8, words.map(f32::to_bits)));
+        // (a glow without no-glow strokes keeps the key it had before there were any)
+        if self.exclude.is_empty() { key } else { crate::hash_of((key, crate::hash_of(format!("{:?}", self.exclude)))) }
     }
 
     /// How far (output px) the glow reaches: what a windowed render reads around its window, at most an eighth of the
@@ -238,6 +246,22 @@ pub fn apply(img: &Rgb32f, g: &Setup) -> Rgb32f {
     let mut out = img.clone();
     for (o, s) in out.data.iter_mut().zip(&spread.data) {
         *o = std::array::from_fn(|c| screen(o[c], k * g.tint[c] * s[c], g.gain));
+    }
+    out
+}
+
+/// [`apply`] through the render's `frame`: where the no-glow strokes (`Setup::exclude`) are painted, the picture is as
+/// without the glow (in between, by how much they cover).
+pub fn apply_in(img: &Rgb32f, g: &Setup, frame: &Frame) -> Rgb32f {
+    let mut out = apply(img, g);
+    if g.exclude.is_empty() {
+        return out;
+    }
+    let log_l = crate::lensblur::log_luma(img);
+    let alpha = crate::masks::brush_alpha(&g.exclude, frame, img.width, img.height, img, &log_l);
+    for ((o, i), a) in out.data.iter_mut().zip(&img.data).zip(&alpha.data) {
+        let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
+        *o = std::array::from_fn(|c| o[c] * (1.0 - a) + i[c] * a);
     }
     out
 }
@@ -399,6 +423,28 @@ mod tests {
         assert!(Setup::new(&s, 1000.0).is_none(), "the Effects eye switches it off");
         let nan = settings(Glow { amount: 50.0, spread: f64::NAN, ..Default::default() });
         assert!(Setup::new(&nan, 1000.0).is_none(), "a value that is not a number draws nothing");
+    }
+
+    #[test]
+    fn no_glow_strokes_keep_the_picture_as_it_was_under_them() {
+        let img = lamp(96, 64);
+        // (a hard stroke right of the lamp: x 48..58 at the lamp's row)
+        let stroke =
+            lightcraft_develop::BrushStroke { points: vec![lightcraft_geom::Point::new(0.55, 0.5)], size: 0.05, feather: 0.0, ..Default::default() };
+        let s = settings(Glow { amount: 80.0, spread: 60.0, exclude: vec![stroke], ..Default::default() });
+        let g = Setup::new(&s, 96.0).unwrap();
+        let plain = Setup { exclude: Vec::new(), ..g.clone() };
+        assert_ne!(g.key(), plain.key(), "the strokes are part of the cache key");
+        let frame = Frame::new(96, 64, &DevelopSettings::default(), true);
+        let out = apply_in(&img, &g, &frame);
+        assert_eq!(out.get(52, 32), img.get(52, 32), "no glow under the stroke");
+        let left = out.get(44, 32)[1];
+        assert!(left > img.get(44, 32)[1] + 1e-3, "the other side of the lamp still glows ({left})");
+        // (an erase stroke over it takes the painting back)
+        let erase = lightcraft_develop::BrushStroke { erase: true, size: 0.2, ..s.glow.exclude[0].clone() };
+        let back = settings(Glow { exclude: vec![s.glow.exclude[0].clone(), erase], ..s.glow.clone() });
+        let out = apply_in(&img, &Setup::new(&back, 96.0).unwrap(), &frame);
+        assert!(out.get(52, 32)[1] > img.get(52, 32)[1] + 1e-3, "erased: it glows again");
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub mod filters;
 mod flash;
 mod focus;
 pub mod geocode;
+mod glow;
 mod hidden;
 pub mod keywords;
 mod layers;
@@ -179,6 +180,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(film::specs());
         v.extend(layers::specs());
         v.extend(lensblur::specs());
+        v.extend(glow::specs());
         v.extend(relight::specs());
         v.extend(share::specs());
         v.extend(flash::specs());

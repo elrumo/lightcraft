@@ -752,7 +752,7 @@ pub fn render(
     let lin = match &plan.glow {
         Some(g) => {
             let cpu = cx.read_rgb(&base, w, h);
-            let lit = Arc::new(cx.gpu.upload(rgb_words(&lightcraft_pipeline::glow::apply(&cpu, g))));
+            let lit = Arc::new(cx.gpu.upload(rgb_words(&lightcraft_pipeline::glow::apply_in(&cpu, g, &plan.frame))));
             lap("glow", &mut t, &mut cx);
             lit
         }

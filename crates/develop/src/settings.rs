@@ -861,7 +861,7 @@ impl GlowStyle {
 
 /// Glow (Effects panel): light spread from the photo's bright parts, added in scene-linear light before the tone map, so it
 /// rolls off into the highlights as real scattered light does (`lightcraft_pipeline::glow`).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Glow {
     /// How strong the glow is, 0..100 (0: none).
@@ -875,11 +875,15 @@ pub struct Glow {
     pub warmth: f64,
     /// The direction of Motion and Streak, degrees −90..90 (0: horizontal).
     pub angle: f64,
+    /// Strokes painted where the photo keeps no glow: the picture there is as without it. An erase stroke takes painting
+    /// back. Left out of the JSON while empty, so settings without them keep their JSON (and hash).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<BrushStroke>,
 }
 
 impl Default for Glow {
     fn default() -> Self {
-        Self { amount: 0.0, style: GlowStyle::Bloom, range: 50.0, spread: 50.0, warmth: 0.0, angle: 0.0 }
+        Self { amount: 0.0, style: GlowStyle::Bloom, range: 50.0, spread: 50.0, warmth: 0.0, angle: 0.0, exclude: Vec::new() }
     }
 }
 

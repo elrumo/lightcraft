@@ -1005,7 +1005,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     // the glow, on the image the cache keeps without it
     let lin = match &plan.glow {
         Some(g) => {
-            let lit = Arc::new(glow::apply(&base, g));
+            let lit = Arc::new(glow::apply_in(&base, g, frame));
             lap("glow", &mut t);
             lit
         }
