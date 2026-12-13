@@ -241,3 +241,24 @@ fn a_pass_over_200k_photos_walks_the_catalog_once_by_cursor() {
     assert_eq!(by_cursor.len(), shown.len());
     assert!(cursor_ms < offset_ms, "the cursor pass is the cheaper one");
 }
+
+#[test]
+fn every_photos_shape_comes_in_the_views_order() {
+    // (a native grid lays its rows out by them before it reads their pages)
+    use base64::Engine as _;
+    let mut s = Session::with_demo();
+    let view = s.visible_cloned();
+    let r = s.execute("catalog.aspects", &json!({})).unwrap();
+    assert_eq!(r["total"], json!(view.len()));
+    let bytes = base64::engine::general_purpose::STANDARD.decode(r["aspects"].as_str().unwrap()).unwrap();
+    assert_eq!(bytes.len(), view.len() * 2);
+    for (i, id) in view.iter().enumerate() {
+        let p = s.catalog.photo(*id).unwrap();
+        let got = f64::from(u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])) / 1000.0;
+        assert!((got - f64::from(p.width) / f64::from(p.height)).abs() < 1e-3, "photo {i}: {got}");
+    }
+    // a filtered view: its own photos only
+    s.execute("library.filter", &json!({"rating": 5})).unwrap();
+    let r = s.execute("catalog.aspects", &json!({})).unwrap();
+    assert_eq!(r["total"], json!(s.visible_cloned().len()));
+}

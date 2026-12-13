@@ -318,6 +318,20 @@ pub fn specs() -> Vec<CommandSpec> {
             }).collect::<crate::Result<Vec<_>>>()?;
             Ok(json!({"photos": photos}))
         }),
+        cmd!(query "catalog.aspects", "Photo Shapes", [], None,
+        "{} → {total, aspects}: the shape of every photo of the current view, in its order (`catalog.query`'s), for a grid that lays its rows out by them before their pages are read: `aspects` is base64 of one little-endian u16 a photo, its width over its height × 1000 (0 when not known)",
+        always, |s, _p| {
+            use base64::Engine as _;
+            let ids = s.visible_cloned();
+            let mut bytes = Vec::with_capacity(ids.len().saturating_mul(2));
+            for id in &ids {
+                let aspect = s.catalog.photo(*id).filter(|p| p.width > 0 && p.height > 0).map_or(0.0, |p| f64::from(p.width) / f64::from(p.height));
+                // (saturating: a panorama past 65:1 reads as 65)
+                let v = if aspect.is_finite() { (aspect * 1000.0).round().clamp(0.0, f64::from(u16::MAX)) as u16 } else { 0 };
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(json!({"total": ids.len(), "aspects": base64::engine::general_purpose::STANDARD.encode(bytes)}))
+        }),
         cmd!(query "catalog.position", "Photo Position", [], None,
         "{id: photoId} → {index: n | null}: where the photo is in the current view (its offset in `catalog.query`'s pages), null when the view does not show it; for a frontend that opens a photo before it has read the page that holds it",
         always, |s, p| {
