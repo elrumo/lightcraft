@@ -380,6 +380,20 @@ fn a_spot_overlapping_the_window_edge_matches_the_whole_render() {
     check_whole("edge", &s, PixelWindow { x: 300, y: 200, w: 240, h: 240 }, 1, 0.1);
 }
 
+// Given a spot on the photo's edge, which works on the photo mirrored past that edge, a window mirrors at the photo's
+// edge too, not its own
+#[test]
+fn a_spot_on_the_photos_edge_matches_the_whole_render() {
+    use lightcraft_develop::SpotMode;
+    for mode in [SpotMode::Heal, SpotMode::Remove] {
+        let s = with_spot(mode, (0.995, 0.5), Some((-0.1, 0.02)));
+        check_whole(&format!("{mode:?}"), &s, PixelWindow { x: W - 160, y: 220, w: 160, h: 200 }, 1, 0.1);
+        // (mostly past the edge: what it reads is mirrored from farther in than the stroke reaches)
+        let s = with_spot(mode, (-0.03, 0.45), Some((0.0, 0.12)));
+        check_whole(&format!("{mode:?} past the edge"), &s, PixelWindow { x: 0, y: 220, w: 90, h: 200 }, 1, 0.1);
+    }
+}
+
 // Given a spot with an automatic source, two windows over the same spot choose the same source
 #[test]
 fn an_automatic_spot_source_does_not_depend_on_the_window() {

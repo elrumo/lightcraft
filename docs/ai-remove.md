@@ -144,3 +144,19 @@ Heal | Remove | each network). Tried and dropped: matching over a wide window (i
 the edge as a mismatch: seam error 0.087 for Remove), smoothing the match along the edge (worse seams, little grain
 gained), asking the model to fill a hole 15–50 % wider than the visible stroke (worse on every measure), and matching
 classic Remove (better on the numbers, grey smudges and colour glows beside leftover legs and neighbours on the real strokes).
+
+`--objects` paints a dark disc (an object) at seven places on each picture, from the middle to past its edge and into a
+corner, removes it with a stroke over it at the app's default feather (50, `--feather`), and compares the result with
+the untouched picture: **tone** (the blurred colour inside the stroke) and **seam** (the step across the stroke's edge,
+on the part of it inside the picture). Soft edges and edges of the picture (2026-12-13), three pictures, tone before →
+after: a soft edge mixed the photo back from 0.6 of the radius out (at feather 100 from a fifth), so a ring of the
+object stayed under every Heal, Remove and AI Remove; Heal, Remove and Fill now replace everything under the brush and
+feather outward past it, to 1.3 radii at feather 100 (Clone still feathers inward), and the ring is gone. A spot on the
+picture's edge got no source (any candidate whose rings left the picture was dropped, and a spot on the edge always has
+some) and healed from a fixed place past the right edge, which smeared the edge's own pixels in: sources are now scored
+on the part of the spot inside the picture. And a spot on or past the edge works on its surroundings mirrored past that
+edge (the stroke is mirrored with them; a window of a larger render mirrors at the render's edge, not its own), so the
+synthesis, the match and the model's fill see the photo on every side: Remove on the edge 1.09 → 0.45, in a corner
+1.49 → 0.69, past the edge 0.29 → 0.02; MI-GAN in a corner 0.11 → 0.09. Strokes may run past the picture: what lands in
+it is kept. Not yet: the pixels outside a crop (the spot works on the cropped picture, so past the crop's edge it is the
+mirror too).
