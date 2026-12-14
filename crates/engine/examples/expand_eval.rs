@@ -3,7 +3,9 @@
 //! `cargo run --release -p lightcraft-engine --example expand_eval -- photo.jpg [--strip 0.2] [--side 1024] [--out DIR]`
 //!
 //! The top `--strip` of the photo is cut off and Expand asked to paint it back. Each painter answers
-//! (Classic; MI-GAN and LaMa when `LIGHTCRAFT_MIGAN` / `LIGHTCRAFT_LAMA` name their model files; and
+//! (Classic; MI-GAN and LaMa when `LIGHTCRAFT_MIGAN` / `LIGHTCRAFT_LAMA` name their model files; with
+//! `--features enhance`, Stable Diffusion 1.5, Kandinsky 2.2 and SDXL when `LIGHTCRAFT_SD15_DIR` /
+//! `LIGHTCRAFT_KANDINSKY_DIR` / `LIGHTCRAFT_SDXL_DIR` name their folders; and
 //! stand-ins for what the others give: the photo's own missing pixels (a perfect model), the same a
 //! little brighter and bluer (a diffusion model's drift), and the whole canvas re-rendered with that drift
 //! and handed to `from_picture` (Apple's Image Playground)). Every answer goes through `ExpandInput::finish`
@@ -123,6 +125,29 @@ fn run() -> Result<(), String> {
     for (name, p) in &painters {
         let a = outpaint(&**p, &input.image, &input.known, &Monitor::NONE).map_err(|e| e.to_string())?;
         answers.push((name.to_string(), input.with_texture(&a)));
+    }
+    // the diffusion models from their folders (`--features enhance`); their answers keep their own detail, as in the app
+    #[cfg(feature = "enhance")]
+    for (var, name) in [("LIGHTCRAFT_SD15_DIR", "sd15"), ("LIGHTCRAFT_KANDINSKY_DIR", "kandinsky"), ("LIGHTCRAFT_SDXL_DIR", "sdxl")] {
+        use lightcraft_diffuse::{Target, kandinsky, sd};
+        let Some(dir) = std::env::var_os(var).map(std::path::PathBuf::from) else { continue };
+        let target = Target::best();
+        let gpu = target.gpu();
+        let t0 = std::time::Instant::now();
+        let p: Box<dyn Painter> = match name {
+            "sd15" => Box::new(
+                sd::StableDiffusion::load(sd::Kind::Sd15, &dir, target, sd::Recipe::for_kind(sd::Kind::Sd15, gpu), &Monitor::NONE)
+                    .map_err(|e| e.to_string())?,
+            ),
+            "sdxl" => Box::new(
+                sd::StableDiffusion::load(sd::Kind::Sdxl, &dir, target, sd::Recipe::for_kind(sd::Kind::Sdxl, gpu), &Monitor::NONE)
+                    .map_err(|e| e.to_string())?,
+            ),
+            _ => Box::new(kandinsky::Kandinsky::load(&dir, target, kandinsky::Recipe::new(gpu), &Monitor::NONE).map_err(|e| e.to_string())?),
+        };
+        let a = outpaint(&*p, &input.image, &input.known, &Monitor::NONE).map_err(|e| e.to_string())?;
+        println!("{name}: loaded and painted in {:.0} s", t0.elapsed().as_secs_f64());
+        answers.push((name.to_string(), a));
     }
 
     // the uncut photo over the same area, and each answer rendered
