@@ -603,7 +603,7 @@ impl ExpandInput {
                 _ => [LIFT; 3],
             }
         });
-        match crate::inpaint::fill(&detail, 0, 0, w, h, &hole, reach(&hole, w, h), (0.0, 0.0), self.seed) {
+        match crate::inpaint::fill_detail(&detail, 0, 0, w, h, &hole, reach(&hole, w, h), (0.0, 0.0), self.seed) {
             Some(data) => Rgb32f::from_fn(w, h, |x, y| {
                 let i = y * w + x;
                 match (is_hole(i), data.get(i)) {

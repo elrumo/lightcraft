@@ -78,18 +78,24 @@ fn ring_stats(img: &Rgb32f, c: (f32, f32), radii: [f32; 3]) -> Vec<Option<[f32; 
 }
 
 /// How well the patch at `source` stands in for a spot of radius `r` at `target` (lower is better; `f32::MAX`: it
-/// can't). The rings around the two are compared where the target's are in the image, and the source must have every
-/// one of those places in the image too: a spot on the edge of the picture, or past it, is scored on the part of it the
-/// picture holds (it used to get no candidate at all, and its patch came from a fixed place, off the picture on the
-/// right edge, where the edge's own pixels were smeared in).
-fn score(img: &Rgb32f, target: (f32, f32), source: (f32, f32), r: f32) -> f32 {
+/// can't; `None`: nothing of the target's surroundings to compare). The rings around the two are compared where the
+/// target's are in the image and not `under` the stroke (what the stroke replaces is no guide), and the source must
+/// have every one of those places in the image too: a spot on the edge of the picture, or past it, is scored on the
+/// part of it the picture holds (it used to get no candidate at all, and its patch came from a fixed place, off the
+/// picture on the right edge, where the edge's own pixels were smeared in).
+fn score(img: &Rgb32f, target: (f32, f32), source: (f32, f32), r: f32, under: &dyn Fn((f32, f32)) -> bool) -> Option<f32> {
     let [around, within] = score_radii(r);
     let (a, b) = (ring_stats(img, target, around), ring_stats(img, source, around));
     let mut s = 0.0;
     let mut seen = Vec::with_capacity(a.len());
-    for (p, q) in a.iter().zip(&b) {
+    let dirs = ring_dirs();
+    for (k, (p, q)) in a.iter().zip(&b).enumerate() {
         let Some(p) = p else { continue };
-        let Some(q) = q else { return f32::MAX };
+        let ((cos, sin), rr) = (dirs.get(k / 3).copied().unwrap_or_default(), around.get(k % 3).copied().unwrap_or_default());
+        if under((target.0 + cos * rr, target.1 + sin * rr)) {
+            continue;
+        }
+        let Some(q) = q else { return Some(f32::MAX) };
         for c in 0..3 {
             let (u, v) = (p[c].max(0.0).sqrt(), q[c].max(0.0).sqrt());
             s += (u - v) * (u - v);
@@ -97,7 +103,7 @@ fn score(img: &Rgb32f, target: (f32, f32), source: (f32, f32), r: f32) -> f32 {
         seen.push(p[1].max(0.0).sqrt());
     }
     if seen.is_empty() {
-        return f32::MAX;
+        return None;
     }
     // also compare the inside of the source against the target's surroundings (texture continuity), where the spot is
     // in the image
@@ -106,7 +112,7 @@ fn score(img: &Rgb32f, target: (f32, f32), source: (f32, f32), r: f32) -> f32 {
         match (t, q) {
             (None, _) => {}
             (Some(_), Some(q)) => ins.push(q),
-            (Some(_), None) => return f32::MAX,
+            (Some(_), None) => return Some(f32::MAX),
         }
     }
     if !ins.is_empty() {
@@ -114,14 +120,59 @@ fn score(img: &Rgb32f, target: (f32, f32), source: (f32, f32), r: f32) -> f32 {
         let var: f32 = ins.iter().map(|p| (p[1].max(0.0).sqrt() - mean_a).powi(2)).sum::<f32>() / ins.len() as f32;
         s += var * seen.len() as f32 * 0.5;
     }
-    s
+    Some(s)
 }
 
-/// Candidate source offsets (output pixels) for a spot of radius `r` at `target`, best first
-/// (candidates reaching outside the image are left out).
-pub fn ranked_sources(img: &Rgb32f, target: (f32, f32), r: f32) -> Vec<(f32, f32)> {
-    let scores: Vec<f32> = candidates(r).iter().map(|d| score(img, target, (target.0 + d.0, target.1 + d.1), r)).collect();
-    rank(&candidates(r), &scores)
+/// The most places along a stroke a source is scored at.
+const MAX_SCORED_ALONG: usize = 16;
+
+/// Where a source for the stroke through `pts` (radius `r`) is scored: its first point, then evenly along it, about a
+/// radius apart (at most [`MAX_SCORED_ALONG`]); a dab's point alone.
+pub fn scored_along(pts: &[(f32, f32)], r: f32) -> Vec<(f32, f32)> {
+    let Some(&first) = pts.first() else { return Vec::new() };
+    let seg = |w: &[(f32, f32)]| if let [a, b] = w { ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() } else { 0.0 };
+    let len: f32 = pts.windows(2).map(seg).sum();
+    let gaps = if len.is_finite() && r > 0.0 { (len / r).floor().min((MAX_SCORED_ALONG - 1) as f32) as usize } else { 0 };
+    let mut out = vec![first];
+    // walk the stroke, a point `len · k / gaps` along it for each k (the last at its end)
+    let at = |k: usize| if k == gaps { len } else { len * k as f32 / gaps as f32 };
+    let (mut walked, mut k) = (0.0f32, 1usize);
+    for w in pts.windows(2) {
+        let [a, b] = w else { continue };
+        let l = seg(w);
+        while k <= gaps && walked + l >= at(k) {
+            let t = if l > 0.0 { ((at(k) - walked) / l).clamp(0.0, 1.0) } else { 0.0 };
+            out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            k += 1;
+        }
+        walked += l;
+    }
+    out
+}
+
+/// Candidate source offsets (output pixels) for a spot of radius `r` along the stroke through `pts`, best first
+/// (candidates reaching outside the image are left out). Each is scored at points along the whole stroke
+/// ([`scored_along`]), on the surroundings the stroke leaves (a long stroke's rings mostly lie on what it covers): one
+/// scored at the first point alone could copy anything along the rest (a face over a wall).
+pub fn ranked_sources(img: &Rgb32f, pts: &[(f32, f32)], r: f32) -> Vec<(f32, f32)> {
+    let along = scored_along(pts, r);
+    let under = |q: (f32, f32)| dist_to_path(pts, q) < r;
+    let cands = candidates(r);
+    let scores: Vec<f32> = cands
+        .iter()
+        .map(|d| {
+            let mut total: Option<f32> = None;
+            for p in &along {
+                match score(img, *p, (p.0 + d.0, p.1 + d.1), r, &under) {
+                    Some(f32::MAX) => return f32::MAX,
+                    Some(s) => total = Some(total.unwrap_or(0.0) + s),
+                    None => {}
+                }
+            }
+            total.unwrap_or(f32::MAX)
+        })
+        .collect();
+    rank(&cands, &scores)
 }
 
 /// The source offsets [`ranked_sources`] tries for a spot of radius `r`, in order: 16 directions
@@ -150,9 +201,9 @@ pub fn fallback_source(r: f32) -> (f32, f32) {
     (r * 2.5, 0.0)
 }
 
-/// Pick a source offset (in output pixels) for a remove/heal spot.
-pub fn auto_source(img: &Rgb32f, target: (f32, f32), r: f32) -> (f32, f32) {
-    ranked_sources(img, target, r).first().copied().unwrap_or_else(|| fallback_source(r))
+/// Pick a source offset (in output pixels) for a remove/heal spot along the stroke through `pts`.
+pub fn auto_source(img: &Rgb32f, pts: &[(f32, f32)], r: f32) -> (f32, f32) {
+    ranked_sources(img, pts, r).first().copied().unwrap_or_else(|| fallback_source(r))
 }
 
 /// A source offset (normalized, as [`Spot::source_offset`]) for `spot` on `src` developed with
@@ -174,13 +225,14 @@ pub fn pick_source<'a>(
     let img = frame.sample(src, w, h);
     let (to_out, to_norm) = (frame.norm_to_out(w, h), frame.out_to_norm(w, h));
     let t = to_out.apply(*spot.points.first()?);
+    let pts: Vec<(f32, f32)> = spot.points.iter().map(|p| to_out.apply(*p)).map(|q| (q.x as f32, q.y as f32)).collect();
     let r = radius_px(spot.size, frame.px_per_long(w)) as f32;
     let avoid = avoid.map(|o| {
         let (a, b) = (to_out.apply(Point::new(0.0, 0.0)), to_out.apply(o));
         ((b.x - a.x) as f32, (b.y - a.y) as f32)
     });
     let far = |d: &(f32, f32)| avoid.is_none_or(|a| ((d.0 - a.0).powi(2) + (d.1 - a.1).powi(2)).sqrt() > r);
-    let d = ranked_sources(&img, (t.x as f32, t.y as f32), r).into_iter().find(far)?;
+    let d = ranked_sources(&img, &pts, r).into_iter().find(far)?;
     let (n0, n1) = (to_norm.apply(t), to_norm.apply(Point::new(t.x + d.0 as f64, t.y + d.1 as f64)));
     Some(Point::new(n1.x - n0.x, n1.y - n0.y))
 }
@@ -412,7 +464,7 @@ pub struct SpotLayout {
     /// The stroke's points.
     pub pts: Vec<(f32, f32)>,
     /// Where the patch is read from, relative to the target; `None`: chosen automatically
-    /// ([`auto_source`] around the first point, on the image as the earlier spots left it).
+    /// ([`auto_source`] along the stroke, on the image as the earlier spots left it).
     pub offset: Option<(f32, f32)>,
     /// The box the spot works in: left, top, width, height (inside the image, never empty).
     pub bx: usize,
@@ -661,8 +713,7 @@ pub fn apply_around(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, l
     };
     for spot in spots {
         let Some(lay) = layout(spot, frame, w, h, ppl) else { continue };
-        let Some(&first) = lay.pts.first() else { continue };
-        let offset = lay.offset.unwrap_or_else(|| auto_source(img, first, lay.r));
+        let offset = lay.offset.unwrap_or_else(|| auto_source(img, &lay.pts, lay.r));
         let [x0, y0, x1, y1] = lay.whole;
         let plain = Mirror { origin: (0, 0), lo, size, img: (w, h), around: None };
         if x0 >= 0 && y0 >= 0 && x1 <= w as i64 && y1 <= h as i64 {
@@ -1230,11 +1281,46 @@ mod tests {
     fn a_spot_on_the_edge_finds_a_source_in_the_picture() {
         let img = Rgb32f::from_fn(160, 120, |x, y| [0.2 + x as f32 * 0.002, 0.3 + y as f32 * 0.001, 0.4]);
         for target in [(159.5, 60.0), (0.5, 60.0), (80.0, 0.5), (159.0, 119.0)] {
-            let ranked = ranked_sources(&img, target, 8.0);
+            let ranked = ranked_sources(&img, &[target], 8.0);
             assert!(!ranked.is_empty(), "no source for a spot at {target:?}");
             let (x, y) = (target.0 + ranked[0].0, target.1 + ranked[0].1);
             assert!((0.0..160.0).contains(&x) && (0.0..120.0).contains(&y), "a source past the picture for {target:?}: {ranked:?}");
         }
+    }
+
+    /// A long Heal stroke takes its source where the whole stroke's surroundings match, not the first point's alone: a
+    /// wall of stripes with a shadow down its right side and a bright patch left of the shadow's lower half. Scored at
+    /// the first point, the wall left of it matched best and the lower half was healed from the bright patch.
+    #[test]
+    fn a_long_stroke_heals_from_a_source_that_fits_all_along_it() {
+        let (w, h) = (200usize, 200usize);
+        let blob = |x: f32, y: f32| (140.0..162.0).contains(&x) && (80.0..170.0).contains(&y);
+        let img = Rgb32f::from_fn(w, h, |x, y| {
+            let (x, y) = (x as f32, y as f32);
+            let v = if blob(x, y) {
+                0.9
+            } else if (172.0..188.0).contains(&x) && (22.0..158.0).contains(&y) {
+                0.05
+            } else {
+                0.3 + 0.1 * (y * 0.7).sin()
+            };
+            [v, v, v]
+        });
+        let r = 10.0;
+        let pts: Vec<(f32, f32)> = (0..=12).map(|i| (180.0, 30.0 + i as f32 * 10.0)).collect();
+        // whether the patch copied to a scored point with offset `d` reads the bright patch
+        let reads_blob = |d: (f32, f32)| {
+            scored_along(&pts, r).iter().any(|p| {
+                let (cx, cy) = (p.0 + d.0, p.1 + d.1);
+                (-10..=10).any(|dy| (-10..=10).any(|dx| (dx * dx + dy * dy) as f32 <= r * r && blob(cx + dx as f32, cy + dy as f32)))
+            })
+        };
+        let first = auto_source(&img, &pts[..1], r);
+        assert!(reads_blob(first), "the first point alone picks {first:?}, which should read the patch (the test's premise)");
+        let along = auto_source(&img, &pts, r);
+        assert!(!reads_blob(along), "the stroke heals from {along:?}, which reads the bright patch");
+        assert_eq!(scored_along(&pts, r).len(), 13);
+        assert_eq!(scored_along(&pts[..1], r), vec![(180.0, 30.0)]);
     }
 
     /// A Remove on the picture's edge or in its corner continues the photo on every side: it works on the picture

@@ -1,5 +1,6 @@
 //! Membrane (harmonic) fill: `Δv = 0` inside a hole with the known pixels as Dirichlet boundary.
-//! Used to initialise the coarsest level of [`crate::complete`] and as its fallback.
+//! Used to initialise the coarsest level of [`crate::complete`] and as its fallback. [`poisson_fill`]
+//! solves `Δv = b` the same way (a fill rebuilt from the Laplacian it should have).
 //!
 //! Sources: the membrane interpolant of P. Pérez, M. Gangnet, A. Blake, *Poisson Image Editing*,
 //! ACM SIGGRAPH 2003 (§3), solved by successive over-relaxation on the 4-connected grid, accelerated
@@ -20,10 +21,48 @@ pub(crate) fn solve_membrane(w: usize, h: usize, unknown: &[bool], v: &mut [f32]
     if unknown.len() != w * h || v.len() != w * h {
         return;
     }
-    solve_rec(w, h, unknown, v, 0, &|| false);
+    solve_rec(w, h, unknown, v, None, 0, &|| false);
 }
 
-fn solve_rec(w: usize, h: usize, unknown: &[bool], v: &mut [f32], depth: usize, stop: &(dyn Fn() -> bool + Sync)) {
+/// [`solve_membrane`] of `Δv = b` (`b` per pixel; `Δv` the 4-neighbour sum of `v_q − v_p`). The cascade's coarse levels
+/// see the boundary a few pixels off, which a Laplacian carries into the result (3.5 % of a bowl's depth, measured by
+/// `poisson_rebuilds_a_field_from_its_laplacian`); the error left is solved for from the residual and added
+/// ([`DEFECT_PASSES`] times), which costs a solve each instead of ten times the sweeps.
+pub(crate) fn solve_poisson(w: usize, h: usize, unknown: &[bool], v: &mut [f32], b: &[f32]) {
+    if unknown.len() != w * h || v.len() != w * h || b.len() != w * h {
+        return;
+    }
+    solve_rec(w, h, unknown, v, Some(b), 0, &|| false);
+    for _ in 0..DEFECT_PASSES {
+        let r: Vec<f32> = (0..w * h)
+            .map(|i| {
+                if !unknown[i] {
+                    return 0.0;
+                }
+                let (x, y) = (i % w, i / w);
+                let mut lap = 0.0f32;
+                for (ok, j) in [(x > 0, i.wrapping_sub(1)), (x + 1 < w, i + 1), (y > 0, i.wrapping_sub(w)), (y + 1 < h, i + w)] {
+                    if ok {
+                        lap += v[j] - v[i];
+                    }
+                }
+                b[i] - lap
+            })
+            .collect();
+        let mut e = vec![0.0f32; w * h];
+        solve_rec(w, h, unknown, &mut e, Some(&r), 0, &|| false);
+        for ((v, e), u) in v.iter_mut().zip(&e).zip(unknown) {
+            if *u {
+                *v += e;
+            }
+        }
+    }
+}
+
+/// Error-correcting solves after [`solve_poisson`]'s first.
+const DEFECT_PASSES: usize = 1;
+
+fn solve_rec(w: usize, h: usize, unknown: &[bool], v: &mut [f32], b: Option<&[f32]>, depth: usize, stop: &(dyn Fn() -> bool + Sync)) {
     if stop() {
         return;
     }
@@ -40,23 +79,33 @@ fn solve_rec(w: usize, h: usize, unknown: &[bool], v: &mut [f32], depth: usize, 
         let (cw, chh) = (w.div_ceil(2), h.div_ceil(2));
         let mut cu = vec![true; cw * chh];
         let mut cv = vec![0.0f32; cw * chh];
+        // (a coarse pixel's `b` is its children's sum: the Laplacian of a smooth `v` is four times larger at twice the
+        // spacing, scaled up where the grid's edge leaves it fewer children)
+        let mut cb = vec![0.0f32; if b.is_some() { cw * chh } else { 0 }];
         for cy in 0..chh {
             for cx in 0..cw {
-                let (mut s, mut n) = (0.0f32, 0u32);
+                let (mut s, mut n, mut bs, mut kids) = (0.0f32, 0u32, 0.0f32, 0u32);
                 for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                     let (x, y) = (cx * 2 + dx, cy * 2 + dy);
-                    if x < w && y < h && !unknown[y * w + x] {
-                        s += v[y * w + x];
-                        n += 1;
+                    if x < w && y < h {
+                        kids += 1;
+                        bs += b.map_or(0.0, |b| b[y * w + x]);
+                        if !unknown[y * w + x] {
+                            s += v[y * w + x];
+                            n += 1;
+                        }
                     }
                 }
                 if n > 0 {
                     cu[cy * cw + cx] = false;
                     cv[cy * cw + cx] = s / n as f32;
                 }
+                if let Some(c) = cb.get_mut(cy * cw + cx) {
+                    *c = bs * 4.0 / kids.max(1) as f32;
+                }
             }
         }
-        solve_rec(cw, chh, &cu, &mut cv, depth + 1, stop);
+        solve_rec(cw, chh, &cu, &mut cv, b.map(|_| cb.as_slice()), depth + 1, stop);
         // Prolong: bilinear sample of the coarse solution as the initial guess.
         for y in 0..h {
             let fy = ((y as f32 + 0.5) / 2.0 - 0.5).clamp(0.0, (chh - 1) as f32);
@@ -76,7 +125,7 @@ fn solve_rec(w: usize, h: usize, unknown: &[bool], v: &mut [f32], depth: usize, 
                 v[y * w + x] = a + (b - a) * ty;
             }
         }
-        sor(w, h, unknown, v, FINE_ITERS, FINE_OMEGA, stop);
+        sor(w, h, unknown, v, b, FINE_ITERS, FINE_OMEGA, stop);
     } else {
         let mean = known.iter().sum::<f32>() / known.len() as f32;
         for (x, u) in v.iter_mut().zip(unknown) {
@@ -84,12 +133,13 @@ fn solve_rec(w: usize, h: usize, unknown: &[bool], v: &mut [f32], depth: usize, 
                 *x = mean;
             }
         }
-        sor(w, h, unknown, v, 2000, 1.85, stop);
+        sor(w, h, unknown, v, b, 2000, 1.85, stop);
     }
 }
 
 /// SOR sweeps over the unknown pixels until the largest update drops below [`TOL`].
-fn sor(w: usize, h: usize, unknown: &[bool], v: &mut [f32], max_iter: usize, omega: f32, stop: &(dyn Fn() -> bool + Sync)) {
+#[allow(clippy::too_many_arguments)]
+fn sor(w: usize, h: usize, unknown: &[bool], v: &mut [f32], b: Option<&[f32]>, max_iter: usize, omega: f32, stop: &(dyn Fn() -> bool + Sync)) {
     // Precompute the unknown pixels and which neighbours exist.
     let cells: Vec<(u32, u8)> = (0..w * h)
         .filter(|&i| unknown[i])
@@ -132,7 +182,7 @@ fn sor(w: usize, h: usize, unknown: &[bool], v: &mut [f32], max_iter: usize, ome
                 }
                 (s, n)
             };
-            let d = omega * (s / n - v[i]);
+            let d = omega * ((s - b.map_or(0.0, |b| b[i])) / n - v[i]);
             v[i] += d;
             max_d = max_d.max(d.abs());
         }
@@ -160,6 +210,20 @@ fn per_channel(w: usize, h: usize, ch: usize, f: impl Fn(usize) -> Vec<f32> + Sy
         }
     }
     out
+}
+
+/// `Δv = rhs` in `hole` with the known pixels of `img` as its boundary (`rhs` interleaved like `img`): a fill rebuilt from
+/// the Laplacian it should have (Poisson image editing, Pérez et al. §3). `img` comes back unchanged on a size mismatch.
+pub fn poisson_fill(w: usize, h: usize, ch: usize, img: &[f32], hole: &[bool], rhs: &[f32]) -> Vec<f32> {
+    if Some(hole.len()) != w.checked_mul(h) || Some(img.len()) != hole.len().checked_mul(ch) || rhs.len() != img.len() || hole.is_empty() {
+        return img.to_vec();
+    }
+    per_channel(w, h, ch, |c| {
+        let mut v: Vec<f32> = (0..w * h).map(|i| if hole[i] { 0.0 } else { img[i * ch + c] }).collect();
+        let b: Vec<f32> = (0..w * h).map(|i| rhs[i * ch + c]).collect();
+        solve_poisson(w, h, hole, &mut v, &b);
+        v
+    })
 }
 
 /// Membrane fill (no source texture): harmonic interpolation of the known pixels into `hole`.
@@ -191,6 +255,21 @@ mod tests {
     fn a_zero_area_image_comes_back_unchanged_whatever_its_channel_count() {
         assert!(membrane_fill(0, 5, usize::MAX, &[], &[]).is_empty());
         assert!(membrane_fill(3, 0, 1 << 40, &[], &[]).is_empty());
+    }
+
+    /// A quadratic has a constant Laplacian: given it, the solve rebuilds the quadratic from its values around the hole.
+    #[test]
+    fn poisson_rebuilds_a_field_from_its_laplacian() {
+        let (w, h) = (120, 90);
+        let hole = disc(w, h, 60.0, 45.0, 35.0);
+        let truth: Vec<f32> = (0..w * h).map(|i| 0.3 + 2e-4 * (((i % w) as f32 - 50.0).powi(2) + ((i / w) as f32 - 40.0).powi(2))).collect();
+        let rhs = vec![4.0 * 2e-4; w * h];
+        let out = poisson_fill(w, h, 1, &truth, &hole, &rhs);
+        let err = out.iter().zip(&truth).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(err < 1e-3, "{err}");
+        // (the membrane, with no Laplacian, misses it by the bowl's depth)
+        let flat = membrane_fill(w, h, 1, &truth, &hole);
+        assert!(flat.iter().zip(&truth).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) > 0.05);
     }
 
     #[test]

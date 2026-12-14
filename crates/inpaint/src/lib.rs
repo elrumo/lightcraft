@@ -2,7 +2,8 @@
 //!
 //! * [`complete`]: multi-scale patch-based completion (Wexler, Shechtman, Irani 2007) with the
 //!   nearest-neighbour field found by PatchMatch (Barnes et al. 2009). See [`patchmatch`].
-//! * [`membrane_fill`]: smooth harmonic fill, used to seed the coarsest level and as a fallback.
+//! * [`membrane_fill`]: smooth harmonic fill, used to seed the coarsest level and as a fallback;
+//!   [`poisson_fill`]: the same solve given the Laplacian the fill should have.
 //!
 //! Buffers are interleaved `w × h × ch` floats in any colour model plus a `w × h` hole mask.
 //! Everything is deterministic (fixed-seed RNG, results independent of the thread count) and never
@@ -21,7 +22,7 @@
 pub mod membrane;
 pub mod patchmatch;
 
-pub use membrane::membrane_fill;
+pub use membrane::{membrane_fill, poisson_fill};
 pub use patchmatch::{CompleteParams, complete, complete_with};
 
 /// A cancelled [`complete_with`].

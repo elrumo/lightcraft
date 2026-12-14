@@ -188,17 +188,20 @@ impl Frame {
     }
 
     /// Whether each pixel of a `w × h` output of this frame shows the photo, not the blank canvas past it (as a warp
-    /// decides it, [`crate::optics::Warp::covers`]; without one, a pixel centre at most half a pixel past the photo).
+    /// decides it, [`crate::optics::Warp::covers`]; without one, when all of the pixel lies on the photo). A pixel
+    /// whose centre was at most half a pixel past the photo used to count: the first one past an uncropped photo's
+    /// edge at its own size, sampled half from the blank, which a Remove by the edge copied in as a dark line.
     pub fn shows_photo(&self, w: usize, h: usize) -> Vec<bool> {
         let o2t = self.out_to_oriented(w, h);
         let (ow, oh) = (self.ow, self.oh);
+        const EPS: f64 = 1e-3;
         (0..w.saturating_mul(h))
             .map(|i| match &self.warp {
                 Some(wp) => wp.covers(&o2t, i % w, i / w),
-                None => {
-                    let p = o2t.apply(Point::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5));
-                    p.x >= -0.5 && p.y >= -0.5 && p.x <= ow + 0.5 && p.y <= oh + 0.5
-                }
+                None => [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].iter().all(|(dx, dy)| {
+                    let p = o2t.apply(Point::new((i % w) as f64 + dx, (i / w) as f64 + dy));
+                    p.x >= -EPS && p.y >= -EPS && p.x <= ow + EPS && p.y <= oh + EPS
+                }),
             })
             .collect()
     }
@@ -748,6 +751,22 @@ mod tests {
         let p = m.apply(Point::new(150.0, 100.0));
         assert!((p.x - 0.5).abs() < 1e-9 && (p.y - 0.5).abs() < 1e-9);
         assert!((f.px_per_long(300) - 300.0).abs() < 1e-9);
+    }
+
+    /// Past an uncropped photo drawn at its own size nothing shows the photo, the first pixel past its edge included
+    /// (its centre is half a pixel past, and it used to count); past a crop's edge the photo the crop leaves out does.
+    #[test]
+    fn only_pixels_wholly_on_the_photo_show_it() {
+        let f = Frame::new(100, 80, &DevelopSettings::default(), true);
+        let past = f.window_at(100, 80, [90.0, 70.0, 110.0, 90.0]);
+        let shows = past.shows_photo(20, 20);
+        for (i, s) in shows.iter().enumerate() {
+            assert_eq!(*s, i % 20 < 10 && i / 20 < 10, "pixel ({}, {}) of the window", 90 + i % 20, 70 + i / 20);
+        }
+        let mut s = DevelopSettings::default();
+        s.crop.geometry.rect = lightcraft_geom::Rect::new(0.25, 0.25, 0.75, 0.75);
+        let cropped = Frame::new(100, 80, &s, true).window_at(50, 40, [40.0, 30.0, 60.0, 50.0]);
+        assert!(cropped.shows_photo(20, 20).iter().all(|s| *s), "the photo past the crop");
     }
 
     #[test]
