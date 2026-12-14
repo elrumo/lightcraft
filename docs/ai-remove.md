@@ -162,3 +162,18 @@ it is kept. By a crop's edge the spot works on the photo the crop leaves out ins
 whole output's frame grown past the crop, sampled and given the steps before the retouching, with what it covers past the
 warp's blank edge left to the mirror; not with Generative Expand, whose fill is past the photo): a Heal or Remove there
 is the same, pixel for pixel, as on the uncropped photo, where the mirror was up to 0.19 off (Heal) and 0.06 (Remove).
+
+Heal's automatic source (2026-12-14): a Heal over a shadow by a portrait's edge copied the face. The source's inside was
+scored against the mean of the target's surroundings, so beside a wall lit on one side and dark on the other a source
+whose rings fit could hold anything inside; it is now compared spoke by spoke with the surroundings on the same spoke.
+A source whose inside lies under the stroke is refused (a long stroke down the shadow copied its lower half over its
+upper half), and a long stroke gets candidates past its ends that clear it. The patch is copied at whole pixels (read
+between pixels it was a blend of four, about 0.7 of the photo's grain). 312 cases: Heal seam mean 0.150 → 0.146, tone
+mean 0.068 → 0.065; Remove, whose synthesis starts from the same source, seam median 0.0261 → 0.0242, tone median
+0.0147 → 0.0132; `--objects` about even for Heal, Remove in a corner 0.109 → 0.064. A stroke wider than any clean patch
+of the photo still has no good source: there Remove is the tool. The "grain ln" column is the grain's median with its
+sign: Remove's fills are smoother than the photo around them (−0.40), Heal's less so (−0.20). Tried and dropped: giving
+Remove's synthesized fill the fine detail (below σ 1) of each pixel's own best patch in place of the vote's average.
+Remove's grain moved toward the photo's (median with the sign −0.40 → −0.25, mean 1.45 → 1.33) and LaMa's detail with it
+(median 0.63 → 0.59), but the spread widened (Remove's median 0.55 → 0.59), and it left bright specks where a best patch
+copied an outlier and blotches where neighbours copied from different places.

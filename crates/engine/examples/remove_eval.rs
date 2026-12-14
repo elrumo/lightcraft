@@ -13,7 +13,8 @@
 //!   ratio of a band just inside against one just outside, per channel, averaged round the edge).
 //! - **tone**: how far the fill's blurred colour (σ = r/2) is from the photo's, inside the dab.
 //! - **grain**: how far the fill's fine-detail strength is from the photo's right around it
-//!   (|ln(std inside / std around)| of the picture minus its σ 1.5 blur).
+//!   (|ln(std inside / std around)| of the picture minus its σ 1.5 blur; "grain ln" is its median with the sign,
+//!   below 0 where fills are smoother than the photo).
 //!
 //! Medians and means over all cases; lower is better. The AI rows run when `LIGHTCRAFT_MIGAN` /
 //! `LIGHTCRAFT_LAMA` name the model files (as the tests use them). Feather defaults to 0 here: a
@@ -77,6 +78,8 @@ struct Score {
     seam: f64,
     tone: f64,
     grain: f64,
+    /// `grain` with its sign: below 0 the fill is smoother than the photo around it.
+    grain_ln: f64,
     secs: f64,
 }
 
@@ -205,8 +208,8 @@ fn run() -> Result<(), String> {
 
     println!("{} cases, {} pictures, feather {feather}", cases.len(), images.len());
     println!(
-        "{:<10} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>7}",
-        "mode", "n", "seam med", "seam avg", "tone med", "tone avg", "grain med", "grain avg", "s/case"
+        "{:<10} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>7}",
+        "mode", "n", "seam med", "seam avg", "tone med", "tone avg", "grain med", "grain avg", "grain ln", "s/case"
     );
     for (mode, v) in modes.iter().zip(&scores) {
         let col = |f: fn(&Score) -> f64| -> (f64, f64) {
@@ -215,8 +218,10 @@ fn run() -> Result<(), String> {
             let avg = x.iter().sum::<f64>() / x.len().max(1) as f64;
             (x.get(x.len() / 2).copied().unwrap_or(f64::NAN), avg)
         };
-        let (s, t, g, c) = (col(|s| s.seam), col(|s| s.tone), col(|s| s.grain), col(|s| s.secs));
-        println!("{:<10} {:>6} {:>8.4} {:>8.4} {:>8.4} {:>8.4} {:>8.4} {:>8.4} {:>7.2}", mode.name(), v.len(), s.0, s.1, t.0, t.1, g.0, g.1, c.1);
+        let (s, t, g, l, c) = (col(|s| s.seam), col(|s| s.tone), col(|s| s.grain), col(|s| s.grain_ln), col(|s| s.secs));
+        let row = [s.0, s.1, t.0, t.1, g.0, g.1, l.0];
+        let row: String = row.iter().map(|v| format!(" {v:>8.4}")).collect();
+        println!("{:<10} {:>6}{row} {:>7.2}", mode.name(), v.len(), c.1);
     }
     write_sheet(&out, &sheet_rows)?;
     if args.iter().any(|a| a == "--removal") {
@@ -515,7 +520,8 @@ fn measure(orig: &Rgb32f, edited: &Rgb32f, cx: f64, cy: f64, r: f64) -> Score {
     }
     let std_in = (s_in / n_in.max(1.0)).sqrt().max(1e-6);
     let std_ring = (s_ring / n_ring.max(1.0)).sqrt().max(1e-6);
-    Score { seam, tone: tone / tn.max(1.0), grain: (std_in / std_ring).ln().abs(), secs: 0.0 }
+    let grain_ln = (std_in / std_ring).ln();
+    Score { seam, tone: tone / tn.max(1.0), grain: grain_ln.abs(), grain_ln, secs: 0.0 }
 }
 
 /// The square of side `side` around (`cx`, `cy`), shown at `TILE` pixels, display encoded.
