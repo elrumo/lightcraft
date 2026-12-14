@@ -74,6 +74,9 @@ pub struct Recipe {
     pub prompt: &'static str,
     pub negative: &'static str,
     pub seed: u64,
+    /// How much of the way from noise the hole is painted (1: from pure noise; below, from the photo's edge colours
+    /// carried over the hole, noised to that point of the schedule).
+    pub strength: f64,
 }
 
 impl Recipe {
@@ -82,7 +85,7 @@ impl Recipe {
     pub const fn for_kind(kind: Kind, gpu: bool) -> Recipe {
         let steps = if gpu { 20 } else { 15 };
         match kind {
-            Kind::Sd15 | Kind::Sdxl => Recipe { steps, guidance: 4.0, prompt: PROMPT, negative: NEGATIVE, seed: SEED },
+            Kind::Sd15 | Kind::Sdxl => Recipe { steps, guidance: 4.0, prompt: PROMPT, negative: NEGATIVE, seed: SEED, strength: EXPAND_STRENGTH },
         }
     }
 }
@@ -93,9 +96,16 @@ impl Recipe {
     /// another person, another object).
     pub const fn for_removal(kind: Kind, gpu: bool) -> Recipe {
         let r = Recipe::for_kind(kind, gpu);
-        Recipe { guidance: 6.0, prompt: REMOVE_PROMPT, negative: REMOVE_NEGATIVE, ..r }
+        Recipe { guidance: 6.0, prompt: REMOVE_PROMPT, negative: REMOVE_NEGATIVE, strength: 1.0, ..r }
     }
 }
+
+/// Where Generative Expand starts painting: 0.9 of the way from noise, from the photo's edge colours carried over the new
+/// area ([`crate::seam::start_picture`]). From pure noise, a canvas whose new area surrounds the photo was painted as a
+/// picture hung in a frame (an oval mirror, a silver border, wallpaper in the corners: 2026-12-14, a portrait against a
+/// plain wall grown on all four sides), the negative text notwithstanding; started here the layout is the photo's own
+/// and the model draws the detail.
+pub const EXPAND_STRENGTH: f64 = 0.9;
 
 /// What the hole of a removal is drawn after: the empty place behind the object.
 const REMOVE_PROMPT: &str = "empty background, seamless, nothing there";
@@ -270,12 +280,23 @@ impl StableDiffusion {
         let mask = Tensor::from_vec(m, (1, 1, lh, lw), dev)?.to_dtype(dt)?;
         let r = &self.recipe;
         let mut sched = Dpm::new(r.steps, 0.00085, 0.012, Betas::ScaledLinear);
-        let mut latents = Tensor::from_vec(gaussian(4 * lw * lh, r.seed), (1, 4, lh, lw), dev)?.to_dtype(dt)?;
-        let guided = r.guidance > 1.0;
-        let added = self.added(w, h)?;
+        let noise = Tensor::from_vec(gaussian(4 * lw * lh, r.seed), (1, 4, lh, lw), dev)?.to_dtype(dt)?;
         let ts = sched.timesteps().to_vec();
         let steps = ts.len().max(1);
-        for (i, &t) in ts.iter().enumerate() {
+        let first = crate::seam::first_step(r.strength, steps);
+        let mut latents = match ts.get(first) {
+            Some(&t) if first > 0 => {
+                let start = crate::seam::start_picture(img, hole);
+                let px: Vec<f32> = (0..3).flat_map(|c| start.data.iter().map(move |p| p[c].clamp(0.0, 1.0) * 2.0 - 1.0)).collect();
+                let x = Tensor::from_vec(px, (1, 3, h, w), dev)?.to_dtype(self.vae_dtype)?;
+                let x0 = (self.vae.encode(&x)?.sample()? * self.kind.vae_scale())?.to_dtype(DType::F32)?;
+                sched.add_noise(&x0, &noise.to_dtype(DType::F32)?, t)?.to_dtype(dt)?
+            }
+            _ => noise,
+        };
+        let guided = r.guidance > 1.0;
+        let added = self.added(w, h)?;
+        for (i, &t) in ts.iter().enumerate().skip(first) {
             if (mon.cancelled)() {
                 return Err(Error::Cancelled);
             }
@@ -289,8 +310,9 @@ impl StableDiffusion {
                 eps
             };
             latents = sched.step(i, &eps, &latents)?;
-            (mon.progress)(0.95 * (i + 1) as f32 / steps as f32);
-            (mon.step)(i + 1, steps);
+            let (done, todo) = (i + 1 - first, steps - first);
+            (mon.progress)(0.95 * done as f32 / todo as f32);
+            (mon.step)(done, todo);
         }
         if (mon.cancelled)() {
             return Err(Error::Cancelled);

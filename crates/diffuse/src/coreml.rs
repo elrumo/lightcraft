@@ -114,11 +114,23 @@ impl HostStableDiffusion {
             .collect();
         (mon.progress)(0.1);
         let mut sched = Dpm::new(r.steps, 0.00085, 0.012, Betas::ScaledLinear);
-        let mut latents = Tensor::from_vec(gaussian(4 * l, r.seed), (1, 4, LAT, LAT), &Device::Cpu)?;
+        let noise = Tensor::from_vec(gaussian(4 * l, r.seed), (1, 4, LAT, LAT), &Device::Cpu)?;
         let ts = sched.timesteps().to_vec();
         let steps = ts.len().max(1);
+        // (not from pure noise: from the photo's edge colours carried over the hole, noised to the first step, as `sd` does)
+        let first = crate::seam::first_step(r.strength, steps);
+        let mut latents = match ts.get(first) {
+            Some(&t) if first > 0 => {
+                let start = crate::seam::start_picture(img, hole);
+                let px: Vec<f32> = (0..3).flat_map(|c| start.data.iter().map(move |p| p[c].clamp(0.0, 1.0) * 2.0 - 1.0)).collect();
+                let enc = self.call("VAEEncoder", &[Input { name: "x", shape: vec![1, 3, SIDE, SIDE], data: &px }], "latent", 8 * l)?;
+                let x0: Vec<f32> = enc.iter().take(4 * l).map(|v| v * SCALE).collect();
+                sched.add_noise(&Tensor::from_vec(x0, (1, 4, LAT, LAT), &Device::Cpu)?, &noise, t)?
+            }
+            _ => noise,
+        };
         let guidance = r.guidance as f32;
-        for (i, &t) in ts.iter().enumerate() {
+        for (i, &t) in ts.iter().enumerate().skip(first) {
             stop()?;
             let lat = latents.flatten_all()?.to_vec1::<f32>()?;
             // (the same input for both halves of the batch: guidance differs only in the text)
@@ -138,8 +150,9 @@ impl HostStableDiffusion {
             let (u, c) = eps.split_at(4 * l);
             let guided: Vec<f32> = u.iter().zip(c).map(|(u, c)| u + guidance * (c - u)).collect();
             latents = sched.step(i, &Tensor::from_vec(guided, (1, 4, LAT, LAT), &Device::Cpu)?, &latents)?;
-            (mon.progress)(0.1 + 0.8 * (i + 1) as f32 / steps as f32);
-            (mon.step)(i + 1, steps);
+            let (done, todo) = (i + 1 - first, steps - first);
+            (mon.progress)(0.1 + 0.8 * done as f32 / todo as f32);
+            (mon.step)(done, todo);
         }
         stop()?;
         let z: Vec<f32> = latents.flatten_all()?.to_vec1::<f32>()?.into_iter().map(|v| v / SCALE).collect();
@@ -238,6 +251,16 @@ mod tests {
         let progress = |_: f32| {};
         let e = sd.paint_watched(&img, &hole, &Monitor { cancelled: &stopped, progress: &progress, step: &|_, _| {} }).unwrap_err();
         assert!(matches!(e, lightcraft_erase::Error::Cancelled), "{e}");
+        // Expand's recipe starts 0.9 of the way from noise: the start picture is encoded too, the first step is skipped
+        // and the steps told are the ones taken
+        let expand = HostStableDiffusion::load(&dir, Recipe { steps: 10, ..Recipe::for_kind(crate::sd::Kind::Sd15, true) }).unwrap();
+        seen.lock().unwrap().clear();
+        unets.store(0, Ordering::SeqCst);
+        told.lock().unwrap().clear();
+        expand.paint_watched(&img, &hole, &Monitor { cancelled: &|| false, progress: &|_| {}, step: &step }).unwrap();
+        assert_eq!(unets.load(Ordering::SeqCst), 9);
+        assert_eq!(seen.lock().unwrap().iter().filter(|c| c.0 == "VAEEncoder").count(), 2, "the canvas and the start picture");
+        assert_eq!(told.lock().unwrap().last(), Some(&(9, 9)));
         lightcraft_vision::host::set_runner(Some(Arc::new(|_: &Request<'_>| Err("the model is missing".to_string()))));
         assert!(sd.paint(&img, &hole).unwrap_err().to_string().contains("the model is missing"));
         lightcraft_vision::host::set_runner(None);

@@ -158,9 +158,15 @@ The web and desktop apps do not have this painter.
   from the photo saw too little of it and the networks painted streaks there.
 - **The diffusion models** (`crates/diffuse`, on candle: Metal on macOS and iOS in 16-bit, the CPU
   elsewhere in 32-bit). An inpainting UNet reads the noisy latents, the hole at the latents' size
-  and the latents of the canvas with the hole made grey; Generate starts from noise with a fixed
-  seed (the same canvas gives the same answer) and takes 20 DPM-Solver++ steps on a GPU, 15 on a
-  CPU, with classifier-free guidance 4. No prompt is asked of you, as in Lightroom: Stable
+  and the latents of the canvas with the hole made grey; Generate takes 20 DPM-Solver++ steps on a
+  GPU, 15 on a CPU, with classifier-free guidance 4. Stable Diffusion and SDXL don't start from
+  pure noise but 0.9 of the way (`EXPAND_STRENGTH`): from the canvas with the photo's edge colours
+  carried over the new area by membrane interpolation, noised with a fixed seed to the second step
+  (the same canvas gives the same answer), so the steps go from the photo's own layout and the
+  model draws the detail. From pure noise, a new area all round the photo was painted as a picture
+  hung in a frame (an oval mirror with wallpaper in the corners, a silver border: a portrait
+  against a plain wall grown on all four sides, 2026-12-14), in the phone's square canvas and in a
+  canvas of the photo's own shape alike. AI Remove's Ultra quality still starts from pure noise. No prompt is asked of you, as in Lightroom: Stable
   Diffusion and SDXL are given an empty text and a fixed negative text ("frame, border, text,
   watermark, blurry, …", the usual failures of an outpainted edge), encoded once per Generate;
   Kandinsky, which reads an image embedding instead of text, is given the photo's own (OpenCLIP
