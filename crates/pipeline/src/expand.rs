@@ -118,6 +118,11 @@ impl Expansion {
         Expansion { inner: Arc::new(Inner { fill: self.inner.fill.clone(), look: Some(look), key, decoded: OnceLock::new() }) }
     }
 
+    /// Whether the stored fill is kept without the vignetting gain ([`ExpandFill::ungained`]).
+    fn ungained(&self) -> bool {
+        self.inner.fill.as_ref().is_some_and(|f| f.ungained)
+    }
+
     /// Whether there is a stored fill.
     pub fn has_fill(&self) -> bool {
         self.inner.fill.is_some()
@@ -212,11 +217,15 @@ pub(crate) fn composite(frame: &Frame, ex: &Expansion, out: &mut Rgb32f) {
     let o2t = frame.out_to_oriented(w, h);
     let fill = ex.decoded();
     let band = fill.map_or(1.0, |f| f.pixel(frame.ow, frame.oh)).max(1e-9);
+    // a fill stored without the vignetting gain takes the photo's nearest edge's, as the photo has it now
+    let gained = frame.warp.as_ref().filter(|wp| wp.has_gain() && ex.ungained());
     par_rows(&mut out.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
             let Px::Past { n, d } = classify(frame, &o2t, x, y) else { continue };
             *px = match fill.and_then(|f| f.at(n)) {
                 Some(f) => {
+                    let k = gained.map_or(1.0, |wp| wp.edge_gain(&o2t, x, y));
+                    let f = f.map(|c| c * k);
                     // the photo's edge pixels (edge-clamped by the resample) fade into the fill
                     let t = d.map_or(1.0, |d| (d / band).clamp(0.0, 1.0)) as f32;
                     let t = t * t * (3.0 - 2.0 * t);
@@ -309,6 +318,9 @@ pub struct ExpandInput {
     pub native: f64,
     /// The variation of the texture synthesized from the photo (0: the one it always was; Regenerate gives another).
     pub seed: u64,
+    /// The vignetting gain at each canvas pixel ([`Warp::edge_gain`](crate::optics::Warp::edge_gain)), which the stored
+    /// fill is kept without ([`ExpandFill::ungained`]); `None` without one.
+    gain: Option<Vec<f32>>,
 }
 
 /// The canvas a model needs to fill the area past the photo under `s`'s crop: the crop's bounding
@@ -355,7 +367,9 @@ pub fn expand_input<'a>(src: impl Into<PixelView<'a>>, info: &crate::SourceInfo,
             *o = [0.0; 3];
         }
     }
-    Some(ExpandInput { image, known, lin, scale, rect: [r.x0, r.y0, r.x1, r.y1], native, seed: 0 })
+    let o2t = p.frame.out_to_oriented(p.w, p.h);
+    let gain = p.frame.warp.as_ref().filter(|wp| wp.has_gain()).map(|wp| (0..p.w * p.h).map(|i| wp.edge_gain(&o2t, i % p.w, i / p.w)).collect());
+    Some(ExpandInput { image, known, lin, scale, rect: [r.x0, r.y0, r.x1, r.y1], native, seed: 0, gain })
 }
 
 impl ExpandInput {
@@ -374,18 +388,25 @@ impl ExpandInput {
         }
         let filled = &self.joined(filled);
         let near = near_new(&self.known, w, h, RING);
+        // (stored without the vignetting gain, which a render puts back as it has it then)
+        let gain = |i: usize| self.gain.as_ref().and_then(|g| g.get(i).copied()).filter(|g| g.is_finite() && *g > 1e-6).unwrap_or(1.0);
         let px: Vec<[f32; 3]> = (0..w * h)
             .map(|i| {
-                if !self.known.get(i).copied().unwrap_or(true) {
+                let v = if !self.known.get(i).copied().unwrap_or(true) {
                     filled.data.get(i).map_or([0.0; 3], |e| e.map(|c| self.scale * c.clamp(0.0, 1.0).powf(2.2)))
                 } else if near.get(i).copied().unwrap_or(false) {
                     self.lin.data.get(i).map_or([0.0; 3], |p| p.map(|v| v.max(0.0)))
                 } else {
                     [0.0; 3]
-                }
+                };
+                v.map(|c| c / gain(i))
             })
             .collect();
-        SpotFill::from_linear(w, h, self.rect, &px).map(|fill| ExpandFill { fill: SpotFill { plain: true, ..fill }, model: model.to_string() })
+        SpotFill::from_linear(w, h, self.rect, &px).map(|fill| ExpandFill {
+            fill: SpotFill { plain: true, ..fill },
+            model: model.to_string(),
+            ungained: true,
+        })
     }
 
     /// `filled` (the canvas, display-encoded) joined to the photo along its edge, in the gradient domain (Poisson image
@@ -963,6 +984,56 @@ mod tests {
     /// How far, per pixel and summed over the channels, `a` is from `b`.
     fn distance(a: &[[u8; 4]], b: &[[u8; 4]]) -> f64 {
         a.iter().zip(b).map(|(p, q)| (0..3).map(|c| f64::from(p[c].abs_diff(q[c]))).sum::<f64>()).sum::<f64>() / a.len() as f64
+    }
+
+    /// HB-904: a fill meets the photo in the vignetting correction the photo has when it is drawn, not the one it had when
+    /// the fill was painted. A CR3's vignetting is measured from its pixels and came out otherwise in another session
+    /// (on the reported photo the wall's green at the edge went from 217 to 234 while the fill stayed at 216), and the
+    /// Vignetting slider can move after Generate: the fill, stored in the corrected light it was painted in, stepped
+    /// against the photo, more toward the corners. It is stored without the gain and takes the photo's edge's.
+    #[test]
+    fn a_fill_takes_the_vignetting_correction_the_photo_has_when_drawn() {
+        let src = Rgb32f::filled(120, 80, [0.3; 3]);
+        // the model continues the photo: each new pixel the colour of the photo's nearest canvas pixel
+        let fill_at = |vignetting: f64| {
+            let mut s = expanded(Rect::new(-0.25, -0.2, 1.0, 1.0));
+            s.optics.vignetting = vignetting;
+            let input = expand_input(&src, &SourceInfo::default(), &s, 256).unwrap();
+            let (w, h) = input.size();
+            let nearest = |x: usize, y: usize| {
+                let (mut best, mut d) = ([0.0; 3], usize::MAX);
+                for (i, k) in input.known.iter().enumerate() {
+                    let (kx, ky) = (i % w, i / w);
+                    let e = kx.abs_diff(x).max(ky.abs_diff(y));
+                    if *k && e < d {
+                        (best, d) = (input.image.get(kx, ky), e);
+                    }
+                }
+                best
+            };
+            let painted = Rgb32f::from_fn(w, h, |x, y| if input.known[y * w + x] { input.image.get(x, y) } else { nearest(x, y) });
+            let fill = input.finish(&painted, "test").unwrap();
+            assert!(fill.ungained);
+            fill
+        };
+        let req = RenderRequest::fit(300, 300);
+        for (painted, drawn) in [(0.0, 80.0), (80.0, 0.0), (80.0, 40.0)] {
+            let mut s = expanded(Rect::new(-0.25, -0.2, 1.0, 1.0));
+            s.expand_fill = Some(fill_at(painted));
+            s.optics.vignetting = drawn;
+            let img = render(&src, &SourceInfo::default(), &s, &req).image;
+            let frame = Frame::new(120, 80, &s, true);
+            let at = |n: Point| {
+                let p = frame.norm_to_out(img.width, img.height).apply(n);
+                img.get(p.x as usize, p.y as usize)
+            };
+            // a pixel either side of the left edge and of the top edge
+            for (outside, inside) in [(Point::new(-0.006, 0.5), Point::new(0.006, 0.5)), (Point::new(0.5, -0.009), Point::new(0.5, 0.009))] {
+                let (a, b) = (at(outside), at(inside));
+                let step = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+                assert!(step <= 3, "painted at {painted}, drawn at {drawn}: {a:?} past the edge, {b:?} on the photo");
+            }
+        }
     }
 
     /// Every edit that works on a pixel's own colour and place reaches the new area as it reaches the photo: the fill

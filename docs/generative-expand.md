@@ -198,7 +198,13 @@ The web and desktop apps do not have this painter.
   (black elsewhere, which compresses to almost nothing), at most 1024 pixels a side, 8-bit,
   deflated, in the photo's settings (`expand_fill`, in normalized coordinates of the transformed
   photo, past 0..1 on the sides it extends). Copy Settings, presets and sync never carry it: it is a
-  picture of this photo.
+  picture of this photo. It is stored without the vignetting correction (the Vignetting slider and a
+  lens profile's vignette, `Warp::gain`; marked `ungained`), and a render gives each of its pixels
+  the correction at the photo's nearest edge (`Warp::edge_gain`). Stored with it, a fill was only
+  right while the correction stayed what it was at Generate: a raw whose lens vignette is measured
+  from its pixels (a CR3) can measure it differently another time, and the new area then met the
+  photo with a step along its edge (17 levels of green on the left of a portrait, 54 at the top,
+  HB-904). A fill made before is drawn as it is.
 - **Where it goes back.** At the resample (`lightcraft_pipeline::expand`): output pixels whose
   source is past the photo take the stored fill, fading in over one fill pixel at the edge. The
   GPU renderer resamples such frames on the CPU. Area past the photo with no fill renders as an
