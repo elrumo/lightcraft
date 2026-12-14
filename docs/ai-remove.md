@@ -177,3 +177,17 @@ Remove's synthesized fill the fine detail (below σ 1) of each pixel's own best 
 Remove's grain moved toward the photo's (median with the sign −0.40 → −0.25, mean 1.45 → 1.33) and LaMa's detail with it
 (median 0.63 → 0.59), but the spread widened (Remove's median 0.55 → 0.59), and it left bright specks where a best patch
 copied an outlier and blotches where neighbours copied from different places.
+
+A Heal from a source that does not fit (2026-12-14, card #917): on the same portrait, the source the stroke got was
+part dark wall, part the body's lit rim. The edge match (`boundary_match`) applied its median gain (x2.1, set by the
+dark part) to the whole patch and lit the rim up into a bright blob. Where the mismatches along the edge lie far apart
+(their interquartile range in log gain, in the widest channel, from 1.0 to 2.0: on the portrait 3.0 to 4.7, on the
+eval's Heals 0.12 at the median and under 1.2 for 95 %), a patch of the photo itself now keeps only its grain (finer
+than 1.5 pixels) on the tones of the photo around the stroke, spread over it as a membrane; the grain is turned down
+where the source is brighter than the tone it lands on (a lit part's grain on a dark wall showed as dark specks). An AI
+fill keeps the match as it was. 312 cases: Heal seam mean 0.146 to 0.126, tone mean 0.065 to 0.062, medians unchanged,
+grain median with the sign -0.20 to -0.26 (only the fine grain of such a source is kept); `--objects` better or even in
+six places of seven (inside 0.165/0.123 to 0.148/0.113, corner 0.113/0.060 to 0.098/0.049, on the edge 0.208/0.278 to
+0.217/0.241). Tried and dropped: bringing that grain to the photo's typical strength (median absolute detail) with a
+soft limit (4 or 8 times it) left fills smoother (-0.33), and with no limit the seam was worse (0.133). A sharp edge in
+such a source can still leave a faint line.

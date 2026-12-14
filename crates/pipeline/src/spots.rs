@@ -3,6 +3,8 @@
 //! - **Clone** copies the source patch with a feathered edge.
 //! - **Heal** copies the source's *detail* and keeps the target's *tone*: the source patch is matched to the photo along
 //!   the edge of the spot and that match is spread over the patch as a membrane ([`boundary_match`]), so no seam is left.
+//!   A source that does not fit (the match differs widely along the edge, [`MISFIT`]) keeps only its grain, on the tones
+//!   of the photo around the stroke.
 //! - **Remove** fills the stroke with texture synthesized from around it ([`crate::inpaint`]), seeded
 //!   by and searching the spot's source too; it heals from the source (matched like Heal's patch) when nothing around fits.
 //!   With **AI Remove** the spot carries what a model painted under it ([`SpotFill`], made by
@@ -593,13 +595,27 @@ const EDGE_REACH: f32 = 0.03;
 /// the edge (a neighbour's coat, what is left of the object), and forcing the fill to match that colours the whole area.
 const GAIN_SPREAD: f32 = 0.45;
 
+/// How widely, in log gain, the middle half of the mismatches along the edge may lie (their interquartile range, in the
+/// channel where it is widest) before a patch of the photo itself (a heal's source) counts as not fitting, from the
+/// first value to the second. Such a source holds something else than the photo around the stroke (a shadow, a lit
+/// edge): the gain that matches it to the edge is no light to follow, and put on the patch it lit up what was bright in
+/// it (a Heal down a shadow by a portrait copied a dark wall and the body's lit rim and came out as a bright blob, card
+/// #917). A source that does not fit keeps only its grain, on the tones of the photo around the stroke.
+const MISFIT: (f32, f32) = (1.0, 2.0);
+/// The grain a source that does not fit keeps ([`MISFIT`]): its detail finer than this many pixels, turned down where the
+/// source is brighter than the tone it lands on (grain is as loud as the light it is in: a lit edge's, put on a dark wall
+/// as it was, showed as dark specks).
+const GRAIN_SIGMA: f32 = 1.5;
+
 /// Change `src`, the fill, so it meets the photo `tgt` all along the edge of the area it covers (where `alpha` is not 0),
 /// and spread what that takes over the area as a membrane (harmonic: no seam is left, however the photo's tones change
 /// along the edge). The fill just inside the edge is compared with the photo just outside it, each averaged over
 /// [`EDGE_REACH`] radii `r` so grain doesn't decide; the difference is a gain per channel (a ratio, so a white balance
 /// or exposure change made after a fill was baked, or a source in other light, is followed in the shadows and the
-/// highlights alike), applied to the fill's tones and not to its grain. `false` when there is no edge to match.
-fn boundary_match(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], (bw, bh): (usize, usize), r: f32) -> bool {
+/// highlights alike), applied to the fill's tones and not to its grain. `own`: the fill is a patch of the photo itself
+/// (a heal's source), which gives way to the photo around the edge as far as it does not fit ([`MISFIT`]). `false` when
+/// there is no edge to match.
+fn boundary_match(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], (bw, bh): (usize, usize), r: f32, own: bool) -> bool {
     let n = bw * bh;
     if src.len() != n || tgt.len() != n || alpha.len() != n {
         return false;
@@ -631,11 +647,15 @@ fn boundary_match(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], (bw, bh
         .zip(around.iter().zip(&covered))
         .map(|(b, (a, c))| if *b { std::array::from_fn(|k| (a[k].max(EPS) / c[k].max(EPS)).ln()) } else { [0.0; 3] })
         .collect();
-    let median: [f32; 3] = std::array::from_fn(|k| {
+    // per channel: the median and the interquartile range of the mismatches along the edge
+    let quartiles: [[f32; 3]; 3] = std::array::from_fn(|k| {
         let mut v: Vec<f32> = gain.iter().zip(&band).filter(|(_, b)| **b).map(|(g, _)| g[k]).collect();
-        let mid = v.len() / 2;
-        v.select_nth_unstable_by(mid, f32::total_cmp).1.to_owned()
+        v.sort_unstable_by(f32::total_cmp);
+        let at = |i: usize| v.get(i).copied().unwrap_or(0.0);
+        [at(v.len() / 4), at(v.len() / 2), at(v.len() * 3 / 4)]
     });
+    let median = quartiles.map(|q| q[1]);
+    let misfit = if own { smooth(MISFIT.0, MISFIT.1, quartiles.iter().map(|q| q[2] - q[0]).fold(0.0, f32::max)) } else { 0.0 };
     for (g, _) in gain.iter_mut().zip(&band).filter(|(_, b)| **b) {
         for k in 0..3 {
             g[k] = median[k] + GAIN_SPREAD * ((g[k] - median[k]) / GAIN_SPREAD).tanh();
@@ -655,12 +675,31 @@ fn boundary_match(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], (bw, bh
     let solved = lightcraft_inpaint::membrane_fill(bw, bh, 3, gain.as_flattened(), &interior);
     let (solved, _) = solved.as_chunks::<3>();
     // the gain is for the tones, not the grain: a gain would make a darker source's grain louder than the photo's
-    let smooth = blur(src, (r * 0.1).max(3.0));
-    for ((p, h), (low, g)) in src.iter_mut().zip(&hole).zip(smooth.data.iter().zip(solved)) {
-        if *h {
-            for k in 0..3 {
-                p[k] = low[k] * g[k].exp() + (p[k] - low[k]);
+    let low = blur(src, (r * 0.1).max(3.0));
+    if misfit <= 0.0 {
+        for ((p, h), (low, g)) in src.iter_mut().zip(&hole).zip(low.data.iter().zip(solved)) {
+            if *h {
+                for k in 0..3 {
+                    p[k] = low[k] * g[k].exp() + (p[k] - low[k]);
+                }
             }
+        }
+        return true;
+    }
+    // a source that does not fit: as far as it doesn't, the tones of the photo around the stroke (spread over it as a
+    // membrane) with the source's grain alone
+    let plain = lightcraft_inpaint::membrane_fill(bw, bh, 3, around.as_flattened(), &hole);
+    let (plain, _) = plain.as_chunks::<3>();
+    let fine = blur(src, GRAIN_SIGMA);
+    for (i, p) in src.iter_mut().enumerate() {
+        let (Some(true), Some(low), Some(g), Some(t), Some(f)) = (hole.get(i), low.data.get(i), solved.get(i), plain.get(i), fine.data.get(i)) else {
+            continue;
+        };
+        for k in 0..3 {
+            let tone = low[k] * g[k].exp() * (1.0 - misfit) + t[k] * misfit;
+            // (grain is as loud as the light it is in: a lit part's put on a dark wall is turned down to it, a dark part's never up)
+            let grain = (p[k] - f[k]) * (tone / f[k].max(EPS)).min(1.0);
+            p[k] = tone + (p[k] - low[k]) * (1.0 - misfit) + grain * misfit;
         }
     }
     true
@@ -955,7 +994,7 @@ fn retouch(img: &mut Rgb32f, spot: &Spot, lay: &SpotLayout, offset: (f32, f32), 
         src = f;
     }
     if from_elsewhere && matches!(spot.mode, SpotMode::Remove | SpotMode::Heal) {
-        boundary_match(&mut src, &tgt, &alpha, (bw, bh), r);
+        boundary_match(&mut src, &tgt, &alpha, (bw, bh), r, !model_fill);
     }
     for y in 0..bh {
         for x in 0..bw {
@@ -1403,6 +1442,45 @@ mod tests {
         });
         assert!(!reads_shadow, "the stroke heals from {d:?}, under itself");
         assert!(d.1 > 140.0 + 1.9 * r, "the stroke heals from {d:?}, not from the wall past its end");
+    }
+
+    /// A Heal from a source that does not fit (most of its edge a dark shadow, the rest a bright lit edge, on a plain wall)
+    /// takes the wall's tones with the source's grain. The gain that matched the shadow to the wall was put on the whole
+    /// patch and lit it up (card #917: a bright blob; here a mean of 1.64 and up to 4.9 on a wall of 0.3).
+    #[test]
+    fn a_heal_from_a_source_that_does_not_fit_takes_the_photos_tones() {
+        let (w, h) = (240usize, 120usize);
+        let grain = |x: usize, y: usize| {
+            let k = (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663);
+            0.02 * ((k.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5)
+        };
+        // the source, around (180, 60): dark left of x 182, bright right of 190, a soft step between
+        let img = Rgb32f::from_fn(w, h, |x, y| {
+            let near = (x as f32 - 180.0).hypot(y as f32 - 60.0) < 40.0;
+            let lit = smooth(182.0, 190.0, x as f32);
+            let v = if near { 0.03 + (0.8 - 0.03) * lit } else { 0.3 };
+            [v + grain(x, y); 3]
+        });
+        let mut s = DevelopSettings::default();
+        s.spots.push(Spot {
+            mode: SpotMode::Heal,
+            points: vec![Point::new(60.0 / 240.0, 0.5)],
+            size: 20.0 / 240.0,
+            feather: 0.0,
+            source_offset: Some(Point::new(0.5, 0.0)),
+            ..Default::default()
+        });
+        let frame = Frame::new(w, h, &s, true);
+        let mut out = img.clone();
+        apply(&mut out, &s.spots, &frame, frame.px_per_long(w));
+        let inside: Vec<f32> = (40..80)
+            .flat_map(|y| (40..80).map(move |x| (x, y)))
+            .filter(|(x, y)| (*x as f32 + 0.5 - 60.0).hypot(*y as f32 + 0.5 - 60.0) < 19.0)
+            .map(|(x, y)| out.get(x, y)[1])
+            .collect();
+        let mean = inside.iter().sum::<f32>() / inside.len() as f32;
+        let most = inside.iter().copied().fold(0.0, f32::max);
+        assert!((mean - 0.3).abs() < 0.03 && most < 0.4, "the healed patch: mean {mean}, brightest {most}, on a wall of 0.3");
     }
 
     /// A Heal copies whole pixels, so its patch keeps the photo's grain: read half a pixel off, it was a blend of two
@@ -1956,7 +2034,7 @@ mod tests {
         let (n, r) = (120, 30.0);
         let (tgt, alpha) = gradient_and_disc(n, r);
         let mut src = vec![[0.35f32; 3]; n * n];
-        assert!(boundary_match(&mut src, &tgt, &alpha, (n, n), r));
+        assert!(boundary_match(&mut src, &tgt, &alpha, (n, n), r, false));
         // just inside the edge, all the way round, the fill is what the photo is just outside it
         for k in 0..16 {
             let a = k as f32 / 16.0 * std::f32::consts::TAU;
@@ -1979,7 +2057,7 @@ mod tests {
         let grain = |i: usize| if (i * 7919) % 5 < 2 { 0.01f32 } else { -0.01 };
         let mut src: Vec<[f32; 3]> = tgt.iter().enumerate().map(|(i, p)| p.map(|v| v * 0.5 + grain(i))).collect();
         let before = src.clone();
-        assert!(boundary_match(&mut src, &tgt, &alpha, (n, n), r));
+        assert!(boundary_match(&mut src, &tgt, &alpha, (n, n), r, false));
         let c = (n / 2) * n + n / 2;
         assert!((src[c][1] - tgt[c][1]).abs() < 0.03, "{} vs {}", src[c][1], tgt[c][1]);
         // the grain keeps its strength (a gain on the whole fill would double it)
@@ -1996,7 +2074,7 @@ mod tests {
         // grey all round, but a red coat hugs the disc on its right
         let tgt: Vec<[f32; 3]> = (0..n * n).map(|i| if i % n >= 80 && alpha[i] == 0.0 { [0.9, 0.1, 0.1] } else { [0.5; 3] }).collect();
         let mut src = vec![[0.5f32; 3]; n * n];
-        assert!(boundary_match(&mut src, &tgt, &alpha, (n, n), r));
+        assert!(boundary_match(&mut src, &tgt, &alpha, (n, n), r, false));
         // the edge by the coat meets it as far as the spread allows ...
         let by_coat = src[(n / 2) * n + 89];
         assert!(by_coat[1] < 0.4, "{by_coat:?}");
@@ -2010,9 +2088,9 @@ mod tests {
         let (n, r) = (40, 10.0);
         let (tgt, _) = gradient_and_disc(n, r);
         let mut src = vec![[0.3f32; 3]; n * n];
-        assert!(!boundary_match(&mut src, &tgt, &vec![0.0; n * n], (n, n), r));
-        assert!(!boundary_match(&mut src, &tgt, &vec![1.0; n * n], (n, n), r));
-        assert!(!boundary_match(&mut src, &tgt, &[1.0], (n, n), r), "sizes that don't match");
+        assert!(!boundary_match(&mut src, &tgt, &vec![0.0; n * n], (n, n), r, false));
+        assert!(!boundary_match(&mut src, &tgt, &vec![1.0; n * n], (n, n), r, false));
+        assert!(!boundary_match(&mut src, &tgt, &[1.0], (n, n), r, false), "sizes that don't match");
         assert!(src.iter().all(|p| *p == [0.3; 3]));
     }
 
