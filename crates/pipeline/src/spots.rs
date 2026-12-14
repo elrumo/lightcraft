@@ -77,18 +77,25 @@ fn ring_stats(img: &Rgb32f, c: (f32, f32), radii: [f32; 3]) -> Vec<Option<[f32; 
     out
 }
 
+/// How much the inside of a source counts against its rings in [`score`]: half as much.
+const INSIDE_WEIGHT: f32 = 0.5;
+
 /// How well the patch at `source` stands in for a spot of radius `r` at `target` (lower is better; `f32::MAX`: it
 /// can't; `None`: nothing of the target's surroundings to compare). The rings around the two are compared where the
 /// target's are in the image and not `under` the stroke (what the stroke replaces is no guide), and the source must
 /// have every one of those places in the image too: a spot on the edge of the picture, or past it, is scored on the
 /// part of it the picture holds (it used to get no candidate at all, and its patch came from a fixed place, off the
-/// picture on the right edge, where the edge's own pixels were smeared in).
+/// picture on the right edge, where the edge's own pixels were smeared in). The inside of the source must then continue
+/// those surroundings spoke by spoke, on the spokes that have some: compared with their mean alone, a source whose rings
+/// fit and whose inside held something else (a face, beside a wall lit on one side and dark on the other) was copied in.
+/// A source whose inside lies under the stroke can't stand in: it would copy back what the stroke replaces.
 fn score(img: &Rgb32f, target: (f32, f32), source: (f32, f32), r: f32, under: &dyn Fn((f32, f32)) -> bool) -> Option<f32> {
     let [around, within] = score_radii(r);
     let (a, b) = (ring_stats(img, target, around), ring_stats(img, source, around));
     let mut s = 0.0;
-    let mut seen = Vec::with_capacity(a.len());
+    // the target's surroundings on each spoke (square roots, summed) and how many samples
     let dirs = ring_dirs();
+    let mut spokes = [([0f32; 3], 0u32); 24];
     for (k, (p, q)) in a.iter().zip(&b).enumerate() {
         let Some(p) = p else { continue };
         let ((cos, sin), rr) = (dirs.get(k / 3).copied().unwrap_or_default(), around.get(k % 3).copied().unwrap_or_default());
@@ -96,29 +103,35 @@ fn score(img: &Rgb32f, target: (f32, f32), source: (f32, f32), r: f32, under: &d
             continue;
         }
         let Some(q) = q else { return Some(f32::MAX) };
+        let u = p.map(|c| c.max(0.0).sqrt());
         for c in 0..3 {
-            let (u, v) = (p[c].max(0.0).sqrt(), q[c].max(0.0).sqrt());
-            s += (u - v) * (u - v);
+            let v = q[c].max(0.0).sqrt();
+            s += (u[c] - v) * (u[c] - v);
         }
-        seen.push(p[1].max(0.0).sqrt());
+        if let Some((sum, n)) = spokes.get_mut(k / 3) {
+            (0..3).for_each(|c| sum[c] += u[c]);
+            *n += 1;
+        }
     }
-    if seen.is_empty() {
+    if spokes.iter().all(|(_, n)| *n == 0) {
         return None;
     }
-    // also compare the inside of the source against the target's surroundings (texture continuity), where the spot is
-    // in the image
-    let mut ins = Vec::with_capacity(a.len());
-    for (t, q) in ring_stats(img, target, within).iter().zip(ring_stats(img, source, within)) {
-        match (t, q) {
-            (None, _) => {}
-            (Some(_), Some(q)) => ins.push(q),
-            (Some(_), None) => return Some(f32::MAX),
+    // the inside of the source against those surroundings, spoke by spoke, where the spot is in the image
+    for (k, (t, q)) in ring_stats(img, target, within).iter().zip(ring_stats(img, source, within)).enumerate() {
+        if t.is_none() {
+            continue;
         }
-    }
-    if !ins.is_empty() {
-        let mean_a: f32 = seen.iter().sum::<f32>() / seen.len() as f32;
-        let var: f32 = ins.iter().map(|p| (p[1].max(0.0).sqrt() - mean_a).powi(2)).sum::<f32>() / ins.len() as f32;
-        s += var * seen.len() as f32 * 0.5;
+        // a source reading what the stroke replaces copies it back (a long stroke's own shadow, card #917)
+        let ((cos, sin), rr) = (dirs.get(k / 3).copied().unwrap_or_default(), within.get(k % 3).copied().unwrap_or_default());
+        if under((source.0 + cos * rr, source.1 + sin * rr)) {
+            return Some(f32::MAX);
+        }
+        let Some(q) = q else { return Some(f32::MAX) };
+        let Some((sum, n)) = spokes.get(k / 3).filter(|(_, n)| *n > 0) else { continue };
+        for c in 0..3 {
+            let d = q[c].max(0.0).sqrt() - sum[c] / *n as f32;
+            s += INSIDE_WEIGHT * d * d;
+        }
     }
     Some(s)
 }
@@ -157,7 +170,7 @@ pub fn scored_along(pts: &[(f32, f32)], r: f32) -> Vec<(f32, f32)> {
 pub fn ranked_sources(img: &Rgb32f, pts: &[(f32, f32)], r: f32) -> Vec<(f32, f32)> {
     let along = scored_along(pts, r);
     let under = |q: (f32, f32)| dist_to_path(pts, q) < r;
-    let cands = candidates(r);
+    let cands = candidates(pts, r);
     let scores: Vec<f32> = cands
         .iter()
         .map(|d| {
@@ -175,14 +188,22 @@ pub fn ranked_sources(img: &Rgb32f, pts: &[(f32, f32)], r: f32) -> Vec<(f32, f32
     rank(&cands, &scores)
 }
 
-/// The source offsets [`ranked_sources`] tries for a spot of radius `r`, in order: 16 directions
-/// on each of three rings.
-pub fn candidates(r: f32) -> Vec<(f32, f32)> {
-    let mut c = Vec::with_capacity(48);
+/// The source offsets [`ranked_sources`] tries for a spot of radius `r` along the stroke through `pts`, in order: 16
+/// directions on each of three rings, then, in each direction the stroke runs more than half a radius, its length that
+/// way and two radii more: the rings' sources there would read what the stroke replaces (a source can't, [`score`]).
+pub fn candidates(pts: &[(f32, f32)], r: f32) -> Vec<(f32, f32)> {
+    let mut c = Vec::with_capacity(64);
+    let dir = |i: usize| (i as f32 / 16.0 * std::f32::consts::TAU).sin_cos();
     for ring in [2.4f32, 3.2, 4.2] {
-        for i in 0..16 {
-            let a = i as f32 / 16.0 * std::f32::consts::TAU;
-            c.push((a.cos() * r * ring, a.sin() * r * ring));
+        for (sin, cos) in (0..16).map(dir) {
+            c.push((cos * r * ring, sin * r * ring));
+        }
+    }
+    for (sin, cos) in (0..16).map(dir) {
+        let along = pts.iter().map(|p| p.0 * cos + p.1 * sin);
+        let len = along.clone().fold(f32::MIN, f32::max) - along.fold(f32::MAX, f32::min);
+        if len > 0.5 * r {
+            c.push((cos * (len + 2.0 * r), sin * (len + 2.0 * r)));
         }
     }
     c
@@ -713,7 +734,10 @@ pub fn apply_around(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, l
     };
     for spot in spots {
         let Some(lay) = layout(spot, frame, w, h, ppl) else { continue };
+        // whole pixels: a patch read between pixels is a blend of four, with half the photo's grain or less (a Heal's
+        // was 0.57 of the grain around it at the median on `remove_eval`)
         let offset = lay.offset.unwrap_or_else(|| auto_source(img, &lay.pts, lay.r));
+        let offset = (offset.0.round(), offset.1.round());
         let [x0, y0, x1, y1] = lay.whole;
         let plain = Mirror { origin: (0, 0), lo, size, img: (w, h), around: None };
         if x0 >= 0 && y0 >= 0 && x1 <= w as i64 && y1 <= h as i64 {
@@ -1321,6 +1345,98 @@ mod tests {
         assert!(!reads_blob(along), "the stroke heals from {along:?}, which reads the bright patch");
         assert_eq!(scored_along(&pts, r).len(), 13);
         assert_eq!(scored_along(&pts[..1], r), vec![(180.0, 30.0)]);
+    }
+
+    /// A source is copied for what is inside it, not only for its rings (card #917: a Heal over a shadow by a portrait's
+    /// edge copied the face, whose surroundings fit the wall's). Around the spot the photo is bright on the left and dark
+    /// on the right; source A has the same rings but the opposite inside (an object), source B rings a little off and an
+    /// inside that continues them. Against the surroundings' mean alone A scored 2.0 and B 2.6.
+    #[test]
+    fn a_source_whose_inside_does_not_continue_the_surroundings_is_not_copied() {
+        let r = 10.0f32;
+        let (t, a, b) = ((100.5f32, 100.5f32), (300.5f32, 100.5f32), (100.5f32, 300.5f32));
+        let img = Rgb32f::from_fn(400, 400, |x, y| {
+            let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+            let near = |c: (f32, f32), k: f32| (x - c.0).hypot(y - c.1) < k * r;
+            let v = if near(a, 0.95) {
+                if x < a.0 { 0.05 } else { 0.5 }
+            } else if near(a, 1.8) {
+                if x < a.0 { 0.5 } else { 0.05 }
+            } else if near(b, 1.8) {
+                if x < b.0 { 0.35 } else { 0.08 }
+            } else if near(t, 1.8) {
+                if x < t.0 { 0.5 } else { 0.05 }
+            } else {
+                0.2
+            };
+            [v, v, v]
+        });
+        let none = |_: (f32, f32)| false;
+        let (sa, sb) = (score(&img, t, a, r, &none), score(&img, t, b, r, &none));
+        let (Some(sa), Some(sb)) = (sa, sb) else { panic!("both are scored: {sa:?} {sb:?}") };
+        assert!(sb < sa, "the source whose inside continues the surroundings scores {sb}, the object {sa}");
+    }
+
+    /// A long stroke never heals from under itself (card #917: a stroke down a shadow by the photo's edge copied the
+    /// shadow's lower half over its upper half, and the tone match then lit it up). Here the wall is a column with sky
+    /// either side, and the shadow runs down its middle: the only wall that fits is past the stroke's end.
+    #[test]
+    fn a_long_stroke_does_not_heal_from_under_itself() {
+        let (w, h) = (300usize, 420usize);
+        let shadow = |x: f32, y: f32| (140.0..160.0).contains(&x) && (50.0..210.0).contains(&y);
+        let img = Rgb32f::from_fn(w, h, |x, y| {
+            let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+            let v = if shadow(x, y) {
+                0.03
+            } else if (110.0..190.0).contains(&x) {
+                0.3 + 0.02 * (y * 0.9).sin()
+            } else {
+                0.9
+            };
+            [v, v, v]
+        });
+        let r = 15.0;
+        let pts: Vec<(f32, f32)> = (0..=14).map(|i| (150.0, 60.0 + i as f32 * 10.0)).collect();
+        let d = auto_source(&img, &pts, r);
+        let reads_shadow = scored_along(&pts, r).iter().any(|p| {
+            (-15..=15).any(|dy| (-15..=15).any(|dx| (dx * dx + dy * dy) as f32 <= r * r && shadow(p.0 + d.0 + dx as f32, p.1 + d.1 + dy as f32)))
+        });
+        assert!(!reads_shadow, "the stroke heals from {d:?}, under itself");
+        assert!(d.1 > 140.0 + 1.9 * r, "the stroke heals from {d:?}, not from the wall past its end");
+    }
+
+    /// A Heal copies whole pixels, so its patch keeps the photo's grain: read half a pixel off, it was a blend of two
+    /// (0.71 of the grain).
+    #[test]
+    fn a_heal_keeps_the_photos_grain() {
+        let (w, h) = (160usize, 120usize);
+        let grain = |x: usize, y: usize| {
+            let k = (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663);
+            (k.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5
+        };
+        let img = Rgb32f::from_fn(w, h, |x, y| [0.3 + 0.1 * grain(x, y); 3]);
+        let mut s = DevelopSettings::default();
+        // the source 40.5 pixels to the right
+        let spot = Spot {
+            mode: SpotMode::Heal,
+            points: vec![Point::new(60.0 / 160.0, 60.0 / 120.0)],
+            size: 12.0 / 160.0,
+            feather: 0.0,
+            source_offset: Some(Point::new(40.5 / 160.0, 0.0)),
+            ..Default::default()
+        };
+        s.spots.push(spot);
+        let frame = Frame::new(w, h, &s, true);
+        let mut out = img.clone();
+        apply(&mut out, &s.spots, &frame, frame.px_per_long(w));
+        // the grain's strength inside the spot (its middle, away from the edge match) against the photo's
+        let std = |im: &Rgb32f| {
+            let v: Vec<f32> = (52..68).flat_map(|y| (52..68).map(move |x| (x, y))).map(|(x, y)| im.get(x, y)[1]).collect();
+            let m = v.iter().sum::<f32>() / v.len() as f32;
+            (v.iter().map(|a| (a - m) * (a - m)).sum::<f32>() / v.len() as f32).sqrt()
+        };
+        let kept = std(&out) / std(&img);
+        assert!(kept > 0.9, "the healed patch has {kept} of the photo's grain");
     }
 
     /// A Remove on the picture's edge or in its corner continues the photo on every side: it works on the picture
