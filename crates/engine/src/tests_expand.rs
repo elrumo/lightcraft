@@ -527,7 +527,7 @@ fn an_outside_picture_is_refused_when_it_does_not_fit() {
     // not a picture; a picture of another shape; a painter that isn't one
     assert!(apply(&mut s, json!({"key": key, "png": b64(b"not a picture")})).contains("couldn't be read"));
     assert!(apply(&mut s, json!({"key": key, "png": b64(&png(w / 4, h, |_, _| [1, 2, 3]))})).contains("shape"));
-    assert!(apply(&mut s, json!({"key": key, "model": "migan", "png": b64(&good)})).contains("unknown painter"));
+    assert!(apply(&mut s, json!({"key": key, "model": "dall-e", "png": b64(&good)})).contains("unknown painter"));
     assert!(apply(&mut s, json!({"png": b64(&good)})).contains("key"));
     assert!(apply(&mut s, json!({"key": key})).contains("path"));
     assert!(apply(&mut s, json!({"key": key, "path": "/definitely/not/here.png"})).contains("couldn't be read"));
@@ -697,4 +697,59 @@ fn a_pasted_expand_generated_again_joins_the_paste() {
     s.execute("edit.undo", &json!({})).unwrap();
     let d = s.develop_of(ids[1]).unwrap();
     assert!(d.expand_fill.is_none() && !d.crop.expand, "one Undo takes back the paste and its fill");
+}
+
+/// A phone that leaves Generate to a computer: its canvas says in its alpha what the model paints, the computer paints
+/// it (MI-GAN when `$LIGHTCRAFT_MIGAN` names a copy) without touching its own library, and the phone stores the answer
+/// as that model's fill, as a Generate of its own would.
+#[test]
+fn a_canvas_painted_on_another_device_becomes_that_models_fill() {
+    let mut phone = Session::with_demo();
+    phone.execute("crop.expand", &json!({})).unwrap();
+    phone.execute("crop.set", &json!({"rect": [-0.2, 0.0, 1.0, 1.0]})).unwrap();
+    let c = phone.execute("crop.expandCanvas", &json!({"maxEdge": 300, "mask": true})).unwrap();
+    let (w, h, key) = (c["width"].as_u64().unwrap() as usize, c["height"].as_u64().unwrap() as usize, c["key"].as_u64().unwrap());
+    let canvas = lightcraft_codecs::decode(&unb64(c["png"].as_str().unwrap()), Default::default()).unwrap().to_srgb8();
+    // the new area is on the left, the photo on the right
+    assert_eq!((canvas.get(1, h / 2)[3], canvas.get(w - 2, h / 2)[3]), (0, 255));
+
+    // the computer refuses what it can't paint, and nothing runs
+    let mut mac = session();
+    let start = |s: &mut Session, p: serde_json::Value| s.execute("crop.paintCanvas", &p).unwrap_err().to_string();
+    assert!(start(&mut mac, json!({"model": "classic", "png": c["png"]})).contains("Classic"));
+    assert!(start(&mut mac, json!({"model": "migan", "png": b64(b"not a picture")})).contains("PNG"));
+    assert!(start(&mut mac, json!({"model": "migan", "png": b64(&png(1100, 8, |_, _| [9, 9, 9]))})).contains("at most"));
+    assert!(start(&mut mac, json!({"model": "nope", "png": c["png"]})).contains("unknown model"));
+    assert_eq!(mac.execute("crop.paintCanvasState", &json!({})).unwrap()["state"], "idle");
+
+    // its answer: blue over the new area; a diffusion model's is stored as it was painted
+    let answer = png(w, h, |x, y| {
+        let p = canvas.get(x, y);
+        if p[3] == 0 { [20, 40, 200] } else { [p[0], p[1], p[2]] }
+    });
+    let done = phone.execute("crop.applyExpandPicture", &json!({"key": key, "model": "sdxl-inpaint", "png": b64(&answer)})).unwrap();
+    assert_eq!(done["model"], "sdxl-inpaint");
+    let d = phone.develop_of(phone.active().unwrap()).unwrap();
+    assert_eq!(d.expand_fill.as_ref().map(|f| f.model.as_str()), Some("sdxl-inpaint"));
+    assert!(phone.execute("crop.applyExpandPicture", &json!({"key": key, "model": "classic", "png": b64(&answer)})).is_err());
+
+    // the whole way, with a model this machine has
+    let Some(file) = std::env::var_os("LIGHTCRAFT_MIGAN") else { return };
+    mac.set_device(computer(64, false, 16));
+    mac.install_eraser(&std::fs::read(file).unwrap()).unwrap();
+    let before = mac.develop_of(mac.active().unwrap()).unwrap();
+    mac.execute("crop.paintCanvas", &json!({"model": "migan", "png": c["png"]})).unwrap();
+    assert!(mac.execute("crop.paintCanvas", &json!({"model": "migan", "png": c["png"]})).unwrap_err().to_string().contains("already"));
+    let painted = loop {
+        let st = mac.execute("crop.paintCanvasState", &json!({})).unwrap();
+        match st["state"].as_str().unwrap() {
+            "running" => std::thread::sleep(std::time::Duration::from_millis(20)),
+            "done" => break st["png"].as_str().unwrap().to_string(),
+            other => panic!("{other}: {st}"),
+        }
+    };
+    assert_eq!(mac.execute("crop.paintCanvasState", &json!({})).unwrap()["state"], "idle");
+    assert_eq!(mac.develop_of(mac.active().unwrap()).unwrap(), before);
+    let done = phone.execute("crop.applyExpandPicture", &json!({"key": key, "model": "migan", "png": painted})).unwrap();
+    assert_eq!(done["model"], "migan");
 }

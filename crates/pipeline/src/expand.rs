@@ -589,6 +589,34 @@ impl ExpandInput {
         Some(self.with_texture(&out))
     }
 
+    /// A model's answer for this canvas painted on another device (it was sent [`Self::image`] and [`Self::known`]), as
+    /// [`Self::finish`] takes it: the photo's pixels kept, the network's structure given the photo's grain
+    /// ([`Self::with_texture`]) unless `own_detail` (a diffusion model's answer), as a Generate here does. Resized when the
+    /// other device's canvas had another size of the same shape; `None` when it is empty or of another shape (more than 2 %
+    /// off in its proportions).
+    pub fn from_painted(&self, answer: &Rgb32f, own_detail: bool) -> Option<Rgb32f> {
+        let (w, h) = self.size();
+        if answer.width == 0 || answer.height == 0 || answer.data.len() != answer.width.checked_mul(answer.height)? {
+            return None;
+        }
+        let ratio = (w as f64 / h as f64) / (answer.width as f64 / answer.height as f64);
+        if !ratio.is_finite() || (ratio - 1.0).abs() > 0.02 {
+            return None;
+        }
+        let pic = if (answer.width, answer.height) == (w, h) {
+            answer.clone()
+        } else {
+            lightcraft_raster::resample::resize(answer, w, h, lightcraft_raster::resample::Filter::Mitchell)
+        };
+        let mut out = self.image.clone();
+        for ((o, p), known) in out.data.iter_mut().zip(&pic.data).zip(&self.known) {
+            if !known {
+                *o = p.map(|v| v.clamp(0.0, 1.0));
+            }
+        }
+        Some(if own_detail { out } else { self.with_texture(&out) })
+    }
+
     /// One network pixel (the networks see the canvas at 512 pixels), in canvas pixels.
     fn network_px(&self) -> f32 {
         let (w, h) = self.size();

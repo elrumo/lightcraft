@@ -1336,12 +1336,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Generative Expand Canvas",
             [],
             None,
-            "{maxEdge?: 1024} → {photo, key, width, height, png: base64}. The area Generative Expand paints as a picture for a painter outside the engine (Apple Image Playground in a native frontend): the photo where it is, a placeholder over the new area. Its answer goes to `crop.applyExpandPicture` with the same `key`. Needs Expand on",
+            "{maxEdge?: 1024, mask?: bool} → {photo, key, width, height, png: base64}. The area Generative Expand paints as a picture for a painter outside the engine (Apple Image Playground in a native frontend, or a model of the engine's on another device): the photo where it is, a placeholder over the new area. mask: the PNG's alpha is 0 over the new area (what `crop.paintCanvas` on the other device takes). Its answer goes to `crop.applyExpandPicture` with the same `key`. Needs Expand on",
             has_active,
             |s, p| {
                 let id = active(s, "crop.expandCanvas")?;
                 let edge = p.get("maxEdge").and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok()).unwrap_or(1024);
-                let canvas = s.expand_canvas(id, edge).map_err(|e| bad("crop.expandCanvas", e))?;
+                let canvas = s.expand_canvas(id, edge, bool_or(p, "mask", false)).map_err(|e| bad("crop.expandCanvas", e))?;
                 use base64::Engine as _;
                 Ok(json!({"photo": id.0, "key": canvas.key, "width": canvas.width, "height": canvas.height, "png": base64::engine::general_purpose::STANDARD.encode(&canvas.png)}))
             }
@@ -1351,7 +1351,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Generative Expand Picture",
             [],
             None,
-            "{key, model?: \"appleCloud\", path | png: base64} → {photo, model, width, height, storedBytes}. Stores a picture of the canvas made outside the engine (see `crop.expandCanvas`) as the fill: the photo stays as it is, the new area comes from the picture in the photo's tones with the photo's grain (one undo step, \"Generative Expand\"). Refused when the crop changed since the canvas was made, or the picture isn't the canvas's shape",
+            "{key, model?: \"appleCloud\" or a Generative Expand model that painted it on another device (`crop.paintCanvas`), path | png: base64} → {photo, model, width, height, storedBytes}. Stores a picture of the canvas made outside the engine (see `crop.expandCanvas`) as the fill: the photo stays as it is, the new area comes from the picture (a model's answer as a Generate here stores it; another painter's in the photo's tones with the photo's grain) (one undo step, \"Generative Expand\"). Refused when the crop changed since the canvas was made, or the picture isn't the canvas's shape",
             has_active,
             |s, p| {
                 const C: &str = "crop.applyExpandPicture";
@@ -1371,6 +1371,48 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 .map_err(|e| bad(C, e))?;
                 serde_json::to_value(done).map_err(|e| bad(C, e.to_string()))
+            }
+        ),
+        cmd!(
+            "crop.paintCanvas",
+            "Paint Generative Expand Canvas",
+            [],
+            None,
+            "{model: \"migan\"|\"lama\"|\"sd15-inpaint\"|\"kandinsky22-inpaint\"|\"sdxl-inpaint\", png: base64, seed?: integer (default 0)} → {started: true}. Paints a canvas another device sent (its `crop.expandCanvas` with mask: true) with a model this device runs, as Generate would (seed as crop.generate's), in the background with a row in the activity stack. Nothing of this library is read or changed. Follow it with crop.paintCanvasState; the painted canvas goes back to the other device's crop.applyExpandPicture",
+            always,
+            |s, p| {
+                const C: &str = "crop.paintCanvas";
+                let m = p.get("model").and_then(Value::as_str).ok_or_else(|| bad(C, format!("`model` is required: {}", expand_ids())))?;
+                let model = crate::expand::ExpandModel::from_id(m).ok_or_else(|| bad(C, format!("unknown model `{m}` ({})", expand_ids())))?;
+                let data = p.get("png").and_then(Value::as_str).ok_or_else(|| bad(C, "`png` is required (base64)"))?;
+                use base64::Engine as _;
+                let png =
+                    base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| bad(C, format!("`png` isn't base64: {e}")))?;
+                let seed = p.get("seed").and_then(Value::as_u64).unwrap_or(0);
+                s.start_paint_canvas(model, &png, seed).map_err(|e| bad(C, e))?;
+                Ok(json!({"started": true}))
+            }
+        ),
+        cmd!(
+            "crop.paintCanvasState",
+            "Generative Expand Canvas State",
+            [],
+            None,
+            "{cancel?: bool} → {state: \"idle\"} | {state: \"running\", model, stage: starting|loading|painting|finishing, step, steps, stopping} | {state: \"done\", model, png: base64} | {state: \"failed\", error}. How painting a canvas for another device goes (crop.paintCanvas); cancel stops it. A painted canvas is handed over once",
+            always,
+            |s, p| {
+                use crate::expand::PaintState;
+                use base64::Engine as _;
+                Ok(match s.paint_canvas_state(bool_or(p, "cancel", false)) {
+                    PaintState::Idle => json!({"state": "idle"}),
+                    PaintState::Running { model, stage, step, steps, stopping } => {
+                        json!({"state": "running", "model": model, "stage": stage, "step": step, "steps": steps, "stopping": stopping})
+                    }
+                    PaintState::Done { model, png } => {
+                        json!({"state": "done", "model": model, "png": base64::engine::general_purpose::STANDARD.encode(&png)})
+                    }
+                    PaintState::Failed { error } => json!({"state": "failed", "error": error}),
+                })
             }
         ),
         // ---- HDR editing
