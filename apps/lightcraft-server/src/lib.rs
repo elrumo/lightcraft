@@ -39,6 +39,7 @@
 
 pub mod accounts;
 pub mod admin;
+pub mod ai;
 pub mod api;
 pub mod brand;
 pub mod colors;
@@ -195,6 +196,8 @@ pub struct State {
     pub(crate) video: video::Videos,
     /// Which of a user's devices shows which photo ([`presence`]).
     pub(crate) presence: presence::Presence,
+    /// Short-lived encrypted AI jobs waiting for a paired Mac.
+    pub(crate) ai: ai::Jobs,
 }
 
 /// A running server.
@@ -260,6 +263,7 @@ impl Server {
             checker: integrity::Checker::default(),
             video: video::Videos::new(&data_dir, cfg.video_encoder, cfg.video_low_priority),
             presence: presence::Presence::new(&data_dir),
+            ai: ai::Jobs::default(),
         });
         // (counted now, so the admin page has the numbers by the time anyone opens it)
         state.sizes.refresh(&state.data);

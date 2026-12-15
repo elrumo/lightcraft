@@ -12,6 +12,11 @@
 //!   worked out as the web console does ([`search`]).
 //! - `host.admin.signOut` — forget the session (the server is told, best effort).
 //! - `host.admin.session` — `{signedIn, server, user}`.
+//! - `host.ai.relay {method, path: [segment…], body?}` — not an admin call either: a route under `/api/ai/`
+//!   (a native frontend's relay of encrypted AI jobs to a paired desktop, `apps/lightcraft-server/src/ai.rs`),
+//!   sent with the sync device's own server and token, which never leave the core. Answers
+//!   `{status, body}` whatever the status (`body`: the server's JSON, or null); code `signedOut` when this
+//!   library isn't signed in to a server, `other` when the server can't be reached.
 //! - `host.sync.checkLogin {server, user, password}` — not an admin call, kept here for its worker: signs in
 //!   as a new device (`POST /api/login`) to see that the server takes the sign-in, then signs that device
 //!   out again. Answers `{user, server}`; nothing is kept, so a sheet can check before it makes a library.
@@ -57,6 +62,8 @@ pub(super) enum Kind {
     /// `GET /api/admin/search`, answered with its `progress` (signed in).
     Search,
     SignOut,
+    /// `host.ai.relay`: answered with the status and the body, whatever the status.
+    Relay,
     /// `host.sync.checkLogin`: the device the server signed in is forgotten again ([`Change::Forget`]).
     CheckLogin {
         server: String,
@@ -176,15 +183,8 @@ pub(super) fn plan(id: u64, method: &str, p: &Value, login: Option<&Login>) -> R
                 Some("DELETE") => "DELETE",
                 _ => return Err(bad(method, "`method` is GET, POST, PUT or DELETE")),
             };
-            let segments: Vec<&str> = p.get("path").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-            let declared = p.get("path").and_then(Value::as_array).map_or(0, Vec::len);
-            if segments.is_empty() || segments.len() != declared || segments.len() > MAX_SEGMENTS {
-                return Err(bad(method, "`path` is a list of 1–8 strings"));
-            }
-            if segments.iter().any(|s| s.is_empty() || *s == "." || *s == ".." || s.len() > 256) {
-                return Err(bad(method, "`path` has an empty or dotted segment"));
-            }
-            let path = segments.iter().map(|s| encode(s)).collect::<Vec<_>>().join("/");
+            let path = segments(method, p)?;
+            let first = path.split('/').next().unwrap_or_default().to_string();
             let body = match p.get("body") {
                 None | Some(Value::Null) => Body::Empty,
                 Some(b) => Body::Json(b.to_string()),
@@ -193,7 +193,7 @@ pub(super) fn plan(id: u64, method: &str, p: &Value, login: Option<&Login>) -> R
                 Some(l) => http(verb, &l.server, &path, &l.token, body),
                 None => {
                     // (before signing in the console asks whether this server still needs its setup)
-                    if !matches!(segments.first(), Some(&("state" | "setup"))) {
+                    if !matches!(first.as_str(), "state" | "setup") {
                         return Err(ErrorBody::new("unauthorized", "Sign in as an admin."));
                     }
                     let server = text(p, "server").and_then(cloud_sync::server_address).ok_or_else(|| bad(method, "missing `server`"))?;
@@ -204,6 +204,36 @@ pub(super) fn plan(id: u64, method: &str, p: &Value, login: Option<&Login>) -> R
         }
         other => Err(ErrorBody::new("unknownMethod", format!("`{other}` is not a host.admin method"))),
     }
+}
+
+/// `host.ai.relay`'s request, with the sync device's `(server, token)` (`None`: signed out).
+pub(super) fn relay_task(id: u64, p: &Value, sync: Option<(String, String)>) -> Result<Task, ErrorBody> {
+    let method = "host.ai.relay";
+    let verb = match text(p, "method") {
+        Some("GET") => "GET",
+        Some("POST") => "POST",
+        _ => return Err(bad(method, "`method` is GET or POST")),
+    };
+    let path = segments(method, p)?;
+    let (server, token) = sync.ok_or_else(|| ErrorBody::new("signedOut", "Sign in to your LightBites server to reach your Mac from anywhere."))?;
+    let body = match p.get("body") {
+        None | Some(Value::Null) => Body::Empty,
+        Some(b) => Body::Json(b.to_string()),
+    };
+    Ok(Task::Http { id, method: verb, url: format!("{server}/api/ai/{path}"), token, body, save_to: None })
+}
+
+/// A call's `path`: 1 to 8 segments, none empty or dotted, joined percent-encoded.
+fn segments(method: &str, p: &Value) -> Result<String, ErrorBody> {
+    let segments: Vec<&str> = p.get("path").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let declared = p.get("path").and_then(Value::as_array).map_or(0, Vec::len);
+    if segments.is_empty() || segments.len() != declared || segments.len() > MAX_SEGMENTS {
+        return Err(bad(method, "`path` is a list of 1–8 strings"));
+    }
+    if segments.iter().any(|s| s.is_empty() || *s == "." || *s == ".." || s.len() > 256) {
+        return Err(bad(method, "`path` has an empty or dotted segment"));
+    }
+    Ok(segments.iter().map(|s| encode(s)).collect::<Vec<_>>().join("/"))
 }
 
 /// The answer to a request, and what it does to the session.
@@ -220,6 +250,11 @@ pub(super) fn finish(kind: Kind, done: &Done) -> (Result<Value, ErrorBody>, Chan
     let misread = || ErrorBody::new("other", "The server's answer wasn't understood.");
     match kind {
         Kind::SignOut => (Ok(json!({})), Change::Clear),
+        Kind::Relay if done.status == 0 => (Err(ErrorBody::new("other", why())), Change::Keep),
+        Kind::Relay => {
+            let body = serde_json::from_str::<Value>(&done.body).unwrap_or(Value::Null);
+            (Ok(json!({"status": done.status, "body": body})), Change::Keep)
+        }
         Kind::SignIn { server, user } if ok => {
             let body = parsed().unwrap_or_default();
             match body["token"].as_str().filter(|t| !t.is_empty()) {
@@ -270,7 +305,12 @@ impl Engine {
     pub(super) fn start_admin(&mut self, id: u64, call: Option<&Sender<Event>>, method: &str, p: &Value) -> Option<Event> {
         // (signing out forgets the session before the server has heard of it)
         let login = if method == "host.admin.signOut" { self.admin.login.take() } else { self.admin.login.clone() };
-        let (kind, task) = match plan(id, method, p, login.as_ref()) {
+        let planned = if method == "host.ai.relay" {
+            relay_task(id, p, self.session.sync_credentials()).map(|task| Plan::Send(Kind::Relay, task))
+        } else {
+            plan(id, method, p, login.as_ref())
+        };
+        let (kind, task) = match planned {
             Ok(Plan::Now(v)) => return Some(Event::ok(id, v)),
             Ok(Plan::Send(kind, task)) => (kind, task),
             Err(e) => return Some(Event::err(id, e)),
@@ -368,6 +408,26 @@ mod tests {
         let (r, change) = finish(Kind::Call { signed_in: true }, &over);
         assert_eq!(r.err().map(|e| e.message), Some("Previews must be from 1 to 64".into()));
         assert_eq!(change, Change::Keep);
+    }
+
+    // The AI relay goes to `/api/ai/…` with the sync device's token, answers every status as data, and needs a sign-in
+    #[test]
+    fn the_ai_relay_uses_the_sync_sign_in_and_answers_every_status() {
+        let sync = Some(("http://nas:8080".to_string(), "device-tok".to_string()));
+        let p = json!({"method": "POST", "path": ["jobs"], "body": {"host": "h", "envelope": "e"}});
+        let task = relay_task(3, &p, sync.clone()).unwrap();
+        assert_eq!(url_and_token(&task), ("http://nas:8080/api/ai/jobs", "device-tok"));
+        let p = json!({"method": "GET", "path": ["hosts", "A/B", "jobs"]});
+        assert_eq!(url_and_token(&relay_task(3, &p, sync.clone()).unwrap()).0, "http://nas:8080/api/ai/hosts/A%2FB/jobs");
+        assert_eq!(relay_task(3, &p, None).err().map(|e| e.code), Some("signedOut".into()));
+        assert_eq!(relay_task(3, &json!({"method": "DELETE", "path": ["jobs"]}), sync.clone()).err().map(|e| e.code), Some("badParams".into()));
+        assert_eq!(relay_task(3, &json!({"method": "GET", "path": [".."]}), sync).err().map(|e| e.code), Some("badParams".into()));
+        let (gone, _) = finish(Kind::Relay, &Done { id: 3, status: 404, body: r#"{"error":"that AI job is gone"}"#.into() });
+        assert_eq!(gone.ok(), Some(json!({"status": 404, "body": {"error": "that AI job is gone"}})));
+        let (none, _) = finish(Kind::Relay, &Done { id: 3, status: 204, body: String::new() });
+        assert_eq!(none.ok(), Some(json!({"status": 204, "body": null})));
+        let (down, _) = finish(Kind::Relay, &Done::failed(3, "refused"));
+        assert_eq!(down.err().map(|e| e.code), Some("other".into()));
     }
 
     // Dotted, empty, missing and too many segments, and unknown verbs, are refused before anything is sent

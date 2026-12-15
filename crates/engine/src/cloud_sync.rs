@@ -1778,6 +1778,14 @@ impl Session {
         self.persist()
     }
 
+    /// The server address and this device's token while it is signed in (for a frontend's own server
+    /// routes, such as the AI relay, sent by the host so the token never leaves the core); `None` when
+    /// signed out.
+    pub fn sync_credentials(&self) -> Option<(String, String)> {
+        let st = self.sync.as_ref().filter(|st| !st.config.token.is_empty())?;
+        Some((st.config.server.trim_end_matches('/').to_string(), st.config.token.clone()))
+    }
+
     /// Have the server build the previews of what this device uploads (or build them here again).
     pub fn sync_server_previews(&mut self, on: bool) -> Result<()> {
         let st = self.sync.as_mut().ok_or_else(|| EngineError::Other("this library isn't synced".into()))?;

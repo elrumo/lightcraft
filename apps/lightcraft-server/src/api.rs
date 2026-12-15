@@ -399,6 +399,13 @@ fn api(st: &State, req: &mut Request, method: &Method, path: &str, q: &str) -> R
         (Method::Post, ["work", "release"]) => crate::work::release(st, req, &who.user),
         (Method::Get, ["work", "settings"]) => crate::work::settings(st, &who.user),
         (Method::Put, ["work", "settings"]) => crate::work::set_settings(st, req, &who.user),
+        // encrypted AI jobs between this user's devices; the server never opens them (see `ai`)
+        (Method::Post, ["ai", "jobs"]) => crate::ai::submit(st, req, &who.user),
+        (Method::Get, ["ai", "hosts", host, "jobs"]) => crate::ai::claim(st, &who.user, host),
+        (Method::Get, ["ai", "jobs", id]) => crate::ai::status(st, &who.user, id),
+        (Method::Post, ["ai", "jobs", id, "progress"]) => crate::ai::progress(st, req, &who.user, id),
+        (Method::Post, ["ai", "jobs", id, "result"]) => crate::ai::result(st, req, &who.user, id),
+        (Method::Post, ["ai", "jobs", id, "cancel"]) => crate::ai::cancel(st, &who.user, id),
         // which photo this device shows, and who else shows it (see `presence`)
         (Method::Post, ["presence"]) => crate::presence::heartbeat(st, req, &l, &who),
         (Method::Post, ["render"]) => render(st, req, &l, &who.user),
