@@ -733,6 +733,20 @@ fn a_canvas_painted_on_another_device_becomes_that_models_fill() {
     assert_eq!(d.expand_fill.as_ref().map(|f| f.model.as_str()), Some("sdxl-inpaint"));
     assert!(phone.execute("crop.applyExpandPicture", &json!({"key": key, "model": "classic", "png": b64(&answer)})).is_err());
 
+    // an answer that came back once another photo was open is stored on the photo it was painted for
+    let first = phone.active().unwrap();
+    phone.execute("crop.set", &json!({"rect": [-0.25, 0.0, 1.0, 1.0]})).unwrap();
+    let again = phone.execute("crop.expandCanvas", &json!({"maxEdge": 300, "mask": true})).unwrap();
+    let (aw, ah) = (again["width"].as_u64().unwrap() as usize, again["height"].as_u64().unwrap() as usize);
+    let other = phone.catalog.photos().map(|p| p.id).find(|id| *id != first).unwrap();
+    phone.execute("library.select", &json!({"ids": [other.0], "active": other.0})).unwrap();
+    assert_eq!(phone.active(), Some(other));
+    let late = json!({"key": again["key"], "model": "migan", "png": b64(&png(aw, ah, |_, _| [200, 40, 20])), "photo": first.0});
+    assert_eq!(phone.execute("crop.applyExpandPicture", &late).unwrap()["photo"], first.0);
+    assert_eq!(phone.develop_of(first).unwrap().expand_fill.as_ref().map(|f| f.model.as_str()), Some("migan"));
+    assert!(phone.develop_of(other).unwrap().expand_fill.is_none());
+    assert!(phone.execute("crop.applyExpandPicture", &json!({"key": 1, "png": b64(&answer), "photo": 999_999})).is_err());
+
     // the whole way, with a model this machine has
     let Some(file) = std::env::var_os("LIGHTCRAFT_MIGAN") else { return };
     mac.set_device(computer(64, false, 16));

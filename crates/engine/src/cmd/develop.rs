@@ -1351,11 +1351,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Generative Expand Picture",
             [],
             None,
-            "{key, model?: \"appleCloud\" or a Generative Expand model that painted it on another device (`crop.paintCanvas`), path | png: base64} → {photo, model, width, height, storedBytes}. Stores a picture of the canvas made outside the engine (see `crop.expandCanvas`) as the fill: the photo stays as it is, the new area comes from the picture (a model's answer as a Generate here stores it; another painter's in the photo's tones with the photo's grain) (one undo step, \"Generative Expand\"). Refused when the crop changed since the canvas was made, or the picture isn't the canvas's shape",
-            has_active,
+            "{key, model?: \"appleCloud\" or a Generative Expand model that painted it on another device (`crop.paintCanvas`), path | png: base64, photo?: id (default: the active photo)} → {photo, model, width, height, storedBytes}. Stores a picture of the canvas made outside the engine (see `crop.expandCanvas`) as the fill: the photo stays as it is, the new area comes from the picture (a model's answer as a Generate here stores it; another painter's in the photo's tones with the photo's grain) (one undo step, \"Generative Expand\"). `photo`: the photo the canvas was made of, for an answer that came back after another photo was opened (a device that was away). Refused when the crop changed since the canvas was made, or the picture isn't the canvas's shape",
+            always,
             |s, p| {
                 const C: &str = "crop.applyExpandPicture";
-                let id = active(s, C)?;
+                let id = match p.get("photo") {
+                    Some(v) => PhotoId(v.as_u64().ok_or_else(|| bad(C, "`photo` must be a photo id"))?),
+                    None => active(s, C)?,
+                };
                 let key = p.get("key").and_then(Value::as_u64).ok_or_else(|| bad(C, "missing `key` (from crop.expandCanvas)"))?;
                 let model = p.get("model").and_then(Value::as_str).unwrap_or("appleCloud");
                 let done = match (p.get("path").and_then(Value::as_str), p.get("png").and_then(Value::as_str)) {
