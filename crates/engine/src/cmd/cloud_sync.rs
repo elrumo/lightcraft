@@ -167,6 +167,15 @@ fn computer_name() -> Option<String> {
     None
 }
 
+fn set_server(s: &mut Session, p: &Value) -> Result<Value> {
+    let (server, fallback) = (str_param(p, "server"), str_param(p, "fallback"));
+    if server.is_none() && fallback.is_none() {
+        return Err(bad("sync.setServer", "give `server` (https://…) and/or `fallback` (a second address of the same server; empty removes it)"));
+    }
+    s.sync_set_server(server, fallback)?;
+    status(s, p)
+}
+
 fn sign_out(s: &mut Session, p: &Value) -> Result<Value> {
     s.sync_sign_out(bool_or(p, "confirm", false), bool_or(p, "force", false))?;
     // (the browser can't wait here: its requests finish on later frames)
@@ -384,6 +393,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{wait?: bool, limit?}: pull and push now (wait: run until done here; CLI / MCP)",
             signed_in,
             now
+        ),
+        cmd!(
+            "sync.setServer",
+            "Change Sync Server",
+            [],
+            None,
+            "{server?, fallback?}: change the server address without signing out (it moved or its URL changed), and/or the `fallback` one: a second address of the same server (a local one and an external one) used while the first gets no answer, the first again after a few minutes (empty `fallback` removes it); the user, the library and what waits to be sent stay",
+            pausable,
+            set_server
         ),
         cmd!("sync.pause", "Pause Syncing", ["File"], None, "{on?: bool}: stop talking to the server for now (toggle without `on`)", pausable, pause),
         cmd!(query "sync.status", "Sync Status", [], None, "{}: state (off / signedOut / idle / syncing / error), pending changes, transfers, error", always, status),

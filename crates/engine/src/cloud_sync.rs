@@ -95,6 +95,10 @@ pub const POLL: Duration = Duration::from_secs(5);
 const POLL_IDLE: Duration = Duration::from_secs(30);
 /// Longest wait between retries after a failure (network down, server away).
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// The least time between two switches of the server address (a batch of failed requests switches once).
+const SWITCH_PAUSE: Duration = Duration::from_secs(5);
+/// How long the second address is used before the first is tried again.
+const PRIMARY_RETRY: Duration = Duration::from_secs(300);
 /// A missing or failed photo file is tried again after this long.
 const BLOB_RETRY: Duration = Duration::from_secs(60);
 /// Ops per push / pull.
@@ -131,6 +135,10 @@ pub const MAX_SPACE: u32 = (1 << 21) - 1;
 pub struct SyncConfig {
     /// The server's URL (`https://photos.example.com`).
     pub server: String,
+    /// A second address of the same server (a local one at home, an external one away): used while `server` gets no
+    /// answer. Empty: none. (Written only when there is one: every other `sync.json` stays as it was.)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub fallback_server: String,
     pub user: String,
     /// This device's token; empty when signed out.
     pub token: String,
@@ -485,6 +493,10 @@ pub struct SyncState {
     /// After a failure: not before then.
     retry_at: Option<Instant>,
     backoff: Duration,
+    /// The server gets no answer at `config.server` and `config.fallback_server` is used instead (not saved: each
+    /// launch starts at the first address), and when the address last changed.
+    on_fallback: bool,
+    switched_at: Option<Instant>,
     /// Pulled during a slider drag: applied once it ends.
     held: Vec<(u64, Op)>,
     held_snapshot: Option<proto::Snapshot>,
@@ -693,6 +705,8 @@ impl SyncState {
             lively: Instant::now(),
             retry_at: None,
             backoff: Duration::from_secs(1),
+            on_fallback: false,
+            switched_at: None,
             held: Vec::new(),
             held_snapshot: None,
             needs_snapshot: false,
@@ -852,8 +866,32 @@ impl SyncState {
         !self.config.token.is_empty()
     }
 
+    /// The address requests go to now: the server's, or its second one while the first gets no answer.
+    fn address(&self) -> &str {
+        if self.on_fallback && !self.config.fallback_server.is_empty() { &self.config.fallback_server } else { &self.config.server }
+    }
+
     fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.config.server.trim_end_matches('/'))
+        format!("{}{path}", self.address().trim_end_matches('/'))
+    }
+
+    /// A request got no answer: when the server has a second address, use that one now (and the first again after
+    /// [`PRIMARY_RETRY`], see [`SyncState::prefer_first_address`]).
+    fn try_other_address(&mut self) {
+        if self.config.fallback_server.is_empty() || self.switched_at.is_some_and(|t| t.elapsed() < SWITCH_PAUSE) {
+            return;
+        }
+        self.on_fallback = !self.on_fallback;
+        self.switched_at = Some(Instant::now());
+    }
+
+    /// Back to the first address once the second has been used a while: it is the one the person gave first (a faster
+    /// local one, usually), and if it still doesn't answer the next failed request comes back here.
+    fn prefer_first_address(&mut self) {
+        if self.on_fallback && self.switched_at.is_some_and(|t| t.elapsed() >= PRIMARY_RETRY) {
+            self.on_fallback = false;
+            self.switched_at = Some(Instant::now());
+        }
     }
 
     pub(crate) fn http(&mut self, method: &'static str, path: &str, body: Body, save_to: Option<String>) -> Task {
@@ -1040,6 +1078,8 @@ impl SyncState {
             "state": self.state_with((uploads, downloads)),
             "signedIn": self.signed_in(),
             "server": self.config.server,
+            "fallbackServer": self.config.fallback_server,
+            "onFallback": self.on_fallback && !self.config.fallback_server.is_empty(),
             "user": self.config.user,
             "device": self.config.device,
             "library": self.config.library,
@@ -1549,14 +1589,22 @@ impl Session {
             })?;
         }
         let st = self.sync.get_or_insert_with(|| SyncState::new(SyncConfig::default()));
-        if !st.config.library.is_empty() && (!st.config.server.eq_ignore_ascii_case(server) || st.config.user != user) {
+        let is_second = !st.config.fallback_server.is_empty() && st.config.fallback_server.eq_ignore_ascii_case(server);
+        if !st.config.library.is_empty() && (!(st.config.server.eq_ignore_ascii_case(server) || is_second) || st.config.user != user) {
             return Err(EngineError::Other(format!(
                 "this library is a copy of {}'s library on {}: sign in there, or remove it from this device (Settings › Sync) to sign in \
                  as someone else, or use a new library for another server or user",
                 st.config.user, st.config.server
             )));
         }
-        st.config.server = server.to_string();
+        // (signing in at the library's second address keeps both addresses and uses that one)
+        if is_second {
+            st.on_fallback = true;
+            st.switched_at = Some(Instant::now());
+        } else {
+            st.config.server = server.to_string();
+            st.on_fallback = false;
+        }
         st.config.user = user.to_string();
         st.login = Some(proto::Login { user: user.to_string(), password: password.to_string(), device: device.to_string() });
         st.conflict = None;
@@ -1565,6 +1613,41 @@ impl Session {
         st.pull_at = None;
         // (the server keeps the albums now: the trips name them by id, before the documents go up)
         self.trips_follow_mode();
+        self.persist()
+    }
+
+    /// Change the address(es) of the server this library is signed in to (it moved, its URL changed, or it has a local and an
+    /// external one) without signing out: the user, this device's token, the library and what waits to be sent all stay.
+    /// `server`: the address used first; `fallback`: a second one used while the first gets no answer (empty: none).
+    /// `None` leaves each as it is. The next sync talks to the new address; a server that doesn't know this device's token
+    /// signs it out there, and signing in again as the same user goes on.
+    pub fn sync_set_server(&mut self, server: Option<&str>, fallback: Option<&str>) -> Result<()> {
+        let not_an_address = |typed: &str| EngineError::Other(format!("not a server address: `{}` (https://… or http://…)", typed.trim()));
+        let server = server.map(|t| server_address(t).ok_or_else(|| not_an_address(t))).transpose()?;
+        let fallback = match fallback.map(str::trim) {
+            Some("") => Some(String::new()),
+            Some(t) => Some(server_address(t).ok_or_else(|| not_an_address(t))?),
+            None => None,
+        };
+        let st = self.sync.as_mut().ok_or_else(|| EngineError::Other("this library isn't synced".into()))?;
+        if st.config.leaving {
+            return Err(EngineError::Other("this library is signing out: wait until it has, or cancel it in Settings › Sync".into()));
+        }
+        if let Some(server) = server {
+            st.config.server = server;
+        }
+        if let Some(fallback) = fallback {
+            st.config.fallback_server = fallback;
+        }
+        // (a second address that is the first one is none)
+        if st.config.fallback_server.eq_ignore_ascii_case(&st.config.server) {
+            st.config.fallback_server.clear();
+        }
+        st.on_fallback = false;
+        st.switched_at = None;
+        st.error = None;
+        // (what failed at the old address is tried at the new one now)
+        self.sync_soon();
         self.persist()
     }
 
@@ -1783,7 +1866,7 @@ impl Session {
     /// signed out.
     pub fn sync_credentials(&self) -> Option<(String, String)> {
         let st = self.sync.as_ref().filter(|st| !st.config.token.is_empty())?;
-        Some((st.config.server.trim_end_matches('/').to_string(), st.config.token.clone()))
+        Some((st.address().trim_end_matches('/').to_string(), st.config.token.clone()))
     }
 
     /// Have the server build the previews of what this device uploads (or build them here again).
@@ -1872,6 +1955,7 @@ impl Session {
         // (first: the piece moved goes out with this tick's push)
         self.process_update_step();
         let Some(mut st) = self.sync.take() else { return Vec::new() };
+        st.prefer_first_address();
         let revision = self.catalog.revision;
         self.media.thumb_tick = self.media.thumb_tick.wrapping_add(1);
         if self.interaction.is_none() {
@@ -2454,7 +2538,16 @@ impl Session {
         if st.control.as_ref().is_some_and(|(id, _)| *id == done.id) {
             if let Some((_, c)) = st.control.take() {
                 step = (c.name(), "");
+                let was_second = st.on_fallback;
+                // (no answer from the server: its other address, if it has one, is tried next, without the wait of a failure)
+                if done.status == 0 {
+                    st.try_other_address();
+                }
                 self.control_done(&mut st, c, &done);
+                if st.on_fallback != was_second {
+                    st.retry_at = None;
+                    st.backoff = Duration::from_secs(1);
+                }
             }
         } else if let Some(aux) = st.aux.remove(&done.id) {
             step.0 = "vision";

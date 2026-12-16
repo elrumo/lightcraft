@@ -3589,3 +3589,59 @@ fn a_catalog_log_that_lost_pulled_changes_reads_the_library_again() {
     assert_eq!(b.catalog.photo(ids[0]).unwrap().rating, 5);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn the_server_address_changes_without_signing_out() {
+    let mut f = Fake::new();
+    let (mut a, _root, ids) = first_device("set_server", &mut f);
+    // typed loosely, kept tidily; the user, the token and the library stay
+    let st = a.execute("sync.setServer", &json!({"server": "Photos.Example.com:8443"})).unwrap();
+    assert_eq!((&st["server"], &st["user"], &st["signedIn"]), (&json!("https://photos.example.com:8443"), &json!("ann"), &json!(true)), "{st}");
+    // not an address: refused, and the address stays
+    assert!(a.execute("sync.setServer", &json!({"server": "not an address"})).is_err());
+    assert!(a.execute("sync.setServer", &json!({})).is_err());
+    assert_eq!(a.execute("sync.status", &json!({})).unwrap()["server"], "https://photos.example.com:8443");
+    // the server is back at its first address: an edit made meanwhile reaches it, without signing in again
+    a.execute("sync.setServer", &json!({"server": "http://fake/"})).unwrap();
+    a.selection = crate::Selection::single(ids[0]);
+    a.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    let st = sync(&mut a, &mut f);
+    assert_eq!((&st["state"], &st["server"]), (&json!("idle"), &json!("http://fake")), "{st}");
+    assert_eq!(f.core.catalog().photo(ids[0]).unwrap().develop.light.exposure, 0.5);
+    assert_eq!(f.core.catalog().len(), 2);
+}
+
+/// The server's two addresses: `http://fake` is the first, `http://backup` the second (the same server); with `first_up`
+/// off nothing answers at the first.
+fn reach(t: &Task, f: &mut Fake, first_up: bool) -> Done {
+    let Task::Http { id, url, .. } = t else { return f.handle(t) };
+    if url.starts_with("http://fake") && !first_up {
+        return Done::failed(*id, "no route to host");
+    }
+    let Some(rest) = url.strip_prefix("http://backup") else { return f.handle(t) };
+    let mut t = t.clone();
+    if let Task::Http { url, .. } = &mut t {
+        *url = format!("http://fake{rest}");
+    }
+    f.handle(&t)
+}
+
+#[test]
+fn a_second_address_takes_over_while_the_first_gets_no_answer() {
+    let mut f = Fake::new();
+    let (mut a, _root, ids) = first_device("fallback", &mut f);
+    let st = a.execute("sync.setServer", &json!({"fallback": "http://backup/"})).unwrap();
+    assert_eq!((&st["server"], &st["fallbackServer"], &st["onFallback"]), (&json!("http://fake"), &json!("http://backup"), &json!(false)), "{st}");
+    // the first address stops answering: the edit goes out through the second, without signing in again
+    a.selection = crate::Selection::single(ids[0]);
+    a.execute("develop.set", &json!({"control": "light.exposure", "value": 0.75})).unwrap();
+    let st = a.sync_now_with(10_000, &mut |t| reach(t, &mut f, false));
+    assert_eq!((&st["state"], &st["onFallback"], &st["signedIn"]), (&json!("idle"), &json!(true), &json!(true)), "{st}");
+    assert_eq!(f.core.catalog().photo(ids[0]).unwrap().develop.light.exposure, 0.75);
+    // no second address: the same failure is only an error
+    a.execute("sync.setServer", &json!({"fallback": ""})).unwrap();
+    a.execute("develop.set", &json!({"control": "light.exposure", "value": 0.25})).unwrap();
+    let st = a.sync_now_with(10_000, &mut |t| reach(t, &mut f, false));
+    assert_eq!(st["state"], "error", "{st}");
+    assert_eq!(st["fallbackServer"], "");
+}

@@ -365,6 +365,15 @@ The device is listed on the server under the computer's name (`$LIGHTCRAFT_DEVIC
 Users and devices are managed on the server: on [the admin page](#the-admin-page) or from its command line
 (`user add / passwd / admin / remove / list`, `device list / revoke`, `gc`; see the table above).
 
+### When the server's address changes, or it has two
+
+`sync.setServer {server?, fallback?}` changes the address a signed-in library syncs with, without signing out: the user,
+this device's token, the library and what waits to be sent stay. If the address is a different server in fact, it doesn't
+know the token and signs the device out, and signing in again as the same user goes on. `fallback` is a second address of
+the same server (a local one at home, an external one away; empty removes it). When a request to the first gets no answer
+(no connection, not an HTTP error), the next ones go to the second; the first is tried again after five minutes, or at
+once by setting it again. Signing in again may use either address. `sync.status` has `fallbackServer` and `onFallback`.
+
 ### A web build on another site
 
 The server serves the web build itself, at its own address, and that needs nothing more. A web build hosted somewhere
