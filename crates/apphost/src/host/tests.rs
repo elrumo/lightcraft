@@ -1692,6 +1692,9 @@ fn an_engine_left_alone_sleeps_longer_and_still_answers() {
     assert_eq!(tick_wait(false, 0), IDLE_TICK);
     assert_eq!(tick_wait(false, SLEEPY_AFTER - 1), IDLE_TICK);
     assert_eq!(tick_wait(false, SLEEPY_AFTER), SLEEPY_TICK);
+    assert_eq!(tick_wait(false, DEEP_AFTER - 1), SLEEPY_TICK);
+    assert_eq!(tick_wait(false, DEEP_AFTER), DEEP_TICK);
+    assert_eq!(tick_wait(true, DEEP_AFTER), BUSY_TICK);
     let h = demo();
     // (the demo's thumbnails and first state settle, then SLEEPY_AFTER idle ticks pass)
     std::thread::sleep(IDLE_TICK * (SLEEPY_AFTER + 8));

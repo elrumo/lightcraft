@@ -4,7 +4,7 @@
 //! the activity stack, issue #345), or inline with `wait` (CLI, MCP, tests).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
@@ -45,13 +45,42 @@ pub struct PreviewBuild {
     pub order: Vec<u64>,
     pub focus: AtomicUsize,
     pub backward: AtomicBool,
+    /// A background build's: why the device's background work waits now (`Vision::device_hold`, Low Power Mode or
+    /// heat, card #516). It waits between photos while it does, as indexing does ([`PreviewBuild::wait_while_held`]).
+    pub hold: Option<Arc<AtomicU8>>,
     /// Test-only: the gate this build's lanes wait at before a photo's first render (see
     /// [`test_gate`]). Captured by `build` on the calling thread; production builds never have one.
     #[cfg(test)]
     pub(crate) gate: Option<Arc<test_gate::PreviewGate>>,
 }
 
+/// How often a held background build looks again whether it may go on (or was stopped).
+const HOLD_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl PreviewBuild {
+    /// Waits while the device saves power or cools down ([`PreviewBuild::hold`]), its row saying so; between photos, never
+    /// inside one. `true`: the build was stopped meanwhile.
+    fn wait_while_held(&self, task: Option<&TaskGuard>) -> bool {
+        let Some(hold) = &self.hold else { return false };
+        let mut said = false;
+        while let Some(why) = crate::vision::Hold::from_u8(hold.load(Ordering::Relaxed)) {
+            if self.cancel.load(Ordering::Relaxed) {
+                return true;
+            }
+            if !said {
+                said = true;
+                if let Some(task) = task {
+                    task.detail(why.detail());
+                }
+            }
+            std::thread::sleep(HOLD_LOOK);
+        }
+        if said && let Some(task) = task {
+            task.detail("");
+        }
+        self.cancel.load(Ordering::Relaxed)
+    }
+
     pub fn json(&self) -> Value {
         json!({
             "total": self.total,
@@ -409,8 +438,9 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
             if state.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            // the background preparation waits while the photo on screen is being made
-            if state.background && crate::prep::wait_for_foreground(&state.cancel) {
+            // the background preparation waits while the photo on screen is being made, and while the device saves power
+            // or cools down
+            if state.background && (crate::prep::wait_for_foreground(&state.cancel) || state.wait_while_held(task)) {
                 break;
             }
             let next = {
@@ -520,7 +550,8 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     let previous = s.preview_build.clone();
     let order = jobs.iter().map(|j| j.0).collect();
     #[cfg_attr(not(test), allow(unused_mut))]
-    let mut build_state = PreviewBuild { total: jobs.len(), background, order, ..Default::default() };
+    let mut build_state =
+        PreviewBuild { total: jobs.len(), background, order, hold: background.then(|| s.vision.device_hold.clone()), ..Default::default() };
     #[cfg(test)]
     {
         build_state.gate = gate;
@@ -697,7 +728,9 @@ fn smart_run(
     }
     for (id, path, source, look, original) in jobs {
         // (a background job also waits while the photo on screen is being made)
-        if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed) || (st.background && crate::prep::wait_for_foreground(&st.cancel))) {
+        if state.is_some_and(|(st, task)| {
+            st.cancel.load(Ordering::Relaxed) || (st.background && (crate::prep::wait_for_foreground(&st.cancel) || st.wait_while_held(Some(task))))
+        }) {
             break;
         }
         let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -893,14 +926,15 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
         })
         .collect();
     let activity = s.activity.clone();
+    let hold = s.vision.device_hold.clone();
     std::thread::Builder::new()
         .name("lc-smart-look".into())
         .spawn(move || match low_priority_pool() {
             // (the decodes' and encodes' rayon work stays on the pool's lowered threads, not the global pool's)
-            Some(pool) => pool.install(|| refresh_stale(&dir, jobs, &activity)),
+            Some(pool) => pool.install(|| refresh_stale(&dir, jobs, &activity, hold)),
             None => {
                 lower_priority();
-                refresh_stale(&dir, jobs, &activity);
+                refresh_stale(&dir, jobs, &activity, hold);
             }
         })
         .map_err(|e| log::warn!("smart previews: could not start the look refresh: {e}"))
@@ -929,7 +963,7 @@ fn low_priority_pool() -> Option<rayon::ThreadPool> {
 
 /// The body of [`refresh_stale_smart_previews`]: rebuild the stale proxies among `jobs`.
 #[cfg(not(target_arch = "wasm32"))]
-fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>, activity: &crate::activity::Activity) {
+fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>, activity: &crate::activity::Activity, hold: Arc<AtomicU8>) {
     let stale: Vec<SmartJob> = jobs
         .into_iter()
         .map(|(id, path, source, look, original)| (id, crate::smart::existing_file_path(dir, path), source, look, original))
@@ -937,7 +971,7 @@ fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>, activity: &crate::a
         .collect();
     if !stale.is_empty() {
         // (a background build: the activity stack's row and ✕, and it gives way to the photo on screen)
-        let state = PreviewBuild { total: stale.len(), what: "smart previews", background: true, ..Default::default() };
+        let state = PreviewBuild { total: stale.len(), what: "smart previews", background: true, hold: Some(hold), ..Default::default() };
         let task = task_for(activity, &state);
         // `custom`: the folder is there already, and must not be recreated if it went away since
         match smart_run(dir, true, false, stale, Some((&state, &task))) {

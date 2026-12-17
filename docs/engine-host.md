@@ -16,9 +16,12 @@ frontend that is not Rust. The egui apps call `apphost` directly; a native app r
   interface, the edit in hand and the system's own background work keep theirs; a desktop's at the lowest priority
   (`index_lowest`), on Apple silicon its efficiency cores, for a quarter of the energy. It waits between photos while
   the device is in Low Power Mode or hot (thermal state serious or worse), as the frontend reports with
-  `vision.setHelperConditions`. A frontend may read the text in photos with the system's own models
-  (`vision::set_host_text_reader`): that index is then the device's alone. A phone's host keeps those models in
-  `Library/Caches/LightCraft/models/siglip2` (`apphost::startup::vision_models_dir`), for a build with their code.
+  `vision.setHelperConditions`, and so do the background preview builds; the host's thread looks at a held run no more
+  often than at an idle one. Left alone, that thread looks around every 250 ms, then every second, then (after about
+  20 s with nothing asked, said or running) every 4 s; a request wakes it at once. A frontend may read the text in
+  photos with the system's own models (`vision::set_host_text_reader`): that index is then the device's alone. A
+  phone's host keeps those models in `Library/Caches/LightCraft/models/siglip2` (`apphost::startup::vision_models_dir`),
+  for a build with their code.
 - **Messages, not calls.** The frontend sends JSON requests and reads JSON events from a queue it polls on a thread of
   its own. Commands go through `Session::execute`, the entry point every frontend uses, so a frontend gets every engine
   command without binding code per command.

@@ -252,6 +252,8 @@ fn indexing_waits_while_the_device_saves_power_or_cools_down() {
     std::thread::sleep(Duration::from_millis(400));
     let job = s.vision.job().unwrap().clone();
     assert_eq!(job.done.load(Relaxed), 0, "nothing while held");
+    // (a frontend's host needn't look at a held run often)
+    assert!(s.vision.busy() && s.vision.held());
     s.vision_poll();
     let detail = |s: &Session| s.activity.list().into_iter().find(|t| t.kind == "index").map(|t| t.detail);
     assert_eq!(detail(&s).as_deref(), Some("Paused in Low Power Mode"));
@@ -261,6 +263,7 @@ fn indexing_waits_while_the_device_saves_power_or_cools_down() {
     s.vision_poll();
     assert_eq!((job.done.load(Relaxed), detail(&s).as_deref()), (0, Some("Paused while the device cools down")));
     s.execute("vision.setHelperConditions", &json!({"thermal": 1})).unwrap();
+    assert!(!s.vision.held());
     let end = Instant::now() + Duration::from_secs(120);
     while !job.finished.load(Relaxed) {
         assert!(Instant::now() < end, "the run went on by itself");

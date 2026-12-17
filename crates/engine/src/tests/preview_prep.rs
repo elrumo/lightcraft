@@ -346,6 +346,32 @@ fn marking_a_photo_prepares_it_in_the_marked_scope() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Card #516: the background preparation waits between photos while the device is in Low Power Mode (or hot), as its
+/// own indexing does, its row saying why, and goes on by itself after.
+#[test]
+fn the_background_build_waits_while_the_device_saves_power() {
+    let (mut s, root, ids) = library("low-power", 3);
+    s.execute("vision.setHelperConditions", &json!({"lowPower": true})).unwrap();
+    s.execute("library.buildPreviews", &json!({"ids": ids_json(&ids), "edge": 300, "background": true})).unwrap();
+    let bg = s.preview_build.clone().unwrap();
+    let paused = |s: &Session| s.activity.list().iter().any(|t| t.detail == "Paused in Low Power Mode");
+    // (another test's hold on the photo on screen can come first: up to 30 s for the row to say it)
+    for _ in 0..1500 {
+        if paused(&s) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(paused(&s), "{:?}", s.activity.list());
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert_eq!(bg.done.load(Ordering::Relaxed), 0, "nothing built while held");
+    s.execute("vision.setHelperConditions", &json!({})).unwrap();
+    assert!(wait_finished(&bg), "it goes on by itself");
+    assert_eq!(bg.done.load(Ordering::Relaxed), 3);
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Waits (up to 30 s) for a build's workers to finish.
 fn wait_finished(b: &crate::cmd::previews::PreviewBuild) -> bool {
     for _ in 0..1500 {

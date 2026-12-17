@@ -256,7 +256,7 @@ impl Hold {
         }
     }
 
-    fn from_u8(v: u8) -> Option<Hold> {
+    pub(crate) fn from_u8(v: u8) -> Option<Hold> {
         [Hold::LowPower, Hold::Hot].into_iter().find(|h| *h as u8 == v)
     }
 
@@ -436,6 +436,9 @@ pub struct Vision {
     /// silicon only the efficiency cores take them. For a host whose owner isn't waiting for the index (a desktop):
     /// an M1 Max did a model's work there for a quarter of the energy, at seventeen times the time (card #516).
     pub index_lowest: bool,
+    /// Why this device's background work waits now ([`Hold`] as a number, 0: it doesn't), set with the indexing's own
+    /// (`vision.setHelperConditions`): the background preview builds hold on it too ([`crate::cmd::previews::PreviewBuild::hold`]).
+    pub(crate) device_hold: Arc<AtomicU8>,
     /// Read the text in photos with a frontend's reader when it supplies one ([`set_host_text_reader`]): the engine
     /// host's sessions. Off (tests, the CLI), the process-wide reader is not looked at.
     pub use_host_reader: bool,
@@ -555,6 +558,7 @@ impl Default for Vision {
             helper_once: Vec::new(),
             index_threads: None,
             index_lowest: false,
+            device_hold: Arc::default(),
             use_host_reader: false,
             helper_usage: HelperUsage::Auto,
             helper_conditions: HelperConditions::default(),
@@ -705,6 +709,12 @@ impl Vision {
     /// Whether indexing or a search is running.
     pub fn busy(&self) -> bool {
         self.shared.busy.load(Ordering::SeqCst) > 0
+    }
+
+    /// Whether indexing waits now (this device is in Low Power Mode or hot, `vision.setHelperConditions`): a run that is
+    /// going does nothing until that ends, so nothing in it needs looking at often.
+    pub fn held(&self) -> bool {
+        self.shared.hold().is_some()
     }
 
     /// Whether a search is running.

@@ -81,6 +81,11 @@ const IDLE_TICK: Duration = Duration::from_millis(250);
 /// gets through at once, and puts the thread back on [`IDLE_TICK`].
 const SLEEPY_TICK: Duration = Duration::from_secs(1);
 const SLEEPY_AFTER: u32 = 8;
+/// …and once that has lasted [`DEEP_AFTER`] ticks in all (about 20 s): an app left open on its grid woke the processor
+/// once a second here for as long as it stayed open (card #938). Work that ends on its own thread without waking this
+/// one (no request, no task row) is seen up to this late.
+const DEEP_TICK: Duration = Duration::from_secs(4);
+const DEEP_AFTER: u32 = SLEEPY_AFTER + 20;
 /// The least time between two `activity` events that only move progress (a row that starts or ends goes at once).
 const ACTIVITY_EVERY: Duration = Duration::from_millis(100);
 
@@ -198,11 +203,19 @@ enum Msg {
 fn tick_wait(busy: bool, quiet: u32) -> Duration {
     if busy {
         BUSY_TICK
+    } else if quiet >= DEEP_AFTER && deep_sleep() {
+        DEEP_TICK
     } else if quiet >= SLEEPY_AFTER {
         SLEEPY_TICK
     } else {
         IDLE_TICK
     }
+}
+
+/// [`DEEP_TICK`] is on unless `LIGHTCRAFT_DEEP_IDLE=0` (read once): the switch an energy comparison of the two runs on.
+fn deep_sleep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LIGHTCRAFT_DEEP_IDLE").is_none_or(|v| v != "0"))
 }
 
 /// The event queue: the engine thread pushes, [`Host::poll`] drains.
@@ -1803,7 +1816,10 @@ impl Engine {
         if (!self.mobile || self.in_front) && self.session.vision_catch_up() {
             self.busy = true;
         }
-        if self.session.vision.busy() || self.session.vision.searching() {
+        // (a run held for Low Power Mode or heat only waits: looked at every BUSY_TICK, it kept the engine thread at a
+        // render's pace for as long as the device saved power or stayed hot, card #938)
+        let vision = &self.session.vision;
+        if (vision.busy() && !vision.held()) || vision.searching() {
             self.busy = true;
         }
     }
