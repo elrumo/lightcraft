@@ -251,6 +251,7 @@ craft-raw = { path = "third_party/craft-libs/crates/raw" }
 craft-tiff = { path = "third_party/craft-libs/crates/tiff" }
 craft-heif = { path = "third_party/craft-libs/crates/heif" }
 craft-metadata = { path = "third_party/craft-libs/crates/metadata" }
+craft-jpeg = { path = "third_party/craft-libs/crates/jpeg" }
 
 # Keep the complete egui family and native event bridge on reviewed fork commits.
 

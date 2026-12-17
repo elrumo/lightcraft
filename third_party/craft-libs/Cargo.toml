@@ -1,9 +1,10 @@
 # The craft-libs crates this fork patches (storytold/craft-libs based on c7a872e2f24b2c0d9aa78f25c83f342be26fcad3, refreshed through 892ef9116c432d7afb5c08aba93e93a4e0b1548f),
-# with the fork's own decoder and metadata work ported on top. LightCraft's root Cargo.toml points the
-# craft-libs git dependencies of these four crates here through [patch]; see README.md.
+# with the fork's own decoder and metadata work ported on top, and craft-jpeg (rev 23acc704933a9a5619a5cd1cddc9bb1fb5a9b2d3)
+# with a faster encoder. LightCraft's root Cargo.toml points the craft-libs git dependencies of these five crates
+# here through [patch]; see README.md.
 [workspace]
 resolver = "3"
-members = ["crates/raw", "crates/tiff", "crates/heif", "crates/metadata"]
+members = ["crates/raw", "crates/tiff", "crates/heif", "crates/metadata", "crates/jpeg"]
 
 [workspace.package]
 version = "0.1.0"
