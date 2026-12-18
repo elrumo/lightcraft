@@ -674,7 +674,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Brush Stroke At",
             [],
             None,
-            "{at: [x,y], reach?: long-edge units (0)} → {mask, component, stroke} | null the selected mask's painted brush stroke under `at` (its dabs' radius plus `reach`), the last painted first; strokes that erase are passed over",
+            "{at: [x,y], reach?: long-edge units (0)} → {mask, component, stroke} | null the selected mask's painted brush stroke under `at` (its dabs' radius plus `reach`), the last painted first, one that erases as one that paints",
             has_active,
             |s, p| {
                 let c = "mask.strokeAt";

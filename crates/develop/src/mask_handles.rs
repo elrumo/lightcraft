@@ -213,7 +213,7 @@ pub fn grab(masks: &[Mask], active: Option<u32>, at: Point, reach: f64, long: (f
 }
 
 /// The painted brush stroke of `mask` under `at`, the last painted first: (component, stroke). A stroke covers what its
-/// dabs' radius (`size`, long-edge units) reaches from its line, plus `reach`; strokes that erase are passed over.
+/// dabs' radius (`size`, long-edge units) reaches from its line, plus `reach`. A stroke that erases is picked as one that paints.
 pub fn stroke_at(mask: &Mask, at: Point, reach: f64, long: (f64, f64)) -> Option<(usize, usize)> {
     // the distance from `at` to the segment a–b, in long-edge units
     let dist = |a: &Point, b: &Point| {
@@ -226,7 +226,7 @@ pub fn stroke_at(mask: &Mask, at: Point, reach: f64, long: (f64, f64)) -> Option
         let MaskShape::Brush { strokes } = &c.shape else { return None };
         let hit = |st: &crate::BrushStroke| {
             // each point to the next, and the last to itself (a dab of one point)
-            !st.erase && st.points.iter().zip(st.points.iter().skip(1).chain(st.points.last())).any(|(a, b)| dist(a, b) <= st.size + reach)
+            st.points.iter().zip(st.points.iter().skip(1).chain(st.points.last())).any(|(a, b)| dist(a, b) <= st.size + reach)
         };
         strokes.iter().rposition(hit).map(|k| (ci, k))
     })
@@ -350,8 +350,8 @@ mod tests {
         assert_eq!(stroke_at(&m, Point::new(0.5, 0.5), 0.0, long), Some((0, 1)));
         // a dab of one point, in a later part
         assert_eq!(stroke_at(&m, Point::new(0.92, 0.9), 0.0, long), Some((1, 0)));
-        // a stroke that erases is passed over: the paint under it is picked
-        assert_eq!(stroke_at(&m, Point::new(0.2, 0.52), 0.0, long), Some((0, 0)));
+        // a stroke that erases is picked too, over the paint under it
+        assert_eq!(stroke_at(&m, Point::new(0.2, 0.52), 0.0, long), Some((1, 1)));
         // outside every stroke nothing, unless the finger's reach takes it
         assert_eq!(stroke_at(&m, Point::new(0.3, 0.6), 0.0, long), None);
         assert_eq!(stroke_at(&m, Point::new(0.3, 0.6), 0.06, long), Some((0, 0)));
