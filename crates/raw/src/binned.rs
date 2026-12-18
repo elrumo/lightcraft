@@ -141,6 +141,35 @@ impl RawImage {
                 }
             }
             let py = (c.y + by * k) % ph;
+            if k.is_multiple_of(pw) {
+                // Every block of the row has the same layout (Bayer binned by an even k): each sample position is
+                // gathered for all the blocks at once and added to its colour's sums, a loop that vectorises. Each
+                // block takes its samples in the order the loop below does, so its sums and maxima are the same (HB-936).
+                let (layout, inv) = &layouts[py * pw + c.x % pw];
+                let mut plane = vec![0f32; bw];
+                let mut sums = [vec![0f32; bw], vec![0f32; bw], vec![0f32; bw]];
+                let mut maxs = [vec![f32::MIN; bw], vec![f32::MIN; bw], vec![f32::MIN; bw]];
+                for (t, &col) in layout.iter().enumerate() {
+                    let src = rows.get((t / k) * wlen + t % k..).unwrap_or_default();
+                    for (p, &v) in plane.iter_mut().zip(src.iter().step_by(k)) {
+                        *p = v;
+                    }
+                    let (Some(sum), Some(max)) = (sums.get_mut(usize::from(col)), maxs.get_mut(usize::from(col))) else { continue };
+                    for ((s, m), &v) in sum.iter_mut().zip(max.iter_mut()).zip(&plane) {
+                        *s += v;
+                        *m = m.max(v);
+                    }
+                }
+                for (bx, (px, m)) in row.iter_mut().zip(mrow.iter_mut()).enumerate() {
+                    for ch in 0..3 {
+                        let (sum, max) = (sums[ch][bx], maxs[ch][bx]);
+                        let clipped = max >= clip;
+                        px[ch] = if clipped && keep_max { max } else { sum * inv[ch] };
+                        *m |= u8::from(clipped) << ch;
+                    }
+                }
+                return;
+            }
             for (bx, (px, m)) in row.iter_mut().zip(mrow.iter_mut()).enumerate() {
                 let (layout, inv) = &layouts[py * pw + (c.x + bx * k) % pw];
                 let (mut sum, mut max) = ([0f32; 3], [f32::MIN; 3]);
@@ -284,6 +313,53 @@ mod tests {
             opcodes: OpcodeLists::default(),
             metadata: Metadata::default(),
             lens_metadata: Default::default(),
+        }
+    }
+
+    // Blocks that share one layout are binned a whole row at once (HB-936): each block's means, maxima and clip bits
+    // are those of its own samples taken in order, bit for bit, at every phase of the pattern and of the crop.
+    #[test]
+    fn the_row_binning_matches_block_by_block() {
+        let (w, h) = (53usize, 41usize);
+        let cases: [(Cfa, &[usize]); 3] =
+            [(Cfa::bayer("RGGB").unwrap(), &[2, 4, 6, 8]), (Cfa::bayer("GBRG").unwrap(), &[2, 4]), (Cfa::xtrans(), &[6])];
+        for (cfa, ks) in cases {
+            let data = (0..w * h).map(|i| ((i * 7919) % 1013) as f32 / 1000.0).collect();
+            let mut raw = raw_from(&Normalized { width: w, height: h, cpp: 1, data, cfa: Some(cfa.clone()) }, 512.0, 16383.0);
+            for crop in [Rect::new(0, 0, w, h), Rect::new(3, 1, 45, 37), Rect::new(2, 5, 47, 30)] {
+                raw.crop = crop;
+                let norm = raw.normalized().unwrap();
+                for &k in ks {
+                    for keep_max in [false, true] {
+                        let (img, mask) = raw.bin(k, 0.99, keep_max).unwrap().unwrap();
+                        let (bw, bh) = (crop.width / k, crop.height / k);
+                        assert_eq!((img.width, img.height), (bw, bh));
+                        for by in 0..bh {
+                            for bx in 0..bw {
+                                let (mut sum, mut max, mut count) = ([0f32; 3], [f32::MIN; 3], [0u32; 3]);
+                                for dy in 0..k {
+                                    for dx in 0..k {
+                                        let (x, y) = (crop.x + bx * k + dx, crop.y + by * k + dy);
+                                        let (col, v) = (cfa.color_at(x, y).min(2) as usize, norm.data[y * w + x]);
+                                        sum[col] += v;
+                                        max[col] = max[col].max(v);
+                                        count[col] += 1;
+                                    }
+                                }
+                                let (mut want, mut bits) = ([0f32; 3], 0u8);
+                                for ch in 0..3 {
+                                    let clipped = max[ch] >= 0.99;
+                                    want[ch] = if clipped && keep_max { max[ch] } else { sum[ch] * (1.0 / count[ch].max(1) as f32) };
+                                    bits |= u8::from(clipped) << ch;
+                                }
+                                let at = format!("{cfa:?} k {k} keep_max {keep_max} crop {crop:?} block {bx},{by}");
+                                assert_eq!(img.get(bx, by).map(f32::to_bits), want.map(f32::to_bits), "{at}");
+                                assert_eq!(mask[by * bw + bx], bits, "{at}");
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

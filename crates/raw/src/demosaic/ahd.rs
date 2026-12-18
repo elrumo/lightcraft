@@ -64,10 +64,30 @@ fn lab(p: [f32; 3]) -> [f32; 3] {
     let z = (0.0193 * p[0] + 0.1192 * p[1] + 0.9505 * p[2]) / 1.08883;
     #[inline]
     fn f(t: f32) -> f32 {
-        if t > 0.008856 { t.cbrt() } else { 7.787 * t + 16.0 / 116.0 }
+        // (both sides computed and one taken: no branch, so the loop over a row vectorises)
+        let (root, line) = (if t == f32::INFINITY { t } else { cbrt(t) }, 7.787 * t + 16.0 / 116.0);
+        if t > 0.008856 { root } else { line }
     }
     let (fx, fy, fz) = (f(x), f(y), f(z));
     [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+/// `t.cbrt()` for a finite `t` above 0.008856, the cube roots [`lab`] takes, without a call to the system's maths
+/// library (HB-936): a first guess from the bits (a third of the exponent), two Newton steps in `f32` and one Halley
+/// step in `f64`, rounded once. Every `f32` in that range gives the same bits as `f32::cbrt` (checked on all of them,
+/// macOS 27), and the arithmetic inlines, so [`tile`]'s loop over a row of Lab vectorises. Any other `t` (NaN, below
+/// zero) gives a number that is not its cube root, but never panics; [`lab`] doesn't take it.
+#[inline]
+fn cbrt(t: f32) -> f32 {
+    // (127 − 127/3 − 0.0331) · 2²³: a third of the bits carries a third of the exponent's bias; this puts the rest back,
+    // less 0.0331 for the mantissa's
+    const GUESS: u32 = 709_958_130;
+    let mut y = f32::from_bits(t.to_bits() / 3 + GUESS);
+    y = (2.0 * y + t / (y * y)) * (1.0 / 3.0);
+    y = (2.0 * y + t / (y * y)) * (1.0 / 3.0);
+    let (y, t) = (f64::from(y), f64::from(t));
+    let y3 = y * y * y;
+    (y * (y3 + 2.0 * t) / (2.0 * y3 + t)) as f32
 }
 
 fn tile(m: &Mosaic, x0: usize, y0: usize, tw: usize, th: usize) -> Vec<[f32; 3]> {
@@ -113,12 +133,10 @@ fn tile(m: &Mosaic, x0: usize, y0: usize, tw: usize, th: usize) -> Vec<[f32; 3]>
         gv[i] = super::clamp_between(est, u, d);
     }
     // 2. full candidates, and 3. their Lab
-    // (`p` with channel `c` set to `v`, in registers: writing channels through an index and reading the pixel
-    // back for its Lab stalled on store forwarding)
+    // (`p` with channel `c` set to `v`, in registers: writing channels through an index stalled on store forwarding)
     let set = |p: [f32; 3], c: u8, v: f32| [if c == 0 { v } else { p[0] }, if c == 1 { v } else { p[1] }, if c >= 2 { v } else { p[2] }];
     let complete = |g: &[f32]| -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
         let mut rgb = vec![[0f32; 3]; n];
-        let mut lab_of = vec![[0f32; 3]; n];
         for i in inner(MARGIN - 2) {
             let own = col[i];
             let gvv = g[i];
@@ -131,7 +149,15 @@ fn tile(m: &Mosaic, x0: usize, y0: usize, tw: usize, th: usize) -> Vec<[f32; 3]>
                 set(p, 2 - own, gvv + (d(i - bw - 1) + d(i - bw + 1) + d(i + bw - 1) + d(i + bw + 1)) * 0.25)
             };
             rgb[i] = p;
-            lab_of[i] = lab(p);
+        }
+        // their Lab, a row at a time (a loop of its own, which vectorises)
+        let mut lab_of = vec![[0f32; 3]; n];
+        let d = MARGIN - 2;
+        for y in d..bh - d {
+            let row = y * bw + d..y * bw + bw - d;
+            for (l, p) in lab_of[row.clone()].iter_mut().zip(&rgb[row]) {
+                *l = lab(*p);
+            }
         }
         (rgb, lab_of)
     };
