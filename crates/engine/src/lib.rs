@@ -1457,10 +1457,9 @@ impl Session {
             }
         }
         let settings = Arc::new(settings);
-        let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone() };
-        Some(Op::Batch {
-            ops: vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }, Op::PushHistory { id, step }],
-        })
+        let now = (self.clock)();
+        let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone(), at: Some(now.clone()) };
+        Some(Op::Batch { ops: vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some(now) }, Op::PushHistory { id, step }] })
     }
 
     /// Put the old masks of `d` (on the corrected frame, `Mask::on_photo` false) on photo `id`

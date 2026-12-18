@@ -207,3 +207,23 @@ fn fractional_history_restore_preserves_the_cursor() {
     assert_eq!(after, before);
     assert_eq!(exposure(&s), 3.0);
 }
+
+#[test]
+fn each_step_says_when_it_was_made() {
+    let (mut s, n) = three_edits();
+    s.clock = Box::new(|| "2026-12-18T09:41:00".to_string());
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 4.0})).unwrap();
+    let h = s.execute("history.list", &json!({})).unwrap();
+    let times = h["times"].as_array().unwrap();
+    assert_eq!(times.len(), n + 1, "a time beside each label");
+    assert_eq!(times[n - 1], json!("2026-09-30T12:00:00"), "made by the session's clock");
+    assert_eq!(times[n], json!("2026-12-18T09:41:00"));
+    // a step from before steps kept a time has none, and loads and saves without one
+    let id = s.active().unwrap();
+    let mut photo = (**s.catalog.photo(id).unwrap()).clone();
+    photo.history[0].at = None;
+    let json = serde_json::to_value(&photo.history[0]).unwrap();
+    assert!(json.get("at").is_none(), "{json}");
+    let back: lightcraft_catalog::HistoryStep = serde_json::from_value(json).unwrap();
+    assert_eq!(back.at, None);
+}

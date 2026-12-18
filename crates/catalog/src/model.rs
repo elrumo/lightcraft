@@ -321,6 +321,10 @@ pub struct HistoryStep {
     pub label: String,
     #[serde(deserialize_with = "crate::snapload::develop", serialize_with = "crate::compact::develop_out")]
     pub settings: Arc<DevelopSettings>,
+    /// When the step was made (the session's clock: UTC, no zone, as `Version::created`); `None` for steps made
+    /// before steps kept a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

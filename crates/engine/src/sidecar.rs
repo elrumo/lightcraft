@@ -1672,9 +1672,10 @@ pub const READ_LABEL: &str = "Read Metadata from File";
 /// [`sidecar_ops`] as one step, with a history step for the develop change.
 pub(crate) fn with_history(mut ops: Vec<Op>) -> Op {
     let step = ops.iter().find_map(|o| match o {
-        Op::SetDevelop { id, settings, label, .. } => {
-            Some(Op::PushHistory { id: *id, step: lightcraft_catalog::HistoryStep { label: label.clone(), settings: settings.clone() } })
-        }
+        Op::SetDevelop { id, settings, label, edited } => Some(Op::PushHistory {
+            id: *id,
+            step: lightcraft_catalog::HistoryStep { label: label.clone(), settings: settings.clone(), at: edited.clone() },
+        }),
         _ => None,
     });
     ops.extend(step);

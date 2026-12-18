@@ -163,7 +163,7 @@ fn outbox_records_shared_changes_only() {
     let batch = Op::Batch {
         ops: vec![
             Op::SetRating { id, rating: 3 },
-            Op::PushHistory { id, step: HistoryStep { label: "x".into(), settings: Arc::default() } },
+            Op::PushHistory { id, step: HistoryStep { label: "x".into(), settings: Arc::default(), at: None } },
             Op::SetBrowsed { folder: "/x".into(), at: Some("t".into()) },
         ],
     };
@@ -1050,7 +1050,7 @@ fn a_reload_keeps_where_history_stands() {
     let op = add_photo(&mut c);
     c.apply(op).unwrap();
     let id = c.photos().next().unwrap().id;
-    let step = HistoryStep { label: "Exposure".into(), settings: c.photo(id).unwrap().develop.clone() };
+    let step = HistoryStep { label: "Exposure".into(), settings: c.photo(id).unwrap().develop.clone(), at: None };
     c.apply(Op::SetHistory { id, history: vec![step.clone(), step] }).unwrap();
     c.apply(Op::SetHistoryCursor { id, cursor: Some(0) }).unwrap();
     // the server's copy of the photo, under `as_id`

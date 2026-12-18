@@ -213,7 +213,7 @@ mod tests {
         s.light.exposure = 1.0;
         let set =
             Op::SetDevelop { id: PhotoId(1), settings: Arc::new(s.clone()), label: "Exposure".into(), edited: Some("2026-02-01T00:00:00".into()) };
-        let step = Op::PushHistory { id: PhotoId(1), step: crate::HistoryStep { label: "Exposure".into(), settings: Arc::new(s) } };
+        let step = Op::PushHistory { id: PhotoId(1), step: crate::HistoryStep { label: "Exposure".into(), settings: Arc::new(s), at: None } };
         c.apply(Op::Batch { ops: vec![set, step] }).unwrap();
         assert_eq!((c.revision, c.library_revision), (rev + 1, lib), "a develop edit leaves the library revision");
         c.apply(Op::SetRating { id: PhotoId(1), rating: 3 }).unwrap();
