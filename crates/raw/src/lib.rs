@@ -422,9 +422,28 @@ impl RawImage {
         let scale = self.normalization_scales();
         let mut out = vec![0f32; a.width * a.height * cpp];
         let row_len = a.width * cpp;
+        // One sample per photosite in 16 bits, no stage 1 and no per-row black: a row's black levels are those of its
+        // row of the black pattern (`BlackLevel::at` adds a missing `delta_v` as 0), taken once, and the loop below
+        // has no per-sample branch or lookup, so it is vectorised (HB-936).
+        let fast = match (&self.data, &stage1, scale.as_slice()) {
+            (RawData::U16(d), None, &[sc]) if cpp == 1 && self.black.delta_v.is_empty() => {
+                let rows = self.black.repeat_rows.max(1);
+                Some((d, sc, (0..rows).map(|ry| (0..a.width).map(|x| self.black.at(x, ry, 0, 1)).collect::<Vec<f32>>()).collect::<Vec<_>>()))
+            }
+            _ => None,
+        };
         use rayon::prelude::*;
         out.par_chunks_mut(row_len).enumerate().for_each(|(y, row)| {
             let base = ((a.y + y) * w + a.x) * cpp;
+            if let Some((d, sc, blacks)) = &fast
+                && let (Some(src), Some(black)) = (d.get(base..base + row_len), blacks.get(y % blacks.len().max(1)))
+            {
+                for ((o, &v), &b) in row.iter_mut().zip(src).zip(black) {
+                    let n = (f32::from(v) - b) * sc;
+                    *o = if n.is_finite() { n } else { 0.0 };
+                }
+                return;
+            }
             for x in 0..a.width {
                 for s in 0..cpp {
                     let v = src(base + x * cpp + s);

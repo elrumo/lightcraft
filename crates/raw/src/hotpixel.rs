@@ -85,7 +85,15 @@ impl Noise {
 }
 
 /// The median, by selection rather than a sort: the noise model takes it of bins of 100 000 deviations and more.
+/// Eight values (a photosite's same-colour neighbours) go through [`median8`] instead, which gives the same.
 fn median(v: &mut [f32]) -> f32 {
+    if let Ok(eight) = <&[f32; 8]>::try_from(&*v) {
+        return median8(*eight);
+    }
+    median_by_selection(v)
+}
+
+fn median_by_selection(v: &mut [f32]) -> f32 {
     let n = v.len();
     if n == 0 {
         return 0.0;
@@ -98,6 +106,45 @@ fn median(v: &mut [f32]) -> f32 {
     // (what a sort puts just before the middle: the largest of the lower part)
     let below = lower.iter().copied().max_by(f32::total_cmp).unwrap_or(mid);
     0.5 * (below + mid)
+}
+
+/// A sorting network for eight (19 compare-exchanges in 6 layers).
+const NET8: [(usize, usize); 19] = [
+    (0, 2),
+    (1, 3),
+    (4, 6),
+    (5, 7),
+    (0, 4),
+    (1, 5),
+    (2, 6),
+    (3, 7),
+    (0, 1),
+    (2, 3),
+    (4, 5),
+    (6, 7),
+    (2, 4),
+    (3, 5),
+    (1, 4),
+    (3, 6),
+    (1, 2),
+    (3, 4),
+    (5, 6),
+];
+
+/// [`median_by_selection`] of eight values, bit for bit, with no branches: the values sorted by [`NET8`] in
+/// `f32::total_cmp`'s order (as the integers that function compares), the mean of the fourth and fifth. The noise
+/// model takes one per sampled photosite, which with the selection's insertion sort was most of its time.
+fn median8(v: [f32; 8]) -> f32 {
+    // total_cmp's key; applied twice it gives the bits back
+    let key = |b: i32| b ^ ((((b >> 31) as u32) >> 1) as i32);
+    let mut k = v.map(|f| key(f.to_bits() as i32));
+    for (i, j) in NET8 {
+        let (a, b) = (k[i], k[j]);
+        k[i] = a.min(b);
+        k[j] = a.max(b);
+    }
+    let back = |b: i32| f32::from_bits(key(b) as u32);
+    0.5 * (back(k[3]) + back(k[4]))
 }
 
 /// The sample view the passes work on: the u16 mosaic, its width, the active area, the CFA phases.
@@ -131,18 +178,10 @@ impl View<'_> {
         }
         max
     }
-    /// The smallest and largest same-colour neighbours of the photosite at index `i` of the mosaic, at `offsets`
-    /// from it (a phase's, as indices: [`candidates`]), with no buffer filled: what the candidate scan asks of every
-    /// photosite.
-    #[inline]
-    fn min_max(&self, i: isize, offsets: &[isize]) -> (f32, f32) {
-        let (mut min, mut max) = (f32::MAX, f32::MIN);
-        for &o in offsets {
-            let v = self.d[(i + o) as usize] as f32;
-            min = min.min(v);
-            max = max.max(v);
-        }
-        (min, max)
+    /// The `n` photosites of row `y` from column `x` on, if they are all in the mosaic.
+    fn run(&self, x: isize, y: isize, n: usize) -> Option<&[u16]> {
+        let start = usize::try_from(y.checked_mul(self.w as isize)?.checked_add(x)?).ok()?;
+        self.d.get(start..start.checked_add(n)?)
     }
 }
 
@@ -330,24 +369,56 @@ fn noise_model(v: &View<'_>, (x0, x1, y0, y1): (usize, usize, usize, usize), bla
 /// σ never falls as the level rises, and the median is at least the smallest neighbour: a photosite no more than
 /// [`K_HOT`] σ(smallest) above the brightest can't pass the test below, so its median (a sort, for one site in nine
 /// in plain noise) isn't taken. That was most of the time a thumbnail of a raw without a usable preview took (HB-512).
+///
+/// The smallest and largest neighbours are taken a whole row at a time, in integers (exact, and in the same order
+/// as their values), so the compiler vectorises it: for each phase of the row, the eight neighbour runs are folded
+/// over every photosite, and the photosites of that phase keep theirs (HB-936).
 fn candidates(v: &View<'_>, (x0, x1, y0, y1): (usize, usize, usize, usize), black: f32, noise: Noise) -> Vec<(usize, usize, u16)> {
-    // each phase's same-colour neighbours as offsets of the index into the mosaic
-    let offsets: Vec<Vec<isize>> = v.phases.iter().map(|p| p.same.iter().map(|&(dx, dy)| dy * v.w as isize + dx).collect()).collect();
+    // each phase's same-colour neighbours, made eight by repeating the first (a repeat changes neither the smallest
+    // nor the largest; a phase with none, which the caller turns away, compares a photosite with itself: no candidate)
+    let sets: Vec<[(isize, isize); 8]> =
+        v.phases.iter().map(|p| std::array::from_fn(|k| p.same.get(k).or(p.same.first()).copied().unwrap_or((0, 0)))).collect();
+    let n = x1.saturating_sub(x0);
+    // each photosite's column in the CFA pattern
+    let phase_of: Vec<usize> = (x0..x1).map(|x| x % v.pw.max(1)).collect();
     (y0..y1)
         .into_par_iter()
         .flat_map_iter(|y| {
             let mut buf = Vec::with_capacity(8);
             let mut out = Vec::new();
-            // (the row's phases, stepped through without a division per photosite)
-            let row = offsets.get((y % v.ph) * v.pw..).unwrap_or_default();
-            let mut col = x0 % v.pw;
-            for x in x0..x1 {
-                let Some(phase) = row.get(col) else { break };
-                col = if col + 1 == v.pw { 0 } else { col + 1 };
-                let i = y * v.w + x;
-                let s = v.d[i] as f32;
-                let (min, max) = v.min_max(i as isize, phase);
-                if s <= max || s - max <= K_HOT * noise.sigma(min - black) {
+            // (a photosite no phase reached keeps a largest neighbour no value exceeds: no candidate)
+            let (mut lo, mut hi) = (vec![0u16; n], vec![u16::MAX; n]);
+            let (mut mn, mut mx) = (vec![0u16; n], vec![0u16; n]);
+            for c in 0..v.pw {
+                let Some(set) = sets.get((y % v.ph.max(1)) * v.pw + c) else { return out };
+                let mut first = true;
+                for &(dx, dy) in set {
+                    let Some(r) = v.run(x0 as isize + dx, y as isize + dy, n) else { return out };
+                    if first {
+                        mn.copy_from_slice(r);
+                        mx.copy_from_slice(r);
+                        first = false;
+                    } else {
+                        for ((a, b), &s) in mn.iter_mut().zip(mx.iter_mut()).zip(r) {
+                            *a = (*a).min(s);
+                            *b = (*b).max(s);
+                        }
+                    }
+                }
+                for (((l, h), (&a, &b)), &p) in lo.iter_mut().zip(hi.iter_mut()).zip(mn.iter().zip(&mx)).zip(&phase_of) {
+                    if p == c {
+                        *l = a;
+                        *h = b;
+                    }
+                }
+            }
+            let Some(row) = v.run(x0 as isize, y as isize, n) else { return out };
+            for (x, ((&s, &min), &max)) in (x0..).zip(row.iter().zip(&lo).zip(&hi)) {
+                if s <= max {
+                    continue;
+                }
+                let (s, min, max) = (f32::from(s), f32::from(min), f32::from(max));
+                if s - max <= K_HOT * noise.sigma(min - black) {
                     continue;
                 }
                 v.neighbours(x, y, &mut buf);
@@ -539,9 +610,52 @@ mod tests {
 
     // The scan skips the median where the smallest neighbour already rules a photosite out (HB-512): it must find
     // exactly what taking the median at every photosite finds, with the fitted noise and with a floor-level one.
+    // The network's median of eight is the selection's, bit for bit: on every 0-1 input (which proves the network
+    // sorts), and on values with ties, zeros of both signs, infinities and NaNs.
+    #[test]
+    fn the_median_of_eight_matches_the_selection() {
+        for bits in 0u32..256 {
+            let v: [f32; 8] = std::array::from_fn(|k| (bits >> k & 1) as f32);
+            let mut sorted = v.map(|f| f.to_bits() as i32);
+            for (i, j) in super::NET8 {
+                let (a, b) = (sorted[i], sorted[j]);
+                sorted[i] = a.min(b);
+                sorted[j] = a.max(b);
+            }
+            assert!(sorted.is_sorted(), "{bits:08b} -> {sorted:?}");
+        }
+        let special = [0.0, -0.0, 1.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -f32::NAN, f32::MIN_POSITIVE, 2512.0];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..20_000 {
+            let v: [f32; 8] = std::array::from_fn(|_| {
+                let r = next();
+                match round % 3 {
+                    0 => (r % 16) as f32,
+                    1 => special[(r % special.len() as u64) as usize],
+                    _ => f32::from_bits(r as u32),
+                }
+            });
+            let want = super::median_by_selection(&mut v.clone());
+            assert_eq!(super::median8(v).to_bits(), want.to_bits(), "{v:?}");
+        }
+    }
+
     #[test]
     fn the_candidate_scan_finds_what_a_median_everywhere_finds() {
+        for cfa in [Cfa::bayer("RGGB"), Some(Cfa::xtrans())] {
+            the_candidate_scan_finds_what_a_median_everywhere_finds_on(cfa);
+        }
+    }
+
+    fn the_candidate_scan_finds_what_a_median_everywhere_finds_on(cfa: Option<Cfa>) {
         let mut r = mosaic(256, 256);
+        r.cfa = cfa;
         for &(x, y) in &[(100, 100), (101, 60), (151, 151), (40, 200), (41, 201)] {
             set(&mut r, x, y, 9000);
         }
@@ -576,7 +690,7 @@ mod tests {
                 }
             }
             assert!(want.len() >= 4, "{noise:?}: {} candidates", want.len());
-            assert_eq!(super::candidates(&v, area, black, noise), want, "{noise:?}");
+            assert_eq!(super::candidates(&v, area, black, noise), want, "{noise:?}, {}x{} pattern", cfa.width, cfa.height);
         }
     }
 
