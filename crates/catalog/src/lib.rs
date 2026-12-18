@@ -56,7 +56,7 @@ pub use local::{DEFAULT_FORGET_DAYS, ForgetPlan, LocalRecords, folder_of};
 pub use lock::{LibraryLock, LockError, LockOwner};
 pub use model::*;
 pub use opened_folder::OpenedFolder;
-pub use query::{DateGroup, Filter, HiddenMode, Person, RatingOp, Sort, SortKey, mix64};
+pub use query::{DateGroup, Filter, HiddenMode, PeopleMatch, Person, RatingOp, Sort, SortKey, mix64};
 pub use revision::ViewRevision;
 pub use rules::{Match, Rule, RuleSet};
 use serde::{Deserialize, Serialize};
@@ -1790,6 +1790,8 @@ mod tests_merge;
 mod tests_motion;
 #[cfg(test)]
 mod tests_opened_folder;
+#[cfg(test)]
+mod tests_people_filter;
 #[cfg(test)]
 mod tests_repair;
 #[cfg(test)]

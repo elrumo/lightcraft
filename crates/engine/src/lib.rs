@@ -1688,6 +1688,8 @@ impl Session {
                 let (cat, avail) = (&self.catalog, &self.media.availability);
                 visible.retain(|id| cmd::missing::is_missing(cat, avail, *id));
             }
+            // several people and no rule: each combination of them together, most of them first (HB-939)
+            self.catalog.order_by_people(&self.filter, &mut visible);
             let mut stacked = Default::default();
             if self.source != LibrarySource::RecentlyDeleted {
                 // (with View ▸ Stacks off, a virtual copy's stack still shows: a copy is always with its original)
@@ -1759,6 +1761,17 @@ impl Session {
                     .sum(),
             })
             .collect()
+    }
+
+    /// The headers of a view of several people with no rule (`library.groups`, HB-939): one per combination of them,
+    /// see [`lightcraft_catalog::Catalog::people_runs`]. None when the view doesn't head them (a folder of albums heads
+    /// its albums).
+    pub fn people_runs(&mut self) -> Option<Vec<lightcraft_catalog::dates::DateRun>> {
+        if !self.filter.people_sections() || matches!(self.source, LibrarySource::AlbumFolder(_)) {
+            return None;
+        }
+        let _ = self.visible();
+        Some(self.catalog.people_runs(&self.filter, &self.visible, &self.visible_stacked))
     }
 
     /// `source` as a filter over `base` (the filter bar's, or none), with the folder it shows.

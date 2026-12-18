@@ -168,7 +168,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter",
             [],
             None,
-            "partial Filter: {text?, rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, kind?, merged?: hdr|panorama|hdrPanorama|any, edited?, locked?: protected in the camera (the file had the Read-Only attribute when imported), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, filmStock?: a name from catalog.filmStocks, serverFolder?: a folder of the library folders on the sync server (`Photos/2024`; its subfolders too), only?: [photo ids] (an empty list clears it), semantic?: the description of a library.search (null clears it, together with `only: []`)}",
+            "partial Filter: {text?, rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, kind?, merged?: hdr|panorama|hdrPanorama|any, edited?, locked?: protected in the camera (the file had the Read-Only attribute when imported), date?, libraryFolder?: a path from library.folders, keyword?, person?, people?: [names] (any case; the photos showing any of them, or as peopleMatch says; library.groups heads each combination of them), peopleMatch?: any|all|{atLeast: n}, camera?, filmStock?: a name from catalog.filmStocks, serverFolder?: a folder of the library folders on the sync server (`Photos/2024`; its subfolders too), only?: [photo ids] (an empty list clears it), semantic?: the description of a library.search (null clears it, together with `only: []`)}",
             always,
             |s, p| {
                 let mut v = serde_json::to_value(&s.filter).unwrap_or_default();
@@ -434,11 +434,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Date Groups",
             [],
             None,
-            "{by?: day|month|year (default: the sort's grouping; auto = day)} → [{key, label, start, count, photos}] date headers of the grid (`count` grid photos from `start`; `photos` with the ones in its collapsed stacks); a folder of albums (library.source albumFolder) has one per album instead, keyed `album:<id>`, whatever `by`",
+            "{by?: day|month|year (default: the sort's grouping; auto = day)} → [{key, label, start, count, photos}] date headers of the grid (`count` grid photos from `start`; `photos` with the ones in its collapsed stacks); a folder of albums (library.source albumFolder) has one per album instead, keyed `album:<id>`, whatever `by`; a filter of several people with peopleMatch any has one per combination of them (most of them first), keyed `people:<names in lower case, joined by +>` (`people:` for the photos showing none of them, labelled Others), whatever `by`",
             always,
             |s, p| {
                 if matches!(s.source, LibrarySource::AlbumFolder(_)) {
                     return Ok(serde_json::to_value(s.album_runs()).unwrap_or_default());
+                }
+                if let Some(runs) = s.people_runs() {
+                    return Ok(serde_json::to_value(runs).unwrap_or_default());
                 }
                 let by = match str_param(p, "by") {
                     Some(g) => GroupBy::parse(g).ok_or_else(|| bad("library.groups", "by must be auto|none|day|month|year"))?,
