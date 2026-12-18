@@ -583,7 +583,10 @@ web app keeps giving new files the old hash (its browser storage is keyed by it)
 - **Make Available Offline:** right-click an album (✓ marks it in the sidebar), or **Photo ▸ Make Available Offline**
   for selected photos: their smart previews stay on the device, so they open and edit without a network.
   `photo.makeAvailableOffline {ids, on: false}` on a photo that an offline album holds leaves just that photo out of the
-  album's copy (the album switched off and on brings it back). `sync.offline` says how far it has come: per offline
+  album's copy (the album switched off and on brings it back). An album can keep its photos' originals here too, those it
+  gains later as well (`album.makeAvailableOffline {originals: true}`, *Everything, Including Originals* in the album's
+  menu; without it, *Smart Previews Only*); the choice is the album's, and `sync.status` → `offlineOriginals` lists the
+  albums that keep their originals, so a menu can tick the one each album has. `sync.offline` says how far it has come: per offline
   album the photos it holds and how many are here (a smart preview or the original is on this device), and the ids of
   the photos kept offline that are here (`ready`) and still to come (`waiting`), for a native frontend's album rows,
   photo marks and sync popover. It walks every photo kept offline: ask when the sync state moves, not every frame.

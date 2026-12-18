@@ -2190,6 +2190,38 @@ fn an_offline_album_can_keep_its_originals_too() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// HB-923: `sync.status` says which offline albums keep their originals too (`offlineOriginals`), so a frontend's album menu
+/// ticks the choice the album has and offers the other one.
+#[test]
+fn the_status_says_which_offline_albums_keep_their_originals() {
+    let mut f = Fake::new();
+    let (a, root, ids) = first_device("offline-originals-status", &mut f);
+    drop(a);
+    let mut b = open(&root.join("b"));
+    sign_in(&mut b);
+    sync(&mut b, &mut f);
+    b.selection = crate::Selection { ids: ids.clone(), ..Default::default() };
+    let album = b.execute("album.create", &json!({"name": "Trip", "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+    b.selection = crate::Selection::default();
+    let status = |b: &mut Session| b.execute("sync.status", &json!({})).unwrap();
+
+    b.execute("album.makeAvailableOffline", &json!({"id": album, "on": true})).unwrap();
+    let s = status(&mut b);
+    assert_eq!(s["offlineAlbums"], json!([album]));
+    assert_eq!(s["offlineOriginals"], json!([]), "smart previews only: {s}");
+    b.execute("album.makeAvailableOffline", &json!({"id": album, "on": true, "originals": true})).unwrap();
+    assert_eq!(status(&mut b)["offlineOriginals"], json!([album]), "everything, including originals");
+    // back to smart previews only (the album stays offline), then everything again and off altogether
+    b.execute("album.makeAvailableOffline", &json!({"id": album, "on": true})).unwrap();
+    let s = status(&mut b);
+    assert_eq!((&s["offlineAlbums"], &s["offlineOriginals"]), (&json!([album]), &json!([])));
+    b.execute("album.makeAvailableOffline", &json!({"id": album, "on": true, "originals": true})).unwrap();
+    b.execute("album.makeAvailableOffline", &json!({"id": album, "on": false})).unwrap();
+    let s = status(&mut b);
+    assert_eq!((&s["offlineAlbums"], &s["offlineOriginals"]), (&json!([]), &json!([])));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // ---- the other shared documents ----
 
 fn names(v: &Value) -> Vec<String> {

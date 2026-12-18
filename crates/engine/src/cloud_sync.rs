@@ -1093,6 +1093,9 @@ impl SyncState {
             "conflict": self.conflict.as_ref().map(|c| &c.info),
             "error": self.error,
             "offlineAlbums": self.config.offline_albums,
+            // (the offline albums that keep their photos' originals here too, not only the smart previews: a native frontend's
+            // album menu ticks the choice the album has)
+            "offlineOriginals": self.config.offline_originals,
             "offlinePhotos": self.config.offline_photos,
             "storeOriginals": self.config.store_originals,
             "originalsBudgetMb": self.config.originals_budget_mb,
