@@ -137,8 +137,29 @@ pub fn moved(shape: &MaskShape, handle: u8, from: Point, at: Point, long: (f64, 
             }
             MaskShape::Brush { strokes }
         }
+        // a selection moves by its pin with what it found: its clicks and the boxes its segmentations cover
+        // (a segmentation of the whole picture becomes one of the unit box moved)
+        MaskShape::Object { hint, exclude, seg, detail, edge, people } => MaskShape::Object {
+            hint: hint.into_iter().map(mv).collect(),
+            exclude: exclude.into_iter().map(mv).collect(),
+            seg: seg.map(|s| moved_seg(s, &mv)),
+            detail: detail.into_iter().map(|s| moved_seg(s, &mv)).collect(),
+            edge,
+            people,
+        },
+        MaskShape::Prompt { text, seg, detail, edge } => {
+            MaskShape::Prompt { text, seg: seg.map(|s| moved_seg(s, &mv)), detail: detail.into_iter().map(|s| moved_seg(s, &mv)).collect(), edge }
+        }
         s => s,
     }
+}
+
+/// A segmentation whose box moved as `mv` moves its corners.
+fn moved_seg(mut s: crate::SegMask, mv: &impl Fn(Point) -> Point) -> crate::SegMask {
+    let [x0, y0, x1, y1] = s.rect.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    let (a, b) = (mv(Point::new(x0, y0)), mv(Point::new(x1, y1)));
+    s.rect = Some([a.x, a.y, b.x, b.y]);
+    s
 }
 
 /// Something on the photo a press can take: a mask's component and its handle (0 = the pin, or the
@@ -191,6 +212,26 @@ pub fn grab(masks: &[Mask], active: Option<u32>, at: Point, reach: f64, long: (f
     matches!(m.components.first()?.shape, MaskShape::Linear { .. }).then_some(Grip { mask: m.id, component: 0, handle: 0, at })
 }
 
+/// The painted brush stroke of `mask` under `at`, the last painted first: (component, stroke). A stroke covers what its
+/// dabs' radius (`size`, long-edge units) reaches from its line, plus `reach`; strokes that erase are passed over.
+pub fn stroke_at(mask: &Mask, at: Point, reach: f64, long: (f64, f64)) -> Option<(usize, usize)> {
+    // the distance from `at` to the segment a–b, in long-edge units
+    let dist = |a: &Point, b: &Point| {
+        let (ax, ay, bx, by) = ((at.x - a.x) / long.0, (at.y - a.y) / long.1, (b.x - a.x) / long.0, (b.y - a.y) / long.1);
+        let len = bx * bx + by * by;
+        let t = if len > 0.0 { ((ax * bx + ay * by) / len).clamp(0.0, 1.0) } else { 0.0 };
+        (ax - t * bx).hypot(ay - t * by)
+    };
+    mask.components.iter().enumerate().rev().find_map(|(ci, c)| {
+        let MaskShape::Brush { strokes } = &c.shape else { return None };
+        let hit = |st: &crate::BrushStroke| {
+            // each point to the next, and the last to itself (a dab of one point)
+            !st.erase && st.points.iter().zip(st.points.iter().skip(1).chain(st.points.last())).any(|(a, b)| dist(a, b) <= st.size + reach)
+        };
+        strokes.iter().rposition(hit).map(|k| (ci, k))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +273,35 @@ mod tests {
         assert!(matches!(turned, MaskShape::Radial { angle, .. } if (angle - 90.0).abs() < 1e-6), "{turned:?}");
     }
 
+    /// A selection's pin moves the selection: its clicks and the boxes its segmentations cover.
+    #[test]
+    fn a_selection_moves_by_its_pin() {
+        let seg = |rect| crate::SegMask { side: 1, data: "".into(), rect, grid: None };
+        let object = MaskShape::Object {
+            hint: vec![Point::new(0.5, 0.5)],
+            exclude: vec![Point::new(0.6, 0.5)],
+            seg: Some(seg(None)),
+            detail: vec![seg(Some([0.4, 0.4, 0.6, 0.6]))],
+            edge: 10.0,
+            people: None,
+        };
+        let MaskShape::Object { hint, exclude, seg: Some(whole), detail, edge, .. } =
+            moved(&object, 0, Point::new(0.5, 0.5), Point::new(0.6, 0.3), (1.0, 1.0), false)
+        else {
+            panic!("an object stays an object");
+        };
+        let near = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+        assert!(near(&[hint[0].x, hint[0].y, exclude[0].x, exclude[0].y], &[0.6, 0.3, 0.7, 0.3]));
+        assert!(near(&whole.rect.unwrap_or_default(), &[0.1, -0.2, 1.1, 0.8]), "{:?}", whole.rect);
+        assert!(near(&detail[0].rect.unwrap_or_default(), &[0.5, 0.2, 0.7, 0.4]));
+        assert_eq!(edge, 10.0);
+        let prompt = MaskShape::Prompt { text: "sky".into(), seg: Some(seg(Some([0.0, 0.0, 1.0, 0.5]))), detail: Vec::new(), edge: 0.0 };
+        let MaskShape::Prompt { seg: Some(s), .. } = moved(&prompt, 0, Point::new(0.5, 0.2), Point::new(0.5, 0.3), (1.0, 1.0), false) else {
+            panic!("a prompt stays a prompt");
+        };
+        assert!(near(&s.rect.unwrap_or_default(), &[0.0, 0.1, 1.0, 0.6]));
+    }
+
     #[test]
     fn a_press_takes_a_handle_then_the_body_then_a_gradient() {
         let long = (1.0, 1.0);
@@ -255,5 +325,35 @@ mod tests {
         assert!(grab(&masks, Some(1), Point::new(0.9, 0.9), 0.02, long, true).is_none());
         // a selected linear gradient goes with a press anywhere
         assert_eq!(grab(&masks, Some(2), Point::new(0.9, 0.9), 0.02, long, false).map(|g| g.mask), Some(2));
+    }
+
+    #[test]
+    fn a_tap_picks_the_last_painted_stroke_under_it() {
+        let stroke = |pts: &[(f64, f64)], erase| crate::BrushStroke {
+            points: pts.iter().map(|&(x, y)| Point::new(x, y)).collect(),
+            size: 0.05,
+            erase,
+            ..Default::default()
+        };
+        let brush = |strokes| crate::MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes } };
+        let m = Mask {
+            components: vec![
+                brush(vec![stroke(&[(0.2, 0.5), (0.6, 0.5)], false), stroke(&[(0.5, 0.3), (0.5, 0.7)], false)]),
+                brush(vec![stroke(&[(0.9, 0.9)], false), stroke(&[(0.2, 0.52)], true)]),
+            ],
+            ..Default::default()
+        };
+        let long = (1.0, 1.0);
+        // along a stroke, within its radius
+        assert_eq!(stroke_at(&m, Point::new(0.3, 0.54), 0.0, long), Some((0, 0)));
+        // where two cross: the one painted last
+        assert_eq!(stroke_at(&m, Point::new(0.5, 0.5), 0.0, long), Some((0, 1)));
+        // a dab of one point, in a later part
+        assert_eq!(stroke_at(&m, Point::new(0.92, 0.9), 0.0, long), Some((1, 0)));
+        // a stroke that erases is passed over: the paint under it is picked
+        assert_eq!(stroke_at(&m, Point::new(0.2, 0.52), 0.0, long), Some((0, 0)));
+        // outside every stroke nothing, unless the finger's reach takes it
+        assert_eq!(stroke_at(&m, Point::new(0.3, 0.6), 0.0, long), None);
+        assert_eq!(stroke_at(&m, Point::new(0.3, 0.6), 0.06, long), Some((0, 0)));
     }
 }

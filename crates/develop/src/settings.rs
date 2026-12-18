@@ -2677,6 +2677,50 @@ impl Mask {
     pub fn edits_edges(&self) -> bool {
         self.refine > 0.0 || self.shift != 0.0 || self.feather > 0.0
     }
+
+    /// Whether the mask selects the inverse of its first part (what Invert Mask shows): that part inverted, or, on a
+    /// mask that carries the mask-level flag, not.
+    pub fn inverted(&self) -> bool {
+        self.invert != self.components.first().is_some_and(|c| c.invert)
+    }
+
+    /// Invert Mask: what the mask selects turns inside out in its parts, so a part added or painted later adds to or
+    /// takes from what the photo shows (as in Lightroom), not the area before the inversion. A mask that carries the
+    /// mask-level flag (or has no parts) drops it instead.
+    pub fn invert_visible(&mut self) {
+        if self.invert || self.components.is_empty() {
+            self.invert = !self.invert;
+        } else {
+            self.invert_parts();
+        }
+    }
+
+    /// The mask-level invert flag moved into the parts, the mask showing the same: before a part is added or painted
+    /// into, so the new part acts on what the photo shows.
+    pub fn fold_invert(&mut self) {
+        if self.invert && !self.components.is_empty() {
+            self.invert = false;
+            self.invert_parts();
+        }
+    }
+
+    /// The parts rewritten to select the inverse (De Morgan): the first part inverts, a later Add becomes a Subtract
+    /// and a Subtract an Add, an Intersect an Add of its inverse; exact on hard edges, close where soft parts overlap.
+    /// Shift Edge changes sign (growing the inverse is shrinking the mask); Refine Edges and Feather are symmetric.
+    fn invert_parts(&mut self) {
+        for (k, c) in self.components.iter_mut().enumerate() {
+            match (k, c.op) {
+                (0, _) => c.invert = !c.invert,
+                (_, MaskOp::Add) => c.op = MaskOp::Subtract,
+                (_, MaskOp::Subtract) => c.op = MaskOp::Add,
+                (_, MaskOp::Intersect) => {
+                    c.op = MaskOp::Add;
+                    c.invert = !c.invert;
+                }
+            }
+        }
+        self.shift = -self.shift;
+    }
 }
 
 fn is_fifty(v: &f64) -> bool {

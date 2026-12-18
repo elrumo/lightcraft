@@ -494,6 +494,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut comp = 0;
                 let out = masks_edit(s, "mask.addComponent", "Edit Mask", |masks, _| {
                     let i = find(masks, mid, "mask.addComponent")?;
+                    // (the new part acts on what the photo shows: an inverted mask's parts carry the inversion)
+                    masks[i].fold_invert();
                     masks[i].components.push(MaskComponent { name: None, op, invert: bool_or(p, "invert", false), shape });
                     comp = masks[i].components.len() - 1;
                     Ok(())
@@ -518,7 +520,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .collect();
                 let pts_len = pts.len();
                 let d = BrushStroke::default();
-                let stroke = BrushStroke {
+                let mut stroke = BrushStroke {
                     points: pts,
                     size: f64_or(p, "size", d.size),
                     feather: f64_or(p, "feather", d.feather),
@@ -541,7 +543,8 @@ pub fn specs() -> Vec<CommandSpec> {
                             .iter()
                             .filter(|m| Some(m.id) == want)
                             .flat_map(|m| m.components.iter())
-                            .any(|c| matches!(&c.shape, MaskShape::Brush { strokes } if strokes.iter().any(|st| !st.erase)))
+                            // (an inverted brush part shows where it has no paint: erasing there paints into it)
+                            .any(|c| matches!(&c.shape, MaskShape::Brush { strokes } if c.invert || strokes.iter().any(|st| !st.erase)))
                     });
                     if !painted {
                         return Ok(json!({"activeMask": s.active_mask, "connected": false}));
@@ -558,13 +561,17 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     };
                     let m = &mut masks[i];
+                    // (painting adds to what the photo shows: an inverted mask's parts carry the inversion)
+                    m.fold_invert();
                     // the brush part asked for, else the last one (the one a new Add / Subtract Brush made)
                     let target = match part {
                         Some(k) if matches!(m.components.get(k).map(|c| &c.shape), Some(MaskShape::Brush { .. })) => Some(k),
                         Some(_) => return Err(bad("mask.brushStroke", "`component` is not a brush part of the mask")),
                         None => m.components.iter().rposition(|c| matches!(c.shape, MaskShape::Brush { .. })),
                     };
-                    if let Some(MaskComponent { shape: MaskShape::Brush { strokes }, .. }) = target.and_then(|k| m.components.get_mut(k)) {
+                    if let Some(MaskComponent { shape: MaskShape::Brush { strokes }, invert, .. }) = target.and_then(|k| m.components.get_mut(k)) {
+                        // an inverted part shows where it has no paint: painting the photo takes paint from it
+                        stroke.erase ^= *invert;
                         // the previous stroke's end and its brush values (not its points)
                         let anchor = strokes.last().filter(|_| connect).and_then(|l| {
                             Some((
@@ -660,6 +667,50 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(json!({"mask": g.mask, "component": g.component, "handle": g.handle, "shape": shape}))
                 })
                 .unwrap_or(Value::Null))
+            }
+        ),
+        cmd!(
+            query "mask.strokeAt",
+            "Brush Stroke At",
+            [],
+            None,
+            "{at: [x,y], reach?: long-edge units (0)} → {mask, component, stroke} | null the selected mask's painted brush stroke under `at` (its dabs' radius plus `reach`), the last painted first; strokes that erase are passed over",
+            has_active,
+            |s, p| {
+                let c = "mask.strokeAt";
+                let at = point(p, "at").ok_or_else(|| bad(c, "missing `at`"))?;
+                let long = long_of(s, c)?;
+                let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+                let d = s.develop_of(id).unwrap_or_default();
+                let Some(m) = d.masks.iter().find(|m| Some(m.id) == s.active_mask) else { return Ok(Value::Null) };
+                Ok(mask_handles::stroke_at(m, at, f64_or(p, "reach", 0.0), long)
+                    .map_or(Value::Null, |(component, stroke)| json!({"mask": m.id, "component": component, "stroke": stroke})))
+            }
+        ),
+        cmd!(
+            "mask.strokeUpdate",
+            "Edit Brush Stroke",
+            [],
+            None,
+            "{id?: maskId (the selected), component, stroke: its index in that brush part, feather?: 0..100} changes one painted stroke (wrap a slider's drag in develop.beginInteraction / endInteraction for one undo step)",
+            has_active,
+            |s, p| {
+                let c = "mask.strokeUpdate";
+                let mid = mask_id(p, s.active_mask, c)?;
+                let comp = optional_index(p, "component", c)?.ok_or_else(|| bad(c, "missing `component`"))?;
+                let k = optional_index(p, "stroke", c)?.ok_or_else(|| bad(c, "missing `stroke`"))?;
+                let feather = p.get("feather").and_then(Value::as_f64);
+                masks_edit(s, c, "Edit Mask", |masks, _| {
+                    let i = find(masks, mid, c)?;
+                    let Some(MaskComponent { shape: MaskShape::Brush { strokes }, .. }) = masks[i].components.get_mut(comp) else {
+                        return Err(bad(c, "`component` is not a brush part of the mask"));
+                    };
+                    let st = strokes.get_mut(k).ok_or_else(|| bad(c, format!("no stroke {k}")))?;
+                    if let Some(v) = feather {
+                        st.feather = v.clamp(0.0, 100.0);
+                    }
+                    Ok(())
+                })
             }
         ),
         cmd!(
@@ -1263,14 +1314,22 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(())
             })
         }),
-        cmd!("mask.invert", "Invert Mask", [], None, "{id?}", has_active, |s, p| {
-            let mid = mask_id(p, s.active_mask, "mask.invert")?;
-            masks_edit(s, "mask.invert", "Invert Mask", |masks, _| {
-                let i = find(masks, mid, "mask.invert")?;
-                masks[i].invert = !masks[i].invert;
-                Ok(())
-            })
-        }),
+        cmd!(
+            "mask.invert",
+            "Invert Mask",
+            [],
+            None,
+            "{id?} what the mask selects turns inside out in its parts (the first part inverts, a later add becomes a subtract and back, an intersect an add of its inverse; Shift Edge changes sign), so parts added or painted later act on what the photo shows; a mask with the mask-level `invert` flag drops it instead",
+            has_active,
+            |s, p| {
+                let mid = mask_id(p, s.active_mask, "mask.invert")?;
+                masks_edit(s, "mask.invert", "Invert Mask", |masks, _| {
+                    let i = find(masks, mid, "mask.invert")?;
+                    masks[i].invert_visible();
+                    Ok(())
+                })
+            }
+        ),
         cmd!("mask.visible", "Show/Hide Mask", [], None, "{id?, visible?: bool}", has_active, |s, p| {
             let mid = mask_id(p, s.active_mask, "mask.visible")?;
             masks_edit(s, "mask.visible", "Toggle Mask", |masks, _| {
@@ -1313,7 +1372,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     m.id = next;
                     m.name = format!("{} copy", m.name);
                     if invert {
-                        m.invert = !m.invert;
+                        m.invert_visible();
                     }
                     masks.insert(i + 1, m);
                     *active = Some(next);

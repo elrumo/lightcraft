@@ -982,3 +982,49 @@ fn intersect_first_component_selects_its_shape() {
     let a = evaluate_one(&m, &f, 100, 100, &img, &l, 0.0, None);
     assert!(a.get(50, 50) > 0.99 && a.get(5, 5) < 0.01, "intersect first: {} {}", a.get(50, 50), a.get(5, 5));
 }
+
+/// Invert Mask turns the mask's parts inside out (`Mask::invert_visible`): what it shows is the inverse of before, and
+/// a part added later takes from (Subtract) or adds to (Add) what the photo shows, not the area before the inversion.
+#[test]
+fn an_inverted_mask_shows_the_inverse_and_later_parts_act_on_what_it_shows() {
+    let (n, f) = (100, frame(100, 100));
+    let (img, l) = (Rgb32f::new(n, n), Plane::new(n, n));
+    let disc = |x: f64, r: f64| MaskShape::Radial { center: Point::new(x, 0.5), rx: r, ry: r, angle: 0.0, feather: 0.0, invert: false };
+    let part = |op, shape| MaskComponent { name: None, op, invert: false, shape };
+    let eval = |m: &Mask| evaluate_one(m, &f, n, n, &img, &l, 0.0, None);
+    // hard parts of every kind, and Shift Edge (exact there: De Morgan holds on hard edges)
+    let mut m = Mask {
+        components: vec![
+            part(MaskOp::Add, disc(0.3, 0.15)),
+            part(MaskOp::Add, disc(0.6, 0.15)),
+            part(MaskOp::Subtract, disc(0.45, 0.05)),
+            part(MaskOp::Intersect, disc(0.5, 0.35)),
+        ],
+        shift: 20.0,
+        ..Default::default()
+    };
+    let before = eval(&m);
+    m.invert_visible();
+    assert!(!m.invert && m.inverted(), "the parts carry the inversion");
+    let after = eval(&m);
+    let off = before.data.iter().zip(&after.data).filter(|(a, b)| (1.0 - **a - **b).abs() > 0.02).count();
+    assert!(off <= n, "{off} pixels are not the inverse (an anti-aliased rim at most)");
+    // a Subtract part added now takes from what the photo shows
+    m.components.push(part(MaskOp::Subtract, disc(0.1, 0.05)));
+    let cut = eval(&m);
+    assert!(after.get(10, 50) > 0.99 && cut.get(10, 50) < 0.01, "{} {}", after.get(10, 50), cut.get(10, 50));
+    // twice is the mask it was
+    m.components.pop();
+    m.invert_visible();
+    let back = eval(&m);
+    assert!(before.data.iter().zip(&back.data).all(|(a, b)| (a - b).abs() < 1e-5));
+    // a mask that carries the mask-level flag shows the same once the flag is moved into its parts
+    let mut old = m.clone();
+    old.invert = true;
+    let flagged = eval(&old);
+    old.fold_invert();
+    assert!(!old.invert && old.inverted());
+    let folded = eval(&old);
+    let off = flagged.data.iter().zip(&folded.data).filter(|(a, b)| (**a - **b).abs() > 0.02).count();
+    assert!(off <= n, "{off}");
+}

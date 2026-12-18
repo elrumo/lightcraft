@@ -239,7 +239,7 @@ fn sheet_body(app: &mut LightcraftApp, ui: &mut Ui, mask: Option<&Mask>) {
         "mask" => {
             masking::amount_slider(app, ui, m);
             egui::Frame::NONE.inner_margin(crate::widgets::margin(ui.ctx(), 2, 2)).show(ui, |ui| {
-                let mut inverted = m.invert;
+                let mut inverted = m.inverted();
                 if crate::widgets::check(ui, &mut inverted, crate::i18n::tr("Invert")).changed() {
                     let _ = app.run("mask.invert", json!({"id": m.id}));
                 }
@@ -485,7 +485,7 @@ pub fn menus(app: &mut LightcraftApp, ctx: &egui::Context) {
         if mobile::row(ui, "maskPin-visible", Some(icon), crate::i18n::tr(label), true) {
             let _ = app.run("mask.visible", json!({"id": m.id}));
         }
-        if mobile::row_checked(ui, "maskPin-invert", Some(Icon::Invert), crate::i18n::tr("Invert"), true, Some(m.invert)) {
+        if mobile::row_checked(ui, "maskPin-invert", Some(Icon::Invert), crate::i18n::tr("Invert"), true, Some(m.inverted())) {
             let _ = app.run("mask.invert", json!({"id": m.id}));
         }
         if mobile::row(ui, "maskPin-duplicate", Some(Icon::Plus), crate::i18n::tr("Duplicate Mask"), true) {

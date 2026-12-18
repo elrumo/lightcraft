@@ -82,6 +82,33 @@ fn a_stroke_goes_to_the_brush_part_asked_for() {
     assert!(s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "component": 9})).is_err());
 }
 
+/// A painted stroke is picked on the photo and its own Feather changed (a slider's drag is one undo step); the
+/// mask's other strokes keep theirs.
+#[test]
+fn a_painted_stroke_is_picked_and_feathered_alone() {
+    let mut s = Session::with_demo();
+    s.execute("mask.select", &json!({"id": null})).unwrap();
+    s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.5], [0.3, 0.5]], "size": 0.02, "feather": 50})).unwrap();
+    s.execute("mask.brushStroke", &json!({"points": [[0.6, 0.5], [0.7, 0.5]], "size": 0.02, "feather": 50})).unwrap();
+    let hit = s.execute("mask.strokeAt", &json!({"at": [0.65, 0.5]})).unwrap();
+    assert_eq!((hit["component"].as_u64(), hit["stroke"].as_u64()), (Some(0), Some(1)));
+    assert!(s.execute("mask.strokeAt", &json!({"at": [0.45, 0.9]})).unwrap().is_null());
+    let feathers = |s: &Session| match &masks(s)[0].components[0].shape {
+        MaskShape::Brush { strokes } => strokes.iter().map(|st| st.feather).collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    s.execute("develop.beginInteraction", &json!({"label": "Edit Mask"})).unwrap();
+    s.execute("mask.strokeUpdate", &json!({"component": 0, "stroke": 1, "feather": 10})).unwrap();
+    s.execute("mask.strokeUpdate", &json!({"component": 0, "stroke": 1, "feather": 250})).unwrap();
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+    assert_eq!(feathers(&s), [50.0, 100.0]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(feathers(&s), [50.0, 50.0]);
+    // a stroke or part that isn't there is an error
+    assert!(s.execute("mask.strokeUpdate", &json!({"component": 0, "stroke": 2, "feather": 10})).is_err());
+    assert!(s.execute("mask.strokeUpdate", &json!({"component": 1, "stroke": 0, "feather": 10})).is_err());
+}
+
 #[test]
 fn a_radial_gradient_has_a_feather_control() {
     let mut s = Session::with_demo();
@@ -165,4 +192,37 @@ fn a_mask_can_start_inverted_for_select_background() {
     let (back, subject) = (alpha(&m[0]), alpha(&m[1]));
     assert!(subject.get(5, 10) > 0.99 && subject.get(35, 10) < 0.01);
     assert!(back.get(5, 10) < 0.01 && back.get(35, 10) > 0.99, "the background is what the subject is not");
+}
+
+/// Painting on an inverted mask adds to what it shows and erasing takes from it (beta feedback: the brush did the
+/// opposite once a mask was inverted), and a Subtract part added after the inversion takes from what it shows.
+#[test]
+fn brushes_on_an_inverted_mask_act_on_what_it_shows() {
+    let mut s = Session::with_demo();
+    s.execute("mask.select", &json!({"id": null})).unwrap();
+    s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.5], [0.3, 0.5]]})).unwrap();
+    s.execute("mask.invert", &json!({})).unwrap();
+    let m = &masks(&s)[0];
+    assert!(m.inverted() && !m.invert && m.components[0].invert, "the brush part carries the inversion");
+    // painting adds to what the mask shows: paint taken from the inverted part
+    s.execute("mask.brushStroke", &json!({"points": [[0.6, 0.5], [0.7, 0.5]]})).unwrap();
+    s.execute("mask.brushStroke", &json!({"points": [[0.6, 0.6]], "erase": true})).unwrap();
+    let erased: Vec<bool> = match &masks(&s)[0].components[0].shape {
+        MaskShape::Brush { strokes } => strokes.iter().map(|st| st.erase).collect(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(erased, [false, true, false]);
+    // a Subtract part added now takes from what the mask shows
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    s.execute("mask.invert", &json!({})).unwrap();
+    s.execute("mask.addComponent", &json!({"kind": "brush", "op": "subtract"})).unwrap();
+    s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5], [0.55, 0.5]]})).unwrap();
+    let m = &masks(&s)[1];
+    assert!(!m.invert && m.components[0].invert);
+    assert_eq!(m.components[1].op, MaskOp::Subtract);
+    assert!(matches!(&m.components[1].shape, MaskShape::Brush { strokes } if strokes.len() == 1 && !strokes[0].erase && !m.components[1].invert));
+    // and inverting again turns the subtraction into an addition to the inverse: the mask it was, cut
+    s.execute("mask.invert", &json!({})).unwrap();
+    let m = &masks(&s)[1];
+    assert!(!m.inverted() && m.components[1].op == MaskOp::Add);
 }

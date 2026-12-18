@@ -898,8 +898,10 @@ fn masks_reorder_and_duplicate_and_invert() {
     let d = active_dev(&s);
     let pos = d.masks.iter().position(|m| m.id == copy).unwrap();
     assert_eq!(d.masks[pos - 1].id, a);
-    assert!(d.masks[pos].invert && !d.masks[pos - 1].invert);
-    assert_eq!(d.masks[pos].components, d.masks[pos - 1].components);
+    // (the copy's one part carries the inversion, so parts added to it later act on what it shows)
+    assert!(d.masks[pos].inverted() && !d.masks[pos - 1].inverted() && !d.masks[pos].invert);
+    assert!(d.masks[pos].components[0].invert && !d.masks[pos - 1].components[0].invert);
+    assert_eq!(d.masks[pos].components[0].shape, d.masks[pos - 1].components[0].shape);
     assert_eq!(s.active_mask, Some(copy));
 }
 
