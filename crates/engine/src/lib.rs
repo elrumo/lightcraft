@@ -1961,14 +1961,46 @@ pub const AUTO_VERSIONS: usize = 20;
 
 /// Starts rayon's global pool, where nothing has yet, with its threads named `lc-rayon-N`: a profile, and a frontend's list of its
 /// threads (a native frontend's `ui.inspect {threads}`), then tell its decodes and renders apart from the system's unnamed
-/// threads (card #521). Its size is rayon's own default; a pool already running (a server sized its own) stays as it is.
-/// Not on the web, where rayon falls back to the calling thread only when it builds the pool itself.
+/// threads (card #521). Its threads run at the calling thread's quality of service ([`pool_builder`]). Its size is rayon's own
+/// default; a pool already running (a server sized its own) stays as it is. Not on the web, where rayon falls back to the
+/// calling thread only when it builds the pool itself.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn name_pool_threads() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let _ = rayon::ThreadPoolBuilder::new().thread_name(|i| format!("lc-rayon-{i}")).build_global();
+        let _ = pool_builder(lightcraft_sysmem::Qos::current()).build_global();
     });
+}
+
+/// The global pool's builder: threads named `lc-rayon-N` that run at `qos` (HB-936). A thread std starts runs at the default
+/// class, below the user-initiated one a native frontend opens the engine at, so the engine thread waited on the decodes of
+/// the photo on screen at a lower class (a priority inversion, [`lightcraft_sysmem::Qos`]). The size stays rayon's: every
+/// core, performance and efficiency (`hw.perflevel0` and `perflevel1`'s logical CPUs), whose work stealing gives each core
+/// what it takes, with no fixed share per thread (Apple Silicon CPU Optimization Guide 5.0, chapter 7).
+#[cfg(not(target_arch = "wasm32"))]
+fn pool_builder(qos: lightcraft_sysmem::Qos) -> rayon::ThreadPoolBuilder {
+    rayon::ThreadPoolBuilder::new().thread_name(|i| format!("lc-rayon-{i}")).start_handler(move |_| {
+        qos.apply();
+    })
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+mod pool_tests {
+    // The pool's threads run at the class of the thread that starts it, not std's default (HB-936).
+    #[test]
+    fn the_pool_runs_at_its_starters_class() {
+        let (starter, seen) = std::thread::spawn(|| {
+            lightcraft_sysmem::utility_thread_priority();
+            let starter = lightcraft_sysmem::Qos::current();
+            let pool = super::pool_builder(starter).num_threads(3).build().unwrap();
+            (starter, pool.broadcast(|_| lightcraft_sysmem::Qos::current()))
+        })
+        .join()
+        .unwrap();
+        let default = std::thread::spawn(lightcraft_sysmem::Qos::current).join().unwrap();
+        assert_ne!(starter, default, "the starter left std's default class");
+        assert_eq!(seen, vec![starter; 3]);
+    }
 }
 
 /// The parts of `new` that differ from `old` (objects recurse; anything else is taken whole).
