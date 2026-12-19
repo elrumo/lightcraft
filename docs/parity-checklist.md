@@ -26,7 +26,7 @@ cited here still exists. Formerly docs/parity.md.
 <!-- parity:summary -->
 | Section | ✅ | 🟡 | ⬜ | 🚫 | P0 done | P1 done |
 |---|---:|---:|---:|---:|---:|---:|
-| A. Import (IMP) | 14 | 3 | 1 | 1 | 4/6 (67%) | 5/5 (100%) |
+| A. Import (IMP) | 14 | 4 | 1 | 1 | 4/6 (67%) | 5/5 (100%) |
 | B. Library management (LIB) | 23 | 5 | 0 | 1 | 9/9 (100%) | 9/9 (100%) |
 | C. Views & navigation (VIEW) | 16 | 2 | 0 | 0 | 9/9 (100%) | 4/4 (100%) |
 | D. Search & filter (FILT) | 11 | 2 | 0 | 0 | 4/4 (100%) | 4/4 (100%) |
@@ -53,7 +53,7 @@ cited here still exists. Formerly docs/parity.md.
 | Y. Menus | 90 | 2 | 3 | 5 | 47/47 (100%) | 25/25 (100%) |
 | Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 40 | 29 | 19 | 8 | — | 22/27 (81%) |
-| **Total** | 430 | 115 | 41 | 27 | 194/203 (96%) | 146/170 (86%) |
+| **Total** | 430 | 116 | 41 | 27 | 194/203 (96%) | 146/170 (86%) |
 
 Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.2%** of 586 in-scope rows — P0 97.8% of 203 · P1 92.4% of 170 · P2 62.3% of 195.
 <!-- /parity:summary -->
@@ -88,6 +88,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 | LR-IMP-CULL-AT-IMPORT | Culling analysis at import | P2 | 🟡 | `cmd:photo.analyze` | run Assisted Culling on the imported photos (they're selected after an import); not automatic |
 | LR-IMP-MOVE | Move on import [Classic] | P1 | ✅ | `cmd:library.import` (`mode` move), `crates/engine/src/import_move.rs`, `crates/engine/src/tests/import_move.rs`, `crates/ui-egui/src/dialogs/import.rs` | Transfer ▸ Move with Copy's destination, folders (day / month / one folder / custom template), rename template and example destination; XMP sidecars (both namings) move along; each source is removed only after its destination is written (hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate, unchecked files keep their sources, taken names get -1, -2…, never overwritten; if the rename sequence runs out, later files are reported as failed and earlier completed moves remain catalogued; files already in the destination/library are added in place; sources that can't be removed (read-only card) are kept and reported (`kept`). Undo removes the photos from the library but leaves the moved files at the destination. No Copy as DNG while moving |
 | LR-IMP-DNG-CONVERT | Convert to DNG on import [Classic] | P2 | ✅ | `cmd:library.import` (`dng`), `crates/ui-egui/src/dialogs/import.rs` | copy imports: Raw files ▸ Copy as DNG (lossless; the card is untouched); the raw copy is removed only once its DNG is verified and on disk (issue #106) |
+| LR-IMP-SMART-ALBUM | Into albums by capture time (this fork) | — | 🟡 | `cmd:library.import` (`smart`), `cmd:library.smartImportPlan`, `crates/engine/src/smart_import.rs`, `crates/apphost/src/import.rs` | Smart Import: each imported photo joins the regular album with the library photo nearest it in capture time, within a window of up to 31 days either side (ties go to the album with more photos in the window; smart, hidden and Quick Collection albums and folders never take photos; optionally only an album whose first and last photos surround it); a review can send a whole day to another album or to none (`days`); photos with no capture time or no match go to the import's own album, if any; the photos and their album additions are one undo step. Matching is a binary search of a sorted capture-time index built once per import (1,000 files against 200,000 photos: see `a_plan_against_a_big_library_is_quick`). A native (non-Rust) frontend's import review has the switch; missing: a control in the desktop (egui) import dialog |
 
 ## B. Library management (LIB)
 

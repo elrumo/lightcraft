@@ -130,6 +130,9 @@ pub struct Run {
     /// The album the photos go into (a new one named `album_name` is made with the first batch).
     pub album: Option<u64>,
     pub album_name: Option<String>,
+    /// Each photo into the album nearest it in time (`library.import`'s `smart`), matched against the library as the
+    /// import began.
+    pub smart: Option<lightcraft_engine::smart_import::SmartImport>,
 }
 
 impl std::fmt::Debug for Run {
@@ -152,7 +155,9 @@ impl Run {
         p["paths"] = json!(queue);
         let req = lightcraft_engine::cmd::library::import_params(session, &p).map_err(|e| e.to_string())?;
         let job = ImportJob::new(session, req.opts).map_err(|e| e.to_string())?;
-        Self::start(job, queue, req.album, req.album_name, watch)
+        let mut run = Self::start(job, queue, req.album, req.album_name, watch)?;
+        run.smart = req.smart;
+        Ok(run)
     }
 
     /// Start `job` on `queue`.
@@ -167,7 +172,7 @@ impl Run {
         let (total, done) = (job.total.clone(), job.done.clone());
         let (opts, now) = (job.opts.clone(), job.now().to_string());
         let runner = Self::spawn(job, queue, cancel.clone(), watch)?;
-        Ok(Run { runner, cancel, total, done, opts, now, album, album_name })
+        Ok(Run { runner, cancel, total, done, opts, now, album, album_name, smart: None })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -250,11 +255,11 @@ impl Run {
 /// [`Tally::label`]). A new album (named in the params) is made with the first photos; later
 /// batches join it. The answer is `library.import`'s for the batch.
 pub fn commit(session: &mut Session, run: &mut Run, prepared: Prepared) -> Result<Value, String> {
-    let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
+    let (opts, now, album, album_name, smart) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone(), run.smart.as_ref());
     let v = session
         .execute_fn("library.import", |s| {
             let report = lightcraft_engine::import::commit_prepared(s, opts, now, prepared)?;
-            lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref())
+            lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref(), smart)
         })
         .map_err(|e| e.to_string())?;
     if let Some(a) = v["album"].as_u64() {
@@ -280,6 +285,9 @@ pub struct Tally {
     pub warnings: Vec<ImportWarning>,
     /// The first photo added (selected when the import ends).
     pub first: Option<u64>,
+    /// Smart import: photos filed in the album nearest them in time, and those albums.
+    pub filed: usize,
+    pub filed_albums: std::collections::BTreeSet<u64>,
 }
 
 impl Tally {
@@ -297,6 +305,8 @@ impl Tally {
         for k in v["kept"].as_array().into_iter().flatten() {
             log::warn!("import: kept {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
         }
+        self.filed += v["smart"]["filed"].as_u64().map_or(0, |n| n as usize);
+        self.filed_albums.extend(v["smart"]["albums"].as_array().into_iter().flatten().filter_map(Value::as_u64));
         if self.first.is_none() {
             self.first = ["imported", "restored"].iter().find_map(|k| v[*k].as_array().and_then(|a| a.first()).and_then(Value::as_u64));
         }
@@ -314,11 +324,13 @@ impl Tally {
         }
     }
 
-    /// As a frontend reads it: `{imported, restored, duplicates, existing, failed, moved, kept, warnings, first}`.
+    /// As a frontend reads it: `{imported, restored, duplicates, existing, failed, moved, kept, warnings, first, filed,
+    /// filedAlbums}` (`filed`: photos smart import put in an album, `filedAlbums`: how many albums).
     pub fn to_json(&self) -> Value {
         json!({
             "imported": self.imported, "restored": self.restored, "duplicates": self.duplicates, "existing": self.existing,
             "failed": self.failed, "moved": self.moved, "kept": self.kept, "warnings": self.warnings, "first": self.first,
+            "filed": self.filed, "filedAlbums": self.filed_albums.len(),
         })
     }
 }
@@ -393,6 +405,55 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// Smart import through the app's run: each batch files its photos by time against the library as the import
+    /// began, the tally counts them, and the import's one undo step takes back the photos and the album additions.
+    #[test]
+    fn a_smart_import_run_files_photos_by_time_in_one_undo_step() {
+        let src = temp("smart-src");
+        let png = |name: &str, seed: u8, taken: &str| {
+            let (w, h) = (16usize, 12usize);
+            let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 9) as u8, seed, (i / w * 11) as u8, 255]).collect();
+            let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+            let bytes =
+                lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+            std::fs::write(src.join(format!("{name}.png")), bytes).unwrap();
+            let xmp = format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:DateTimeOriginal="{taken}"/></rdf:RDF></x:xmpmeta>"#
+            );
+            std::fs::write(src.join(format!("{name}.xmp")), xmp).unwrap();
+            src.join(format!("{name}.png")).to_string_lossy().to_string()
+        };
+        // more photos than a batch, every one within the hour of the album's
+        let n = lightcraft_engine::import::batch_size() + 3;
+        let files: Vec<String> = (0..n).map(|i| png(&format!("p{i:03}"), i as u8, &format!("2026-08-12T10:{:02}:00", i % 60))).collect();
+        let mut s = Session::new().with_fs();
+        let mut p = lightcraft_catalog::Photo::new(
+            lightcraft_catalog::PhotoId(9_000),
+            lightcraft_catalog::Source::File { path: "/lib/a.jpg".into() },
+            "a.jpg",
+            "JPG",
+            60,
+            40,
+            "2026-01-01",
+        );
+        p.captured = Some("2026-08-12T10:30:00".into());
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let hike = s.execute("album.create", &json!({"name": "Hike"})).unwrap()["id"].as_u64().unwrap();
+        s.catalog
+            .apply(lightcraft_catalog::Op::SetAlbumPhotos { id: lightcraft_catalog::AlbumId(hike), photos: vec![lightcraft_catalog::PhotoId(9_000)] })
+            .unwrap();
+        let undo0 = s.undo.len();
+        let tally = run_to_end(&mut s, files, &json!({"mode": "add", "smart": {"window": 3600}}));
+        assert_eq!((tally.imported, tally.filed, tally.filed_albums.len()), (n, n, 1), "{tally:?}");
+        assert_eq!(tally.to_json()["filedAlbums"], 1);
+        let members = |s: &Session| s.catalog.album(lightcraft_catalog::AlbumId(hike)).map_or(0, |a| a.photos.len());
+        assert_eq!(members(&s), n + 1);
+        s.merge_undo(s.undo.len() - undo0, &tally.label());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((s.catalog.len(), members(&s)), (1, 1), "one undo takes back the photos and the album additions");
+        let _ = std::fs::remove_dir_all(&src);
     }
 
     /// The app killed in the middle of a Move import (card #497): only the first batch was committed, the rest was readied

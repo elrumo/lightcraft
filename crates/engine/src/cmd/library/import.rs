@@ -163,6 +163,8 @@ pub struct ImportRequest {
     pub opts: crate::import::ImportOptions,
     pub album: Option<u64>,
     pub album_name: Option<String>,
+    /// Each photo into the album nearest it in time (`smart`); the rest into `album`.
+    pub smart: Option<crate::smart_import::SmartImport>,
 }
 
 /// Parse and check `library.import`'s params (the app's import task runs the import itself, on a
@@ -229,7 +231,8 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         recipe: crate::cmd::recipe_param(p, "library.import")?,
     };
     let album_name = str_param(p, "albumName").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
-    Ok(ImportRequest { paths, opts, album, album_name })
+    let smart = crate::smart_import::import_option(s, p)?;
+    Ok(ImportRequest { paths, opts, album, album_name, smart })
 }
 
 /// `library.import`'s `motions`: `{still path: clip path}`, Live Photos' clips (at most one per still given).
@@ -251,14 +254,37 @@ fn motions_param(p: &Value) -> Result<std::collections::BTreeMap<String, String>
         .collect()
 }
 
-/// After a batch of an import was committed: the album (a new one named `album_name` when there
-/// is no `album` and something was imported) gets the photos. Returns the report as JSON (with
-/// `album`).
-pub fn import_batch_done(s: &mut Session, report: crate::import::ImportReport, mut album: Option<u64>, album_name: Option<&str>) -> Result<Value> {
+/// After a batch of an import was committed: with `smart`, each photo goes into the album nearest
+/// it in time; the album (a new one named `album_name` when there is no `album` and something was
+/// imported) gets the rest. Returns the report as JSON (with `album`, and `smart: {filed, albums}`).
+pub fn import_batch_done(
+    s: &mut Session,
+    report: crate::import::ImportReport,
+    mut album: Option<u64>,
+    album_name: Option<&str>,
+    smart: Option<&crate::smart_import::SmartImport>,
+) -> Result<Value> {
     let mut report = serde_json::to_value(report).unwrap_or_default();
     // photos an import restored from Recently Deleted take part like new ones (album, selection)
-    let imported: Vec<u64> =
+    let mut imported: Vec<u64> =
         ["imported", "restored"].iter().flat_map(|k| report[*k].as_array().into_iter().flatten().filter_map(Value::as_u64)).collect();
+    let mut filed: std::collections::BTreeMap<u64, Vec<u64>> = Default::default();
+    if let Some(smart) = smart {
+        imported.retain(|id| {
+            let to = s
+                .catalog
+                .photo(PhotoId(*id))
+                .and_then(|p| smart.album_for(p.captured.as_deref()))
+                // (an album deleted since the review: the photo goes where the rest go)
+                .filter(|a| s.catalog.album(*a).is_some_and(|al| !al.folder && !al.is_smart()));
+            match to {
+                Some(a) => filed.entry(a.0).or_default().push(*id),
+                None => return true,
+            }
+            false
+        });
+        report["smart"] = json!({"filed": filed.values().map(Vec::len).sum::<usize>(), "albums": filed.keys().collect::<Vec<_>>()});
+    }
     if album.is_none()
         && let Some(name) = album_name
         && !imported.is_empty()
@@ -269,10 +295,20 @@ pub fn import_batch_done(s: &mut Session, report: crate::import::ImportReport, m
     if let Some(a) = album
         && !imported.is_empty()
     {
-        // (album.addPhotos wants a selection: the new photos are about to be it)
-        s.selection = Selection::single(PhotoId(imported[0]));
-        s.execute("album.addPhotos", &json!({"id": a, "ids": imported}))?;
+        add_to_album(s, a, &imported)?;
         report["album"] = json!(a);
     }
+    for (a, ids) in &filed {
+        add_to_album(s, *a, ids)?;
+    }
     Ok(report)
+}
+
+fn add_to_album(s: &mut Session, album: u64, ids: &[u64]) -> Result<()> {
+    // (album.addPhotos wants a selection: the new photos are about to be it)
+    if let Some(first) = ids.first() {
+        s.selection = Selection::single(PhotoId(*first));
+        s.execute("album.addPhotos", &json!({"id": album, "ids": ids}))?;
+    }
+    Ok(())
 }

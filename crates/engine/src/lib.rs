@@ -120,6 +120,7 @@ pub mod slide_title;
 pub mod slideshow;
 pub mod slideshow_export;
 pub mod smart;
+pub mod smart_import;
 pub mod sync;
 mod sync_same;
 pub mod text;
