@@ -93,6 +93,17 @@ fn a_job_goes_from_the_phone_to_its_own_mac_and_back() {
     // and nothing without a sign-in
     assert_eq!(call(&server, "GET", &format!("/api/ai/hosts/{host}/jobs"), "nope", None).0, 401);
 
+    // the directory: a Mac publishes its name and key for its own account, and only that account lists it
+    let key = format!("{}=", "A".repeat(43));
+    let (status, v) = call(&server, "POST", &format!("/api/ai/hosts/{host}"), &mac, Some(json!({"name": "Ann's Mac\u{7}", "key": key})));
+    assert_eq!((status, v["account"].as_str()), (200, Some("ann")), "{v}");
+    let (status, v) = call(&server, "GET", "/api/ai/hosts", &phone, None);
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v, json!({"account": "ann", "hosts": [{"id": host, "name": "Ann's Mac", "key": key}]}));
+    assert_eq!(call(&server, "GET", "/api/ai/hosts", &bob, None).1, json!({"account": "bob", "hosts": []}), "Bob sees none of Ann's");
+    assert_eq!(call(&server, "POST", &format!("/api/ai/hosts/{host}"), &mac, Some(json!({"name": "x", "key": "short"}))).0, 400);
+    assert_eq!(call(&server, "GET", "/api/ai/hosts", "nope", None).0, 401);
+
     drop(server);
     let _ = std::fs::remove_dir_all(root);
 }

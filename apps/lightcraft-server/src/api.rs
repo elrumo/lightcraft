@@ -402,6 +402,8 @@ fn api(st: &State, req: &mut Request, method: &Method, path: &str, q: &str) -> R
         // encrypted AI jobs between this user's devices; the server never opens them (see `ai`)
         (Method::Post, ["ai", "jobs"]) => crate::ai::submit(st, req, &who.user),
         (Method::Get, ["ai", "hosts", host, "jobs"]) => crate::ai::claim(st, &who.user, host),
+        (Method::Post, ["ai", "hosts", host]) => crate::ai::publish(st, req, &who.user, host),
+        (Method::Get, ["ai", "hosts"]) => crate::ai::directory(st, &who.user),
         (Method::Get, ["ai", "jobs", id]) => crate::ai::status(st, &who.user, id),
         (Method::Post, ["ai", "jobs", id, "progress"]) => crate::ai::progress(st, req, &who.user, id),
         (Method::Post, ["ai", "jobs", id, "result"]) => crate::ai::result(st, req, &who.user, id),

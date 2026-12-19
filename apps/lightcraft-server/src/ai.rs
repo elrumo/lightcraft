@@ -16,6 +16,12 @@
 //! - `GET /api/ai/jobs/<id>`: the phone's view: `{state, envelope?, progress?, error?}`. A job whose
 //!   desktop went quiet ends as `failed`.
 //! - `POST /api/ai/jobs/<id>/cancel`.
+//! - `POST /api/ai/hosts/<host> {name, key}`: a desktop hosting for its account says its name and its
+//!   Curve25519 public key (and is seen as connected); answers `{account}`.
+//! - `GET /api/ai/hosts`: the account's connected desktops that published a key, `{account, hosts: [{id,
+//!   name, key}]}`, so its phones reach them with no QR code: each device derives the pair's key from its own
+//!   key and the other's public key, so the server still can't open a job. The server vouches for the
+//!   public keys (one that lied could sit in the middle); pairing by QR code stays the stronger option.
 //!
 //! Every route is the signed-in user's own: a job, a desktop and an answer are only ever seen by the account
 //! that made them.
@@ -47,6 +53,8 @@ const PER_USER: usize = 4;
 const MAX_BYTES: usize = 256 << 20;
 /// Desktops seen at once, for every account.
 const MAX_HOSTS: usize = 4096;
+/// Longest desktop name kept in the directory.
+const MAX_NAME: usize = 80;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -100,14 +108,44 @@ impl Job {
 #[derive(Default)]
 pub struct Jobs {
     jobs: Mutex<HashMap<String, Job>>,
-    /// When each `(user, host)` last asked for work.
-    hosts: Mutex<HashMap<(String, String), Instant>>,
+    /// When each `(user, host)` last asked for work, with what it published.
+    hosts: Mutex<HashMap<(String, String), Seen>>,
+}
+
+/// A desktop asking for work: when it last did, and the name and public key it published (empty until it does).
+struct Seen {
+    at: Instant,
+    name: String,
+    key: String,
 }
 
 impl Jobs {
     fn present(&self, user: &str, host: &str) -> bool {
-        lock(&self.hosts).get(&(user.to_string(), host.to_string())).is_some_and(|seen| seen.elapsed() < PRESENT)
+        lock(&self.hosts).get(&(user.to_string(), host.to_string())).is_some_and(|seen| seen.at.elapsed() < PRESENT)
     }
+
+    /// `host` asked for work now (with its name and key when it published them); an error past [`MAX_HOSTS`].
+    fn seen(&self, user: &str, host: &str, card: Option<(String, String)>) -> Result<(), Resp> {
+        let mut hosts = lock(&self.hosts);
+        hosts.retain(|_, seen| seen.at.elapsed() < PRESENT);
+        let key = (user.to_string(), host.to_string());
+        if hosts.len() >= MAX_HOSTS && !hosts.contains_key(&key) {
+            return Err(error(503, "the server is answering too many Macs"));
+        }
+        let seen = hosts.entry(key).or_insert_with(|| Seen { at: Instant::now(), name: String::new(), key: String::new() });
+        seen.at = Instant::now();
+        if let Some((name, public)) = card {
+            seen.name = name;
+            seen.key = public;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct Card {
+    name: String,
+    key: String,
 }
 
 #[derive(Deserialize)]
@@ -166,14 +204,8 @@ pub fn claim(st: &State, user: &str, host: &str) -> Resp {
     if !valid_id(host) {
         return error(400, "a host id is required");
     }
-    {
-        let mut hosts = lock(&st.ai.hosts);
-        hosts.retain(|_, seen| seen.elapsed() < PRESENT);
-        let key = (user.to_string(), host.to_string());
-        if hosts.len() >= MAX_HOSTS && !hosts.contains_key(&key) {
-            return error(503, "the server is answering too many Macs");
-        }
-        hosts.insert(key, Instant::now());
+    if let Err(response) = st.ai.seen(user, host, None) {
+        return response;
     }
     let mut jobs = lock(&st.ai.jobs);
     cleanup(&mut jobs, |u, h| st.ai.present(u, h));
@@ -216,9 +248,11 @@ pub fn progress(st: &State, req: &mut Request, user: &str, id: &str) -> Resp {
     job.progress = Some((done.min(100), detail.chars().take(200).collect()));
     job.updated = Instant::now();
     // (a desktop busy with a job asks for no other: its reports keep it connected)
-    let key = (user.to_string(), job.host.clone());
+    let host = job.host.clone();
     drop(jobs);
-    lock(&st.ai.hosts).insert(key, Instant::now());
+    if let Err(response) = st.ai.seen(user, &host, None) {
+        return response;
+    }
     api::json(200, &json!({}))
 }
 
@@ -267,6 +301,33 @@ pub fn cancel(st: &State, user: &str, id: &str) -> Resp {
     api::json(200, &json!({}))
 }
 
+/// `POST /api/ai/hosts/<host>`: a desktop's name and public key, for its account's other devices.
+pub fn publish(st: &State, req: &mut Request, user: &str, host: &str) -> Resp {
+    let Card { name, key } = match api::read_small_json(req) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if !valid_id(host) || !valid_key(&key) {
+        return error(400, "a Mac id, name and key are required");
+    }
+    let clean: String = name.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(MAX_NAME).collect();
+    let name = if clean.is_empty() { "Mac".to_string() } else { clean };
+    if let Err(response) = st.ai.seen(user, host, Some((name, key))) {
+        return response;
+    }
+    api::json(200, &json!({"account": user}))
+}
+
+/// `GET /api/ai/hosts`: the account's connected desktops that published a key.
+pub fn directory(st: &State, user: &str) -> Resp {
+    let hosts: Vec<_> = lock(&st.ai.hosts)
+        .iter()
+        .filter(|((owner, _), seen)| owner == user && !seen.key.is_empty() && seen.at.elapsed() < PRESENT)
+        .map(|((_, id), seen)| json!({"id": id, "name": seen.name, "key": seen.key}))
+        .collect();
+    api::json(200, &json!({"account": user, "hosts": hosts}))
+}
+
 /// End what can't go on (a queued job whose desktop is gone, a running one it went quiet on) and drop what is old.
 fn cleanup(jobs: &mut HashMap<String, Job>, present: impl Fn(&str, &str) -> bool) {
     for job in jobs.values_mut() {
@@ -293,6 +354,11 @@ fn unique_id(jobs: &HashMap<String, Job>) -> Option<String> {
         }
     }
     None
+}
+
+/// A Curve25519 public key: 32 bytes in standard base64.
+fn valid_key(key: &str) -> bool {
+    key.len() == 44 && key.ends_with('=') && key.bytes().take(43).all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
 fn valid_id(id: &str) -> bool {
@@ -324,6 +390,10 @@ mod tests {
         assert!(!valid_id(""));
         assert!(!valid_id("mac/123"));
         assert!(!valid_id(&"x".repeat(129)));
+        assert!(valid_key(&format!("{}=", "A".repeat(43))));
+        assert!(!valid_key(&format!("{}=", "é".repeat(21))));
+        assert!(!valid_key("short="));
+        assert!(!valid_key(&"A".repeat(44)));
     }
 
     // A queued job whose desktop is gone and a running one it went quiet on end as failed; old ones go
