@@ -27,6 +27,7 @@ pub mod local;
 pub mod lock;
 #[cfg(not(target_arch = "wasm32"))]
 mod log_writer;
+pub mod made;
 pub mod merge;
 pub mod model;
 pub mod motion;
@@ -54,6 +55,7 @@ pub use keywords::KeywordNode;
 use lightcraft_develop::DevelopSettings;
 pub use local::{DEFAULT_FORGET_DAYS, ForgetPlan, LocalRecords, folder_of};
 pub use lock::{LibraryLock, LockError, LockOwner};
+pub use made::Made;
 pub use model::*;
 pub use opened_folder::OpenedFolder;
 pub use query::{DateGroup, Filter, HiddenMode, PeopleMatch, Person, RatingOp, Sort, SortKey, mix64};

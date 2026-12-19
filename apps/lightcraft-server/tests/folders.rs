@@ -220,6 +220,46 @@ fn scanned_photos_are_added_the_day_they_were_taken() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Screenshots the server finds in a library folder come to a device as screenshots: the Type filter finds them from
+/// the record the server made (its name, format and size), with nothing worked out again on the device.
+#[test]
+fn screenshots_the_server_finds_are_screenshots_on_a_device() {
+    let root = temp("screenshots");
+    let photos = root.join("photos");
+    write_png(&photos.join("Screenshot 2026-12-19 at 10.00.00.png"), 1);
+    write_png(&photos.join("drawing.png"), 2);
+    // an iPhone SE's screenshot, as Photos names it
+    let (w, h) = (640usize, 1136usize);
+    let img = lightcraft_raster::Rgba8 { width: w, height: h, data: (0..w * h).map(|i| [(i % w) as u8, (i / w) as u8, 3, 255]).collect() };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(photos.join("IMG_0001.PNG"), png).unwrap();
+    let data = root.join("data");
+    accounts::set_user(&data, "ann", "correct horse", false).unwrap();
+    let mut cfg = Config::new(&data, "127.0.0.1:0");
+    cfg.scan_interval = None;
+    cfg.preview_threads = Some(1);
+    let server = Server::start(cfg).unwrap();
+    accounts::add_folder(&data, "ann", &photos.to_string_lossy(), None).unwrap();
+    server.scan("ann");
+    scanned(&server, 0);
+    let mut dev = Session::new().with_fs();
+    dev.open_library(root.join("device"), false).unwrap();
+    let url = format!("http://{}", server.addr());
+    dev.execute("sync.signIn", &json!({"server": url, "user": "ann", "password": "correct horse", "device": "test"})).unwrap();
+    sync(&mut dev);
+    assert_eq!(dev.catalog.len(), 3);
+    let shown = |dev: &mut Session, made: &str| {
+        dev.execute("library.filter", &json!({"made": made})).unwrap();
+        let mut names: Vec<String> = dev.visible_cloned().iter().map(|id| dev.catalog.photo(*id).unwrap().file_name.clone()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(shown(&mut dev, "screenshot"), ["IMG_0001.PNG", "Screenshot 2026-12-19 at 10.00.00.png"]);
+    assert_eq!(shown(&mut dev, "noCamera").len(), 3, "the drawing names no camera either");
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A device's upload of a file that is in a library folder: the folder's copy is used, no second
 /// photo, no copy of the original on the server.
 #[test]

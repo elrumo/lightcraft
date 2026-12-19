@@ -258,6 +258,9 @@ fn nav_row(ui: &mut egui::Ui, t: &Tokens, id: &str, icon: Icon, label: &str, val
 
 /// What the Type list has chosen.
 fn kind_name(f: &lightcraft_catalog::Filter) -> &'static str {
+    if let Some(m) = f.made {
+        return m.label();
+    }
     match (f.merged.as_deref(), f.kind) {
         (Some("hdr"), _) => "HDR",
         (Some("panorama"), _) => "Panoramas",
@@ -296,13 +299,15 @@ fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, at: &str) {
     // (label, the filter's patch, photos, chosen)
     let mut rows: Vec<(String, Value, Option<usize>, bool)> = match at {
         "type" => [
-            ("Any", json!({"kind": null, "merged": null})),
-            ("Photos", json!({"kind": "image", "merged": null})),
-            ("Raw", json!({"kind": "raw", "merged": null})),
-            ("Videos", json!({"kind": "video", "merged": null})),
-            ("HDR", json!({"kind": null, "merged": "hdr"})),
-            ("Panoramas", json!({"kind": null, "merged": "panorama"})),
-            ("HDR Panoramas", json!({"kind": null, "merged": "hdrPanorama"})),
+            ("Any", json!({"kind": null, "merged": null, "made": null})),
+            ("Photos", json!({"kind": "image", "merged": null, "made": null})),
+            ("Raw", json!({"kind": "raw", "merged": null, "made": null})),
+            ("Videos", json!({"kind": "video", "merged": null, "made": null})),
+            ("HDR", json!({"kind": null, "merged": "hdr", "made": null})),
+            ("Panoramas", json!({"kind": null, "merged": "panorama", "made": null})),
+            ("HDR Panoramas", json!({"kind": null, "merged": "hdrPanorama", "made": null})),
+            ("Screenshots", json!({"kind": null, "merged": null, "made": "screenshot"})),
+            ("Not from a camera", json!({"kind": null, "merged": null, "made": "noCamera"})),
         ]
         .into_iter()
         .map(|(label, patch)| {

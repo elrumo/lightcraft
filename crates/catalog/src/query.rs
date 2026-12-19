@@ -118,6 +118,10 @@ pub struct Filter {
     pub imported_from: Option<String>,
     /// Photo Merge results: `hdr`, `panorama`, `hdrPanorama` or `any` (see [`merged_kind`]).
     pub merged: Option<String>,
+    /// How the picture was made: `screenshot` (screenshots and screen recordings) or `noCamera` (its file names no camera,
+    /// screenshots included); see [`crate::made`]. Left out when unset, so filters written before it read the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub made: Option<crate::Made>,
     /// A folder on disk: its files only (browsed ones too); `subfolders` includes everything below.
     pub folder: Option<String>,
     pub subfolders: bool,
@@ -559,6 +563,9 @@ impl Filter {
                 Some(k) if want == "any" || want == k => {}
                 _ => return false,
             }
+        }
+        if self.made.is_some_and(|m| !m.matches(p)) {
+            return false;
         }
         if let Some(a) = self.album
             && !cat.album_contains(a, p)
