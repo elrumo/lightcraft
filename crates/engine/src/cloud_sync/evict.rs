@@ -78,12 +78,33 @@ impl Session {
         let Some(mb) = st.config.originals_budget_mb.filter(|_| !st.config.store_originals) else { return 0 };
         let Some(dir) = self.originals_dir() else { return 0 };
         let budget = mb.saturating_mul(1 << 20);
-        let mut all = held(&dir);
-        let mut total: u64 = all.iter().map(|h| h.bytes).fold(0, u64::saturating_add);
+        let all = held(&dir);
+        let total: u64 = all.iter().map(|h| h.bytes).fold(0, u64::saturating_add);
         if total <= budget {
             return 0;
         }
         let target = budget / 100 * LEAVE;
+        self.evict_to(st, all, total, target)
+    }
+
+    /// Delete every downloaded original this device doesn't need and the server has (Disk Space's "Remove downloaded
+    /// originals"): the budget is not asked, and neither is "keep every original on this device". Returns how many
+    /// originals went and the bytes they took.
+    pub fn clear_downloaded_originals(&mut self) -> crate::Result<(usize, u64)> {
+        let Some(dir) = self.originals_dir() else {
+            return Err(crate::EngineError::Other("this library has no folder for downloaded originals".into()));
+        };
+        let Some(mut st) = self.sync.take() else { return Err(crate::EngineError::Other("this library isn't synced".into())) };
+        let all = held(&dir);
+        let total: u64 = all.iter().map(|h| h.bytes).fold(0, u64::saturating_add);
+        let gone = self.evict_to(&mut st, all, total, 0);
+        self.sync = Some(st);
+        let left: u64 = held(&dir).iter().map(|h| h.bytes).fold(0, u64::saturating_add);
+        Ok((gone, total.saturating_sub(left)))
+    }
+
+    /// Delete what is in `all`, longest unused first, until `total` is down to `target`.
+    fn evict_to(&mut self, st: &mut SyncState, mut all: Vec<Held>, mut total: u64, target: u64) -> usize {
         // the photos whose original this device needs: kept offline, open, selected
         let mut need = self.offline_set(st);
         need.extend(self.selection.ids.iter().copied());

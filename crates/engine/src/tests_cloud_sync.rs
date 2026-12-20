@@ -84,6 +84,7 @@ mod keep_in_place;
 mod old_builds;
 mod presence;
 mod queue_file;
+mod release;
 mod shader_effects;
 mod sign_out;
 mod tracks;

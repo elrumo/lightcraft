@@ -681,6 +681,28 @@ at once):
 The same numbers, in bytes, are the `sync.usage` command (`lightcraft-cli run --library DIR sync.usage refresh=true`,
 MCP, control channel); `serverTotal` is the server's total. Disk space comes from `statvfs`, so it's missing only in the browser.
 
+### Disk space: what can go from this computer
+
+A native (non-Rust) frontend's Disk Space page breaks the same room down by what a person can do about it, with four commands (all of them
+work on a library saved on a disk):
+
+- `library.diskReport` → the library's folder, the total it takes, the disk, and `categories` (`id`, `files`, `bytes`, `path`, `action`):
+  `originalsOnServer` (action `review`: copies imported into the library whose original the server has), `originalsUnsent` (`send`: the
+  server does not have them yet, so they are the only copies), `originalsOther` (files in Originals that no photo uses), `downloaded`,
+  `previews` and `thumbnails` (`clear`), `freeUpSpace` (`frontend`: the frontend's own temporary copies, in the library's `free-up-space`
+  folder, which only it writes and removes), `otherCaches` and `catalog`.
+- `library.releasable {limit?, offset?}` → the copies the server has, biggest first (`photos`: `id`, `fileName`, `bytes`, `kind`,
+  `captured`, `path`), and their `total`. A photo is listed only when it was imported with Copy (it is not kept in place, a virtual copy or a
+  stand-in), its file is in the Originals folder, and the server has confirmed its original (`sync.uploaded`).
+- `library.release {ids}` (at most 5,000) points each photo at the server's original (`Op::Relink`, so it syncs like any edit of the
+  library) and answers `released` (`id`, `path`, `bytes`: the files the library no longer reads, which the frontend removes, to the Trash
+  where there is one) and `skipped` (`id`, `reason`). A photo is skipped when the server does not have its original, its file is not there, or
+  its size is not the one the catalog recorded (it changed since it was added). The relink comes first, so a file left behind is only wasted room,
+  never a photo without a file. Signed out, nothing is released.
+- `library.clearSpace {what: thumbnails|previews|downloaded}` removes those files and answers `removed`, `bytes` and `failed`. Thumbnails and
+  smart previews are made again; `downloaded` keeps what is offline, selected or in use and never a file the server does not have (the budget's
+  eviction, `sync.originalsBudget`). Smart previews in a folder chosen in Settings (which another library may share) are not cleared.
+
 ## Share an album
 
 Right-click an album in the sidebar ▸ **Share Link…**: choose when the link ends (never, a day, a week, a month, a

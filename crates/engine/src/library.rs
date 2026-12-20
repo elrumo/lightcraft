@@ -353,6 +353,12 @@ impl Library {
     pub fn originals_dir(&self) -> PathBuf {
         self.dir.join("Originals")
     }
+    /// The folder a native frontend's Free Up Space keeps its working files in (the originals it reads out of a photo
+    /// library, the converted files waiting to replace them): all of it can be made again. The core only measures it
+    /// (`library.diskReport`); the frontend writes it, under this name.
+    pub fn free_up_space_dir(&self) -> PathBuf {
+        self.dir.join("free-up-space")
+    }
 }
 
 /// [`PrefsFile`]'s `prep`, read leniently (see there).

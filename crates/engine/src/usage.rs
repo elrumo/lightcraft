@@ -15,7 +15,7 @@ use crate::cloud_sync::is_remote;
 
 /// Deepest folder level counted (copied originals may sit in dated sub-folders). A folder tree
 /// is never followed through links, so this only bounds an unusually deep one.
-const DEPTH: u32 = 12;
+pub(crate) const DEPTH: u32 = 12;
 
 /// Where a library's files are on disk.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -55,7 +55,7 @@ impl LocalUsage {
 
 /// Each file under `dir`, with its size (links are not followed; unreadable folders count as
 /// empty).
-fn walk(dir: &Path, depth: u32, found: &mut dyn FnMut(&Path, u64)) {
+pub(crate) fn walk(dir: &Path, depth: u32, found: &mut dyn FnMut(&Path, u64)) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let Ok(kind) = e.file_type() else { continue };

@@ -16,6 +16,7 @@ pub mod curves;
 pub mod dcp_profiles;
 pub(crate) mod denoise;
 mod develop;
+mod disk_report;
 mod edit;
 mod enhance;
 mod export;
@@ -224,6 +225,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(crate::live_photo::specs());
         v.extend(missing::specs());
         v.extend(storage::specs());
+        v.extend(disk_report::specs());
         v.extend(recheck::specs());
         v.extend(lens_refresh::specs());
         v.extend(sync::specs());

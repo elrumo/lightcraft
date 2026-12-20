@@ -45,6 +45,7 @@ mod leave;
 mod presence;
 #[cfg(not(target_arch = "wasm32"))]
 mod rebuild;
+mod release;
 mod shares;
 mod watch;
 
