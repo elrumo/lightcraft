@@ -45,6 +45,7 @@ pub mod brand;
 pub mod colors;
 pub mod companions;
 pub mod cors;
+pub mod discovery;
 pub mod docs;
 pub mod folders;
 pub mod gc;

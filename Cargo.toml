@@ -159,6 +159,7 @@ lightcraft-geo = { path = "crates/geo" }
 lightcraft-ios-host = { path = "crates/ios-host" }
 lightcraft-video = { path = "crates/video" }
 lightcraft-vision = { path = "crates/vision", default-features = false }
+mdns-sd = { version = "0.23", default-features = false, features = ["logging"] } # announcing the server on the local network (lightcraft-server `discovery`)
 rav1e = { version = "0.8.1", default-features = false, features = ["threading"] }
 ravif = { version = "0.13", default-features = false, features = ["threading"] } # no "asm": it needs nasm (non-Rust)
 rustls-rustcrypto = "0.0.2-alpha"

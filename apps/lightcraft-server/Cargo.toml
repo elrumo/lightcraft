@@ -36,6 +36,8 @@ sentry = { version = "0.49.3", default-features = false, features = ["ureq", "ru
 # the anonymous heartbeat to a distribution's site (`telemetry`, off unless the build names one): pure-Rust TLS like the other clients
 ureq = { workspace = true }
 rustls-rustcrypto = { workspace = true }
+# announcing the server on the local network, so the apps find it without an address (`discovery`)
+mdns-sd = { workspace = true }
 # the lighter copies of videos (`video`): reading a clip's header, encoding it again when no Mac helper does
 lightcraft-video = { workspace = true }
 

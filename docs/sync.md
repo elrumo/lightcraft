@@ -383,6 +383,27 @@ a server on itself and fails with `Can't sync: can't reach the server: Connectio
 
 [self-hosting.md](self-hosting.md#the-address-for-another-device-is-not-localhost) has the steps in order.
 
+### Finding a server on the network
+
+A server that listens on a network address announces itself over mDNS (Bonjour) as `_lightbites._tcp.local.`, so a
+client on the same network can list it without a typed address
+([self-hosting.md](self-hosting.md#devices-find-the-server-on-their-own) says how to turn it off and where it can't work).
+The instance name is the name to show (this computer's, or `--name` / `$LIGHTCRAFT_NAME`). The TXT records:
+
+| Key | Value |
+|---|---|
+| `v` | `1`: the version of these keys. A client reads only a version it knows; new keys are added without bumping it. |
+| `host` | The server's own host name, `<product>-<six hex digits>.local` (the digits are kept in `<data>/server-id`). |
+| `port` | The port it listens on. |
+| `ver` | The server's version. |
+
+A client builds `http://<host>:<port>` from `host` and `port`, takes only a `<label>.local` host name (letters, digits and
+hyphens) and a port from 1 to 65535, and shows the address next to the name before the person signs in: anything on the
+network can announce anything. Records live two minutes, so a server that is gone without a goodbye leaves the list soon.
+Nothing is announced for a server that listens on `127.0.0.1` only or runs in a container (set
+`LIGHTCRAFT_DISCOVERY=on` for host networking, `off` to never announce). The apps that browse for it are the native
+(non-Rust) frontends; the desktop (egui) app has no list yet.
+
 ### When the server's address changes, or it has two
 
 `sync.setServer {server?, fallback?}` changes the address a signed-in library syncs with, without signing out: the user,
