@@ -27,7 +27,9 @@ Sync is optional: LightCraft works without an account or a server, and nothing l
 | **C. Home network only** | `http://192.168.1.20:8080` | none (traffic stays at home) | trying it out; devices that never leave home |
 
 The server itself speaks plain HTTP. **Never open its port (8080) to the internet**: passwords and photos would
-travel in the clear. Put it behind Caddy (A), keep it on a tailnet (B), or keep it on your home network (C).
+travel in the clear. Put it behind Caddy (A), keep it on a tailnet (B), or keep it on your home network (C). Whichever you pick,
+`localhost` is never the address for another device: it names the device itself
+([section 4](#the-address-for-another-device-is-not-localhost)).
 
 ### Anonymous telemetry
 
@@ -334,6 +336,32 @@ device keeps a token of its own, which the admin page can sign out (Users ▸ th
 Address typing: `photos.example.com` means `https://`; a bare address on your home network or tailnet
 (`192.168.1.20:8080`, `nas:8080`, `100.101.102.103:8080`, `*.local`) means `http://`. Type the scheme to choose.
 
+### The address for another device is not `localhost`
+
+`localhost` and `127.0.0.1` reach only the computer you type them on. The admin page of a server on your Mac opens at
+`http://localhost:8080/admin` there, but an iPhone, an iPad or a second Mac given that address looks for a server on
+itself, finds none, and sync says `Can't sync: can't reach the server: Connection refused (os error 61)`. Every other
+device needs the server computer's address on your network:
+
+1. **Let the server listen on the network.** In the LightBites Mac app: Settings ▸ This Mac's Server, turn on
+   **Allow other devices on the network**, then **Apply and Restart**. Without it, only that Mac reaches the server. A
+   program started by hand needs `--listen 0.0.0.0:8080` (the one-command install and `install` do this by default),
+   and Docker needs the port published to the network (`-p 8080:8080`, not `-p 127.0.0.1:8080:8080`). macOS may
+   ask once to allow incoming connections, and Windows to allow the program through its firewall (private networks
+   only): allow it.
+2. **Find the computer's address.** On a Mac: System Settings ▸ Network ▸ your Wi-Fi or Ethernet connection shows its
+   IP address (like `192.168.1.23`), and System Settings ▸ General ▸ Sharing shows its local hostname (like
+   `studio.local`, which keeps working when the IP address changes). On another computer or a NAS: its IP address from
+   the router or its network settings. If the Mac app's This Mac's Server screen lists an address for other devices,
+   use that one.
+3. **Type it on the other device**, with the port the server listens on (`8080` unless you changed it):
+   `http://192.168.1.23:8080` or `http://studio.local:8080`, in Settings ▸ Sync, with the user name and password made
+   on the admin page. Opening the same address in a browser on that device should show the server's page.
+4. **Keep both devices on the same network** (the same Wi-Fi, or the same Tailscale tailnet). A guest Wi-Fi that
+   keeps devices apart, a VPN that sends all traffic elsewhere, and mobile data cannot reach a home address.
+5. **Away from home**, use a tailnet address or a public `https://` address with your own domain
+   ([section 1](#1-pick-how-your-devices-will-reach-the-server)); never forward port 8080 on your router.
+
 ### Desktop (macOS, Windows, Linux)
 
 Sync isn't in a released build yet: build the app from the same source as the server
@@ -426,7 +454,8 @@ lightcraft-cli run --library ~/LightCraft-synced sync.signIn server=photos.examp
 
 | What you see | What to do |
 |---|---|
-| `can't reach the server: …` | Check the address and its scheme (`https://` behind Caddy or `tailscale serve`, `http://` on port 8080), that the container is `healthy`, and the firewall. |
+| `Can't sync: can't reach the server: Connection refused (os error 61)` on an iPhone, iPad or second Mac | The address is `localhost` or `127.0.0.1`, which is the device itself. Use the server computer's network address and let the server listen on the network: [section 4](#the-address-for-another-device-is-not-localhost). |
+| `can't reach the server: …` | Check the address, the port (`8080` unless you changed it) and the scheme (`https://` behind Caddy or `tailscale serve`, `http://` with the port on a home network or tailnet), that the container is `healthy`, that the server listens on the network and the firewall allows the port, and that both devices are on the same network (no guest Wi-Fi that keeps devices apart, no VPN, not mobile data). Open the address in a browser on the device: the server's page should load. |
 | `wrong user name or password` | Check them on the admin page (Reset password). |
 | `too many wrong passwords: try again in N s` | Wait: after five wrong passwords each try waits longer (up to 15 minutes), per address and per user name. |
 | The app asks **Sync This Library** after you sign in | This library and the server's both have photos. **Add this library to the server's** uploads this one into it (photos both have are kept once), **Use the server's library instead** replaces this one (a copy is kept in its folder), **Sign Out** leaves things as they are. Details: [sync.md](sync.md#when-this-library-and-the-servers-both-have-photos). |

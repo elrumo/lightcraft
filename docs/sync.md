@@ -365,6 +365,24 @@ The device is listed on the server under the computer's name (`$LIGHTCRAFT_DEVIC
 Users and devices are managed on the server: on [the admin page](#the-admin-page) or from its command line
 (`user add / passwd / admin / remove / list`, `device list / revoke`, `gc`; see the table above).
 
+### The address for another device is not `localhost`
+
+`localhost` and `127.0.0.1` name the device you type them on, so they reach a server only when it runs on that same device.
+An iPhone, an iPad or a second computer given the address a Mac shows for its own server (`http://127.0.0.1:8080`) looks for
+a server on itself and fails with `Can't sync: can't reach the server: Connection refused (os error 61)`. Such a device needs:
+
+- **The server computer's address on the network**: its IP address (`http://192.168.1.23:8080`) or its name
+  (`http://studio.local:8080`, the local hostname of a Mac), with the port the server listens on.
+- **A server that listens on the network.** `serve` listens on `127.0.0.1` unless told otherwise
+  (`--listen 0.0.0.0:8080`; `install` and the Mac app's *Allow other devices on the network* in Settings ▸ This Mac's
+  Server, then *Apply and Restart*, do this; a Docker container publishes it with `-p 8080:8080`). macOS and Windows may
+  ask once to allow incoming connections: allow it, or allow the port in the computer's firewall.
+- **The same network** (the same Wi-Fi, or the same tailnet). A guest Wi-Fi that keeps devices apart, a VPN that sends
+  all traffic elsewhere, and mobile data cannot reach a home address. Away from home, use a tailnet address or an
+  `https://` address ([TLS](#tls-a-reverse-proxy-or-a-private-network)).
+
+[self-hosting.md](self-hosting.md#the-address-for-another-device-is-not-localhost) has the steps in order.
+
 ### When the server's address changes, or it has two
 
 `sync.setServer {server?, fallback?}` changes the address a signed-in library syncs with, without signing out: the user,
