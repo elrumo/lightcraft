@@ -179,3 +179,59 @@ fn a_server_asking_for_calm_is_obeyed_with_growing_waits_and_then_quiet() {
     assert_eq!(b.catalog.photo(ids[0]).unwrap().rating, 5);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Whether a `work` array (as a device says it, or the server lists it) has a row of `kind`.
+fn has_work(work: &Value, kind: &str) -> bool {
+    work.as_array().is_some_and(|rows| rows.iter().any(|w| w["kind"] == kind))
+}
+
+#[test]
+fn a_device_tells_its_other_devices_what_it_works_on_and_they_read_it_from_the_servers_activity() {
+    let mut f = Fake::new();
+    let (mut a, mut b, root, _) = two("presence-work", &mut f);
+    // B has an export running (and is in the background: a Mac behind other windows still says its work)
+    let row = b.activity.start("export", "Exporting", crate::activity::Cancel::No);
+    row.progress(3, 9);
+    row.detail("IMG_0042.CR3");
+    b.sync_set_foreground(false);
+    step(&mut b, &mut f);
+    let said = f.said["t2"].clone();
+    assert!(has_work(&said["work"], "export"), "{said}");
+    let export = said["work"].as_array().and_then(|rows| rows.iter().find(|w| w["kind"] == "export")).unwrap().clone();
+    assert_eq!((&export["label"], &export["done"], &export["total"], &export["unit"]), (&json!("Exporting"), &json!(3), &json!(9), &json!("count")));
+    assert!(!said.to_string().contains("IMG_0042"), "no file names leave the device: {said}");
+    assert!(said["platform"].as_str().is_some_and(|p| !p.is_empty()), "{said}");
+    // A reads it from the server's activity (what the sync sheet asks every two seconds)
+    a.sync_fetch_activity_with(&mut |t| f.handle(t));
+    let r = a.execute("sync.activity", &json!({})).unwrap();
+    assert_eq!(r["devices"][0]["name"], "Device 2", "{r}");
+    assert!(has_work(&r["devices"][0]["work"], "export"), "{r}");
+    // the work ends: B says so once, and A no longer lists it
+    drop(row);
+    b.presence_expedite();
+    step(&mut b, &mut f);
+    assert!(!has_work(&f.said["t2"]["work"], "export"), "{}", f.said["t2"]);
+    a.sync_fetch_activity_with(&mut |t| f.handle(t));
+    let r = a.execute("sync.activity", &json!({})).unwrap();
+    assert!(!has_work(&r["devices"][0]["work"], "export"), "{r}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_other_devices_rows_go_when_the_servers_answer_gets_old_and_a_server_from_before_lists_none() {
+    let mut f = Fake::new();
+    let (mut a, mut b, root, _) = two("presence-work-old", &mut f);
+    let _row = b.activity.start("download", "Downloading a model", crate::activity::Cancel::No);
+    step(&mut b, &mut f);
+    a.sync_fetch_activity_with(&mut |t| f.handle(t));
+    let r = a.execute("sync.activity", &json!({})).unwrap();
+    assert!(has_work(&r["devices"][0]["work"], "download"), "{r}");
+    // the server stops answering: the last rows are not shown for long
+    a.sync_activity_aged(std::time::Duration::from_secs(30));
+    assert_eq!(a.execute("sync.activity", &json!({})).unwrap()["devices"], json!([]));
+    // a server from before knows nothing of work: no devices
+    f.work.clear();
+    a.sync_fetch_activity_with(&mut |t| f.handle(t));
+    assert_eq!(a.execute("sync.activity", &json!({})).unwrap()["devices"], json!([]));
+    let _ = std::fs::remove_dir_all(&root);
+}

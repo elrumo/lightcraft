@@ -103,6 +103,61 @@ fn devices_on_one_photo_see_each_other_and_an_admin_can_switch_it_off() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A device says what it works on in its presence message; the user's other devices read it from `GET /api/activity`.
+/// Over real HTTP: only the same user's other devices, rows cleaned (no file names, bad kinds dropped), ended by a message
+/// with no rows, and old devices (no `work`) and hostile bodies still answered.
+#[test]
+fn a_devices_work_reaches_the_users_other_devices_through_the_activity_route() {
+    let (server, root) = start("work", &["ann", "bob"]);
+    let (phone, laptop) = (device(&server, "ann", "Ann's iPhone"), device(&server, "ann", "Ann's Mac"));
+    let bob = device(&server, "bob", "Bob's Mac");
+    let work = json!([
+        {"kind": "export", "label": "Exporting", "detail": "IMG_0042.CR3", "done": 3, "total": 9, "unit": "count", "queued": false, "ageMs": 5000},
+        {"kind": "bad kind!", "label": "Dropped"},
+    ]);
+    let (status, v) = call(&server, "POST", "/api/presence", &laptop, Some(json!({"photo": null, "work": work, "platform": "macos"})));
+    assert_eq!(status, 200, "{v}");
+    call(&server, "POST", "/api/presence", &bob, Some(json!({"photo": null, "work": [{"kind": "import", "label": "Importing"}]})));
+
+    // the phone sees the Mac's export (not its own, not Bob's), with no file name
+    let (status, v) = call(&server, "GET", "/api/activity", &phone, None);
+    assert_eq!(status, 200, "{v}");
+    let devices = v["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 1, "{v}");
+    assert_eq!((devices[0]["name"].clone(), devices[0]["platform"].clone()), (json!("Ann's Mac"), json!("macos")), "{v}");
+    let rows = devices[0]["work"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "the row whose kind isn't letters and digits is dropped: {v}");
+    assert_eq!((rows[0]["kind"].clone(), rows[0]["done"].clone(), rows[0]["total"].clone()), (json!("export"), json!(3), json!(9)), "{v}");
+    assert_eq!(rows[0]["detail"], "", "{v}");
+    assert!(!v.to_string().contains("IMG_0042"), "no file name leaves the server: {v}");
+    // the Mac is not told its own work
+    let (_, v) = call(&server, "GET", "/api/activity", &laptop, None);
+    assert!(v["devices"].as_array().unwrap().is_empty(), "{v}");
+
+    // a message from a device from before (no `work`) leaves what it said; one with none ends it
+    std::thread::sleep(Duration::from_millis(1100));
+    call(&server, "POST", "/api/presence", &laptop, Some(json!({"photo": "p7"})));
+    assert_eq!(call(&server, "GET", "/api/activity", &phone, None).1["devices"].as_array().unwrap().len(), 1);
+    std::thread::sleep(Duration::from_millis(1100));
+    call(&server, "POST", "/api/presence", &laptop, Some(json!({"photo": null, "work": []})));
+    let (_, v) = call(&server, "GET", "/api/activity", &phone, None);
+    assert!(v["devices"].as_array().unwrap().is_empty(), "{v}");
+
+    // hostile work is answered, not crashed on
+    for body in [json!({"work": "export"}), json!({"work": [5]}), json!({"work": [{"kind": "x", "done": -1}]})] {
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(call(&server, "POST", "/api/presence", &laptop, Some(body)).0, 400);
+    }
+    // more rows than a device is meant to say: the first few are kept
+    std::thread::sleep(Duration::from_millis(1100));
+    let many: Vec<Value> = (0..20).map(|n| json!({"kind": "previews", "label": format!("Building {n}")})).collect();
+    assert_eq!(call(&server, "POST", "/api/presence", &laptop, Some(json!({"work": many, "platform": "x".repeat(40)}))).0, 200);
+    let (_, v) = call(&server, "GET", "/api/activity", &phone, None);
+    assert_eq!(v["devices"][0]["work"].as_array().unwrap().len(), 6, "{v}");
+    assert_eq!(v["devices"][0]["platform"], "", "a platform that isn't a short word is not passed on: {v}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Many devices saying their photo again and again: the table stays inside its bounds and an ordinary sync request
 /// (pulling the log) is still answered quickly meanwhile.
 #[test]

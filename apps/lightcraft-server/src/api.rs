@@ -560,7 +560,9 @@ fn activity(st: &State, l: &Mutex<UserLib>, who: &Session) -> Resp {
     let previews = proto::Progress { done: s.previews_done as u64, total: s.previews_total as u64, eta_secs: s.previews_eta_secs };
     let (search, text, faces) = crate::vision::progress(st, l, &who.user);
     let video = st.video.progress(st, &who.user);
-    json(200, &json!(proto::Activity { scan, previews, search, text, faces, video }))
+    // (what the user's other devices say they are working on: kept in memory by presence, gone when they go quiet)
+    let devices = st.presence.peers(&who.user, who.device, Instant::now());
+    json(200, &json!(proto::Activity { scan, previews, search, text, faces, video, devices }))
 }
 
 /// The files of one kind under `blobs/<kind>/<xx>/<hash>`.

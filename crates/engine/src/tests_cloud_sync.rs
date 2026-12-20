@@ -68,6 +68,9 @@ struct Fake {
     /// Which photo each signed-in device (by token) says it shows (`POST /api/presence`); a server from before
     /// presence answers `404`; `presence_status`: answer that instead (the server asking for calm).
     presence: HashMap<String, Option<String>>,
+    /// The work each device says it runs (`work` of the same message), and the whole body of its last message.
+    work: HashMap<String, Value>,
+    said: HashMap<String, Value>,
     no_presence: bool,
     presence_status: Option<u16>,
     /// A server from before held pulls (`GET /api/ops?wait=`): its answers don't say `wait`.
@@ -115,6 +118,8 @@ impl Fake {
             revoked: false,
             format: None,
             presence: HashMap::new(),
+            work: HashMap::new(),
+            said: HashMap::new(),
             no_presence: false,
             presence_status: None,
             no_wait: false,
@@ -245,7 +250,20 @@ impl Fake {
                 self.docs.insert(name, proto::Doc { version, items: sent.items });
                 ok(json!({"version": version}))
             }
-            ("GET", "/api/activity") if !self.no_activity => ok(serde_json::to_value(&self.activity).unwrap()),
+            ("GET", "/api/activity") if !self.no_activity => {
+                let mut answer = serde_json::to_value(&self.activity).unwrap();
+                // (the other devices' work, as the real server passes it on: devices that said some and still do)
+                let devices: Vec<Value> = self
+                    .work
+                    .iter()
+                    .filter(|(t, w)| *t != token && w.as_array().is_some_and(|a| !a.is_empty()))
+                    .map(|(t, w)| json!({"device": 0, "name": format!("Device {}", t.trim_start_matches('t')), "platform": "macos", "ageSecs": 1, "work": w}))
+                    .collect();
+                if !devices.is_empty() {
+                    answer["devices"] = json!(devices);
+                }
+                ok(answer)
+            }
             ("GET", "/api/presets") => ok(serde_json::to_value(&self.presets).unwrap()),
             ("PUT", "/api/presets") => {
                 let p: proto::Presets = serde_json::from_str(&json_body()).unwrap();
@@ -311,6 +329,8 @@ impl Fake {
                 let said: Value = serde_json::from_str(&json_body()).unwrap();
                 let photo = said["photo"].as_str().map(str::to_string);
                 self.presence.insert(token.clone(), photo.clone());
+                self.work.insert(token.clone(), said["work"].clone());
+                self.said.insert(token.clone(), said.clone());
                 let others: Vec<Value> = self
                     .presence
                     .iter()

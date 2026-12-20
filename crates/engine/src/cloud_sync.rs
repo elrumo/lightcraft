@@ -114,6 +114,9 @@ const EVICT_EVERY: Duration = Duration::from_secs(60);
 const USAGE_EVERY: Duration = Duration::from_secs(20);
 /// What the server is doing (scans, previews…) is asked for this often while someone looks.
 const ACTIVITY_EVERY: Duration = Duration::from_secs(2);
+/// The other devices' work (`GET /api/activity` → `devices`) is shown while the answer is this fresh: someone looking
+/// asks every [`ACTIVITY_EVERY`], so an answer older than this means the server stopped answering, and the rows go.
+const DEVICES_FRESH: Duration = Duration::from_secs(10);
 /// Long edge of the mini preview.
 pub const MINI_EDGE: usize = 512;
 /// A grid cell's mini preview is wanted while the cell asks for it again within this many sync
@@ -1169,6 +1172,15 @@ impl SyncState {
 
     pub fn activity_age(&self) -> Option<Duration> {
         self.activity_at.map(|t| t.elapsed())
+    }
+
+    /// What the account's other devices are working on, as the server last said, while that answer is fresh
+    /// ([`DEVICES_FRESH`]); empty from a server from before, or one that has stopped answering.
+    pub fn activity_devices(&self) -> &[proto::DeviceActivity] {
+        match (&self.activity, self.activity_at) {
+            (Some(a), Some(at)) if at.elapsed() <= DEVICES_FRESH => &a.devices,
+            _ => &[],
+        }
     }
 
     /// The answer to `GET /api/activity`.
@@ -3459,6 +3471,14 @@ impl Session {
         if let Some(st) = self.sync.as_mut() {
             st.lively = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
             st.pull_at = None;
+        }
+    }
+
+    /// (tests) As if the server's last answer about its activity came `ago` ago.
+    #[cfg(test)]
+    pub(crate) fn sync_activity_aged(&mut self, ago: Duration) {
+        if let Some(st) = self.sync.as_mut() {
+            st.activity_at = Instant::now().checked_sub(ago);
         }
     }
 

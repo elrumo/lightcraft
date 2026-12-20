@@ -14,17 +14,27 @@
 //! - a refused or failed message backs off (doubling up to [`BACKOFF_MAX`]), and after [`FAILS_BEFORE_QUIET`] failures in a
 //!   row presence goes quiet for [`QUIET`]; a server that doesn't know the route, or has it switched off, the same.
 //!
+//! The same message also carries what this device is working on (`work`: the activity stack's rows, cut down by
+//! [`work_summary`] to a kind, a label and how far, no names), so the user's other devices can show it in their sync
+//! sheet (`GET /api/activity` → `devices`, read in [`SyncState::activity_devices`]). Work is said when a row starts
+//! or ends (at once, but never faster than [`MIN_GAP`]), then on the server's rhythm while any runs (which also keeps
+//! the server's entry alive: it expires after 20 s), and once more with none when the last one ends; from the
+//! background too, since a Mac behind other windows is where long jobs run. A device with nothing to say, or alone on
+//! its account, sends nothing.
+//!
 //! Nothing here can hold up the library's own sync: the requests are side requests (like `usage`), never the
 //! one control request, and every failure is swallowed.
 
 use std::time::Duration;
 
 use lightcraft_catalog::PhotoId;
-use serde_json::Value;
+use lightcraft_catalog::sync::proto::{DEVICE_WORK_MAX, DeviceWork};
+use serde_json::{Value, json};
 use web_time::Instant;
 
 use super::{Body, Done, SyncState, Task};
 use crate::Session;
+use crate::activity::{TaskInfo, Unit};
 
 /// The account's devices are counted again this often.
 const ME_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -44,6 +54,50 @@ const FAILS_BEFORE_QUIET: u32 = 3;
 /// How long presence stays quiet after repeated failures, a server without the route, or one that switched it off.
 const QUIET: Duration = Duration::from_secs(5 * 60);
 
+/// Rows of the activity stack about syncing itself: the other device's own sheet says what the server and this device
+/// do for the sync, so these are not reported as work.
+const NOT_REPORTED: [&str; 4] = ["sync", "signOut", "cloudFolder", "icloud"];
+
+/// The rows of the activity stack this device tells its other devices about: kind, label and how far, at most
+/// [`DEVICE_WORK_MAX`], running ones before those waiting for a turn (oldest first within each). What a row is on
+/// (a photo, a file) is dropped: [`DeviceWork::cleaned`] keeps a model's name for downloads only.
+pub(super) fn work_summary(tasks: &[TaskInfo]) -> Vec<DeviceWork> {
+    let mut rows: Vec<&TaskInfo> = tasks.iter().filter(|t| !NOT_REPORTED.contains(&t.kind)).collect();
+    // (a stable sort: the activity stack lists oldest first)
+    rows.sort_by_key(|t| t.queued);
+    rows.into_iter()
+        .filter_map(|t| {
+            let unit = match t.unit {
+                Unit::Count => "count",
+                Unit::Bytes => "bytes",
+                Unit::Percent => "percent",
+            };
+            DeviceWork {
+                kind: t.kind.to_string(),
+                label: t.label.clone(),
+                detail: t.detail.clone(),
+                done: t.done,
+                total: t.total,
+                unit: unit.to_string(),
+                queued: t.queued,
+                age_ms: t.age_ms,
+            }
+            .cleaned()
+        })
+        .take(DEVICE_WORK_MAX)
+        .collect()
+}
+
+/// What starts and ends work as far as the other devices are concerned: the kind and label of each row.
+fn work_keys(work: &[DeviceWork]) -> Vec<(String, String)> {
+    work.iter().map(|w| (w.kind.clone(), w.label.clone())).collect()
+}
+
+/// What this device runs on, as the other devices draw it: `macos`, `ios`, `windows`, `linux`, `android` or `web`.
+fn platform() -> &'static str {
+    if cfg!(target_arch = "wasm32") { "web" } else { std::env::consts::OS }
+}
+
 /// What a presence request in flight is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sent {
@@ -61,6 +115,8 @@ pub(super) struct Client {
     multi: Option<(bool, Instant)>,
     /// What was last said to the server and when (`None`: nothing yet).
     told: Option<(Option<PhotoId>, Instant)>,
+    /// The kind and label of each row of work the last message said (empty: none): a row starting or ending is said at once.
+    told_work: Vec<(String, String)>,
     /// When to speak next.
     due: Option<Instant>,
     /// The names of the other devices showing the same photo.
@@ -93,6 +149,8 @@ struct Inputs {
     shown: Option<PhotoId>,
     /// A slider drag is in progress.
     dragging: bool,
+    /// What this device is working on ([`work_summary`]).
+    work: Vec<DeviceWork>,
 }
 
 impl Client {
@@ -143,17 +201,19 @@ impl Client {
         }
         // (in the background, with nothing shown: the one "none" is sent below, then silence)
         let shown = if self.foreground { i.shown } else { None };
+        // (work is said from the background too; and an end is said once, after which the work is not told any more)
+        let working = !i.work.is_empty() || !self.told_work.is_empty();
         let multi = match self.multi {
             Some((m, at)) if now.saturating_duration_since(at) < ME_EVERY => m,
-            _ if shown.is_none() && self.told.is_none_or(|(p, _)| p.is_none()) => return Plan::Nothing,
+            _ if shown.is_none() && self.told.is_none_or(|(p, _)| p.is_none()) && !working => return Plan::Nothing,
             _ => return Plan::AskMe,
         };
         if !multi {
             return Plan::Nothing;
         }
         let told = self.told.map(|(p, _)| p);
-        let changed = told.is_some_and(|p| p != shown) || (told.is_none() && shown.is_some());
-        if shown.is_none() && !changed {
+        let changed = told.is_some_and(|p| p != shown) || (told.is_none() && shown.is_some()) || work_keys(&i.work) != self.told_work;
+        if shown.is_none() && i.work.is_empty() && !changed {
             return Plan::Nothing;
         }
         if i.dragging || self.told.is_some_and(|(_, at)| now.saturating_duration_since(at) < MIN_GAP) {
@@ -222,7 +282,7 @@ impl Session {
 
     /// Presence's next request, if one is due (after the sync's own requests are decided).
     pub(super) fn presence_task(&mut self, st: &mut SyncState, now: Instant) -> Option<Task> {
-        let inputs = Inputs { shown: self.active(), dragging: self.interaction.is_some() };
+        let inputs = Inputs { shown: self.active(), dragging: self.interaction.is_some(), work: work_summary(&self.activity.list()) };
         match st.presence.plan(&inputs, now) {
             Plan::Nothing => None,
             Plan::AskMe => {
@@ -231,12 +291,10 @@ impl Session {
                 Some(t)
             }
             Plan::Say(photo) => {
-                let body = match photo {
-                    Some(id) => format!("{{\"photo\":\"p{}\"}}", id.0),
-                    None => "{\"photo\":null}".to_string(),
-                };
+                let body = json!({"photo": photo.map(|id| format!("p{}", id.0)), "work": inputs.work, "platform": platform()}).to_string();
                 let t = st.http("POST", "/api/presence", Body::Json(body), None);
                 st.presence.task = Some((t.id(), Sent::Beat(photo)));
+                st.presence.told_work = work_keys(&inputs.work);
                 // (counted from now: the next message waits MIN_GAP even if this one is slow to answer)
                 st.presence.told = Some((photo, now));
                 Some(t)
@@ -343,7 +401,12 @@ mod tests {
     }
 
     fn i(shown: Option<PhotoId>) -> Inputs {
-        Inputs { shown, dragging: false }
+        Inputs { shown, dragging: false, work: Vec::new() }
+    }
+
+    fn working(rows: &[(&str, &str)]) -> Inputs {
+        let work = rows.iter().map(|(kind, label)| DeviceWork { kind: kind.to_string(), label: label.to_string(), ..Default::default() }).collect();
+        Inputs { shown: None, dragging: false, work }
     }
 
     #[test]
@@ -405,7 +468,90 @@ mod tests {
         let mut c = client();
         let t0 = Instant::now();
         seen(&mut c, true, t0);
-        assert_eq!(c.plan(&Inputs { shown: photo(1), dragging: true }, t0), Plan::Nothing);
+        assert_eq!(c.plan(&Inputs { shown: photo(1), dragging: true, work: Vec::new() }, t0), Plan::Nothing);
+    }
+
+    #[test]
+    fn work_is_said_when_it_starts_on_the_servers_rhythm_while_it_runs_and_once_when_it_ends() {
+        let mut c = client();
+        let t0 = Instant::now();
+        seen(&mut c, true, t0);
+        let busy = working(&[("export", "Exporting")]);
+        assert_eq!(c.plan(&busy, t0), Plan::Say(None), "a row started");
+        c.told = Some((None, t0));
+        c.told_work = work_keys(&busy.work);
+        c.due = Some(t0 + Duration::from_secs(8));
+        assert_eq!(c.plan(&busy, t0 + Duration::from_secs(3)), Plan::Nothing, "not due: progress waits for the rhythm");
+        assert_eq!(c.plan(&busy, t0 + Duration::from_secs(9)), Plan::Say(None), "due: it keeps the server's entry alive");
+        // another row starts: said at once, but never faster than MIN_GAP
+        let two = working(&[("export", "Exporting"), ("download", "Downloading a model")]);
+        assert_eq!(c.plan(&two, t0 + Duration::from_millis(300)), Plan::Nothing);
+        assert_eq!(c.plan(&two, t0 + MIN_GAP), Plan::Say(None));
+        // the work ends: one message saying none, then silence
+        let later = t0 + Duration::from_secs(20);
+        assert_eq!(c.plan(&i(None), later), Plan::Say(None), "the end is said");
+        c.told = Some((None, later));
+        c.told_work = Vec::new();
+        assert_eq!(c.plan(&i(None), later + Duration::from_secs(60)), Plan::Nothing, "then silence");
+    }
+
+    #[test]
+    fn work_is_said_from_the_background_and_a_lone_device_says_nothing() {
+        let mut c = client();
+        c.set_foreground(false);
+        let t0 = Instant::now();
+        seen(&mut c, true, t0);
+        let import = || working(&[("import", "Importing")]);
+        assert_eq!(c.plan(&import(), t0), Plan::Say(None), "a Mac behind other windows still says its work");
+        // alone on the account: nothing is said, and the count is asked again after a while
+        seen(&mut c, false, t0);
+        assert_eq!(c.plan(&import(), t0), Plan::Nothing);
+        assert_eq!(c.plan(&import(), t0 + ME_EVERY + Duration::from_secs(1)), Plan::AskMe);
+        // not known yet how many devices there are: asked first, but only when there is something to say
+        let fresh = client();
+        assert_eq!(fresh.plan(&import(), t0), Plan::AskMe);
+        assert_eq!(fresh.plan(&i(None), t0), Plan::Nothing);
+    }
+
+    #[test]
+    fn the_summary_keeps_kind_label_and_progress_and_drops_names_and_the_syncs_own_rows() {
+        let row = |kind: &'static str, label: &str, detail: &str, queued: bool| TaskInfo {
+            id: 1,
+            kind,
+            label: label.into(),
+            done: 3,
+            total: 9,
+            unit: Unit::Count,
+            detail: detail.into(),
+            cancellable: true,
+            cancelling: false,
+            queued,
+            rate: 0,
+            eta_ms: None,
+            rate_per_min: 0,
+            age_ms: 4000,
+            photo: Some(5),
+            failed: vec![1],
+        };
+        let tasks = vec![
+            row("sync", "Uploading photos", "", false),
+            row("download", "Downloading a model", "LaMa", true),
+            row("export", "Exporting", "IMG_0042.CR3", false),
+            row("signOut", "Signing out", "", false),
+            row("ai", "Removing", "a.jpg", false),
+        ];
+        let work = work_summary(&tasks);
+        let kinds: Vec<&str> = work.iter().map(|w| w.kind.as_str()).collect();
+        assert_eq!(kinds, ["export", "ai", "download"], "the sync's own rows are left out, and rows waiting for a turn come last");
+        let first = &work[0];
+        assert_eq!(
+            (first.detail.as_str(), first.done, first.total, first.unit.as_str(), first.age_ms),
+            ("", 3, 9, "count", 4000),
+            "a file name is not said"
+        );
+        assert_eq!((work[2].detail.as_str(), work[2].queued), ("LaMa", true), "a model's name is");
+        let many: Vec<TaskInfo> = (0..10).map(|n| row("previews", &format!("Building {n}"), "", false)).collect();
+        assert_eq!(work_summary(&many).len(), DEVICE_WORK_MAX, "at most a few rows");
     }
 
     #[test]

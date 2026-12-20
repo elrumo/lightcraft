@@ -1721,6 +1721,70 @@ pub mod proto {
         /// Making lighter copies of the user's videos (`None`: the server's admin has the setting off, or there are
         /// no videos). `done` counts the clips that have a copy or need none; the ones that failed are left out of `total`.
         pub video: Option<Progress>,
+        /// What the user's *other* devices are working on, as they last said (`POST /api/presence` `work`): only the
+        /// devices that said something in the last few seconds and have work running. Empty from a server from before.
+        pub devices: Vec<DeviceActivity>,
+    }
+
+    /// The most pieces of work one device reports at once ([`DeviceWork`]); the rest are left out.
+    pub const DEVICE_WORK_MAX: usize = 6;
+
+    /// One piece of background work a device tells the user's other devices about: what kind it is and how far it
+    /// has got, never what it is on (no photo names, no paths). It is the activity stack's row, cut down.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    pub struct DeviceWork {
+        /// The activity stack's stable kind (`export`, `download`, `ai`, `import`, `previews`…): letters and digits only.
+        pub kind: String,
+        /// The row's English label ("Exporting"); the frontend translates it.
+        pub label: String,
+        /// What a model download is (its name), or empty: kept only for `download` rows (never a photo's name).
+        pub detail: String,
+        pub done: u64,
+        /// 0 while the amount of work isn't known yet.
+        pub total: u64,
+        /// How `done` and `total` read: `count`, `bytes` or `percent`.
+        pub unit: String,
+        /// Waiting for its turn (a model download while two others run).
+        pub queued: bool,
+        /// How long it has run, in milliseconds, when it was reported.
+        pub age_ms: u64,
+    }
+
+    impl DeviceWork {
+        /// The most characters of a label, a detail or a unit that are kept.
+        pub const TEXT_MAX: usize = 80;
+
+        /// This row as a server keeps and passes it on (`None`: not one: its kind is empty or not letters and digits).
+        /// Text is cut and stripped of control characters, a unit that isn't one becomes `count`, and `detail` is kept
+        /// for downloads only: a server never passes on more than a device meant to say.
+        pub fn cleaned(mut self) -> Option<DeviceWork> {
+            let text = |s: &str| s.chars().filter(|c| !c.is_control()).take(Self::TEXT_MAX).collect::<String>();
+            if self.kind.is_empty() || self.kind.len() > 32 || !self.kind.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+            self.label = text(&self.label);
+            self.detail = if self.kind == "download" { text(&self.detail) } else { String::new() };
+            if !["count", "bytes", "percent"].contains(&self.unit.as_str()) {
+                self.unit = "count".into();
+            }
+            Some(self)
+        }
+    }
+
+    /// One of the user's other devices and its running work (`GET /api/activity` → `devices`).
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    pub struct DeviceActivity {
+        /// The server's id of the device (the one its sign-in made).
+        pub device: u64,
+        /// The name it signed in with ("Ann's iPhone").
+        pub name: String,
+        /// What it runs on, as it said: `macos`, `ios`, `windows`, `linux`, `android`, `web`, or empty.
+        pub platform: String,
+        /// Seconds since the server last heard from it.
+        pub age_secs: u64,
+        pub work: Vec<DeviceWork>,
     }
 
     impl Activity {
@@ -1730,6 +1794,47 @@ pub mod proto {
                 || self.previews.active()
                 || [self.search, self.text, self.faces, self.video].into_iter().flatten().any(|p| p.active())
         }
+    }
+}
+
+#[cfg(test)]
+mod device_work_tests {
+    use super::proto::{Activity, DeviceWork};
+
+    fn work(kind: &str, label: &str, detail: &str, unit: &str) -> DeviceWork {
+        DeviceWork { kind: kind.into(), label: label.into(), detail: detail.into(), unit: unit.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_row_is_cleaned_before_a_server_passes_it_on() {
+        // names stay only on downloads (a model's), never on other work
+        let d = work("download", "Downloading a model", "LaMa", "bytes").cleaned().unwrap();
+        assert_eq!((d.detail.as_str(), d.unit.as_str()), ("LaMa", "bytes"));
+        let e = work("export", "Exporting", "IMG_0042.CR3", "count").cleaned().unwrap();
+        assert_eq!(e.detail, "", "a file name is not passed on");
+        // text is cut and has no control characters; an unknown unit reads as a count
+        let long = work("ai", &format!("A\nB{}", "x".repeat(200)), "", "furlongs").cleaned().unwrap();
+        assert_eq!(long.label.chars().count(), DeviceWork::TEXT_MAX);
+        assert!(!long.label.contains('\n') && long.unit == "count");
+        // a kind that isn't letters and digits is no row
+        let too_long = "k".repeat(33);
+        for kind in ["", "../x", "a b", too_long.as_str()] {
+            assert!(work(kind, "x", "", "count").cleaned().is_none(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_from_a_server_from_before_has_no_devices_and_a_newer_one_is_read() {
+        let old: Activity = serde_json::from_str(r#"{"previews": {"done": 1, "total": 2}}"#).unwrap();
+        assert!(old.devices.is_empty());
+        let new: Activity = serde_json::from_str(
+            r#"{"devices": [{"device": 7, "name": "Mac", "platform": "macos", "ageSecs": 3, "someday": 1,
+                "work": [{"kind": "export", "label": "Exporting", "done": 3, "total": 9, "unit": "count", "ageMs": 4000, "later": true}]}]}"#,
+        )
+        .unwrap();
+        let d = &new.devices[0];
+        assert_eq!((d.device, d.name.as_str(), d.platform.as_str(), d.age_secs), (7, "Mac", "macos", 3));
+        assert_eq!((d.work[0].done, d.work[0].total, d.work[0].age_ms, d.work[0].queued), (3, 9, 4000, false));
     }
 }
 

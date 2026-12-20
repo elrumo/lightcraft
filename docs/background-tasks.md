@@ -14,6 +14,11 @@ aren't final isn't progress either: the loupe's "Rendering…" pill (`loupe:rend
 out-of-date render on the photo itself, and the render behind it holds no row (a slider drag replaces it many times a
 second).
 
+A device with a sync account also tells its *other* devices what is running, so their sync sheets can show it: each
+row's `kind`, label, progress and age, never what it is on (a photo, a file; only a model download keeps its model's
+name), at most six rows, and not the sync's own (`sync`, `signOut`, `cloudFolder`, `icloud`). Nothing to do when adding a
+task: the row goes with the rest. How it travels: `docs/sync.md` → *Work on your other devices*.
+
 ## Adding a task
 
 ```rust

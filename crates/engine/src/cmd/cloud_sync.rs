@@ -105,6 +105,7 @@ fn activity(s: &mut Session, p: &Value) -> Result<Value> {
         "server": st.and_then(|st| st.activity()),
         "serverError": st.and_then(|st| st.activity_error()),
         "serverAgeSecs": st.and_then(|st| st.activity_age()).map(|a| a.as_secs()),
+        "devices": st.map(|st| st.activity_devices()).unwrap_or_default(),
     }))
 }
 
@@ -370,7 +371,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "→ {albums: [{id, total, done}], ready: [photo ids], waiting: [photo ids]}: what this device keeps offline (`album.makeAvailableOffline`, `photo.makeAvailableOffline`) and how much of it is here: per offline album the photos it holds (`total`) and those whose smart preview or original is on this device (`done`); `ready` and `waiting` list every photo kept offline by whether it is here yet. Walks them all: ask when something changed, not every frame",
             synced, offline_status),
         cmd!(query "sync.activity", "Sync Activity", [], None,
-            "{refresh?: bool}: what this device is sending and receiving (changes waiting, photos and files queued and done, the ones moving now) and what the server is doing for this library (scanning library folders, building previews, indexing for search), as the server last said (asked for again every 2 s while someone looks) unless `refresh` asks it now",
+            "{refresh?: bool}: what this device is sending and receiving (changes waiting, photos and files queued and done, the ones moving now) and what the server is doing for this library (scanning library folders, building previews, indexing for search), as the server last said (asked for again every 2 s while someone looks) unless `refresh` asks it now; and `devices`, the account's other devices that have work running (`[{device, name, platform, ageSecs, work: [{kind, label, detail, done, total, unit, queued, ageMs}]}]`: what they tell the server through presence, no photo names), empty when the server is too old or hasn't answered lately",
             synced, activity),
         // not journaled: it empties the library
         cmd!(query "sync.signOut", "Sign Out of Sync", [], None,
