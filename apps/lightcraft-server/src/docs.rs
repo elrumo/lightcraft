@@ -1,7 +1,7 @@
 //! Small documents a user's devices share beside the library: their export, metadata and filter
 //! presets, curve presets, label and keyword sets, LUT profiles, the order of the develop preset
 //! groups, the presets and groups they hid, the tracks they recorded, their trips and the notes of a trip, their film
-//! rolls, and a few preferences (`GET` / `PUT /api/docs/<name>`). The server doesn't read them: a document is a versioned JSON
+//! rolls, a native frontend's own shader effects, and a few preferences (`GET` / `PUT /api/docs/<name>`). The server doesn't read them: a document is a versioned JSON
 //! array the devices merge themselves (like the presets document, `/api/presets`), so a change
 //! made on two devices at once is merged by the second one to write, not lost. A `PUT` names the
 //! version it changed; a stale one gets `412` with the current document.
@@ -15,7 +15,7 @@ use lightcraft_catalog::sync::proto::Doc;
 
 /// The documents a device may keep here. (Preferences that name a place on one computer — folders,
 /// caches, the external editor — are not among them: they stay per device.)
-pub const NAMES: [&str; 15] = [
+pub const NAMES: [&str; 16] = [
     "export-presets",
     "metadata-presets",
     "filter-presets",
@@ -37,6 +37,8 @@ pub const NAMES: [&str; 15] = [
     "trip-notes",
     // the film rolls with their logged frames (one item each, keyed by id)
     "rolls",
+    // a native frontend's own shader effects (one item each, keyed by id: `{id, fx}`, the effect's source text)
+    "shader-effects",
 ];
 
 /// The largest document, in bytes of the whole `PUT` body (the LUT profiles carry their `.cube` files). Only the size is

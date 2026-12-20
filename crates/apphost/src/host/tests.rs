@@ -608,6 +608,31 @@ fn the_state_says_when_the_presets_change() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// The state's `shaderEffectsGeneration` moves when a native frontend's own shader effects change (added, removed, or brought
+// by the sync), and not otherwise: the frontend reads `shaderEffects.list` again then
+#[test]
+fn the_state_says_when_the_shader_effects_change() {
+    let h = demo();
+    let generation =
+        |h: &Host, id: u64| h.call(&req(id, "host.state", json!({})), Duration::from_secs(30))["result"]["shaderEffectsGeneration"].clone();
+    let before = generation(&h, 1);
+    assert!(before.as_u64().is_some(), "{before}");
+    h.call(&req(2, "engine.execute", json!({"command": "photo.rate", "params": {"rating": 3}})), Duration::from_secs(30));
+    assert_eq!(generation(&h, 3), before, "a rating leaves them alone");
+    let effect = json!({"id": "user_0123456789abcdef", "fx": "@effect user_0123456789abcdef | Mine | Yours | test\nreturn c;\n"});
+    let r = h.call(&req(4, "engine.execute", json!({"command": "shaderEffects.add", "params": {"effects": [effect]}})), Duration::from_secs(30));
+    assert_eq!(r["result"]["added"], json!(["user_0123456789abcdef"]), "{r}");
+    let added = generation(&h, 5);
+    assert_ne!(added, before);
+    let state = h.wait_for(|e| e["kind"] == "state" && e["state"]["shaderEffectsGeneration"] == added);
+    assert_eq!(state["state"]["shaderEffectsGeneration"], added);
+    h.call(
+        &req(6, "engine.execute", json!({"command": "shaderEffects.remove", "params": {"ids": ["user_0123456789abcdef"]}})),
+        Duration::from_secs(30),
+    );
+    assert_ne!(generation(&h, 7), added, "a removal");
+}
+
 // A camera profile (`.dcp`) imported or deleted moves `presetsGeneration` too: the profile browser reads its list again
 #[test]
 fn camera_profiles_move_the_presets_generation() {

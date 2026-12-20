@@ -116,10 +116,11 @@ background writer is still working. Recheck the host state and file identity bef
 Events: `reply`; `image {slot, photo, key, token, width, height, final, draft, quick?, ms, histogram?, space?}` (slots
 `thumb:<id>`, `thumbQuick:<id>`, `main`, `preview`, `before`…; `main`'s `histogram` comes with every sharp picture and
 with a draft at most every 33 ms, a drag's ~120 pictures a second each carrying 1,024 numbers: keep the last one); `renderFailed {slot, photo, key, error}`; `state {state:
-{catalogRevision, journalSeq, visibleGen, visibleCount, libraryGeneration, presetsGeneration, sensitiveRev, active, selectionCount, undo, redo,
+{catalogRevision, journalSeq, visibleGen, visibleCount, libraryGeneration, presetsGeneration, shaderEffectsGeneration, sensitiveRev, active, selectionCount, undo, redo,
 interaction, activeMask, activeSpot, unsaved, sync?, faces?, icloud?}}` when any of it changes (`presetsGeneration`: changes
 with the preset list, including presets the sync brings from another device: the Presets panel reads `presets.list`
-again) (`sensitiveRev`: changes when the photos flagged as possibly sensitive may have, a mark by the person
+again) (`shaderEffectsGeneration`: changes with the library's shader effects of a native frontend, those the sync brings
+included: the frontend reads `shaderEffects.list` again, [sync.md](sync.md#shader-effects-of-a-native-frontend)) (`sensitiveRev`: changes when the photos flagged as possibly sensitive may have, a mark by the person
 (`photo.markSensitive`), the server's list or this device's scores arriving; none of them is a catalog change, so
 `catalogRevision` stays and the grid reads its photos again, for their `sensitive` flag, when this moves) (`faces`: the face scan's `{pendingPhotos, indexedFaces}` while recognition is on) (`icloud`: `{rev, epoch}` while
 iCloud sync is on for the library: a new `rev` means there may be records to send, `icloud.changes`; a new `epoch` that the

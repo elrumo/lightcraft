@@ -875,6 +875,22 @@ impl Session {
         let rolls = doc(crate::rolls::FILE, crate::trips::Doc::Rolls);
         self.trips = crate::trips::Trips::load(trips, notes, rolls);
         self.prefs_kept = prefs.shared_prefs;
+        // a native frontend's own shader effects (as the tracks: a damaged item sets the file aside, the others are kept)
+        let items = settings.read::<Vec<serde_json::Value>>(files.as_mut(), crate::shader_effects::FILE).unwrap_or_default();
+        let (effects, dropped) = crate::shader_effects::take(&items);
+        if dropped > 0
+            && let Ok(Some(bytes)) = files.read(crate::shader_effects::FILE)
+        {
+            settings.set_aside(
+                files.as_mut(),
+                crate::shader_effects::FILE,
+                &bytes,
+                &format!("{dropped} of its effects can't be read"),
+                "the others are kept",
+            );
+        }
+        self.shader_effects = effects;
+        self.shader_effects_gen = self.shader_effects_gen.wrapping_add(1);
         // which photo-library assets were opened as which photos (this device's own)
         self.photo_library = files
             .read(crate::photo_library::PhotoLibraryMap::FILE)

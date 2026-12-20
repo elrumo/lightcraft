@@ -123,6 +123,10 @@ pub struct HostState {
     /// again, a profile browser `profiles.menu`.
     #[serde(default)]
     pub presets_generation: u64,
+    /// Changes whenever the library's shader effects of a native frontend may have (`shaderEffects.add` / `remove`, brought
+    /// by the sync, another library opened): the frontend reads `shaderEffects.list` again.
+    #[serde(default)]
+    pub shader_effects_generation: u64,
     /// Changes whenever the photos flagged as possibly sensitive may have (the person marked some, the server's list or
     /// this device's scores came in). It is no catalog change, so `catalogRevision` stays: a frontend reads the grid's
     /// photos again when this moves, for their `sensitive` flag.

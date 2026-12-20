@@ -249,6 +249,37 @@ fn shared_settings_travel_item_by_item() {
     assert_eq!(names(&a), ["Travel"]);
 }
 
+/// A native frontend's own shader effects go through iCloud one record each: added on two devices, both kept; one
+/// removed on one device goes on the other.
+#[test]
+fn shader_effects_travel_through_icloud() {
+    let root = temp_dir("shader-effects");
+    let mut cloud = Cloud::default();
+    let (mut a, mut b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+    let effect = |id: &str| json!({"id": id, "fx": format!("@effect {id} | {id} | Yours | test\nreturn c;\n")});
+    a.s.execute("shaderEffects.add", &json!({"effects": [effect("user_aa")]})).unwrap();
+    b.s.execute("shaderEffects.add", &json!({"effects": [effect("user_bb")]})).unwrap();
+    a.sync(&mut cloud);
+    b.sync(&mut cloud);
+    a.sync(&mut cloud);
+    let ids = |d: &mut Device| {
+        let list = d.s.execute("shaderEffects.list", &json!({})).unwrap();
+        let mut v: Vec<String> = list["effects"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(ids(&mut a), ["user_aa", "user_bb"]);
+    assert_eq!(ids(&mut b), ["user_aa", "user_bb"]);
+    assert_eq!(
+        b.s.execute("shaderEffects.list", &json!({})).unwrap()["effects"].as_array().unwrap().iter().find(|e| e["id"] == "user_aa"),
+        Some(&effect("user_aa"))
+    );
+    b.s.execute("shaderEffects.remove", &json!({"ids": ["user_aa"]})).unwrap();
+    b.sync(&mut cloud);
+    a.sync(&mut cloud);
+    assert_eq!(ids(&mut a), ["user_bb"]);
+}
+
 /// LUT profiles go through iCloud with their `.cube` text: one imported as a `.cube`, one converted from a `.3dl`, and a
 /// 65-point table (7.4 MB, a record's data that is held as an asset).
 #[test]

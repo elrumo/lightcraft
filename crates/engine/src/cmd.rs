@@ -206,6 +206,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(track::specs());
         v.extend(trip::specs());
         v.extend(roll::specs());
+        v.extend(crate::shader_effects::specs());
         v.extend(path::specs());
         v.extend(video::specs());
         v.extend(vision::specs());

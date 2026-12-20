@@ -2,7 +2,8 @@
 //! presets, colour-label and keyword sets, LUT profiles, the order of the develop preset groups, the
 //! presets and groups they hid, the import defaults that don't name a place on one computer, and the recorded tracks with
 //! their privacy trim ([`crate::tracks`], the one document that can be megabytes), the trips with their notes
-//! ([`crate::trips`]) and the film rolls ([`crate::rolls`]). Items of `prefs` a newer build wrote
+//! ([`crate::trips`]), the film rolls ([`crate::rolls`]) and a native frontend's own shader effects
+//! ([`crate::shader_effects`]). Items of `prefs` a newer build wrote
 //! are kept and sent on as they came. Each is a document on the
 //! server (`GET` / `PUT /api/docs/<name>`, [`proto::Doc`]) — a JSON list — kept like the user presets ([`super::merge_presets`]): a device
 //! sends its list when it changes, and merges the server's against the copy both last agreed on,
@@ -37,7 +38,7 @@ enum Key {
 }
 
 /// The documents, in the order they are synced.
-const SPECS: [(&str, Key); 16] = [
+const SPECS: [(&str, Key); 17] = [
     ("export-presets", Key::Name),
     ("metadata-presets", Key::Name),
     ("filter-presets", Key::Name),
@@ -58,6 +59,8 @@ const SPECS: [(&str, Key); 16] = [
     (crate::trips::NOTES, Key::Id),
     // film rolls with their logged frames (`rolls.json`)
     (crate::rolls::DOC, Key::Id),
+    // a native frontend's own shader effects, one item each (`shader-effects.json`)
+    (crate::shader_effects::DOC, Key::Id),
 ];
 
 /// The server's shared presets: read, never sent.
@@ -234,6 +237,7 @@ impl Session {
             crate::trips::TRIPS => self.trips.items(crate::trips::Doc::Trips).to_vec(),
             crate::trips::NOTES => self.trips.items(crate::trips::Doc::Notes).to_vec(),
             crate::rolls::DOC => self.trips.items(crate::trips::Doc::Rolls).to_vec(),
+            crate::shader_effects::DOC => self.shader_effects.clone(),
             _ => Vec::new(),
         }
     }
@@ -271,6 +275,7 @@ impl Session {
             crate::trips::TRIPS => return self.set_trip_doc(crate::trips::Doc::Trips, items),
             crate::trips::NOTES => return self.set_trip_doc(crate::trips::Doc::Notes, items),
             crate::rolls::DOC => return self.set_trip_doc(crate::trips::Doc::Rolls, items),
+            crate::shader_effects::DOC => return self.set_shader_effects(items),
             _ => return Ok(()),
         }
         self.save_prefs()

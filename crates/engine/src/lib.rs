@@ -111,6 +111,7 @@ pub mod render_dng;
 pub mod rolls;
 pub mod scene_level;
 pub mod segment;
+pub mod shader_effects;
 pub mod share;
 pub mod sidecar;
 pub mod slide;
@@ -387,6 +388,10 @@ pub struct Session {
     pub(crate) trips: trips::Trips,
     /// Items of the shared `prefs` document this build doesn't know, kept and sent on as they came.
     pub(crate) prefs_kept: Vec<Value>,
+    /// A native frontend's own shader effects (`shader-effects.json`; see [`shader_effects`]), and a count that moves when
+    /// they change.
+    pub(crate) shader_effects: Vec<Value>,
+    pub(crate) shader_effects_gen: u64,
     /// What was selected before a photo-library photo was opened, to come back to when it is left.
     pub(crate) photo_library_return: Option<Selection>,
     /// The order of Reload from Disk runs, so an older one finishing late is dropped ([`cmd::reload`]).
@@ -680,6 +685,8 @@ impl Session {
             tracks: Default::default(),
             trips: Default::default(),
             prefs_kept: Vec::new(),
+            shader_effects: Vec::new(),
+            shader_effects_gen: 0,
             photo_library_return: None,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),

@@ -1886,6 +1886,7 @@ impl Engine {
             visible_count: visible.len(),
             library_generation: self.session.library_generation(),
             presets_generation: presets_generation(&self.session),
+            shader_effects_generation: self.session.shader_effects_generation(),
             sensitive_rev: self.session.vision.sensitive_rev(),
             active: self.session.active(),
             selection_count: self.session.selection.ids.len(),
