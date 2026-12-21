@@ -275,6 +275,26 @@ deep alike; each clip kind drawn on a clip's picture and never on a photo, movin
 Paste carrying or clearing the group), and `tests_video::a_clips_own_film_kinds_are_drawn_on_its_pictures_and_go_on_clips_only`
 (the export and `video.frame` draw a letterbox on every picture; `film.add` refuses it on a photo).
 
+## Border
+
+A border round the photo (`border`, a group of `develop` settings of its own) sits beside the film frame: a plain border, a mat or a picture
+frame, with the photo shrunk inside it so the output keeps its size. A native (non-Rust) frontend draws it; this core keeps it (it syncs,
+copies, goes in presets and sidecars) and renders the photo plain, as it does a layer's style. It travels with the Film Effects group of Copy
+Settings and presets (no border is a choice too: the group clears the one it lands on), and is left out of the JSON and the hash while it is the
+default.
+
+| Setting | Values | Default | |
+|---|---|---|---|
+| `border.style` | `none`, or an id of 1 to 32 letters, digits, `-` and `_` | `none` | the frontend's own ids: the core keeps what it is given, so a newer frontend's style survives an older one; anything else reads as `none` |
+| `border.width` (`ctl:border.width`) | 0..100 | 30 | the margin round the photo, 0 to 30 % of the short edge |
+| `border.frame` (`ctl:border.frame`) | 0..100 | 50 | a framed style: the share of the width that is the moulding (the rest is mat) |
+| `border.corners` (`ctl:border.corners`) | 0..100 | 0 | the photo's corner radius |
+| `border.shadow` (`ctl:border.shadow`) | 0..100 | 0 | the shadow under the photo |
+| `border.color` | sRGB, 0..1 each, or `null` | none | the mat's (or a plain border's) colour; none: the style's own |
+
+Moving a border slider with no border on turns the `plain` style on. `reset_section(Border)` starts the group over. Test: `lightcraft_develop`
+`a_border_is_kept_copied_and_bounded_and_leaves_no_trace_when_off`.
+
 ## Open
 
 - No egui panel (the core renders the settings any frontend makes).
@@ -284,6 +304,7 @@ Paste carrying or clearing the group), and `tests_video::a_clips_own_film_kinds_
 
 | Date | Change |
 |---|---|
+| 2026-12-21 | The Border group (`border.*`): a border, mat or frame round the photo, kept by the core and drawn by a native frontend. |
 | 2026-12-09 | The core draws a clip's own film kinds on its pictures (`SourceInfo::clip_time`), like the app; `film.add` keeps them off photos. |
 | 2026-12-08 | On a clip: grain and marks move by the picture's time (`at_clip_time`), a clip's own film kinds (weave, flicker, halation, fade, bleach, breathe, four film gauges, letterbox) and the Film for Clips presets. |
 | 2026-11-28 | Instant frame caption: `film.caption` (words and a vector sketch on the bottom strip), `film.captionStroke`, `film.captionErase`; per photo, left out of copies and presets. |

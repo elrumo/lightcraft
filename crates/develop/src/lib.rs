@@ -37,7 +37,7 @@ impl DevelopSettings {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
-    /// [`Self::to_json`] with the groups left out while they are the default (HDR, Glow, Blur, Smooth, Film, Relight, Depth Map, Colorize, Negative)
+    /// [`Self::to_json`] with the groups left out while they are the default (HDR, Glow, Blur, Smooth, Film, Border, Relight, Depth Map, Colorize, Negative)
     /// written out, and Remove Hot Pixels stated ([`Self::to_json_for_merge`]): what a value is interpolated from or
     /// compared with needs every leaf, not a missing key.
     pub fn to_json_full(&self) -> Value {
@@ -49,6 +49,7 @@ impl DevelopSettings {
                 ("blur", serde_json::to_value(self.blur)),
                 ("smooth", serde_json::to_value(self.smooth)),
                 ("film", serde_json::to_value(&self.film)),
+                ("border", serde_json::to_value(&self.border)),
                 ("relight", serde_json::to_value(&self.relight)),
                 ("flash", serde_json::to_value(&self.flash)),
                 ("depth_map", serde_json::to_value(self.depth_map)),
@@ -133,6 +134,8 @@ impl DevelopSettings {
         }
         // (an instant frame's words and sketch from a file or another device: bounded)
         self.film.caption = self.film.caption.take().map(|c| c.sane());
+        // (a border's style id and colour from a file or another device: bounded)
+        self.border.sane();
         let c = &mut self.curve;
         for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().flatten() {
             *p = lightcraft_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
@@ -250,6 +253,8 @@ impl DevelopSettings {
             }
             // (the frame, the switches and the layers are not sliders: the whole group starts over)
             Section::Film | Section::FilmLayer => self.film = settings::Film::default(),
+            // (the style and the colour are not sliders: the whole group starts over)
+            Section::Border => self.border = settings::Border::default(),
             // (the style is not a slider either)
             Section::Blur => self.blur = settings::Blur::default(),
             // the creative profile is not a control: the chosen look goes back to the default one,
@@ -441,6 +446,44 @@ mod tests {
         assert_eq!(controls::get(&on, "filmLayer.1.amount"), None);
         on.reset_section(Section::Film);
         assert!(on.film.is_default());
+    }
+
+    /// Card #1008: a border is kept, copied and bounded by the core, which draws nothing of it.
+    #[test]
+    fn a_border_is_kept_copied_and_bounded_and_leaves_no_trace_when_off() {
+        let plain = DevelopSettings::default();
+        assert!(plain.to_json().get("border").is_none(), "no border must not change the settings JSON or hash64");
+        assert!(!plain.border.is_on());
+        // a slider moved with no border on turns the plain one on; the value is clamped to the control's range
+        let mut s = plain.clone();
+        assert!(controls::set(&mut s, "border.width", 250.0));
+        assert_eq!(s.border.width, 100.0);
+        // a style a newer frontend knows survives the round trip, with its colour
+        let framed = plain.merged(&json!({"border": {"style": "walnut", "width": 40, "color": [0.9, 0.85, 0.7]}})).unwrap();
+        assert_eq!((framed.border.style.as_str(), framed.border.width, framed.border.color), ("walnut", 40.0, Some([0.9, 0.85, 0.7])));
+        assert_ne!(framed.hash64(), plain.hash64());
+        assert_eq!(DevelopSettings::from_json(&framed.to_json()).unwrap(), framed);
+        // hostile ids and colours from a file are brought back
+        let hostile = plain.merged(&json!({"border": {"style": "../etc passwd", "color": [7.0, -3.0, 0.5], "corners": 1e308}})).unwrap();
+        assert_eq!(hostile.border.style, "none");
+        assert_eq!(hostile.border.color, Some([1.0, 0.0, 0.5]));
+        assert_eq!(hostile.border.corners, 100.0);
+        let long = plain.merged(&json!({"border": {"style": "a".repeat(BORDER_STYLE_MAX + 1)}})).unwrap();
+        assert_eq!(long.border.style, "none");
+        // a copy or a preset with the film group takes the border, and no border clears the one it lands on
+        let partial = presets::extract_groups(&framed, &[SettingsGroup::Film]);
+        assert_eq!(partial["border"]["style"], "walnut");
+        let landed = plain.merged(&partial).unwrap();
+        assert_eq!(landed.border, framed.border);
+        let cleared = framed.merged(&presets::extract_groups(&plain, &[SettingsGroup::Film])).unwrap();
+        assert!(cleared.border.is_default());
+        // the colour can be put back to the style's own
+        let own = framed.merged(&json!({"border": {"color": null}})).unwrap();
+        assert_eq!(own.border.color, None);
+        framed.clone().reset_section(Section::Border);
+        let mut reset = framed;
+        reset.reset_section(Section::Border);
+        assert!(reset.border.is_default());
     }
 
     #[test]

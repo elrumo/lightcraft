@@ -182,6 +182,10 @@ pub struct DevelopSettings {
     /// Film effects: a frame and a stack of film marks over the finished picture. Not written while it is the default.
     #[serde(skip_serializing_if = "Film::is_default")]
     pub film: Film,
+    /// Border (Effects panel; card #1008): a border, mat or picture frame round the photo. Not written while it is the default,
+    /// so settings without one keep their JSON and `hash64`. A native frontend draws it (this core keeps it and draws the photo plain).
+    #[serde(skip_serializing_if = "Border::is_default")]
+    pub border: Border,
     /// Double exposure: other photos of the library drawn over the finished picture, bottom to top, at most
     /// [`MAX_EXPOSURE_LAYERS`]. They belong to this photo (no copyable group carries them: Copy Settings, presets,
     /// sync-settings and Auto Sync leave them). Not written while there are none.
@@ -252,6 +256,7 @@ impl Default for DevelopSettings {
             blur: Blur::default(),
             smooth: Smooth::default(),
             film: Film::default(),
+            border: Border::default(),
             exposure_layers: Vec::new(),
             detail: Detail::default(),
             optics: Optics::default(),
@@ -1003,6 +1008,62 @@ impl Smooth {
     /// Whether these are a fresh photo's Smooth settings (nothing changed).
     pub fn is_default(&self) -> bool {
         *self == Smooth::default()
+    }
+}
+
+/// The longest style id a [`Border`] keeps.
+pub const BORDER_STYLE_MAX: usize = 32;
+
+/// A border round the photo (Effects panel; card #1008): a plain border, a mat, a picture frame, with the photo shrunk
+/// inside it so the picture keeps its size. A native frontend draws it; this core keeps it (so it syncs, copies and
+/// goes in presets and sidecars) and renders the photo plain, as it does a layer's [`LayerStyle`]. The style ids are
+/// the frontend's: the core keeps what it is given (letters, digits, `-` and `_`, at most [`BORDER_STYLE_MAX`]), so a
+/// newer frontend's styles survive a round trip through an older one. Lengths are fractions of the photo's short edge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Border {
+    /// Which border: `none` (no border), else an id the frontend draws.
+    pub style: String,
+    /// The border's width, 0..100 (0 to 30 % of the short edge; 30 is about 9 %).
+    pub width: f64,
+    /// A framed style's share of the width that is the frame's moulding, 0..100 (the rest is the mat).
+    pub frame: f64,
+    /// The photo's corner radius, 0..100.
+    pub corners: f64,
+    /// The shadow under the photo, 0..100 (0: none).
+    pub shadow: f64,
+    /// The mat's, or a plain border's, colour: sRGB, 0..1 each. `None`: the style's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<[f64; 3]>,
+}
+
+impl Default for Border {
+    fn default() -> Self {
+        Self { style: "none".into(), width: 30.0, frame: 50.0, corners: 0.0, shadow: 0.0, color: None }
+    }
+}
+
+impl Border {
+    /// Whether these are a fresh photo's border settings (no border, nothing changed).
+    pub fn is_default(&self) -> bool {
+        *self == Border::default()
+    }
+
+    /// Whether a border is on: a style other than `none`.
+    pub fn is_on(&self) -> bool {
+        !self.style.is_empty() && self.style != "none"
+    }
+
+    /// Brought back to what a file or another device may hold: a style id of letters, digits, `-` and `_` (else `none`),
+    /// a colour of finite numbers in 0..1. The sliders are bounded by their controls.
+    pub fn sane(&mut self) {
+        let ok = !self.style.is_empty()
+            && self.style.len() <= BORDER_STYLE_MAX
+            && self.style.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !ok {
+            self.style = "none".into();
+        }
+        self.color = self.color.map(|c| c.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }));
     }
 }
 

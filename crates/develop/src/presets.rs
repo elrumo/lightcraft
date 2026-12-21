@@ -146,7 +146,7 @@ impl SettingsGroup {
             SettingsGroup::Relight => &["relight"],
             SettingsGroup::Flash => &["flash"],
             SettingsGroup::DepthMap => &["depth_map"],
-            SettingsGroup::Film => &["film"],
+            SettingsGroup::Film => &["film", "border"],
             SettingsGroup::Negative => &["negative"],
         }
     }
@@ -173,6 +173,17 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
         && let Ok(v) = serde_json::to_value(crate::settings::Film::default())
     {
         out.insert("film".into(), v);
+    }
+    // (and no border is a choice too, as no film effects is)
+    if groups.contains(&SettingsGroup::Film)
+        && !out.contains_key("border")
+        && let Ok(v) = serde_json::to_value(crate::settings::Border::default())
+    {
+        out.insert("border".into(), v);
+    }
+    // (and a border with no colour of its own takes the colour of the photo it lands on back to its style's: a merge keeps a key it is not given)
+    if let Some(border) = out.get_mut("border").and_then(Value::as_object_mut) {
+        border.entry("color").or_insert(Value::Null);
     }
     // (what is written or drawn on an instant frame is that photo's own: a copy or preset takes the frame and leaves the words and sketch behind,
     // and the photo it lands on keeps its own, as the merge leaves what it does not name)

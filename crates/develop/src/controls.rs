@@ -27,6 +27,8 @@ pub enum Section {
     Smooth,
     Film,
     FilmLayer,
+    /// A border round the photo (`border.*`).
+    Border,
     /// A double exposure's layer (`exposureLayer.<i>.*`).
     ExposureLayer,
     Detail,
@@ -61,6 +63,7 @@ impl Section {
             Section::Smooth => "Smooth",
             Section::Film => "Film",
             Section::FilmLayer => "Film Effect",
+            Section::Border => "Border",
             Section::ExposureLayer => "Layer",
             Section::Detail => "Detail",
             Section::Optics => "Optics",
@@ -478,6 +481,10 @@ controls! {
     "smooth.detail" => smooth.detail, "Fine Detail", Smooth, -100, 100, 0, 1, 0, Centered;
     "smooth.size" => smooth.size, "Detail Size", Smooth, 0, 100, 50, 1, 0, Plain;
     "film.border" => film.border, "Border", Film, 0, 100, 30, 1, 0, Plain;
+    "border.width" => border.width, "Width", Border, 0, 100, 30, 1, 0, Plain;
+    "border.frame" => border.frame, "Frame", Border, 0, 100, 50, 1, 0, Plain;
+    "border.corners" => border.corners, "Corners", Border, 0, 100, 0, 1, 0, Plain;
+    "border.shadow" => border.shadow, "Shadow", Border, 0, 100, 0, 1, 0, Plain;
     "enhance.denoise" => enhance.denoise, "Amount", Detail, 0, 100, 0, 1, 0, Plain;
     "detail.sharpenAmount" => detail.sharpen_amount, "Sharpening", Detail, 0, 150, 0, 1, 0, Plain;
     "detail.sharpenRadius" => detail.sharpen_radius, "Radius", Detail, 0.5, 3, 1, 0.1, 1, Plain;
@@ -1041,6 +1048,12 @@ pub fn prepare_to_show(s: &mut DevelopSettings, id: &str) {
         "vignette.midpoint" | "vignette.roundness" | "vignette.feather" | "vignette.highlights" => put(s, "vignette.amount", -60.0),
         "grain.size" | "grain.roughness" => put(s, "grain.amount", 60.0),
         "film.border" => s.film.frame = crate::settings::FilmFrame::Filed,
+        // (a border's sliders move only a border that is on: the plain one, which every style starts from)
+        "border.width" | "border.frame" | "border.corners" | "border.shadow" => {
+            if !s.border.is_on() {
+                s.border.style = "plain".into();
+            }
+        }
         "glow.range" | "glow.spread" | "glow.warmth" | "glow.opacity" => put(s, "glow.amount", 60.0),
         // (the angle turns only the styles that spread along a line; Motion's light trails one way, so the whole turn shows)
         "glow.angle" => {
