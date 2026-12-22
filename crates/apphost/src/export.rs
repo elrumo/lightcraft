@@ -1,7 +1,6 @@
 //! `app.export` without a window: Export Now with the desktop app's parameters, for frontends that
 //! have no export dialog of their own yet (the MCP server's headless backend, native frontends).
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -10,13 +9,13 @@ use lightcraft_catalog::PhotoId;
 use lightcraft_engine::Session;
 use lightcraft_engine::activity::{Cancel, TaskGuard, TaskHandle};
 use lightcraft_engine::export::{
-    AfterExport, Destination, ExportFormat, ExportOptions, HostFile, HostPixels, OutputSpace, PixelSource, PreparedExport, Resize,
-    prepare_batch_hosted, prepare_export, run_batch, run_batch_seen,
+    AfterExport, Destination, Disk, ExportFormat, ExportOptions, HostFile, HostPixels, OutputSpace, PixelSource, PreparedExport, Resize,
+    prepare_batch_hosted, prepare_export, run_batch, run_batch_seen, subfolder_album_warning_for,
 };
 use serde_json::{Value, json};
 
 /// The parameters `app.export` takes (as `engine.commands` lists them).
-pub const PARAMS: &str = "{path?: output file (.jpg/.png/.tif/.webp/.avif/.jxl/.psd/.dng) | dir?, ids?, preset?, format?: jpeg|png|tiff|webp|avif|jxl|heic|psd|dng|original (heic is written by the Mac and iPhone apps only), longEdge?|shortEdge?|width?|height?|megapixels?|percent? (default longEdge 3000; longEdge 0 = full size), fit?: dimensions|widthHeight (with width + height: dimensions fits either orientation, widthHeight limits the width to `width` and the height to `height`), dontEnlarge?, ppi?, quality?: 1..100, jxlLossless?, jxlEffort?: fast|normal, jxlProgressive?, limitKb?, colorSpace?: srgb|displayP3|adobeRgb|proPhoto|rec2020, bitDepth?: 8|10|16|32, hdr? (HDR output for HDR edits: gain map JPEG, PQ AVIF / PNG / JPEG XL, float TIFF), sharpen?: none|screen|matte|glossy, sharpenAmount?: low|standard|high, metadata?: all|allExceptCamera|copyright|none, removeLocation?, sidecar?: bool (format original: false leaves out the XMP sidecar with the edits; default true), naming?, startNumber?, destinationMode?: specificFolder|sameAsOriginal (sameAsOriginal = each photo into its original's folder; `dir` unused), subfolder?, conflict?: unique|overwrite|skip, tiffCompression?: none|lzw|zip (default zip; lzw is usually larger and slower than zip, at 16 bit often larger than none: only for software that needs LZW), dngCompression?: lossless|deflate|uncompressed, addToPhotos?: bool (macOS: then add the files written to Apple Photos; outcome in `applePhotos`), photosAlbum?: top-level album name (made when missing), onServer?: render on the sync server, hostPixels?: {\"<photo id>\": {file: path of width × height pixels of opaque RGBA8 (4 bytes each) or RGBA16 (8 bytes, native byte order) | memory: the key the frontend hands those pixels over by while the export runs (lightcraft_engine::export::host_pictures; the photo's export waits for them, so each file is written as soon as its picture is drawn), width, height, depth?: 8|16 (8), space?: any colorSpace value (srgb)} (pictures a frontend's own renderer drew for some of the photos; the export encodes and places them as it does its own render, and renders any photo whose picture does not fit it: another size, another colour space or bit depth than the file is written in, HDR, an unreadable file, a picture the frontend says it does not draw after all; a photo given here or in hostFiles is not refused for the memory this device's own render of it would take, unless the export has to render it after all), hostFiles?: {\"<photo id>\": {file: path of the finished file in the export's format, width, height}} (files a frontend with an encoder of its own wrote for some of the photos, the pictures and everything done to them included: the export names and places them, and does nothing to their bytes. A photo with none is the export's own; for heic that is an error), watermark?: text | {text?, vertical? (upright columns, right to left), size? (text height, 0.005..0.5 of the short edge; default 0.035), opacity? (0..1; 0.7), anchor?: topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight, insetX? (margin from the left/right edge, 0..0.4 of the short edge; 0.025), insetY? (from the top/bottom edge; 0.025), inset? (sets both), rotation?: 0|90|180|270 (degrees clockwise; 0), color? [r,g,b] sRGB, shadow?, image? (graphic drawn instead of the text), imageWidth? (0.01..1 of the photo's width; 0.2)}}, border?: {width? (each side, 0..0.25 of the short edge; 0.05), color? [r,g,b] sRGB (white)} (a frame around the photo, drawn after the watermark: the file is larger than the export's size by it) — an unknown parameter, an out-of-range watermark size or a value of the wrong kind is an error, not a default";
+pub const PARAMS: &str = "{path?: output file (.jpg/.png/.tif/.webp/.avif/.jxl/.psd/.dng) | dir?, ids?, preset?, format?: jpeg|png|tiff|webp|avif|jxl|heic|psd|dng|original (heic is written by the Mac and iPhone apps only), longEdge?|shortEdge?|width?|height?|megapixels?|percent? (default longEdge 3000; longEdge 0 = full size), fit?: dimensions|widthHeight (with width + height: dimensions fits either orientation, widthHeight limits the width to `width` and the height to `height`), dontEnlarge?, ppi?, quality?: 1..100, jxlLossless?, jxlEffort?: fast|normal, jxlProgressive?, limitKb?, colorSpace?: srgb|displayP3|adobeRgb|proPhoto|rec2020, bitDepth?: 8|10|16|32, hdr? (HDR output for HDR edits: gain map JPEG, PQ AVIF / PNG / JPEG XL, float TIFF), sharpen?: none|screen|matte|glossy, sharpenAmount?: low|standard|high, metadata?: all|allExceptCamera|copyright|none, removeLocation?, sidecar?: bool (format original: false leaves out the XMP sidecar with the edits; default true), filmCameraAsExif?: bool (with metadata all: the film camera and lens as Model and LensModel, the replaced device in lc:scanCamera and lc:scanLens; only for rendered formats: not for original or dng, which copy the source file's own Exif, and not for avif, which has no XMP: its Model and LensModel stay the scanner's; rendereddng is rendered), rights?: {creator?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?} (written into the exported files in place of the photos' values; the library is not changed; an empty text leaves the field out; format original leaves the copied file's embedded metadata as it is and writes the override only to the XMP sidecar), naming?, startNumber?, destinationMode?: specificFolder|sameAsOriginal (sameAsOriginal = each photo into its original's folder; `dir` unused), subfolder?, conflict?: unique|overwrite|skip, tiffCompression?: none|lzw|zip (default zip; lzw is usually larger and slower than zip, at 16 bit often larger than none: only for software that needs LZW), pngCompression?: none|fast|default|best (default fast; best makes smaller PNG files with identical pixels and takes longer), dngCompression?: lossless|deflate|uncompressed, addToPhotos?: bool (macOS: then add the files written to Apple Photos; outcome in `applePhotos`), photosAlbum?: top-level album name (made when missing), onServer?: render on the sync server, hostPixels?: {\"<photo id>\": {file: path of width × height pixels of opaque RGBA8 (4 bytes each) or RGBA16 (8 bytes, native byte order) | memory: the key the frontend hands those pixels over by while the export runs (lightcraft_engine::export::host_pictures; the photo's export waits for them, so each file is written as soon as its picture is drawn), width, height, depth?: 8|16 (8), space?: any colorSpace value (srgb)} (pictures a frontend's own renderer drew for some of the photos; the export encodes and places them as it does its own render, and renders any photo whose picture does not fit it: another size, another colour space or bit depth than the file is written in, HDR, an unreadable file, a picture the frontend says it does not draw after all; a photo given here or in hostFiles is not refused for the memory this device's own render of it would take, unless the export has to render it after all), hostFiles?: {\"<photo id>\": {file: path of the finished file in the export's format, width, height}} (files a frontend with an encoder of its own wrote for some of the photos, the pictures and everything done to them included: the export names and places them, and does nothing to their bytes. A photo with none is the export's own; for heic that is an error), watermark?: literal text | {text?, photoTags?: bool (default false, expands {caption} {title} {copyright} {creator} {date} {filename} {file} per photo even when metadata is omitted), vertical? (upright columns, right to left), size? (text height, 0.005..0.5 of the short edge; default 0.035), opacity? (0..1; 0.7), anchor?: topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight, insetX? (margin from the left/right edge, 0..0.4 of the short edge; 0.025), insetY? (from the top/bottom edge; 0.025), inset? (sets both), rotation?: 0|90|180|270 (degrees clockwise; 0), color? [r,g,b] sRGB, shadow?, image? (graphic drawn instead of the text), imageWidth? (0.01..1 of the photo's width; 0.2)}}, border?: {width? (each side, 0..0.25 of the short edge; 0.05), color? [r,g,b] sRGB (white)} (a frame around the photo, drawn after the watermark: the file is larger than the export's size by it) — an unknown parameter, an out-of-range watermark size or a value of the wrong kind is an error, not a default";
 
 /// `app.export` as an entry of `engine.commands`.
 pub fn command_info(session: &Session) -> Value {
@@ -180,9 +179,13 @@ fn apply_host_files(items: &mut [PreparedExport], files: &Value) -> Result<(), S
 pub fn export_now(session: &mut Session, p: &Value, progress: &mut dyn FnMut(usize, usize, &str) -> bool) -> Result<Value, String> {
     let Prepared { items, opts, to, after } = prepare(session, p)?;
     let write = &mut lightcraft_engine::export::write_file;
+    let ids: Vec<PhotoId> = items.iter().map(|i| i.photo).collect();
+    let warning = subfolder_album_warning_for(session, &opts, &to, &ids);
     let total = items.len();
+    // a photo that fails in a batch is reported with its file, and the others still export
+    let stop_on_error = total == 1;
     let mut cancelled = false;
-    let files = run_batch(items, &opts, &to, write, &|path| Path::new(path).exists(), true, &mut |done, name| {
+    let files = run_batch(items, &opts, &to, write, Disk::native(), stop_on_error, &mut |done, name| {
         cancelled = !progress(done, total, name);
         !cancelled
     })?;
@@ -192,14 +195,28 @@ pub fn export_now(session: &mut Session, p: &Value, progress: &mut dyn FnMut(usi
     if cancelled {
         return Err("cancelled".into());
     }
+    // a batch where every photo failed is no success, however many photos it reports (issue #5413)
+    if files.len() > 1
+        && files.iter().all(|f| f.get("error").is_some())
+        && let Some(first) = files.first()
+    {
+        let (file, error) = (first["file"].as_str().unwrap_or_default(), first["error"].as_str().unwrap_or_default());
+        // (most errors already start with the file)
+        let first = if error.contains(file) { error.to_string() } else { format!("{file}: {error}") };
+        return Err(format!("every photo of the export failed ({}); the first: {first}", files.len()));
+    }
     let photos = after.run(&files, false);
-    Ok(answer(files, photos))
+    let mut out = answer(files, photos);
+    if let Some(w) = warning {
+        out["warning"] = json!(w);
+    }
+    Ok(out)
 }
 
 /// `app.export`'s answer: the files (single-photo exports also report path, width and height at the
-/// top level) and what Apple Photos did with them.
+/// top level; never a photo's own error, which stays with its file) and what Apple Photos did with them.
 pub fn answer(files: Vec<Value>, apple_photos: Option<Value>) -> Value {
-    let mut out = files.first().cloned().unwrap_or_else(|| json!({}));
+    let mut out = files.first().filter(|f| f.get("error").is_none()).cloned().unwrap_or_else(|| json!({}));
     if let Some(photos) = apple_photos {
         out["applePhotos"] = photos;
     }
@@ -297,7 +314,7 @@ impl Batch {
         Self::spawn(session, "Exporting", items.len(), move |p, c, row| {
             items.iter_mut().for_each(|i| i.set_cancel(c.clone()));
             let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
-            let r = run_batch_seen(items, &opts, &to, &mut w, &|path| Path::new(path).exists(), false, &mut |done, name, placed| {
+            let r = run_batch_seen(items, &opts, &to, &mut w, Disk::native(), false, &mut |done, name, placed| {
                 // (the photos that failed so far, on the row, so a frontend marks them as they fail, card #660; before the
                 // count moves on, which the row takes from here, so a failed photo is never shown done for a moment)
                 row.set_failed(failed_photos(placed));
@@ -349,6 +366,8 @@ impl Batch {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     // In the background: an activity row while it runs, the files when it's done; ✕ stops it
@@ -744,7 +763,11 @@ mod tests {
         let gone = json!({"hostFiles": {ids[0].to_string(): entry(w, h, &dir.join("no.heic")), ids[1].to_string(): entry(w2, h2, &heic2)}});
         let size = json!({"hostFiles": {ids[0].to_string(): entry(w + 9, h, &heic), ids[1].to_string(): entry(w2, h2, &heic2)}});
         for (name, extra, want) in [("none", one, "HEIC"), ("size", size, "HEIC"), ("gone", gone, "gone")] {
-            let e = export_now(&mut s, &params(extra, name), &mut |_, _, _| true).unwrap_err();
+            // (the batch goes on past the photo it can't make: the error is that photo's)
+            let e = match export_now(&mut s, &params(extra, name), &mut |_, _, _| true) {
+                Ok(out) => out["files"].as_array().unwrap().iter().filter_map(|f| f["error"].as_str()).collect::<Vec<_>>().join("; "),
+                Err(e) => e,
+            };
             assert!(e.contains(want), "{name}: {e}");
         }
         let e = export_now(&mut s, &params(json!({"hostFiles": {ids[0].to_string(): {"file": "x"}}}), "bad"), &mut |_, _, _| true);

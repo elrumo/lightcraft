@@ -163,7 +163,7 @@ fn outbox_records_shared_changes_only() {
     let batch = Op::Batch {
         ops: vec![
             Op::SetRating { id, rating: 3 },
-            Op::PushHistory { id, step: HistoryStep { label: "x".into(), settings: Arc::default(), at: None } },
+            Op::PushHistory { id, step: HistoryStep { label: "x".into(), settings: Arc::default(), at: None, start: false } },
             Op::SetBrowsed { folder: "/x".into(), at: Some("t".into()) },
         ],
     };
@@ -1050,7 +1050,7 @@ fn a_reload_keeps_where_history_stands() {
     let op = add_photo(&mut c);
     c.apply(op).unwrap();
     let id = c.photos().next().unwrap().id;
-    let step = HistoryStep { label: "Exposure".into(), settings: c.photo(id).unwrap().develop.clone(), at: None };
+    let step = HistoryStep { label: "Exposure".into(), settings: c.photo(id).unwrap().develop.clone(), at: None, start: false };
     c.apply(Op::SetHistory { id, history: vec![step.clone(), step] }).unwrap();
     c.apply(Op::SetHistoryCursor { id, cursor: Some(0) }).unwrap();
     // the server's copy of the photo, under `as_id`
@@ -1225,4 +1225,161 @@ fn a_queue_file_cut_short_reads_as_the_saves_before_it() {
     assert!(Outbox::read_file(&bad).is_err());
     // the queue whole, as builds before HB-629 wrote it, reads as it is, to be written whole
     assert_eq!(Outbox::read_file(&serde_json::to_vec(&out).unwrap()).unwrap(), (out, None));
+}
+
+/// Two photos and an album of both in their Custom Order (the second first), on the server and on two devices.
+fn ordered_album() -> (ServerCore, Replica, Replica, [PhotoId; 2], AlbumId) {
+    let mut s = server();
+    let mut a = Replica::join(&s, 1);
+    let mut ids = [PhotoId(0); 2];
+    for id in &mut ids {
+        let add = add_photo(&mut a.cat);
+        let Op::AddPhoto { photo } = &add else { panic!("{add:?}") };
+        *id = photo.id;
+        a.local(add);
+    }
+    let album = a.cat.alloc_album_id();
+    a.local(Op::AddAlbum { album: Album::new(album, "Trip") });
+    a.local(Op::SetAlbumPhotos { id: album, photos: ids.to_vec() });
+    a.local(Op::SetAlbumPhotoOrder { id: album, order: vec![ids[1], ids[0]] });
+    a.sync(&mut s);
+    let b = Replica::join(&s, 2);
+    (s, a, b, ids, album)
+}
+
+/// An album's Custom Order reaches the other devices, and photos taken out of it on one device merge with a photo added
+/// on another: taking a photo out also changes the order, so what undoes it is two ops.
+#[test]
+fn a_custom_order_syncs_and_its_albums_photos_still_merge() {
+    let (mut s, mut a, mut b, [one, two], album) = ordered_album();
+    assert_eq!(b.cat.album_photo_order(album), vec![two, one]);
+    // both change the album's photos without seeing each other
+    a.local(Op::SetAlbumPhotos { id: album, photos: vec![one] });
+    let add = add_photo(&mut b.cat);
+    let Op::AddPhoto { photo } = &add else { panic!("{add:?}") };
+    let three = photo.id;
+    b.local(add);
+    b.local(Op::SetAlbumPhotos { id: album, photos: vec![one, two, three] });
+    a.sync(&mut s);
+    b.sync(&mut s);
+    a.sync(&mut s);
+    for (who, c) in [("a", &a.cat), ("b", &b.cat), ("the server", s.catalog())] {
+        assert_eq!(c.album(album).unwrap().photos, vec![one, three], "{who}");
+        assert_eq!(c.album_photo_order(album), vec![one, three], "{who}");
+    }
+    assert!(a.out.is_empty() && b.out.is_empty());
+}
+
+/// The same when a device reloads the library with the change still waiting: the server's value is found in what undoes
+/// this device's, not lost to it.
+#[test]
+fn a_waiting_album_change_with_a_custom_order_survives_a_reload() {
+    let (mut s, mut a, mut b, [one, two], album) = ordered_album();
+    a.local(Op::SetAlbumPhotos { id: album, photos: vec![one] });
+    let add = add_photo(&mut b.cat);
+    let Op::AddPhoto { photo } = &add else { panic!("{add:?}") };
+    let three = photo.id;
+    b.local(add);
+    b.local(Op::SetAlbumPhotos { id: album, photos: vec![one, two, three] });
+    b.sync(&mut s);
+    a.repair(&s);
+    assert_eq!(a.cat.album(album).unwrap().photos, vec![one, three]);
+    a.sync(&mut s);
+    assert_eq!(s.catalog().album(album).unwrap().photos, vec![one, three]);
+    assert!(a.out.is_empty());
+}
+
+/// A Custom Order set before another photo joins the album still goes after the album's photos: sent before them, the
+/// server would leave out the ones it doesn't have there yet.
+#[test]
+fn a_custom_order_goes_after_the_photos_it_orders() {
+    let mut s = server();
+    let mut a = Replica::join(&s, 1);
+    let ids: Vec<PhotoId> = (0..3)
+        .map(|_| {
+            let add = add_photo(&mut a.cat);
+            let Op::AddPhoto { photo } = &add else { panic!("{add:?}") };
+            let id = photo.id;
+            a.local(add);
+            id
+        })
+        .collect();
+    let album = a.cat.alloc_album_id();
+    a.local(Op::AddAlbum { album: Album::new(album, "Trip") });
+    a.sync(&mut s);
+    a.local(Op::SetAlbumPhotos { id: album, photos: ids[..2].to_vec() });
+    a.local(Op::SetAlbumPhotoOrder { id: album, order: vec![ids[1], ids[0]] });
+    a.local(Op::SetAlbumPhotos { id: album, photos: ids.clone() });
+    a.sync(&mut s);
+    assert_eq!(s.catalog().album_photo_order(album), vec![ids[1], ids[0], ids[2]]);
+    assert_eq!(shared(&a.cat), shared(s.catalog()));
+}
+
+/// The as-shot white balance and the scale it is on are one value: set alone after both were, it still takes the scale
+/// along, and a change of it elsewhere keeps the scale set here.
+#[test]
+fn the_white_balance_scale_goes_with_a_later_white_balance() {
+    let mut s = server();
+    let mut a = Replica::join(&s, 1);
+    let add = add_photo(&mut a.cat);
+    let Op::AddPhoto { photo } = &add else { panic!("{add:?}") };
+    let id = photo.id;
+    a.local(add);
+    a.sync(&mut s);
+    let mut b = Replica::join(&s, 2);
+    a.local(Op::SetSourceWb { id, wb: Some((1.0, 1.0)), relative: Some(true) });
+    a.local(Op::SetAsShotWb { id, wb: Some((2.0, 1.0)) });
+    b.local(Op::SetAsShotWb { id, wb: Some((3.0, 1.0)) });
+    a.sync(&mut s);
+    b.sync(&mut s);
+    a.sync(&mut s);
+    for (who, c) in [("a", &a.cat), ("b", &b.cat), ("the server", s.catalog())] {
+        let p = c.photo(id).unwrap();
+        assert_eq!((p.as_shot_wb, p.source_relative_wb), (Some((3.0, 1.0)), Some(true)), "{who}");
+    }
+}
+
+/// A server of an older format would refuse a push for one op it doesn't know: that change waits, the others go, and it
+/// goes once the server is updated.
+#[test]
+fn a_change_an_older_server_cannot_read_waits_for_its_update() {
+    let mut c = Catalog::new();
+    let add = add_photo(&mut c);
+    c.apply(add).unwrap();
+    let id = PhotoId(1);
+    let mut out = Outbox::default();
+    for op in [Op::SetDngOrigin { id, origin: Some(Box::new(("raw".into(), "dng".into()))) }, Op::SetRating { id, rating: 4 }] {
+        let inv = c.apply(op.clone()).unwrap();
+        out.record(&op, &inv, &c);
+    }
+    assert!(out.has_for(24) && out.has_for(28));
+    let (ops, pushed) = out.take_push_for(10, &c, 24);
+    assert_eq!(ops, vec![Op::SetRating { id, rating: 4 }]);
+    out.acked(&pushed);
+    assert_eq!((out.len(), out.has_for(24), out.has_for(28)), (1, false, true));
+    let (ops, pushed) = out.take_push_for(10, &c, 28);
+    assert!(matches!(ops.as_slice(), [Op::SetDngOrigin { .. }]));
+    out.acked(&pushed);
+    assert!(out.is_empty());
+}
+
+/// Which lens database last looked a photo up, and the profile its sidecar on this disk was read with, are this device's:
+/// neither goes to the server, and a reload keeps them.
+#[test]
+fn lens_lookups_and_sidecar_profiles_stay_on_the_device() {
+    let mut s = server();
+    let mut a = Replica::join(&s, 1);
+    let add = add_photo(&mut a.cat);
+    let Op::AddPhoto { photo } = &add else { panic!("{add:?}") };
+    let id = photo.id;
+    a.local(add);
+    a.local(Op::SetLensChecked { id, checked: "1:db".into() });
+    a.local(Op::SetSidecarReadProfile { id, profile: Some("lc.color".into()) });
+    assert_eq!(a.out.len(), 1, "only the photo");
+    a.sync(&mut s);
+    let p = s.catalog().photo(id).unwrap();
+    assert!(p.lens_checked.is_empty() && p.sidecar_read_profile.is_none());
+    a.repair(&s);
+    let p = a.cat.photo(id).unwrap();
+    assert_eq!((p.lens_checked.as_str(), p.sidecar_read_profile.as_deref().map(String::as_str)), ("1:db", Some("lc.color")));
 }

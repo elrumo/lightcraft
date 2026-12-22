@@ -1,6 +1,6 @@
 # egui-wgpu, patched for HDR output
 
-This is [egui-wgpu](https://github.com/emilk/egui/tree/main/crates/egui-wgpu) 0.37.0 (from the storytold/egui fork pinned in the root Cargo.toml) (MIT OR
+This is [egui-wgpu](https://github.com/emilk/egui/tree/main/crates/egui-wgpu) 0.37.0 (from the storytold/egui fork, at the revision pinned in the root Cargo.toml) (MIT OR
 Apache-2.0, © Emil Ernerfeldt and the egui contributors) with three small changes, each marked
 `LightCraft patch` in the source. LightCraft uses it in place of the crates.io release (root
 `Cargo.toml`, `[patch.crates-io]`); it is not a workspace member and is not built by `cargo xtask ci`

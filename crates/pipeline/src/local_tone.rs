@@ -28,7 +28,7 @@ pub struct LocalTone {
 /// Whether the render applies the source's local tone mapping.
 pub fn enabled(info: &SourceInfo, s: &DevelopSettings) -> bool {
     // (not on a film negative: the camera's tone mapping of the negative would fight its conversion)
-    s.profile.camera_local_tone && info.raw && info.local_tone.is_some() && !crate::negative::active(s)
+    s.profile.camera_local_tone && info.raw && info.local_tone.is_some() && !crate::negative::density_active(s)
 }
 
 /// Multiply the resampled, not yet white-balanced source `img` (the output frame of `p`) by the
@@ -36,8 +36,13 @@ pub fn enabled(info: &SourceInfo, s: &DevelopSettings) -> bool {
 /// with Generative Expand, whose new area is rendered like the photo: it takes the gain of the photo's
 /// nearest edge (the table repeats its edge tables), as it does when no warp is in the way.
 pub fn apply(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
+    apply_in(img, info, &p.settings, &p.frame);
+}
+
+/// [`apply`] to `img`, the output of `frame` under settings `s`.
+pub(crate) fn apply_in(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &crate::geometry::Frame) {
     let (w, h) = (img.width, img.height);
-    let Some(gains) = Gains::new(info, p, w, h) else { return };
+    let Some(gains) = Gains::of(info, s, frame, w, h) else { return };
     crate::for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
             if let Some(g) = gains.at(x, y, *px) {
@@ -62,9 +67,13 @@ pub struct Gains<'a> {
 impl<'a> Gains<'a> {
     /// `None` when the render applies no local tone mapping.
     pub fn new(info: &'a SourceInfo, p: &'a Plan<'_>, w: usize, h: usize) -> Option<Gains<'a>> {
-        let lt = info.local_tone.as_deref().filter(|_| enabled(info, &p.settings))?;
+        Gains::of(info, &p.settings, &p.frame, w, h)
+    }
+
+    /// [`Gains::new`] for the `w × h` output of `frame` under settings `s`.
+    fn of(info: &'a SourceInfo, s: &DevelopSettings, frame: &'a crate::geometry::Frame, w: usize, h: usize) -> Option<Gains<'a>> {
+        let lt = info.local_tone.as_deref().filter(|_| enabled(info, s))?;
         let eval = lt.map.evaluator()?;
-        let frame = &p.frame;
         Some(Gains {
             lt,
             eval,

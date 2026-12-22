@@ -44,8 +44,9 @@ pub mod video;
 mod webp;
 
 pub use encode::{
-    ChromaSubsampling, EncodeImage, EncodeMeta, HDR_REFERENCE_WHITE_NITS, HLG_REFERENCE_PEAK_NITS, HdrTransfer, Samples, TiffCompression,
-    encode_avif, encode_avif_hdr, encode_avif_pq, encode_jpeg, encode_png, encode_png_pq, encode_psd, encode_tiff, encode_webp_lossless, hlg_signal,
+    ChromaSubsampling, EncodeImage, EncodeMeta, HDR_REFERENCE_WHITE_NITS, HLG_REFERENCE_PEAK_NITS, HdrTransfer, PngCompression, Samples,
+    TiffCompression, encode_avif, encode_avif_hdr, encode_avif_pq, encode_jpeg, encode_png, encode_png_pq, encode_png_with, encode_psd, encode_tiff,
+    encode_webp_lossless, hlg_signal,
 };
 pub use jxl_encode::{JxlColour, JxlEffort, JxlOptions, encode_jxl};
 pub use sniff::{Format, sniff};
@@ -75,8 +76,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Decode options.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecodeOptions {
-    /// Fit the result within this box (never upscales). JPEG uses DCT-domain scaling (1/2, 1/4,
-    /// 1/8) before a final linear-light resample; other formats decode fully then resample.
+    /// Fit the result within this box (never upscales). For small previews of 12-bit gray
+    /// and RGB JPEGs, use DCT scaling before the final linear-light resample.
     pub max_size: Option<(u32, u32)>,
     /// Refuse images with more pixels than this (default 1 Gpx).
     pub max_pixels: u64,

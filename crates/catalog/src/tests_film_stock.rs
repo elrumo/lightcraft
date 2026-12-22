@@ -66,7 +66,7 @@ fn search_filter_rules_and_counts_find_the_film() {
     };
     assert_eq!(rule(json!({"field": "filmStock", "op": "contains", "value": "hp5"})), vec![b]);
     assert_eq!(rule(json!({"field": "text", "op": "contains", "value": "portra"})), vec![a, d]);
-    assert_eq!(rules::field_group("filmStock"), Some("Camera Info"));
+    assert_eq!(rules::field_group("filmStock"), Some("Film"));
     assert!(!revision::field_reads_develop("filmStock"));
 }
 

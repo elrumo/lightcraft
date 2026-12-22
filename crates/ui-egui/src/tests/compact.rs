@@ -590,10 +590,11 @@ fn a_zoomed_photo_is_not_covered_by_its_neighbour() {
             histogram: None,
             ms: 0.0,
             quick: None,
+            full_res: false,
             request_id: 0,
             draft: false,
             slide_photo: None,
-            view: TexView { tex, pixels: None, hdr: None, native: None },
+            view: TexView { tex, pixels: None, hdr: None, native: None, first_pixel: None },
         },
     );
     h.step();

@@ -423,6 +423,7 @@ fn a_lut_profile_too_big_to_sync_stays_and_the_shared_ones_go() {
         name: slug.into(),
         group: "Mine".into(),
         file: file.to_string_lossy().into_owned(),
+        look: None,
     };
     a.lut_profiles = vec![profile("small", &small), profile("big", &big)];
     sign_out(&mut a, &mut f);

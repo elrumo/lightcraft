@@ -1,6 +1,6 @@
 use super::batch::run_batch;
-use super::encoding::{encode_gain_map_jpeg, encode_rendered, export_metadata, removes_location};
-use super::options::ExportFormat;
+use super::encoding::{encode_gain_map_with_quality, encode_rendered_with_quality, export_metadata, removes_location};
+use super::options::{DestinationMode, ExportFormat};
 use super::params::apple_photos_unsupported;
 use super::place::Placer;
 use super::{ExportOptions, Metadata, OutputDepth, OutputSpace, Rgba8};
@@ -17,6 +17,14 @@ pub struct Exported {
     /// Set when the render was tried on the GPU and fell back to the CPU: why (see
     /// `docs/gpu-pipeline.md`). The file holds the CPU render either way.
     pub gpu_fallback: Option<String>,
+    /// Set when the location was taken out of this export only because the saved locations aren't
+    /// all known (which are private can't be told): why. A location removed by the options or by a
+    /// private location it is inside is not reported.
+    pub location_removed: Option<String>,
+    /// The JPEG quality a file-size limit (`limitKb`) settled on: found by a search up to the requested
+    /// quality for the highest whose file fits. The search assumes the size grows with the quality, so
+    /// the result can be slightly below the true highest. None without a limit.
+    pub limit_quality: Option<u8>,
 }
 
 /// What rendering photo `p` at `w × h` needs in memory on this device: its source (the whole sensor, or fewer pixels when
@@ -61,8 +69,7 @@ pub struct PreparedExport {
     /// The folder of the photo's original on disk ([`DestinationMode::SameAsOriginal`]); `None`
     /// for a demo photo or one in the browser's storage.
     pub source_dir: Option<String>,
-    /// The already-expanded, cleaned subfolder path for this item. Resolved once per batch at
-    /// preparation time; no raw variable tokens are present.
+    /// Relative folder prepared for this photo. Unknown tokens stay as typed.
     pub subfolder: String,
     work: Work,
     /// The library's originals, which [`run_batch`] never writes over (shared by a batch).
@@ -94,6 +101,8 @@ struct RenderWork {
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The memory this device's own render holds ([`PreparedExport::gate_weight`]).
     own_weight: usize,
+    /// The location is removed because the saved locations aren't all known: why (as in [`Work::File`]).
+    locations_unknown: Option<&'static str>,
 }
 
 /// The most pixels of a host's picture (it is read whole).
@@ -213,7 +222,15 @@ struct ServerWork {
     size: (usize, usize),
     /// How it waits when the server is busy.
     wait: crate::cloud_sync::RenderWait,
+    /// As in [`RenderWork`].
+    locations_unknown: Option<&'static str>,
 }
+
+/// Why the location is removed while locations.json is blocked (it couldn't be read, or a copy of
+/// it couldn't be kept) and the list may be missing entries.
+const LOCATIONS_UNREADABLE: &str = "the location is removed because locations.json couldn't be read or kept safe when the library opened, so which saved locations are private isn't known; make the file readable and its folder writable, then reopen the library";
+/// Why the location is removed while the saved locations lost entries.
+const LOCATIONS_INCOMPLETE: &str = "the location is removed because some saved locations couldn't be read, so which are private isn't known; check the saved locations on the Map view, then Keep This List (map.locations.confirm)";
 
 enum Work {
     Render(Box<RenderWork>),
@@ -233,9 +250,130 @@ enum Work {
         remove_location: bool,
         /// An `Original` export writes `packet` beside the file ([`ExportOptions::sidecar`]).
         sidecar: bool,
+        /// It must because the saved locations aren't all known: why, and what to do (said when
+        /// the original is refused, and in the result).
+        locations_unknown: Option<&'static str>,
         label: String,
         size: (usize, usize),
     },
+}
+
+/// What the Export Subfolder template's `{album}` expands to: the name of the album the library
+/// is showing, or `None` when it isn't showing one. [`super::clean_album_name`] cleans it before use.
+fn export_album_name(session: &crate::Session) -> Option<String> {
+    match session.source {
+        crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
+        _ => None,
+    }
+}
+
+/// The library isn't showing an album, and the subfolder expands to nothing without `{album}` (`{album}`,
+/// `../{album}`, `{album}/{album}`), exported to a chosen folder.
+/// Each of these warnings is also the UI's translation key.
+pub const SUBFOLDER_NO_ALBUM_TO_FOLDER: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: the files go straight into the export folder. Open the album, then export.";
+/// The library isn't showing an album, and the subfolder expands to nothing without `{album}`, exported next to each
+/// original.
+pub const SUBFOLDER_NO_ALBUM_TO_ORIGINALS: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: each file goes straight into its original photo's folder. Open the album, then export.";
+/// The library isn't showing an album, and other parts of the subfolder remain without `{album}`
+/// (`deliveries/{album}`).
+pub const SUBFOLDER_NO_ALBUM_PART: &str = "The library isn't showing an album, so {album} in the subfolder is left empty: the rest of the subfolder still applies. Open the album, then export.";
+/// The shown album's name has nothing usable in a folder name, and the subfolder expands to nothing without `{album}`,
+/// exported to a chosen folder.
+pub const SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER: &str = "The album's name has nothing that can be used in a folder name, so {album} in the subfolder is left empty: the files go straight into the export folder. Rename the album, then export.";
+/// The shown album's name has nothing usable in a folder name, and the subfolder expands to nothing without `{album}`,
+/// exported next to each original.
+pub const SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS: &str = "The album's name has nothing that can be used in a folder name, so {album} in the subfolder is left empty: each file goes straight into its original photo's folder. Rename the album, then export.";
+/// The shown album's name has nothing usable in a folder name, and other parts of the subfolder remain.
+pub const SUBFOLDER_ALBUM_NAME_EMPTY_PART: &str = "The album's name has nothing that can be used in a folder name, so {album} in the subfolder is left empty: the rest of the subfolder still applies. Rename the album, then export.";
+/// Every warning [`subfolder_album_warning`] can give: the UI's translation keys, and what the Export dialog sizes
+/// the warning's row for.
+pub const SUBFOLDER_ALBUM_WARNINGS: &[&str] = &[
+    SUBFOLDER_NO_ALBUM_TO_FOLDER,
+    SUBFOLDER_NO_ALBUM_TO_ORIGINALS,
+    SUBFOLDER_NO_ALBUM_PART,
+    SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
+    SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS,
+    SUBFOLDER_ALBUM_NAME_EMPTY_PART,
+];
+
+/// Why `{album}` in `o.subfolder` expands to nothing, and where the files go then; `None` when the template has no
+/// `{album}` or it expands to a name.
+///
+/// `{album}` is empty when the library isn't showing an album, or when the shown album's name is cleaned
+/// ([`super::place::clean_album_name`], as the export does) to nothing, such as a name of only dots. The warning
+/// says whether the whole subfolder is then empty, so the files go straight into the export folder (or, with
+/// [`DestinationMode::SameAsOriginal`], each into its original's folder), or other parts of it remain.
+///
+/// `to` and `photos` (how many photos are exported) say where it goes: one photo to an exact file path ignores the
+/// subfolder, so there is nothing to warn about. `None` for `to` means a folder export (the dialog).
+pub fn subfolder_album_warning(session: &crate::Session, o: &ExportOptions, to: Option<&Destination>, photos: usize) -> Option<String> {
+    let selection = &session.selection;
+    let ids = if selection.ids.is_empty() { selection.active.as_slice() } else { &selection.ids };
+    album_warning(session, o, to, photos, ids)
+}
+
+/// As [`subfolder_album_warning`], using the photos requested by the command, which may
+/// differ from the selection shown in the dialog.
+pub fn subfolder_album_warning_for(
+    session: &crate::Session,
+    o: &ExportOptions,
+    to: &Destination,
+    ids: &[lightcraft_catalog::PhotoId],
+) -> Option<String> {
+    album_warning(session, o, Some(to), ids.len(), ids)
+}
+
+fn album_warning(
+    session: &crate::Session,
+    o: &ExportOptions,
+    to: Option<&Destination>,
+    photos: usize,
+    ids: &[lightcraft_catalog::PhotoId],
+) -> Option<String> {
+    use super::params::{FolderPart, subfolder_parts};
+
+    let mut uses_album = false;
+    let mut per_photo = false;
+    for part in subfolder_parts(&o.subfolder) {
+        if let FolderPart::Token(tag) = part {
+            match tag[1..tag.len() - 1].trim().to_ascii_lowercase().as_str() {
+                "album" => uses_album = true,
+                "date" | "hour" => {}
+                _ => per_photo = true,
+            }
+        }
+    }
+    if !uses_album {
+        return None;
+    }
+    let album = export_album_name(session);
+    if album.as_deref().is_some_and(|a| !super::place::clean_album_name(a).is_empty()) {
+        return None;
+    }
+    // the same condition under which `Placer::place` skips the subfolder
+    if photos == 1 && to.is_some_and(|d| d.exact.is_some()) {
+        return None;
+    }
+    // Only say that every file goes to the root if no photo has another folder.
+    // For a batch-only template, one expansion suffices even on a large selection.
+    let now = super::place::local_now();
+    let mut targets = ids.iter().filter_map(|id| session.catalog.photo(*id)).enumerate();
+    let goes_to_root = match targets.next() {
+        None => o.expand_subfolder_for(&craft_naming::NameInput::default(), 1, None, now).is_empty(),
+        Some((_, first)) => {
+            o.subfolder_for(first, 1, None, now).is_empty() && (!per_photo || targets.all(|(i, p)| o.subfolder_for(p, i + 1, None, now).is_empty()))
+        }
+    };
+    let own_folders = o.destination_mode == DestinationMode::SameAsOriginal;
+    let w = match (album.is_some(), goes_to_root, own_folders) {
+        (false, true, false) => SUBFOLDER_NO_ALBUM_TO_FOLDER,
+        (false, true, true) => SUBFOLDER_NO_ALBUM_TO_ORIGINALS,
+        (false, false, _) => SUBFOLDER_NO_ALBUM_PART,
+        (true, true, false) => SUBFOLDER_ALBUM_NAME_EMPTY_TO_FOLDER,
+        (true, true, true) => SUBFOLDER_ALBUM_NAME_EMPTY_TO_ORIGINALS,
+        (true, false, _) => SUBFOLDER_ALBUM_NAME_EMPTY_PART,
+    };
+    Some(w.to_string())
 }
 
 /// Set up the export of photo `id` at 1-based position `seq` of a batch. (For a whole batch use
@@ -247,10 +385,7 @@ pub fn prepare_export(
     seq: usize,
 ) -> Result<PreparedExport, String> {
     let guard = std::sync::Arc::new(session.original_guard());
-    let album_name = match session.source {
-        crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
-        _ => None,
-    };
+    let album_name = export_album_name(session);
     prepare_guarded(session, id, o, seq, guard, false, (None, album_name.as_deref()))
 }
 
@@ -272,10 +407,7 @@ pub fn prepare_batch_hosted(
     let guard = std::sync::Arc::new(session.original_guard());
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
-    let album_name = match session.source {
-        crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
-        _ => None,
-    };
+    let album_name = export_album_name(session);
     ids.iter()
         .enumerate()
         .map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), hosted.contains(id), (now, album_name.as_deref())))
@@ -299,7 +431,7 @@ fn prepare_guarded(
     }
     let file_name = o.file_name_for(p, seq);
     let source_dir = original_folder(&p.source);
-    let subfolder = super::place::expand_subfolder(&o.subfolder, album, now);
+    let subfolder = o.subfolder_for(p, seq, album, now);
     // HDR output only for photos edited in HDR; the rest of the batch exports as usual
     let sdr_opts;
     let o = if o.hdr && !p.develop.hdr.enabled {
@@ -308,9 +440,29 @@ fn prepare_guarded(
     } else {
         o
     };
+    // a photo inside a private saved location is exported without its location, as if "Remove
+    // location info" were on for it (LRC-MAP-LOCATIONS, from PR #906); every photo with a position
+    // is, while the saved locations may be missing some (which locations are private isn't known;
+    // a photo without a position is inside none of them either way). A locations.json that could be
+    // read whole but not set aside is blocked, yet loses no location: only an incomplete list counts.
+    let private_opts;
+    let unknown = session.map.locations.is_incomplete() && lightcraft_catalog::rules::valid_gps(p.meta.gps).is_some();
+    // a blocked file can't be kept as it is (map.locations.confirm refuses it): it is read again on reopening
+    let locations_unknown =
+        (!o.remove_location && unknown).then_some(if session.locations_writable().is_err() { LOCATIONS_UNREADABLE } else { LOCATIONS_INCOMPLETE });
+    let o = if !o.remove_location && (unknown || session.map.locations.private_at(p.meta.gps).is_some()) {
+        private_opts = ExportOptions { remove_location: true, ..o.clone() };
+        &private_opts
+    } else {
+        o
+    };
     let (full_px, long) = ((p.width as usize).saturating_mul(p.height as usize), p.width.max(p.height) as usize);
     let (work, weight) = if o.format.is_rendered() {
         let (w, h) = output_size(p, o);
+        let mut opts = o.clone();
+        if let Some(wm) = &mut opts.watermark {
+            wm.expand_text(p, opts.rights.as_deref());
+        }
         // what this render needs against what this device may use: over it, the sync server renders (or says why not)
         let bands_ok = crate::media::bandable_at(&p.develop, o.effective_depth());
         let whole = export_need_of(session, p, w, h, false);
@@ -344,7 +496,7 @@ fn prepare_guarded(
             };
             let settings = serde_json::to_value(&*p.develop).map_err(|e| e.to_string())?;
             let request =
-                lightcraft_catalog::sync::proto::Render { hash: target.hash.clone(), name: p.file_name.clone(), settings, export: o.to_json() };
+                lightcraft_catalog::sync::proto::Render { hash: target.hash.clone(), name: p.file_name.clone(), settings, export: opts.to_json() };
             // (here: the file it downloads)
             let weight = w.saturating_mul(h).saturating_mul(4);
             return Ok(PreparedExport {
@@ -356,6 +508,7 @@ fn prepare_guarded(
                     request,
                     size: (w, h),
                     wait: crate::cloud_sync::RenderWait::new(session.activity.clone()),
+                    locations_unknown,
                 })),
                 subfolder,
                 guard,
@@ -418,7 +571,7 @@ fn prepare_guarded(
                 job,
                 hdr_job,
                 meta,
-                opts: o.clone(),
+                opts,
                 size: (w, h),
                 host: None,
                 host_file: None,
@@ -426,6 +579,7 @@ fn prepare_guarded(
                 refused,
                 cancel: None,
                 own_weight,
+                locations_unknown,
             })),
             weight,
         )
@@ -439,7 +593,10 @@ fn prepare_guarded(
         let work = Work::File {
             path: path.clone(),
             read: session.media.file_bytes.clone(),
-            packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o)),
+            packet: crate::sidecar::with_look(
+                crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref(), o.metadata),
+                crate::profile_refs::sidecar_look(&p.develop, &session.lut_profiles).as_ref(),
+            ),
             dng,
             quality: o.quality,
             lossy_edge: o.resize.is_some().then(|| {
@@ -448,6 +605,7 @@ fn prepare_guarded(
             }),
             remove_location: removes_location(p, &session.catalog, o),
             sidecar: o.sidecar,
+            locations_unknown,
             label: p.file_name.clone(),
             size: (p.width as usize, p.height as usize),
         };
@@ -540,6 +698,8 @@ pub struct RenderParts {
     pub hdr_job: Option<crate::media::RenderJob>,
     pub meta: Option<Metadata>,
     pub opts: ExportOptions,
+    /// What [`Exported::location_removed`] says of the file.
+    pub location_removed: Option<String>,
 }
 
 /// The file [`PreparedExport::run`] makes from a photo's render `r` (and, for a gain map JPEG, the
@@ -551,14 +711,23 @@ pub fn encode_render_export(
     opts: &ExportOptions,
     meta: Option<&Metadata>,
 ) -> Result<Exported, String> {
-    let bytes = match hdr {
+    let (bytes, limit_quality) = match hdr {
         Some(hr) => {
             let hdr = hr.deep.ok_or("the HDR render has no float samples")?;
-            encode_gain_map_jpeg(&r.image, &hdr, opts, meta)?
+            encode_gain_map_with_quality(&r.image, &hdr, opts, meta)?
         }
-        None => encode_rendered(&r, opts, meta)?,
+        None => encode_rendered_with_quality(&r, opts, meta)?,
     };
-    Ok(Exported { file_name, bytes, width: r.image.width, height: r.image.height, sidecars: Vec::new(), gpu_fallback: None })
+    Ok(Exported {
+        file_name,
+        bytes,
+        width: r.image.width,
+        height: r.image.height,
+        sidecars: Vec::new(),
+        gpu_fallback: None,
+        location_removed: None,
+        limit_quality,
+    })
 }
 
 /// Places a batch's files one photo at a time, for a host whose photos finish in their own time
@@ -572,11 +741,11 @@ impl<'a> BatchPlacer<'a> {
         o: &'a ExportOptions,
         to: &'a Destination,
         write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
-        exists: &'a dyn Fn(&str) -> bool,
+        disk: super::Disk<'a>,
         stop_on_error: bool,
         photos: usize,
     ) -> Self {
-        let mut placer = Placer::new(o, to, write, exists, stop_on_error);
+        let mut placer = Placer::new(o, to, write, disk, stop_on_error);
         placer.single = photos == 1;
         BatchPlacer(placer)
     }
@@ -590,6 +759,25 @@ impl<'a> BatchPlacer<'a> {
     /// One JSON object per photo placed, as [`run_batch`] returns them.
     pub fn finish(self) -> Vec<serde_json::Value> {
         self.0.out
+    }
+}
+
+/// Issue #2965: exports that waited their turn are checked, when they start, against `now` (the library as it is
+/// then: more photos may have been catalogued while they waited) and still against the library they were
+/// prepared in, which a library switch while they waited may have closed. The guard is only ever widened.
+pub fn refresh_guards(items: &mut [PreparedExport], mut now: crate::originals::OriginalGuard) {
+    let mut before: Vec<&std::sync::Arc<crate::originals::OriginalGuard>> = Vec::new();
+    for item in items.iter() {
+        if !before.iter().any(|g| std::sync::Arc::ptr_eq(g, &item.guard)) {
+            before.push(&item.guard);
+        }
+    }
+    for g in before {
+        now.include(g);
+    }
+    let now = std::sync::Arc::new(now);
+    for item in items {
+        item.guard = now.clone();
     }
 }
 
@@ -638,7 +826,13 @@ impl PreparedExport {
     /// export itself is left as it is, to run here when the host can't render elsewhere.
     pub fn render_parts(&self) -> Option<RenderParts> {
         match &self.work {
-            Work::Render(w) => Some(RenderParts { job: w.job.clone(), hdr_job: w.hdr_job.clone(), meta: w.meta.clone(), opts: w.opts.clone() }),
+            Work::Render(w) => Some(RenderParts {
+                job: w.job.clone(),
+                hdr_job: w.hdr_job.clone(),
+                meta: w.meta.clone(),
+                opts: w.opts.clone(),
+                location_removed: w.locations_unknown.map(str::to_string),
+            }),
             _ => None,
         }
     }
@@ -701,11 +895,62 @@ impl PreparedExport {
         }
     }
 
+    /// The finished pixels for a desktop clipboard. No encoded file, sidecar or metadata
+    /// leaves the renderer. Run on a worker under the same memory limit as a file export.
+    /// `None` as soon as `cancel` is set, including while waiting for the memory limit. The render
+    /// itself has no way to stop, so one that has begun finishes on its own thread, holding its
+    /// memory until then, and its pixels are dropped.
+    pub fn clipboard_image(self, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Option<super::Rgba8>, String> {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        let (tx, rx) = channel();
+        let flag = cancel.clone();
+        std::thread::Builder::new()
+            .name("lc-clipboard-render".into())
+            .spawn(move || {
+                let _ = tx.send(self.render_clipboard(&flag));
+            })
+            .map_err(|e| format!("could not start the render: {e}"))?;
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(done) => return done,
+                Err(RecvTimeoutError::Timeout) if cancel.load(Ordering::Relaxed) => return Ok(None),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err("the clipboard render stopped unexpectedly".into()),
+            }
+        }
+    }
+
+    fn render_clipboard(self, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<super::Rgba8>, String> {
+        let Work::Render(work) = self.work else { return Err("only a rendered photo can be copied".into()) };
+        let RenderWork { job, opts, banded, .. } = *work;
+        if opts.effective_depth() != OutputDepth::U8 || opts.effective_space() != super::OutputSpace::Srgb || opts.hdr_output() {
+            return Err("the clipboard needs an 8-bit sRGB photo".into());
+        }
+        let Some(_held) = crate::memory::export_gate().acquire_unless(self.weight, cancel) else { return Ok(None) };
+        crate::guard::catch("preparing a photo for the clipboard", || {
+            let logo = opts
+                .watermark
+                .as_ref()
+                .map(|wm| wm.image.trim())
+                .filter(|path| !path.is_empty())
+                .map(super::watermark::watermark_logo_checked)
+                .transpose()?;
+            let mut image = (if banded { job.run_banded() } else { job.run() }).rendered?.image;
+            super::encoding::finish_8bit_in_place(&mut image, &opts, logo.as_deref());
+            if let Some(b) = &opts.border {
+                image = super::border::add_border(image, b, opts.effective_space())?;
+            }
+            Ok(Some(image))
+        })?
+    }
+
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {
             Work::Render(w) => {
-                let RenderWork { job, hdr_job, meta, opts, host, host_file, banded, refused, cancel, .. } = *w;
+                let RenderWork { job, hdr_job, meta, opts, host, host_file, banded, refused, cancel, locations_unknown, .. } = *w;
+                let location_removed = locations_unknown.map(str::to_string);
                 let hosted = host.is_some() || host_file.is_some();
                 // (Stop: checked between the stages, so a photo whose render or encode is under way ends at the next one, not when its file is made)
                 if stopped(cancel.as_deref()) {
@@ -714,7 +959,16 @@ impl PreparedExport {
                 if let Some(f) = &host_file {
                     match std::fs::read(&f.file) {
                         Ok(bytes) if !bytes.is_empty() => {
-                            return Ok(Exported { file_name, bytes, width: f.width, height: f.height, sidecars: Vec::new(), gpu_fallback: None });
+                            return Ok(Exported {
+                                file_name,
+                                bytes,
+                                width: f.width,
+                                height: f.height,
+                                sidecars: Vec::new(),
+                                gpu_fallback: None,
+                                location_removed,
+                                limit_quality: None,
+                            });
                         }
                         _ if opts.format != ExportFormat::Heic => {}
                         _ => return Err(format!("{file_name}: the app's file for this photo is gone")),
@@ -726,7 +980,7 @@ impl PreparedExport {
                     ));
                 }
                 match host.as_ref().map(|h| h.read(cancel.as_deref())).transpose() {
-                    Ok(Some(Some(r))) => return encode_render_export(file_name, r, None, &opts, meta.as_ref()),
+                    Ok(Some(Some(r))) => return Ok(Exported { location_removed, ..encode_render_export(file_name, r, None, &opts, meta.as_ref())? }),
                     Ok(_) => {}
                     Err(why) => return Err(format!("{file_name}: {why}")),
                 }
@@ -748,7 +1002,7 @@ impl PreparedExport {
                     }
                     None => (job, None),
                 };
-                // (only the picture: the decoded source a render hands back for the cache goes now, not after the encode —
+                // (only the picture: the decoded source a render hands back for the cache goes now, not after the encode:
                 // a 267 MP JPEG's 3 GB of floats were still held while its export was sharpened and encoded)
                 let (r, gpu_fallback) = {
                     let result = if banded { job.run_banded() } else { job.run() };
@@ -772,20 +1026,29 @@ impl PreparedExport {
                 {
                     let deep = hr.deep.ok_or("the HDR render has no float samples")?;
                     let jpeg = ExportOptions { format: ExportFormat::Jpeg, quality: 90, limit_kb: None, bit_depth: None, hdr: true, ..opts.clone() };
-                    let side = encode_gain_map_jpeg(&r.image, &deep, &jpeg, meta.as_ref())?;
+                    let (side, _) = encode_gain_map_with_quality(&r.image, &deep, &jpeg, meta.as_ref())?;
                     let e = encode_render_export(file_name, r, None, &opts, meta.as_ref())?;
-                    return Ok(Exported { gpu_fallback, sidecars: vec![("hdr.jpg", side)], ..e });
+                    return Ok(Exported { gpu_fallback, location_removed, sidecars: vec![("hdr.jpg", side)], ..e });
                 }
-                Ok(Exported { gpu_fallback, ..encode_render_export(file_name, r, hdr, &opts, meta.as_ref())? })
+                Ok(Exported { gpu_fallback, location_removed, ..encode_render_export(file_name, r, hdr, &opts, meta.as_ref())? })
             }
             #[cfg(not(target_arch = "wasm32"))]
             Work::Server(w) => {
                 let bytes = crate::cloud_sync::render_on_server(&w.target, &w.request, &w.wait)?;
-                Ok(Exported { file_name, bytes, width: w.size.0, height: w.size.1, sidecars: Vec::new(), gpu_fallback: None })
+                Ok(Exported {
+                    file_name,
+                    bytes,
+                    width: w.size.0,
+                    height: w.size.1,
+                    sidecars: Vec::new(),
+                    gpu_fallback: None,
+                    location_removed: w.locations_unknown.map(str::to_string),
+                    limit_quality: None,
+                })
             }
             #[cfg(target_arch = "wasm32")]
             Work::Server(_) => Err("rendering on the server needs the desktop or iOS app".to_string()),
-            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, sidecar } => {
+            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, sidecar, locations_unknown } => {
                 let bytes = match &read {
                     Some(r) => r(&path)?,
                     None => std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?,
@@ -793,14 +1056,15 @@ impl PreparedExport {
                 let Some(dng) = dng else {
                     // the file is copied byte for byte: refuse rather than leak a location it embeds
                     if remove_location {
+                        let why = locations_unknown.map(|w| format!(" ({w})")).unwrap_or_default();
                         // a PSD or PSB whose metadata can't be read can't be shown to carry no location
                         let metadata = lightcraft_meta::try_extract(&bytes)
-                            .map_err(|e| format!("{label}: can't verify location metadata in this original file: {e}"))?;
+                            .map_err(|e| format!("{label}: can't verify location metadata in this original file{why}: {e}"))?;
                         if !bytes.starts_with(b"8BPS") {
                             let embedded = lightcraft_meta::embedded(&bytes);
                             if let Some(xmp) = embedded.xmp.as_deref() {
                                 lightcraft_meta::parse_xmp(xmp).map_err(|e| {
-                                    format!("{label}: can't verify location metadata in this original file: malformed embedded XMP: {e}")
+                                    format!("{label}: can't verify location metadata in this original file{why}: malformed embedded XMP: {e}")
                                 })?;
                             }
                         }
@@ -812,7 +1076,7 @@ impl PreparedExport {
                         if metadata.gps.is_some() || embeds_place_name || lightcraft_meta::embeds_location(&bytes) {
                             let instead = if lightcraft_raw::probe(&bytes).is_some() { "JPEG, TIFF or DNG" } else { "JPEG or TIFF" };
                             return Err(format!(
-                                "{label}: can't remove the location from this original file: it contains GPS or place names, or its location metadata could not be fully checked; export as {instead} instead"
+                                "{label}: can't remove the location from this original file{why}: it contains GPS or place names, or its location metadata could not be fully checked; export as {instead} instead"
                             ));
                         }
                     }
@@ -823,6 +1087,8 @@ impl PreparedExport {
                         height: size.1,
                         sidecars: if sidecar { vec![("xmp", packet.into_bytes())] } else { Vec::new() },
                         gpu_fallback: None,
+                        location_removed: locations_unknown.map(str::to_string),
+                        limit_quality: None,
                     });
                 };
                 if lightcraft_raw::probe(&bytes).is_none() {
@@ -839,9 +1105,21 @@ impl PreparedExport {
                         lightcraft_raw::DngCompression::LossyJpeg { tile: 256, quality: quality.clamp(1, 100), long_edge: lossy_edge }
                     }
                 };
-                let dng = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() })
-                    .map_err(|e| e.to_string())?;
-                Ok(Exported { file_name, bytes: dng, width: raw.width, height: raw.height, sidecars: Vec::new(), gpu_fallback: None })
+                let (bytes, (width, height)) = lightcraft_raw::write_dng_with_size(
+                    &raw,
+                    &lightcraft_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() },
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(Exported {
+                    file_name,
+                    bytes,
+                    width,
+                    height,
+                    sidecars: Vec::new(),
+                    gpu_fallback: None,
+                    location_removed: locations_unknown.map(str::to_string),
+                    limit_quality: None,
+                })
             }
         }
     }
@@ -962,15 +1240,33 @@ impl AfterExport {
 }
 
 impl crate::Session {
+    /// What [`Self::after_export`] refuses other than another import holding Photos, checked without reserving
+    /// the import: an export that waits its turn is refused when it is asked for if it could never add to Photos,
+    /// and reserves the import only when it starts (issue #2965).
+    pub fn check_after_export(&self, o: &ExportOptions) -> Result<(), String> {
+        if !o.add_to_photos {
+            return Ok(());
+        }
+        if let Some(why) = apple_photos_unsupported() {
+            return Err(why.into());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.apple_photos.as_ref().ok_or_else(|| crate::apple_photos::unavailable().to_string())?;
+            crate::apple_photos::check_album(o.photos_album.trim())
+        }
+        #[cfg(target_arch = "wasm32")]
+        Err("Apple Photos is only available on macOS".into())
+    }
+
     /// What an export with `o` does after writing its files; an error, before anything is written,
     /// when it asks for Apple Photos and this platform or session has no way to reach it, or
     /// another import is reserved or running. For Photos the import slot is reserved from now on.
     pub fn after_export(&self, o: &ExportOptions) -> Result<AfterExport, String> {
+        // one list of refusals for both: an export that waits its turn is refused for the same reasons
+        self.check_after_export(o)?;
         if !o.add_to_photos {
             return Ok(AfterExport::default());
-        }
-        if let Some(why) = apple_photos_unsupported() {
-            return Err(why.into());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -991,8 +1287,8 @@ pub fn export_batch(
     o: &ExportOptions,
     to: &Destination,
     write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
-    exists: &dyn Fn(&str) -> bool,
+    disk: super::Disk<'_>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let items = prepare_batch(session, ids, o)?;
-    run_batch(items, o, to, write, exists, true, &mut |_, _| true)
+    run_batch(items, o, to, write, disk, true, &mut |_, _| true)
 }

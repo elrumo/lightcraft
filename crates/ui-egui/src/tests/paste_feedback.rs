@@ -1,0 +1,242 @@
+//! Every paste entry point reports refusal, and offers the AI mask model when it is missing.
+
+use std::{sync::Arc, time::Duration};
+
+use lightcraft_catalog::PhotoId;
+use lightcraft_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape, SegMask};
+use lightcraft_engine::Session;
+use serde_json::{Value, json};
+
+use crate::{LightcraftApp, Services, headless::Headless, state::Dialog};
+
+const WAIT: Duration = Duration::from_secs(60);
+
+struct Fixture {
+    h: Headless,
+    ids: [PhotoId; 2],
+    before: [Arc<DevelopSettings>; 2],
+    commits: u64,
+    model: Option<DamagedModel>,
+}
+
+/// A model folder with every file and nothing readable in them: the model counts as installed, so a paste is checked
+/// against the AI mask limits before anything loads.
+struct DamagedModel(std::path::PathBuf);
+
+impl DamagedModel {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("lc-ui-paste-model-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["model.safetensors", "vocab.json", "merges.txt"] {
+            std::fs::write(dir.join(file), b"{}").unwrap();
+        }
+        Self(dir)
+    }
+}
+
+impl Drop for DamagedModel {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Fixture {
+    /// No model: a paste goes in at once.
+    fn new() -> Self {
+        Self::with(1, None)
+    }
+
+    /// More AI selections than a paste may queue on two photos: refused. `None` in a build without AI masks.
+    fn refused() -> Option<Self> {
+        if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+            eprintln!("skipped: this build has no AI masks, so it refuses no paste of them");
+            return None;
+        }
+        Some(Self::with(5001, Some(DamagedModel::new())))
+    }
+
+    fn with(selections: usize, model: Option<DamagedModel>) -> Self {
+        let mut s = Session::with_demo();
+        let ids = s.visible_cloned();
+        let source = ids[0];
+        let targets = [ids[1], ids[2]];
+        s.execute("library.select", &json!({"ids": [source.0]})).unwrap();
+        let mut d = DevelopSettings::default();
+        d.light.exposure = 0.7;
+        d.masks.push(Mask {
+            name: "Cached source sky".into(),
+            on_photo: true,
+            // (hidden: the source's thumbnail need not draw thousands of selections)
+            visible: false,
+            components: vec![
+                MaskComponent {
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Prompt { text: "sky".into(), seg: Some(SegMask::from_logits(1, &[8.0])), detail: vec![], edge: 0.0 },
+                };
+                selections
+            ],
+            ..Default::default()
+        });
+        s.set_develop(source, d, "Source").unwrap();
+        s.execute("develop.copy", &json!({"groups": ["light", "masks"]})).unwrap();
+        s.execute("library.select", &json!({"ids": [targets[0].0, targets[1].0], "active": targets[0].0})).unwrap();
+        s.segmenter.dir = model.as_ref().map(|m| m.0.clone());
+        let before = targets.map(|id| s.develop_of(id).unwrap());
+        let commits = s.commits();
+        let app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+        let mut h = Headless::new(app, [1800.0, 1200.0], 1.0);
+        assert!(h.settle(WAIT));
+        Self { h, ids: targets, before, commits, model }
+    }
+
+    fn unchanged(&self) {
+        for (i, id) in self.ids.into_iter().enumerate() {
+            assert_eq!(self.h.app.session.develop_of(id).unwrap(), self.before[i]);
+        }
+        assert_eq!(self.h.app.session.commits(), self.commits);
+        assert!(self.h.app.session.activity.list().is_empty());
+    }
+
+    fn visible_error(&self) {
+        let status = &self.h.app.ui.status;
+        assert!(self.model.is_some() && status.contains("10,000 selections"), "{status}");
+        assert_eq!(self.h.app.ui.toast.as_ref().map(|t| &t.0), Some(status), "show the actual refusal, not success or an invisible status");
+    }
+}
+
+fn request(h: &mut Headless, method: &str, params: Value) {
+    let r = h.request(method, params, WAIT);
+    assert_eq!(r["ok"], true, "{method}: {r}");
+}
+
+fn open_dialog(h: &mut Headless) {
+    h.app.run("dialog.pasteSettings", json!({})).unwrap();
+    assert!(h.settle(WAIT));
+}
+
+#[test]
+fn bottom_bar_reports_refusal_without_announcing_success() {
+    let Some(mut f) = Fixture::refused() else { return };
+    request(&mut f.h, "ui.clickWidget", json!({"id": "button:copySettings"}));
+    f.unchanged();
+    f.visible_error();
+}
+
+#[test]
+fn both_paste_commands_report_immediate_errors() {
+    for command in ["develop.paste", "develop.pastePrevious"] {
+        let Some(mut f) = Fixture::refused() else { return };
+        assert!(f.h.app.run(command, json!({})).is_err());
+        f.unchanged();
+        f.visible_error();
+    }
+}
+
+#[test]
+fn selected_settings_refusal_keeps_choices_and_allows_retry_without_masks() {
+    let Some(mut f) = Fixture::refused() else { return };
+    open_dialog(&mut f.h);
+    request(&mut f.h, "ui.clickWidget", json!({"id": "pasteGroup:light"}));
+    request(&mut f.h, "ui.clickWidget", json!({"id": "button:dialogOk"}));
+    f.unchanged();
+    f.visible_error();
+    assert!(matches!(&f.h.app.ui.dialog, Some(Dialog::PasteSettings { groups }) if groups == &["masks"]));
+    // The user can correct the existing choices without opening a new dialog or copying again.
+    request(&mut f.h, "ui.clickWidget", json!({"id": "pasteGroup:masks"}));
+    request(&mut f.h, "ui.clickWidget", json!({"id": "pasteGroup:light"}));
+    request(&mut f.h, "ui.clickWidget", json!({"id": "button:dialogOk"}));
+    assert!(f.h.app.ui.dialog.is_none());
+    assert_eq!(f.h.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Settings pasted"));
+    for id in f.ids {
+        assert_eq!(f.h.app.session.develop_of(id).unwrap().light.exposure, 0.7);
+    }
+    assert_eq!(f.h.app.session.commits(), f.commits + 1);
+    f.h.app.session.undo_step().unwrap();
+    for (i, id) in f.ids.into_iter().enumerate() {
+        assert_eq!(f.h.app.session.develop_of(id).unwrap(), f.before[i]);
+    }
+}
+
+#[test]
+fn control_confirmation_keeps_refused_paste_choices_too() {
+    let Some(mut f) = Fixture::refused() else { return };
+    open_dialog(&mut f.h);
+    let r = f.h.request("ui.dialog.confirm", json!({}), WAIT);
+    assert_eq!(r["ok"], false, "{r}");
+    f.unchanged();
+    f.visible_error();
+    assert!(matches!(&f.h.app.ui.dialog, Some(Dialog::PasteSettings { groups }) if groups == &["light", "masks"]));
+}
+
+#[test]
+fn successful_synchronous_batch_pastes_announce_completion_from_both_commands() {
+    for command in ["develop.paste", "develop.pastePrevious"] {
+        let mut f = Fixture::new();
+        let r = f.h.app.run(command, json!({"groups": ["light"]})).unwrap();
+        assert_eq!(r["changed"], 2);
+        assert_eq!(f.h.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Settings pasted"));
+        assert!(f.h.app.session.activity.list().is_empty());
+    }
+}
+
+fn click_painted(h: &mut Headless, label: &str) {
+    let p = h
+        .view
+        .painted_shapes()
+        .into_iter()
+        .find_map(|shape| match shape {
+            egui::epaint::Shape::Text(text) if text.galley.job.text == label && text.pos.y < h.size.y - 80.0 => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{label} not painted: {:?}", h.painted_text()));
+    request(h, "ui.click", json!({"x": p.x, "y": p.y}));
+}
+
+#[test]
+fn both_context_menu_paste_actions_report_refusal_for_the_whole_selection() {
+    for selected_settings in [false, true] {
+        let Some(mut f) = Fixture::refused() else { return };
+        f.h.app.ui.view = crate::state::ViewMode::PhotoGrid;
+        assert!(f.h.settle(WAIT));
+        request(&mut f.h, "ui.clickWidget", json!({"id": format!("thumb:{}", f.ids[0].0), "button": "right"}));
+        f.h.step();
+        if selected_settings {
+            click_painted(&mut f.h, "Paste Selected Settings…");
+            assert!(f.h.settle(WAIT));
+            request(&mut f.h, "ui.clickWidget", json!({"id": "button:dialogOk"}));
+            assert!(matches!(f.h.app.ui.dialog, Some(Dialog::PasteSettings { .. })));
+        } else {
+            click_painted(&mut f.h, "Paste Edit Settings");
+        }
+        f.unchanged();
+        f.visible_error();
+        assert_eq!(f.h.app.session.selection.ids, f.ids);
+    }
+}
+
+/// Without the model the settings go in, the masks' selections empty, and the download is offered in place of the
+/// Paste Selected Settings dialog; nothing of the source photo's own selection is copied.
+#[test]
+fn a_paste_without_the_model_goes_in_and_offers_the_download() {
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        eprintln!("skipped: this build has no AI masks to download a model for");
+        return;
+    }
+    let mut f = Fixture::new();
+    f.h.app.session.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-ui-no-model-{}", std::process::id())));
+    open_dialog(&mut f.h);
+    request(&mut f.h, "ui.clickWidget", json!({"id": "button:dialogOk"}));
+    assert_eq!(f.h.app.ui.dialog, Some(Dialog::SamModel { then: None, error: None }));
+    assert_eq!(f.h.app.ui.toast.as_ref().map(|t| t.0.as_str()), Some("Settings pasted"));
+    for id in f.ids {
+        let d = f.h.app.session.develop_of(id).unwrap();
+        assert_eq!(d.light.exposure, 0.7);
+        assert!(matches!(&d.masks[0].components[0].shape, MaskShape::Prompt { seg: None, .. }));
+    }
+}

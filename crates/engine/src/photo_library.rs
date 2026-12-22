@@ -308,7 +308,7 @@ impl Session {
     // ponytail: skipped while another preview build runs; the copy then just stays (over the budget) until a later leave
     fn keep_smart_preview(&mut self, id: PhotoId) {
         let Some(dir) = self.media.smart_dir.clone() else { return };
-        if self.catalog.photo(id).is_some_and(|p| crate::smart::is_valid(&crate::smart::file_path(&dir, p))) {
+        if self.catalog.photo(id).is_some_and(|p| crate::smart::PreviewPath::new(&dir, p).has_candidate()) {
             return;
         }
         if let Err(e) = self.execute("library.smartPreviews", &json!({"ids": [id.0], "background": true})) {
@@ -334,7 +334,7 @@ impl Session {
             total = total.saturating_add(m.len());
             if !p.local && !p.deleted && Some(p.id) != shown {
                 let fetched = m.modified().unwrap_or(std::time::UNIX_EPOCH);
-                copies.push((fetched, m.len(), p.id, path.to_path_buf(), crate::smart::file_path(&smart, p)));
+                copies.push((fetched, m.len(), p.id, path.to_path_buf(), crate::smart::PreviewPath::new(&smart, p)));
             }
         }
         if total <= CACHE_BUDGET {
@@ -345,7 +345,7 @@ impl Session {
             if total <= CACHE_BUDGET {
                 break;
             }
-            if !crate::smart::is_valid(&stand_in) {
+            if !stand_in.has_candidate() {
                 continue;
             }
             match std::fs::remove_file(&file) {
@@ -459,7 +459,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let mut dated = Photo::new(PhotoId(0), Source::File { path: path.into() }, &name, &info.format, info.width, info.height, &date);
     dated.captured = info.captured.clone();
     let dir = Organize::ByDay.folders(&dated).into_iter().fold(root, |d, f| d.join(f));
-    let placed = crate::import_move::place(&src, &dir, &name).map_err(|e| bad(C, e))?;
+    let placed = crate::import_move::place(&src, &dir, &name, true).map_err(|e| bad(C, e))?;
     let dst = placed.dst.to_string_lossy().to_string();
     s.import_probes.insert(dst.clone(), info);
     // opening isn't a step to undo (Undo would take away the photo being looked at), and leaves redo as it was
@@ -512,9 +512,9 @@ fn copy_again(s: &mut Session, id: PhotoId, src: &Path) -> Result<()> {
     }
     let root = s.photos_cache_dir().ok_or_else(|| bad(C, "needs a library saved on disk"))?;
     let dir = Organize::ByDay.folders(&p).into_iter().fold(root, |d, f| d.join(f));
-    let placed = crate::import_move::place(src, &dir, &p.file_name).map_err(|e| bad(C, e))?;
+    let placed = crate::import_move::place(src, &dir, &p.file_name, true).map_err(|e| bad(C, e))?;
     let path = placed.dst.to_string_lossy().to_string();
-    let op = Op::Relink { id, file_name: p.file_name.clone(), source: Source::File { path }, format: None };
+    let op = Op::Relink { id, file_name: p.file_name.clone(), source: Source::File { path }, format: None, kind: None };
     if let Err(e) = s.catalog.apply(op.clone()) {
         crate::import_move::rollback(&placed);
         return Err(e.into());

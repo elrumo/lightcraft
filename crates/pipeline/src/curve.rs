@@ -59,8 +59,9 @@ fn region_lift(splits: &[f64; 3], region: usize, amount: f64, x: f64) -> f64 {
 /// The parametric (region) curve of a [`ToneCurve`]: the four region amounts, each a bump placed on
 /// the splits ([`REGION_SHAPES`]), summed and then forced monotone.
 ///
-/// This is the renderer's curve, not an approximation of it — both `curve_luts` in the pipeline
-/// and the curve editor in the UI use this struct so they can never disagree.
+/// This is the renderer's curve, not an approximation of it: processes V1 to V18 render it, and V19 renders it when
+/// the splits are moved. The curve editor draws it through [`crate::curve_stage::ParametricGraph`], which picks the
+/// measured regions where V19 renders those, so the two never disagree.
 #[derive(Clone, Debug)]
 pub struct ParametricCurve {
     /// The curve, sampled and already forced monotone.

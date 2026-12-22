@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use lightcraft_engine::Session;
 use lightcraft_engine::activity::{Cancel, TaskGuard};
-use lightcraft_engine::import::{ImportJob, ImportOptions, ImportWarning, Prepared, ScanInput, ScanOutput, ScanProgress, browse_scan, scan_with};
+use lightcraft_engine::import::{
+    ImportCleanup, ImportJob, ImportOptions, ImportWarning, Prepared, ScanInput, ScanOutput, ScanProgress, browse_scan, scan_with,
+};
 use serde_json::{Value, json};
 
 /// A scan of files and folders for the import review, on a worker thread (a network share can take
@@ -57,6 +59,7 @@ impl Scan {
                     probes: input.take_probes(),
                     truncated: false,
                     unreadable: 0,
+                    inaccessible: 0,
                     unsupported: 0,
                     listed: Default::default(),
                 }),
@@ -184,7 +187,9 @@ impl Run {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn spawn(mut job: ImportJob, queue: Vec<String>, cancel: Arc<AtomicBool>, watch: Option<Arc<dyn Watch>>) -> Result<Runner, String> {
-        let (tx, rx) = std::sync::mpsc::channel();
+        // (bounded: the worker waits while the owner thread has batches to commit, so the reads and copies it holds stay
+        // a few batches)
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
         let work = move || {
             let files = job.expand(&queue);
             if let Some(w) = &watch {
@@ -262,10 +267,24 @@ impl Run {
 /// [`Tally::label`]). A new album (named in the params) is made with the first photos; later
 /// batches join it. The answer is `library.import`'s for the batch.
 pub fn commit(session: &mut Session, run: &mut Run, prepared: Prepared) -> Result<Value, String> {
+    commit_with(session, run, |s, opts, now| lightcraft_engine::import::commit_prepared(s, opts, now, prepared))
+}
+
+/// [`commit`] that leaves the check and removal of copies nothing uses in `redundant`: the frontend runs its
+/// [`ImportCleanup::job`] on a worker after the last batch, since it reads files that may be on a slow drive.
+pub fn commit_deferred(session: &mut Session, run: &mut Run, prepared: Prepared, redundant: &mut ImportCleanup) -> Result<Value, String> {
+    commit_with(session, run, |s, opts, now| lightcraft_engine::import::commit_batch(s, opts, now, prepared, redundant))
+}
+
+fn commit_with(
+    session: &mut Session,
+    run: &mut Run,
+    add: impl FnOnce(&mut Session, &ImportOptions, &str) -> lightcraft_engine::Result<lightcraft_engine::import::ImportReport>,
+) -> Result<Value, String> {
     let (opts, now, album, album_name, smart) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone(), run.smart.as_ref());
     let v = session
         .execute_fn("library.import", |s| {
-            let report = lightcraft_engine::import::commit_prepared(s, opts, now, prepared)?;
+            let report = add(s, opts, now)?;
             lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref(), smart)
         })
         .map_err(|e| e.to_string())?;
@@ -290,6 +309,10 @@ pub struct Tally {
     pub kept: usize,
     /// Structured diagnostics from foreign XMP develop settings.
     pub warnings: Vec<ImportWarning>,
+    /// Photos that kept their own profile: the import's preset names one made for another camera (`keptOwnProfile`).
+    pub kept_own_profile: usize,
+    /// Why each imported photo that converts a negative has no measurement of its scan (`notMeasured`).
+    pub not_measured: Vec<String>,
     /// The first photo added (selected when the import ends).
     pub first: Option<u64>,
     /// Smart import: photos filed in the album nearest them in time, and those albums.
@@ -309,6 +332,12 @@ impl Tally {
         self.moved += len("moved");
         self.kept += len("kept");
         self.warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(|w| serde_json::from_value(w.clone()).ok()));
+        self.kept_own_profile = self.kept_own_profile.saturating_add(v["keptOwnProfile"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0));
+        for n in v["notMeasured"].as_array().into_iter().flatten() {
+            let reason = n["reason"].as_str().unwrap_or_default();
+            log::warn!("import: the scan of photo {} was not measured: {reason}", n["id"]);
+            self.not_measured.push(reason.to_string());
+        }
         for k in v["kept"].as_array().into_iter().flatten() {
             log::warn!("import: kept {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
         }
@@ -331,12 +360,13 @@ impl Tally {
         }
     }
 
-    /// As a frontend reads it: `{imported, restored, duplicates, existing, failed, moved, kept, warnings, first, filed,
-    /// filedAlbums}` (`filed`: photos smart import put in an album, `filedAlbums`: how many albums).
+    /// As a frontend reads it: `{imported, restored, duplicates, existing, failed, moved, kept, warnings, keptOwnProfile,
+    /// notMeasured: [reason], first, filed, filedAlbums}` (`filed`: photos smart import put in an album, `filedAlbums`: how many albums).
     pub fn to_json(&self) -> Value {
         json!({
             "imported": self.imported, "restored": self.restored, "duplicates": self.duplicates, "existing": self.existing,
             "failed": self.failed, "moved": self.moved, "kept": self.kept, "warnings": self.warnings, "first": self.first,
+            "keptOwnProfile": self.kept_own_profile, "notMeasured": self.not_measured,
             "filed": self.filed, "filedAlbums": self.filed_albums.len(),
         })
     }

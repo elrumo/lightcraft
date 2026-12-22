@@ -1,7 +1,9 @@
 //! 3D LUT profiles: `.cube` files (the plain-text Cube LUT format: `LUT_3D_SIZE`, optional
 //! `DOMAIN_MIN` / `DOMAIN_MAX`, then size³ "r g b" lines with red changing fastest), applied to
-//! the display-encoded output colour and blended by the profile amount. Profiles are registered
-//! here by id (`lut:…`) and found by the finishing stage. The GPU takes tables up to
+//! the display-encoded output colour and blended by the profile amount. A render finds its table with
+//! [`resolve`]: first in the snapshot of imported profiles its job carries
+//! ([`crate::SourceInfo::profiles`], [`crate::imported`]), then among the ones registered here by id
+//! (`lut:…`), which is where look packs and a frontend's own tables live. The GPU takes tables up to
 //! [`GPU_MAX_SIZE`] points a side (the table travels in the kernel's auxiliary buffer); a bigger one
 //! renders on the CPU.
 
@@ -216,6 +218,15 @@ pub fn get(id: &str) -> Option<Arc<Lut3d>> {
     lut
 }
 
+/// The table a render of `info` draws profile `id` with: what the job's snapshot of imported profiles says of it
+/// ([`crate::SourceInfo::profiles`]), else the one registered here ([`get`]).
+pub fn resolve(info: &crate::SourceInfo, id: &str) -> Option<Arc<Lut3d>> {
+    match info.profiles.get(id) {
+        Some(p) => p.lut.clone(),
+        None => get(id),
+    }
+}
+
 /// Whether a table is registered for profile `id` (read or not yet): `false` means a render with the profile draws
 /// without it. Cheap: nothing is read.
 pub fn is_registered(id: &str) -> bool {
@@ -301,6 +312,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(cube_header("TITLE \"Look\"\nLUT_3D_SIZE 33\n0 0 0").unwrap(), (33, Some("Look".to_string())));
         assert!(cube_header("LUT_1D_SIZE 4").is_err() && cube_header("0 0 0").is_err() && cube_header("LUT_3D_SIZE 999").is_err());
+    }
+
+    #[test]
+    fn a_job_s_snapshot_goes_before_the_registry() {
+        let one = |v: f32| Lut3d { size: 2, data: vec![[v; 3]; 8], domain_min: [0.0; 3], domain_max: [1.0; 3], title: None };
+        register("lut:resolve-test", one(0.25));
+        let mut info = crate::SourceInfo::default();
+        assert_eq!(resolve(&info, "lut:resolve-test").unwrap().data[0], [0.25; 3], "a registered table needs no snapshot");
+        info.profiles.set("lut:resolve-test", crate::imported::Registration { lut: Some(one(0.75)), ..Default::default() });
+        assert_eq!(resolve(&info, "lut:resolve-test").unwrap().data[0], [0.75; 3]);
+        unregister("lut:resolve-test");
+        assert!(resolve(&crate::SourceInfo::default(), "lut:resolve-test").is_none());
     }
 
     #[test]

@@ -1,4 +1,3 @@
-
 //! Content-aware hole filling (inpainting) for the Remove tool.
 //!
 //! * [`complete`]: multi-scale patch-based completion (Wexler, Shechtman, Irani 2007) with the

@@ -36,10 +36,20 @@
 //! `setpriority` on Linux, the background quality of service on macOS. [`utility_thread_priority`] gives one a
 //! priority between that and the default (indexing a library on a phone whose owner is using the app).
 //!
-//! This is LightCraft's only crate allowed `unsafe` (FFI calls into libSystem, in `apple`: the ones
-//! above, and `mmap` / `munmap` for the allocator). Its API is safe, and on failure or on other
-//! platforms it releases nothing / knows nothing / allocates as the system does.
+//! It also says how much memory the process may use ([`limits`], safe std-only code): physical RAM
+//! held to the process's cgroup limit on Linux, for the engine's memory budget and `cargo xtask ci`.
+//!
+//! And it lets a thread look at drives quietly ([`quiet_drive_errors`]): on Windows, a drive with no
+//! medium in it (an empty card reader) otherwise answers with a "No Disk" dialog the user must click.
+//!
+//! This is one of LightCraft's few crates allowed `unsafe` (FFI calls: into libSystem in `apple`, the
+//! ones above and `mmap` / `munmap` for the allocator, and into kernel32 in `win32`). Its API is safe,
+//! and on failure or on other platforms it releases nothing / knows nothing / allocates as the system does.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+pub mod limits;
+
+pub use limits::{available, effective_total};
 
 /// Return free allocator pages to the system, the large blocks [`ReturningAlloc`] keeps for reuse
 /// among them. Returns the number of bytes released (0 where the platform doesn't say, or where freed
@@ -222,6 +232,71 @@ pub fn reset_counted_peak() {
 /// The most bytes [`CountingAlloc`] hands out at once (`usize::MAX`, the default: no limit).
 pub fn set_counted_limit(bytes: usize) {
     counters::LIMIT.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Run `f` with Windows' critical-error dialogs off on the calling thread, so that looking at a drive
+/// with no medium in it (an empty card reader, a phone or player charging over USB) fails quietly, as
+/// a missing path, instead of putting up a "There is no disk in the drive" box. The thread's earlier
+/// setting is restored afterwards, also when `f` panics. Elsewhere `f` simply runs.
+pub fn quiet_drive_errors<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(windows)]
+    {
+        let _quiet = win32::QuietErrors::start();
+        f()
+    }
+    #[cfg(not(windows))]
+    {
+        f()
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win32 {
+    /// `SEM_FAILCRITICALERRORS` (errhandlingapi.h): the system returns a critical error, such as a drive
+    /// without a medium, to the caller instead of asking the user in a message box.
+    pub const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// kernel32 (errhandlingapi.h): the calling thread's error mode.
+        fn GetThreadErrorMode() -> u32;
+        /// kernel32 (errhandlingapi.h): set the calling thread's error mode to `new`, and store the one it
+        /// replaces in `old` unless it is null. Nonzero on success.
+        fn SetThreadErrorMode(new: u32, old: *mut u32) -> i32;
+    }
+
+    /// The calling thread's error mode, for the test.
+    #[cfg(test)]
+    pub fn mode() -> u32 {
+        // SAFETY: a documented, thread-safe kernel32 function without parameters that only reads the
+        // calling thread's error mode.
+        unsafe { GetThreadErrorMode() }
+    }
+
+    /// Critical-error dialogs off on the calling thread until dropped (`None`: the mode couldn't be set,
+    /// and nothing is restored).
+    pub struct QuietErrors(Option<u32>);
+
+    impl QuietErrors {
+        pub fn start() -> Self {
+            let mut old = 0u32;
+            // SAFETY: documented, thread-safe kernel32 functions that read and set only the calling
+            // thread's error mode. `old` is a live, writable u32 for the whole call, as `lpOldMode`
+            // requires, and nothing keeps the pointer afterwards.
+            let set = unsafe { SetThreadErrorMode(GetThreadErrorMode() | SEM_FAILCRITICALERRORS, &mut old) } != 0;
+            Self(set.then_some(old))
+        }
+    }
+
+    impl Drop for QuietErrors {
+        fn drop(&mut self) {
+            if let Some(old) = self.0 {
+                // SAFETY: as in `start`; a null `lpOldMode` is allowed (the mode it replaces isn't wanted).
+                unsafe { SetThreadErrorMode(old, std::ptr::null_mut()) };
+            }
+        }
+    }
 }
 
 #[allow(unsafe_code)]
@@ -911,5 +986,20 @@ mod tests {
         for h in handles {
             assert!(h.join().is_ok());
         }
+    }
+
+    /// The dialogs are off while the closure runs, and the thread gets its own setting back after it,
+    /// also when it panics.
+    #[cfg(windows)]
+    #[test]
+    fn drive_errors_are_quiet_inside_and_restored_after() {
+        use super::{quiet_drive_errors, win32};
+        let before = win32::mode();
+        let inside = quiet_drive_errors(win32::mode);
+        assert_ne!(inside & win32::SEM_FAILCRITICALERRORS, 0, "dialogs still on inside: {inside:#x}");
+        assert_eq!(win32::mode(), before, "not restored");
+        let unwound = std::panic::catch_unwind(|| quiet_drive_errors(|| panic!("inside")));
+        assert!(unwound.is_err());
+        assert_eq!(win32::mode(), before, "not restored after a panic");
     }
 }

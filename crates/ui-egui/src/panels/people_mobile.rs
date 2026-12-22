@@ -96,7 +96,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     let t = Tokens::get(ui.ctx());
     let now = ui.input(|i| i.time);
-    let people = app.caches.people(&app.session.catalog, &app.session.filter);
+    let people = app.caches.people(&app.session);
     let chips = lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog);
     let found = if chips.is_empty() { super::people::found(app) } else { std::sync::Arc::new(Vec::new()) };
     // the large title, as the grid has its collection's
@@ -313,8 +313,8 @@ fn person(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     let now = ui.input(|i| i.time);
     let page = super::person::page_for(app, name, now);
     let shown_name = if page.name.is_empty() { name.to_string() } else { page.name.clone() };
-    let best =
-        app.caches.people(&app.session.catalog, &lightcraft_catalog::Filter::default()).iter().find(|p| p.name.eq_ignore_ascii_case(name)).cloned();
+    // (the whole library's, whatever the filter bar says)
+    let best = app.session.catalog.people().into_iter().find(|p| p.name.eq_ignore_ascii_case(name));
     let more: Vec<super::person::Face> = page.more.iter().filter(|f| !app.ui.dismissed_faces.contains(&(f.photo, f.index))).cloned().collect();
     let mut tap: Option<Tap> = None;
     let mut rename = false;
@@ -526,8 +526,9 @@ pub fn naming_page(app: &mut LightcraftApp, ctx: &egui::Context) {
             .and_then(|(photo, index)| app.session.catalog.photo(PhotoId(photo)).and_then(|p| p.meta.regions.get(index).map(|r| (photo, r.rect)))),
         NameTarget::Cluster { photo, rect, .. } | NameTarget::New { photo, rect } => Some((*photo, *rect)),
         NameTarget::Person { from } => app
-            .caches
-            .people(&app.session.catalog, &lightcraft_catalog::Filter::default())
+            .session
+            .catalog
+            .people()
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(from))
             .map(|p| (p.photo.0, app.session.face_view(p.photo, p.face))),

@@ -195,13 +195,13 @@ pub const WHITE_AT: f32 = 0.9;
 
 /// The (exposed) scene light that `info`'s base tone shows at display 0.9, over 0.9: 1 for a display-referred source,
 /// whose light is already the display's; for a raw, its camera curve or the default scene tone at neutral Contrast,
-/// Whites and Blacks (fixed per photo, so a tone slider's drag keeps the glow). The glow measures light in these units
-/// ([`Setup::with_white`]): the fit to Lightroom was made on a JPEG.
-pub fn source_white(info: &SourceInfo) -> f32 {
+/// Whites and Blacks (fixed per photo and process, so a tone slider's drag keeps the glow). The glow measures light in
+/// these units ([`Setup::with_white`]): the fit to Lightroom was made on a JPEG.
+pub fn source_white(s: &DevelopSettings, info: &SourceInfo) -> f32 {
     if !info.raw {
         return 1.0;
     }
-    let tone = crate::finish::base_tone(&DevelopSettings::default(), info, 1.0);
+    let tone = crate::finish::base_tone(&DevelopSettings { process: s.process, ..DevelopSettings::default() }, info, 1.0);
     display_white(|y| tone.apply(y))
 }
 
@@ -680,9 +680,13 @@ mod tests {
         assert!((display_white(|y| y) - 1.0).abs() < 1e-4, "a display-referred source is its own white");
         assert_eq!(display_white(|_| 0.0), 16.0, "a tone that never shows white is held at 16");
         assert!((1.0 / 16.0..=16.0).contains(&display_white(|y| y * f32::NAN)), "a tone that is not a number stays in range");
-        assert!(source_white(&SourceInfo::default()) == 1.0, "a JPEG's light is the display's");
+        assert!(source_white(&DevelopSettings::default(), &SourceInfo::default()) == 1.0, "a JPEG's light is the display's");
         let raw = SourceInfo { raw: true, ..SourceInfo::default() };
-        assert!(source_white(&raw) > 1.0, "the default scene tone shows white past scene 1: {}", source_white(&raw));
+        assert!(
+            source_white(&DevelopSettings::default(), &raw) > 1.0,
+            "the default scene tone shows white past scene 1: {}",
+            source_white(&DevelopSettings::default(), &raw)
+        );
         // a highlight at scene 0.45: no glow measured as a JPEG, the bright pass's middle measured against the lifted white
         let g = Setup::new(&settings(Glow { amount: 100.0, ..Default::default() }), 100.0).unwrap();
         assert_eq!(weight(&g, [0.45; 3]), 0.0);

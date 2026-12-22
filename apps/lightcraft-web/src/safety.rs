@@ -53,8 +53,12 @@ pub fn show_blocking(text: &str) {
     let message = match doc.get_element_by_id("lightcraft_blocking_text") {
         Some(message) => message,
         None => {
-            let (Ok(el), Ok(message), Ok(button)) = (doc.create_element("div"), doc.create_element("div"), doc.create_element("button")) else {
-                return;
+            let (el, message, button) = match (doc.create_element("div"), doc.create_element("div"), doc.create_element("button")) {
+                (Ok(el), Ok(message), Ok(button)) => (el, message, button),
+                (el, message, button) => {
+                    log::warn!("creating the blocking message: {:?}", el.and(message).and(button).err());
+                    return;
+                }
             };
             el.set_id("lightcraft_blocking");
             let _ = el.set_attribute(
@@ -267,7 +271,13 @@ pub fn pick_and_restore(backend: Backend, before_reload: impl FnOnce() + 'static
         return;
     }
     let Some(doc) = document() else { return };
-    let Ok(input) = doc.create_element("input").map(|e| e.unchecked_into::<web_sys::HtmlInputElement>()) else { return };
+    let input = match doc.create_element("input") {
+        Ok(e) => e.unchecked_into::<web_sys::HtmlInputElement>(),
+        Err(e) => {
+            log::warn!("creating the file input: {e:?}");
+            return;
+        }
+    };
     input.set_type("file");
     input.set_accept(".zip,application/zip");
     let inp = input.clone();

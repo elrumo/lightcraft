@@ -1,6 +1,7 @@
 //! Parameter blocks: the per-pixel stage's [`FinishParams`] packed into the 32-bit words the
 //! `finish` kernel reads (`F_*` constants, generated from [`FIELDS`]), plus its auxiliary tables.
 
+use crate::ctx::{FailKind, fail};
 use lightcraft_develop::{GrainStyle, VignetteStyle};
 use lightcraft_pipeline::colorops::POINT_WORDS;
 use lightcraft_pipeline::finish::{FinishParams, MASK_TERMS, srgb_lut};
@@ -17,7 +18,20 @@ const FIELDS: &[(&str, usize)] = &[
     ("SRGB_OFF", 1),
     ("CURVE_OFF", 1),
     ("CURVES", 1),
+    ("STAGE", 1),
+    ("STAGE_OFF", 1),
+    ("STAGE_REFINE", 1),
+    ("MSTAGE", 1),
+    ("MSTAGE_OFF", 1),
+    ("MGRADE", 1),
+    ("MGRADE_OFF", 1),
+    ("RGB_TONE", 1),
+    ("HS_RANGE", 1),
+    ("HS_RANGE_LO", 1),
+    ("HS_RANGE_HI", 1),
+    ("STAGE_WHITES", 1),
     ("GAIN", 1),
+    ("EXPO_KNEE", 1),
     ("EV", 1),
     ("AIR", 1),
     ("AIR_PRE", 1),
@@ -69,6 +83,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("VIG_POWER", 1),
     ("VIG_HL", 1),
     ("VIG_STYLE", 1),
+    // darken only up to SDR white, keeping the excess (`Vig::keep_headroom`: an HDR render with an SDR-only profile)
+    ("VIG_KEEP", 1),
     // the window's offset in the whole output and the whole output's size (pixels)
     ("VIG_VIEW", 4),
     ("GRAIN", 1),
@@ -93,16 +109,24 @@ const FIELDS: &[(&str, usize)] = &[
     ("OUT_TRC", 1),
     ("OUT_GAMMA", 1),
     // a LUT profile (`lightcraft_pipeline::lut`): its table's offset in `aux`, points a side, amount, domain
-    ("HAS_LUT", 1),
+    ("LUT", 1),
     ("LUT_OFF", 1),
     ("LUT_N", 1),
     ("LUT_AMT", 1),
+    ("LUT_CLIP", 1),
+    // where a colour table's grid reaches 0 and SDR white (`color_table::hdr_knees`)
+    ("LUT_KNEE0", 1),
+    ("LUT_KNEE", 1),
     ("LUT_MIN", 3),
     ("LUT_INV", 3),
     // the output's primaries aren't sRGB's: the lookup happens in sRGB's (`finish::lut_space`)
     ("LUT_SPACE", 1),
     ("LUT_TO_S", 9),
     ("LUT_FROM_S", 9),
+    ("LUT_MAX", 3),
+    // a colour table that clips: linear output RGB to its linear RGB and back (`color_table::ClipSpace`)
+    ("LUT_INTO", 9),
+    ("LUT_BACK", 9),
     // soft proofing (matrix proofs; `ProofParams`): working → proof RGB, its luma, proof → output, warnings
     ("PROOF", 1),
     ("PROOF_M", 9),
@@ -112,11 +136,54 @@ const FIELDS: &[(&str, usize)] = &[
     ("PROOF_DISP_WARN", 1),
     // first row of a band dispatch (the kernel runs over rows Y0.., see `render`)
     ("Y0", 1),
+    // Frame row corresponding to row zero of the bound storage.
+    ("BAND_Y", 1),
+    ("GRID_GROUPS", 1),
+    ("GRID_DONE", 1),
     // the render's peak (linear, SDR white = 1; above 1 an HDR render) and its sRGB encoding
     ("PEAK", 1),
     ("PEAK_ENC", 1),
     // also write the HDR picture (half floats after the 8-bit one, see `render`)
     ("HDR_OUT", 1),
+    ("MONOTONE_CHROMA", 1),
+    // `finish::ChromaBound`: working → linear sRGB, and the slopes the fit needs
+    ("CHROMA_REF_M", 9),
+    ("CHROMA_NEED", 2),
+    // Apple ProRAW's tone in Lightroom's chain (`FinishParams::proraw`, `proraw::ProRawMap`): on
+    // (its table on greys is the tone LUT), then its stages (`proraw::ToneStages`, Whites / Blacks
+    // set): on, the stage tables' offsets in `aux` and the Blacks / Whites luminance-gain share
+    ("TONE_RGB", 1),
+    ("TONE_STAGED", 1),
+    ("TONE_PRE_OFF", 1),
+    ("TONE_BK", 1),
+    ("TONE_BK_OFF", 1),
+    ("TONE_KB", 1),
+    ("TONE_WH", 1),
+    ("TONE_WH_OFF", 1),
+    ("TONE_KW", 1),
+    ("TONE_POST_OFF", 1),
+    // Contrast as its own stage after Highlights / Shadows (`ProRawMap::apply_contrast_rgb`): on,
+    // and its table's offset in `aux`
+    ("TONE_CON", 1),
+    ("TONE_CON_OFF", 1),
+    // Highlights / Shadows inside the staged map (`ProRawMap::apply_rgb_hs`): on, the profile curve,
+    // its inverse and the neighbourhood (base operator + curve) tables' offsets in `aux`
+    ("TONE_HS_IN", 1),
+    ("TONE_PROF_OFF", 1),
+    ("TONE_PROFINV_OFF", 1),
+    ("TONE_CTX_OFF", 1),
+    // an HDR render's highlight lift over scene luminance (`ProRawMap::apply_hdr`): on, its offset
+    ("TONE_HDR", 1),
+    ("TONE_HDR_OFF", 1),
+    // Highlights / Shadows after the tone map (`proraw::LrHs`): on, then per slider its amount
+    // (relative to the reference), pixel / neighbourhood blend and table
+    ("LR_HS", 1),
+    ("LR_HL", 1),
+    ("LR_HL_ALPHA", 1),
+    ("LR_HL_TAB", lightcraft_pipeline::proraw::LR_KNOTS),
+    ("LR_SH", 1),
+    ("LR_SH_ALPHA", 1),
+    ("LR_SH_TAB", lightcraft_pipeline::proraw::LR_KNOTS),
 ];
 
 /// `(name, index)` of every field (for the WGSL constants).
@@ -180,27 +247,131 @@ pub struct Present {
     pub chroma: bool,
 }
 
-/// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma scales | sRGB LUT | curve LUTs |
-/// mask terms) for `fp` with `masks` (their local adjustments' terms).
-pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Present) -> (Vec<u32>, Vec<f32>) {
-    let mut aux: Vec<f32> = fp.tone.lut().to_vec();
-    aux.extend_from_slice(fp.tone.chroma_lut());
+/// Apple ProRAW's Lightroom chain (process V18): its tables appended to `aux`, and the fields
+/// that switch the finish kernel to it and point at them.
+fn proraw_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
+    let mut push = |t: &[f32]| {
+        let off = aux.len() as u32;
+        aux.extend_from_slice(t);
+        off
+    };
+    let proraw = fp.proraw.as_ref().map(|map| {
+        let stages = map
+            .stages()
+            .map(|s| (push(&s.pre), s.blacks.as_ref().map(|(t, k)| (push(t), *k)), s.whites.as_ref().map(|(t, k)| (push(t), *k)), push(&s.post)));
+        let contrast = map.contrast_table().map(&mut push);
+        let hs_in = map.stages().filter(|_| map.hs_inside()).map(|s| (push(&s.profile), push(&s.profile_inv), push(&s.context)));
+        let hdr = map.hdr().map(|(_, t)| push(t));
+        (stages, contrast, hs_in, hdr)
+    });
+    if let Some((stages, contrast, hs_in, hdr)) = proraw {
+        p.b("TONE_RGB", true);
+        if let Some((pre, blacks, whites, post)) = stages {
+            p.b("TONE_STAGED", true);
+            p.u("TONE_PRE_OFF", pre);
+            p.u("TONE_POST_OFF", post);
+            if let Some((off, k)) = blacks {
+                p.b("TONE_BK", true);
+                p.u("TONE_BK_OFF", off);
+                p.f("TONE_KB", k);
+            }
+            if let Some((off, k)) = whites {
+                p.b("TONE_WH", true);
+                p.u("TONE_WH_OFF", off);
+                p.f("TONE_KW", k);
+            }
+        }
+        if let Some(off) = contrast {
+            p.b("TONE_CON", true);
+            p.u("TONE_CON_OFF", off);
+        }
+        if let Some((prof, inv, ctx)) = hs_in {
+            p.b("TONE_HS_IN", true);
+            p.u("TONE_PROF_OFF", prof);
+            p.u("TONE_PROFINV_OFF", inv);
+            p.u("TONE_CTX_OFF", ctx);
+        }
+        if let Some(off) = hdr {
+            p.b("TONE_HDR", true);
+            p.u("TONE_HDR_OFF", off);
+        }
+    }
+    if let Some(lr) = &fp.lr_hs {
+        p.b("LR_HS", true);
+        p.f("LR_HL", lr.hl.1);
+        p.f("LR_HL_ALPHA", lr.hl.0.alpha);
+        p.fs("LR_HL_TAB", &lr.hl.0.tab);
+        p.f("LR_SH", lr.sh.1);
+        p.f("LR_SH_ALPHA", lr.sh.0.alpha);
+        p.fs("LR_SH_TAB", &lr.sh.0.tab);
+    }
+}
+
+/// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma scales | sRGB LUT | curve LUTs | mixer
+/// stage | measured grading | mask terms | ProRAW tone tables | LUT profile) for `fp` with `masks`
+/// (their local adjustments' terms). The crystal grain's tables go after `aux` in the kernel's buffer
+/// ([`crate::render`] copies them there).
+///
+/// `grid_groups`: the workgroups the warped or resampled source took, which the kernel checks against the count they
+/// left (`GRID_DONE`) before it writes anything.
+///
+/// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
+/// empty parameter block with a truncated aux table, which the caller discards (CPU fallback).
+pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Present, grid_groups: u32) -> (Vec<u32>, Vec<f32>) {
+    let (tone, chroma): (&[f32], &[f32]) = match &fp.proraw {
+        Some(map) => (map.lut(), &[1.0; lightcraft_pipeline::tone::CHROMA_N]),
+        None => (fp.tone.lut(), fp.tone.chroma_lut()),
+    };
+    let mut aux = tone.to_vec();
+    aux.extend_from_slice(chroma);
     let srgb_off = aux.len();
     aux.extend_from_slice(&srgb_lut()[..]);
     let curve_off = aux.len();
-    if let Some(c) = &fp.curves {
-        for l in c {
-            assert_eq!(l.v.len(), CURVE_N as usize);
-            aux.extend_from_slice(&l.v);
+    let stage_off = curve_off + fp.curves.as_ref().map_or(0, |c| c.len() * CURVE_N as usize);
+    // process V19's stage (red, green, blue, then the base table) or the earlier processes' curves
+    // (and Whites alone after the base table, when Refine Saturation needs it)
+    let tables = fp.curves.iter().flatten().chain(fp.curve_stage.iter().flat_map(|c| c.chan.iter().chain([&c.base]).chain(c.whites.iter())));
+    for l in tables {
+        if l.v.len() != CURVE_N as usize {
+            // a wrong-length curve would shift every later aux offset (CURVE_OFF, MASK_OFF and
+            // the mask terms that follow) and make the kernel read the wrong data. `fail()`
+            // records the failure on this thread so the render falls back to the CPU; the
+            // partial `(p, aux)` returned here is never bound to a pipeline.
+            fail(FailKind::Fatal, format!("curve table has {} entries, expected {}", l.v.len(), CURVE_N));
+            // `p` is only assembled below the curve loop, so an empty block is as good as any:
+            // the caller (render.rs) gates on `failed()` right after this returns and bails to
+            // the CPU fallback before indexing `p` or uploading `aux`.
+            return (Vec::new(), aux);
+        }
+        aux.extend_from_slice(&l.v);
+    }
+    // process V19's mixer stage: its 9 chroma and 3 lightness keys, then its table
+    let mstage_off = aux.len();
+    if let Some(cs) = &fp.mixer_stage {
+        aux.extend(cs.chroma.iter().flatten());
+        aux.extend_from_slice(&cs.light);
+        aux.extend_from_slice(&cs.table[..]);
+    }
+    // process V19's Colour Grading: the Luminance curve, then per wheel its tint, damping and profile
+    let mgrade_off = aux.len();
+    let mgrade = fp.ops.measured_grading.as_ref();
+    if let Some(g) = mgrade {
+        aux.extend_from_slice(&g.lum);
+        for w in &g.wheels {
+            aux.extend_from_slice(&w.tint);
+            aux.extend(w.damping.iter().flatten());
+            aux.extend_from_slice(&w.profile);
         }
     }
     let mask_off = aux.len();
     for m in masks {
         aux.extend_from_slice(m);
     }
+    let mut p = Block::new();
+    proraw_fields(&mut p, &mut aux, fp);
 
-    // a LUT profile's table follows (r changes fastest, as in the .cube file)
-    let lut = fp.lut.as_ref().filter(|(l, _)| l.size <= lightcraft_pipeline::lut::GPU_MAX_SIZE);
+    // a LUT profile's table follows (r changes fastest, as in the .cube file); a colour table's bake bounds its own size
+    let lut = fp.lut().filter(|(l, _)| fp.table.is_some() || l.size <= lightcraft_pipeline::lut::GPU_MAX_SIZE);
     let lut_off = aux.len();
     if let Some((l, _)) = lut {
         aux.reserve(l.data.len() * 3);
@@ -209,7 +380,12 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         }
     }
 
-    let mut p = Block::new();
+    p.b("MONOTONE_CHROMA", fp.chroma_bound.is_some());
+    if let Some(bound) = &fp.chroma_bound {
+        p.fs("CHROMA_REF_M", bound.reference.as_flattened());
+        p.fs("CHROMA_NEED", &bound.need);
+    }
+    p.u("GRID_GROUPS", grid_groups);
     p.u("W", fp.w as u32);
     p.u("H", fp.h as u32);
     p.u("NMASK", masks.len() as u32);
@@ -217,8 +393,22 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     p.u("SRGB_OFF", srgb_off as u32);
     p.u("CURVE_OFF", curve_off as u32);
     p.b("CURVES", fp.curves.is_some());
+    p.b("STAGE", fp.curve_stage.is_some());
+    p.u("STAGE_OFF", stage_off as u32);
+    p.f("STAGE_REFINE", fp.curve_stage.as_ref().map_or(1.0, |c| c.refine));
+    p.b("MSTAGE", fp.mixer_stage.is_some());
+    p.u("MSTAGE_OFF", mstage_off as u32);
+    // 0: off, else 1 + the number of wheels with a tint
+    p.u("MGRADE", mgrade.map_or(0, |g| 1 + g.wheels.len() as u32));
+    p.u("MGRADE_OFF", mgrade_off as u32);
+    p.b("RGB_TONE", fp.rgb_tone);
+    p.b("HS_RANGE", fp.hs_range.is_some());
+    p.f("HS_RANGE_LO", fp.hs_range.map_or(0.0, |r| r.lo));
+    p.f("HS_RANGE_HI", fp.hs_range.map_or(0.0, |r| r.hi));
+    p.b("STAGE_WHITES", fp.curve_stage.as_ref().is_some_and(|c| c.whites.is_some()));
     p.f("REFINE_SAT", fp.refine_sat);
     p.f("GAIN", fp.gain);
+    p.f("EXPO_KNEE", fp.expo_knee);
     p.f("EV", fp.ev);
     p.f("AIR", fp.air);
     p.f("AIR_PRE", fp.air_pre);
@@ -281,11 +471,14 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         p.f("VIG_ASPECT_MIX", v.aspect_mix);
         p.f("VIG_POWER", v.power);
         p.f("VIG_HL", v.highlights);
+        p.b("VIG_KEEP", v.keep_headroom);
         p.u(
             "VIG_STYLE",
             match v.style {
                 VignetteStyle::HighlightPriority => 1,
-                VignetteStyle::PaintOverlay => 2,
+                // 2 is the flat paint (process V25 and later); before that Paint renders like Color
+                VignetteStyle::PaintOverlay if v.paint_flat => 2,
+                VignetteStyle::PaintOverlay => 0,
                 VignetteStyle::ColorPriority => 0,
             },
         );
@@ -301,16 +494,26 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     p.u("OUT_TRC", trc);
     p.f("OUT_GAMMA", gamma);
     if let Some((l, amount)) = lut {
-        p.b("HAS_LUT", true);
+        p.b("LUT", true);
         p.u("LUT_OFF", lut_off as u32);
         p.u("LUT_N", l.size as u32);
         p.f("LUT_AMT", *amount);
+        p.b("LUT_CLIP", fp.lut_clips());
+        let (k0, k1) = lightcraft_pipeline::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
+        p.u("LUT_KNEE0", k0 as u32);
+        p.u("LUT_KNEE", k1 as u32);
         p.fs("LUT_MIN", &l.domain_min);
         p.fs("LUT_INV", &std::array::from_fn::<f32, 3, _>(|k| 1.0 / (l.domain_max[k] - l.domain_min[k]).max(1e-6)));
-        if let Some((to_s, from_s)) = lightcraft_pipeline::finish::lut_space(&fp.to_out) {
+        // (a colour table is baked for the output's own primaries)
+        if let Some((to_s, from_s)) = lightcraft_pipeline::finish::lut_space(&fp.to_out).filter(|_| fp.table.is_none()) {
             p.b("LUT_SPACE", true);
             p.fs("LUT_TO_S", to_s.as_flattened());
             p.fs("LUT_FROM_S", from_s.as_flattened());
+        }
+        p.fs("LUT_MAX", &l.domain_max);
+        if let Some(c) = fp.lut_clip_space() {
+            p.fs("LUT_INTO", c.into.as_flattened());
+            p.fs("LUT_BACK", c.back.as_flattened());
         }
     }
     p.f("PEAK", fp.peak);

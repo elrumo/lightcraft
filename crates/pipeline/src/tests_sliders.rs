@@ -64,7 +64,7 @@ fn info_for(id: &str) -> SourceInfo {
     let centre = Point::new(0.5, 0.5);
     let lens = EmbeddedLens {
         warp: Some(EmbeddedWarp { planes: [[1.0, 0.08, 0.0, 0.0, 0.0, 0.0]; 3], center: centre, radius: 0.6 }),
-        vignette: Some(EmbeddedVignette { k: [0.5, 0.2, 0.0, 0.0, 0.0], center: centre, radius: 0.6 }),
+        vignette: Some(EmbeddedVignette { k: [0.5, 0.2, 0.0, 0.0, 0.0].into(), center: centre, radius: 0.6 }),
         ..Default::default()
     };
     SourceInfo { lens: Some(lens), ..Default::default() }

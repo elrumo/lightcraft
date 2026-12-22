@@ -10,7 +10,7 @@
 use crate::{Image, Rgb32f, par_rows};
 use half::f16;
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// Linear RGB in half floats.
 pub type Rgb16f = Image<[f16; 3]>;
@@ -239,11 +239,52 @@ impl SourcePixels {
         }
     }
 
+    /// This picture's identity, for a cache that must not keep it alive.
+    pub fn downgrade(&self) -> WeakSource {
+        match self {
+            SourcePixels::F32(i) => WeakSource::F32(Arc::downgrade(i)),
+            SourcePixels::F16(i) => WeakSource::F16(Arc::downgrade(i)),
+        }
+    }
+
     /// The same picture in half floats (shared when it already is).
     pub fn compact(&self) -> SourcePixels {
         match self {
             SourcePixels::F32(i) => SourcePixels::F16(Arc::new(Rgb16f::from_f32(i))),
             SourcePixels::F16(_) => self.clone(),
+        }
+    }
+}
+
+/// Which shared picture a cache entry was made from, without keeping it alive ([`SourcePixels::downgrade`]): a source
+/// its owner evicted is freed, and the entries made from it can go. The allocation stays reserved while an entry
+/// points at it, so a new picture never takes the identity of a freed one.
+#[derive(Clone, Debug)]
+pub enum WeakSource {
+    F32(Weak<Rgb32f>),
+    F16(Weak<Rgb16f>),
+}
+
+impl WeakSource {
+    /// How many still hold the picture (0: it is freed).
+    pub fn strong_count(&self) -> usize {
+        match self {
+            WeakSource::F32(i) => i.strong_count(),
+            WeakSource::F16(i) => i.strong_count(),
+        }
+    }
+
+    /// Whether `src` is the picture.
+    pub fn is(&self, src: &SourcePixels) -> bool {
+        self.ptr_eq(&src.downgrade())
+    }
+
+    /// Whether both are the same shared picture.
+    pub fn ptr_eq(&self, other: &WeakSource) -> bool {
+        match (self, other) {
+            (WeakSource::F32(a), WeakSource::F32(b)) => a.ptr_eq(b),
+            (WeakSource::F16(a), WeakSource::F16(b)) => a.ptr_eq(b),
+            _ => false,
         }
     }
 }
@@ -281,6 +322,18 @@ impl From<Rgb16f> for SourcePixels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_weak_source_knows_its_picture_and_does_not_keep_it() {
+        let a = SourcePixels::from(Rgb32f::from_fn(3, 2, |_, _| [0.5; 3]));
+        let (b, half) = (SourcePixels::from(a.to_f32().as_ref().clone()), a.compact());
+        let weak = a.downgrade();
+        assert!(weak.is(&a) && weak.is(&a.clone()) && !weak.is(&b) && !weak.is(&half));
+        assert!(half.downgrade().is(&half) && half.downgrade().ptr_eq(&half.compact().downgrade()));
+        assert_eq!(weak.strong_count(), 1);
+        drop(a);
+        assert_eq!(weak.strong_count(), 0);
+    }
 
     #[test]
     fn half_floats_widen_back_within_their_precision_and_regions_match_the_whole() {

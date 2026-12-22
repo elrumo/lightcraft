@@ -36,7 +36,7 @@ fn container_framed(w: u32, h: u32, bits: u16, strip: Vec<u8>, orientation: u16,
     OlympusOrf { orientation, frame, ..OlympusOrf::new(w, h, bits, strip, preview.to_vec()) }.build()
 }
 
-/// A strip of the compressed coding's size class: far shorter than the sensor's samples, so no uncompressed layout fits.
+/// A damaged strip of the compressed coding: its header, then far fewer bytes than the sensor's samples need.
 fn compressed_strip(seed: u8) -> Vec<u8> {
     [&[0u8, 0, 0, 0, 1, 0, 0][..], &[seed; 57]].concat()
 }
@@ -50,18 +50,19 @@ fn ori_is_an_import_extension_and_a_raw_format() {
     assert!(accept.contains(".ori,") && accept.contains(".ORI"), "the web picker offers them: {accept}");
 }
 
-/// A folder holding an ORI and an ORF with the same compressed coding: both import as preview-only raws, shown from the
-/// camera's JPEG turned the way the camera was held, with the file's metadata. The ORI says what it is.
+/// A folder holding an ORI and an ORF whose compressed strips are damaged: both import as preview-only raws, shown from the
+/// camera's JPEG turned the way the camera was held, with the file's metadata. A sound strip beside them develops.
 #[test]
-fn a_compressed_ori_imports_as_a_preview_only_raw_turned_and_described_like_an_orf() {
+fn a_damaged_compressed_ori_imports_as_a_preview_only_raw_turned_and_described_like_an_orf() {
     let src = temp_dir("ori-compressed");
     // the camera held upright: the container says "rotate 90 degrees clockwise", the JPEG (40 × 30) carries no tag
     std::fs::write(src.join("P5048183.ORI"), container(5220, 3912, 16, compressed_strip(1), 6, &jpeg(40, 30))).unwrap();
     std::fs::write(src.join("P5048184.ORF"), container(5220, 3912, 16, compressed_strip(2), 6, &jpeg(40, 30))).unwrap();
+    std::fs::write(src.join("P5048185.ORI"), crate::files::tests::compressed_orf()).unwrap();
     let mut s = Session::new().with_fs();
     let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-    assert_eq!(r["scanned"], 2, "{r}");
-    assert_eq!(r["imported"].as_array().map(Vec::len), Some(2), "{r}");
+    assert_eq!(r["scanned"], 3, "{r}");
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(3), "{r}");
     let by_name = |name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap_or_else(|| panic!("{name} not imported")).clone();
     let (ori, orf) = (by_name("P5048183.ORI"), by_name("P5048184.ORF"));
     for p in [&ori, &orf] {
@@ -73,9 +74,12 @@ fn a_compressed_ori_imports_as_a_preview_only_raw_turned_and_described_like_an_o
     }
     assert_eq!(ori.format, "ORI");
     assert_eq!(orf.format, "ORF");
-    let why = ori.preview_only.clone().expect("preview only");
-    assert!(why.contains("ORI") && why.contains("compressed"), "{why}");
-    assert_eq!(orf.preview_only.as_deref(), Some("Olympus compressed ORF"), "an ORF keeps the decoder's wording");
+    for p in [&ori, &orf] {
+        assert!(p.preview_only.as_deref().is_some_and(|why| why.contains("ORF compressed strip")), "{:?}", p.preview_only);
+    }
+    let sound = by_name("P5048185.ORI");
+    assert_eq!(sound.format, "ORI");
+    assert!(sound.develops_raw(), "{:?}", sound.preview_only);
     // the loupe draws it from that JPEG
     let id = ori.id;
     assert!(s.render_job(id, 30, 40, false, true).unwrap().run().rendered.is_ok());

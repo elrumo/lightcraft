@@ -21,11 +21,8 @@ impl AppClock {
     }
 }
 
-/// Monotonic milliseconds since the first call, for durations and deadlines.
-pub fn monotonic_ms() -> f64 {
-    static START: std::sync::OnceLock<web_time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(web_time::Instant::now).elapsed().as_secs_f64() * 1000.0
-}
+// (one clock with the render scheduler's, whose limits are timed on it)
+pub use lightcraft_apphost::clock::monotonic_ms;
 
 /// Wall-clock milliseconds since the Unix epoch, only for names that must be unique in the world
 /// (`library-restored-<ms>`), never for timing or deadlines.

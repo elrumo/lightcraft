@@ -198,10 +198,13 @@ fn the_watch_list_is_kept_tidy() {
     std::fs::write(&mine, b"8BPS").unwrap();
     let r = check(&mut s, &json!([entry]));
     assert_eq!(r["reloaded"], json!([]), "{r}");
+    let failed = &r["failed"][0];
+    assert_eq!((failed["id"].as_u64(), failed["path"].as_str()), (Some(id.0), Some(&*mine.to_string_lossy())), "named, so the user is told: {r}");
+    assert!(failed["error"].as_str().is_some_and(|e| !e.is_empty()), "{r}");
     assert_eq!(r["files"][0]["size"], entry["size"], "the old stamp is kept: {r}");
     write_psd(&mine, 20, 20, 1);
     let r = check(&mut s, &r["files"].clone());
-    assert_eq!(r["reloaded"], json!([id.0]), "{r}");
+    assert_eq!((&r["reloaded"], &r["failed"]), (&json!([id.0]), &json!([])), "{r}");
     // at most 200, the newest kept
     let many: Vec<Value> = (0..250).map(|i| json!({"path": theirs.to_string_lossy(), "since": i})).collect();
     let r = check(&mut s, &json!(many));

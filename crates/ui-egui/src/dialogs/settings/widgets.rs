@@ -6,6 +6,7 @@ use crate::panels::settings::card_end;
 use crate::panels::settings::card_id;
 use crate::panels::settings::card_row;
 use crate::panels::settings::column;
+use craft::theme::TypeRole;
 use egui::{Align, Color32, Layout, Margin, Rect, Sense, pos2, vec2};
 
 /// `path` shortened to fit `max` (as `width` measures it) by dropping leading folders, after
@@ -68,26 +69,31 @@ pub(crate) const CARD_PAD: f32 = 12.0;
 
 /// The desktop sidebar's groups of sections, a line between them: the library and how LightCraft
 /// looks and works, then the AI features, then sync.
-pub(crate) const SIDEBAR: [&[&str]; 3] =
-    [&["general", "interface", "slideshow", "display", "import", "performance"], &["faces", "denoise", "aidefringe", "models"], &["sync"]];
+pub(crate) const SIDEBAR: [&[&str]; 3] = [
+    &["general", "interface", "slideshow", "map", "display", "import", "performance"],
+    &["faces", "denoise", "aidefringe", "models", "agents"],
+    &["sync"],
+];
 
 /// The iOS app's library lives in its container: no folder to choose or watch, no external editor,
 /// no other app to read XMP sidecars, no Local folders. Those settings aren't offered there.
 pub(crate) const IOS: bool = cfg!(target_os = "ios");
 
 /// The phone's list: each tab's icon and the colour of its tile (iOS's system colours).
-pub(crate) const TAB_TILES: [(Icon, Color32); 11] = [
+pub(crate) const TAB_TILES: [(Icon, Color32); 13] = [
     (Icon::Gear, Color32::from_rgb(0x8e, 0x8e, 0x93)),
     (Icon::Photos, Color32::from_rgb(0x30, 0xd1, 0x58)),
     (Icon::Wand, Color32::from_rgb(0xff, 0x9f, 0x0a)),
     (Icon::Monitor, Color32::from_rgb(0x64, 0xd2, 0xff)),
     (Icon::Eye, Color32::from_rgb(0x5e, 0x5c, 0xe6)),
     (Icon::Play, Color32::from_rgb(0xff, 0x45, 0x3a)),
+    (Icon::MapPin, Color32::from_rgb(0x34, 0xc7, 0x59)),
     (Icon::FaceBox, Color32::from_rgb(0xff, 0x37, 0x5f)),
     (Icon::Detail, Color32::from_rgb(0xac, 0x8e, 0x68)),
     (Icon::Cloud, Color32::from_rgb(0x0a, 0x84, 0xff)),
     (Icon::Subject, Color32::from_rgb(0xbf, 0x5a, 0xf2)),
     (Icon::Lens, Color32::from_rgb(0x30, 0xb0, 0xc7)),
+    (Icon::Chat, Color32::from_rgb(0x5a, 0x54, 0xd6)),
 ];
 
 /// A row's height on the phone (Apple's 44 pt).
@@ -143,8 +149,12 @@ pub(crate) fn heading(ui: &mut egui::Ui, t: &Tokens, text: &str) {
         r
     } else {
         ui.add_space(4.0);
-        ui.label(RichText::new(crate::i18n::tr(text)).font(t.semibold(12.5)).color(t.text))
+        ui.label(RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text))
     };
+    // Sizing needs the label's geometry, not its live alias or scroll request.
+    if !super::controls::live(ui) {
+        return;
+    }
     register(ui, format!("heading:{text}"), r.rect);
     // (chosen from what the filter found: the section is brought to the top of the page)
     if ui.data(|d| d.get_temp::<(&'static str, String)>(egui::Id::unique(GOTO))).is_some_and(|(_, section)| section == text) {
@@ -198,7 +208,8 @@ pub(crate) fn row<R>(ui: &mut egui::Ui, t: &Tokens, label: &str, add: impl FnOnc
         // first control, so a row with many choices grows down and never widens the window.
         let wrapped = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), wrapped, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
+            let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+            ui.spacing_mut().item_spacing.y = gap.row;
             add(ui)
         })
         .inner
@@ -246,7 +257,7 @@ pub(crate) fn hint(ui: &mut egui::Ui, t: &Tokens, text: &str) {
         ui.add_space(4.0);
         return;
     }
-    ui.label(RichText::new(crate::i18n::tr(text)).size(11.0).color(t.text_dim));
+    ui.label(RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim));
 }
 
 /// [`hint`] on one line, cut with "…" and the whole text on hover: for text that can be long and
@@ -267,20 +278,34 @@ pub(crate) fn hint_line(ui: &mut egui::Ui, t: &Tokens, text: &str) {
 pub(crate) fn check(ui: &mut egui::Ui, id: &str, value: &mut bool, label: &str) -> bool {
     if column(ui).is_some() {
         let r = switch_row(ui, value, crate::i18n::tr(label));
-        register(ui, format!("check:{id}"), r.rect);
+        crate::widgets::register_response(format!("check:{id}"), r.rect, &r);
         return r.changed();
     }
-    let r = if crate::is_compact(ui.ctx()) {
+    if crate::is_compact(ui.ctx()) {
         card_row(ui, &Tokens::get(ui.ctx()), 16.0);
-        egui::Frame::NONE
+        let r = egui::Frame::NONE
             .inner_margin(Margin::symmetric(16, 0))
             .show(ui, |ui| crate::widgets::check(ui, value, RichText::new(crate::i18n::tr(label)).size(17.0)))
-            .inner
-    } else {
-        crate::widgets::check(ui, value, crate::i18n::tr(label))
-    };
-    register(ui, format!("check:{id}"), r.rect);
-    r.changed()
+            .inner;
+        crate::widgets::register_response(format!("check:{id}"), r.rect, &r);
+        return r.changed();
+    }
+    use craft::ui::choice::Checkbox;
+    use craft::ui::contract::{Bind, Props as _, Show as _};
+
+    let out = Checkbox::new(Bind::given(*value)).id_salt(("settings-check", id)).label(crate::i18n::tr(label).to_owned()).show(ui);
+    if craft::ui::runtime::measure::active(ui.ctx()) {
+        return false;
+    }
+    crate::widgets::register_response(format!("check:{id}"), out.response.rect, &out.response);
+    if let Some(&on) = out.events.committed()
+        && ui.is_enabled()
+        && on != *value
+    {
+        *value = on;
+        return true;
+    }
+    false
 }
 
 /// A desktop Settings row that is an on / off choice: its name (wrapping when long) on the left, a
@@ -314,7 +339,8 @@ pub(crate) fn switch_row(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui:
 /// Mutually exclusive buttons (`button:{id}-{index}`).
 pub(crate) fn choices<V: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, options: &[(V, &str)], value: &mut V) -> bool {
     let mut changed = false;
-    ui.spacing_mut().item_spacing.x = 4.0;
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.spacing_mut().item_spacing.x = gap.inline;
     for (i, (v, l)) in options.iter().enumerate() {
         if crate::widgets::choice_button(ui, &format!("{id}-{i}"), l, *value == *v).clicked() && *value != *v {
             *value = *v;

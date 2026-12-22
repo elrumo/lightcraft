@@ -52,6 +52,7 @@ pub fn to_craft_color_data(c: &ColorData) -> craft_raw::ColorData {
         kelvin_presets: None,
         // (the fork's craft-raw field: `third_party/craft-libs`)
         recorded_wb: c.recorded_wb,
+        balanced_with: None,
     }
 }
 

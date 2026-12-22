@@ -236,6 +236,7 @@ pub fn merge(local: &Catalog, server: Catalog, space: u32) -> Merged {
     let mut albums_here: Vec<&Album> = local.albums().collect();
     albums_here.sort_by_key(|a| (a.is_smart(), depth(a), a.id));
     let mut albums: HashMap<AlbumId, AlbumId> = HashMap::new();
+    let photo_order = |a: &Album| -> Vec<PhotoId> { a.photo_order.iter().filter_map(|p| photos.get(p).copied()).collect() };
     for a in albums_here {
         let parent = a.parent.and_then(|p| albums.get(&p).copied());
         let same = |x: &&Album| {
@@ -256,6 +257,11 @@ pub fn merge(local: &Catalog, server: Catalog, space: u32) -> Merged {
                 if members.len() != before {
                     apply(&mut m, &mut out, Op::SetAlbumPhotos { id: sid, photos: members });
                 }
+                // (the server's own Custom Order wins; one only this library has comes over)
+                let order = photo_order(a);
+                if !order.is_empty() && m.album(sid).is_some_and(|x| x.photo_order.is_empty()) {
+                    apply(&mut m, &mut out, Op::SetAlbumPhotoOrder { id: sid, order });
+                }
             }
             continue;
         }
@@ -264,6 +270,7 @@ pub fn merge(local: &Catalog, server: Catalog, space: u32) -> Merged {
         na.id = id;
         na.parent = parent;
         na.photos = a.photos.iter().filter_map(|p| photos.get(p).copied()).collect();
+        na.photo_order = photo_order(a);
         na.cover = a.cover.and_then(|c| photos.get(&c).copied());
         na.smart = a.smart.as_ref().map(|f| Box::new(remap_filter(f, &photos, &albums)));
         apply(&mut m, &mut out, Op::AddAlbum { album: na });
@@ -303,6 +310,8 @@ pub fn carry_local_mapped(from: &Catalog, to: &mut Catalog, photos: &HashMap<Pho
             p.history = old.history.clone();
             p.history_cursor = crate::sync::cursor_kept(old, p);
             p.local_baseline = old.local_baseline;
+            p.lens_checked = old.lens_checked.clone();
+            p.sidecar_read_profile = old.sidecar_read_profile.clone();
         }
     }
     let mut locals = HashMap::new();

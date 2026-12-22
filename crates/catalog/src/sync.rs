@@ -11,7 +11,8 @@
 //!   added is queued by its id and goes as the catalog has it when it is pushed (a library's first
 //!   sync queues all of them).
 //! - **Device-local state stays local**: browsing Local folders, renames and relinks of files on
-//!   disk, and edit History never leave the device ([`key_of`] is `None`). Pushed photos point at
+//!   disk, edit History, which lens database last looked a photo up and what its sidecar on this
+//!   disk was last read as never leave the device ([`key_of`] is `None`). Pushed photos point at
 //!   their content (`web/<hash>/<name>`, see [`original_path`]), not at a path on this disk.
 //! - **Ids** don't collide: each device allocates in its own id space ([`Catalog::set_id_space`]).
 //! - **Repair**: when an op can't be applied the same way here and on the server, the device
@@ -80,12 +81,15 @@ pub fn key_of(op: &Op) -> Option<String> {
         Op::SetContent { id, .. } => p(id, "content"),
         Op::SetServerPath { id, .. } => p(id, "serverPath"),
         Op::SetEmbeddedLens { id, .. } => p(id, "embeddedLens"),
-        Op::SetAsShotWb { id, .. } => p(id, "asShotWb"),
+        // (`SetSourceWb` sets the as-shot white balance and the scale it is on: one value, see [`over`])
+        Op::SetAsShotWb { id, .. } | Op::SetSourceWb { id, .. } => p(id, "asShotWb"),
+        Op::SetDngOrigin { id, .. } => p(id, "dngOrigin"),
         Op::AddAlbum { album } => a(&album.id, "add"),
         Op::RemoveAlbum { id } => a(id, "remove"),
         Op::RenameAlbum { id, .. } => a(id, "name"),
         Op::MoveAlbum { id, .. } => a(id, "parent"),
         Op::SetAlbumPhotos { id, .. } => a(id, "photos"),
+        Op::SetAlbumPhotoOrder { id, .. } => a(id, "photoOrder"),
         Op::SetAlbumCover { id, .. } => a(id, "cover"),
         Op::SetAlbumRules { id, .. } => a(id, "rules"),
         Op::SetAlbumOrder { id, .. } => a(id, "order"),
@@ -105,8 +109,30 @@ pub fn key_of(op: &Op) -> Option<String> {
         | Op::SetFile { .. }
         | Op::Relink { .. }
         | Op::SetStandIn { .. }
+        // (the lens database this device has, and the sidecar beside this device's file)
+        | Op::SetLensChecked { .. }
+        | Op::SetSidecarReadProfile { .. }
         | Op::SetBrowsed { .. }
         | Op::Batch { .. } => None,
+    }
+}
+
+/// The part of `inverse` (what [`Catalog::apply`] returned for `op`) that gives back the value `op` replaced. An op
+/// that also changes what hangs on its value undoes both in a batch (an album's photos and its Custom Order, its
+/// folder and its place there); the server and the other devices make that second change themselves.
+fn replaced<'a>(op: &Op, inverse: &'a Op) -> &'a Op {
+    match inverse {
+        Op::Batch { ops } => ops.iter().find(|o| key_of(o) == key_of(op)).unwrap_or(inverse),
+        _ => inverse,
+    }
+}
+
+/// `now` set over the pending `was` of the same value. The as-shot white balance set alone keeps the scale a pending
+/// `SetSourceWb` set: it still has to go.
+fn over(was: &Op, now: Op) -> Op {
+    match (was, now) {
+        (Op::SetSourceWb { relative, .. }, Op::SetAsShotWb { id, wb }) => Op::SetSourceWb { id, wb, relative: *relative },
+        (_, now) => now,
     }
 }
 
@@ -174,13 +200,15 @@ fn photo_of(op: &Op) -> Option<PhotoId> {
         | Op::SetContent { id, .. }
         | Op::SetEmbeddedLens { id, .. }
         | Op::SetAsShotWb { id, .. }
+        | Op::SetSourceWb { id, .. }
+        | Op::SetDngOrigin { id, .. }
         | Op::SetServerPath { id, .. } => Some(*id),
         _ => None,
     }
 }
 
 /// A photo as other devices get it: pointing at its content instead of a path on this disk, and
-/// without this device's History and Local bookkeeping.
+/// without this device's History, Local, lens lookup and sidecar bookkeeping.
 pub fn portable(p: &Photo) -> Photo {
     let mut p = p.clone();
     if let (Source::File { path }, Some(hash)) = (&p.source, &p.content_hash)
@@ -194,6 +222,8 @@ pub fn portable(p: &Photo) -> Photo {
     p.local_baseline = None;
     // (a path on this disk, as the source's was)
     p.stand_in_for = None;
+    p.lens_checked = String::new();
+    p.sidecar_read_profile = None;
     p
 }
 
@@ -317,6 +347,13 @@ impl Slot {
             Slot::Added(a) => a.rev,
             Slot::Change(e) => e.rev,
         }
+    }
+
+    /// Whether a server that keeps catalog format `format` can read the change: it refuses a whole push for one op it
+    /// doesn't know, and these came with format 28.
+    fn readable_at(&self, format: u32) -> bool {
+        let new = |op: &Op| matches!(op, Op::SetSourceWb { .. } | Op::SetDngOrigin { .. } | Op::SetAlbumPhotoOrder { .. });
+        format >= 28 || !matches!(self, Slot::Change(e) if new(&e.latest))
     }
 }
 
@@ -639,10 +676,16 @@ impl Outbox {
                 {
                     return;
                 }
-                (op.clone(), inverse.clone())
+                (op.clone(), replaced(op, inverse).clone())
             }
         };
         self.upsert(latest, base);
+        // a Custom Order that waits goes after the photos it orders (the server leaves out those it doesn't have)
+        if let Op::SetAlbumPhotos { id, .. } = op
+            && let Some(order) = self.take(&Key::Other(format!("a{}.photoOrder", id.0).into()))
+        {
+            self.put(order);
+        }
     }
 
     /// Queue the addition of photo `p` (again: last, and not sent).
@@ -674,7 +717,7 @@ impl Outbox {
         let rev = self.rev;
         let entry = match self.take(&Key::of(&key)) {
             Some(Slot::Change(mut e)) => {
-                e.latest = latest;
+                e.latest = over(&e.latest, latest);
                 e.rev = rev;
                 e
             }
@@ -706,6 +749,7 @@ impl Outbox {
         for a in albums {
             let mut a = a.clone();
             a.photos.retain(shared);
+            a.photo_order.retain(shared);
             let id = a.id;
             self.upsert(Op::AddAlbum { album: a }, Op::RemoveAlbum { id });
         }
@@ -746,7 +790,7 @@ impl Outbox {
             let rev = self.rev;
             let s = match (self.take(&s.key()), s) {
                 (Some(Slot::Change(mut mine)), Slot::Change(e)) => {
-                    mine.latest = e.latest;
+                    mine.latest = over(&mine.latest, e.latest);
                     mine.sent = e.sent;
                     mine.rev = rev;
                     Slot::Change(mine)
@@ -915,12 +959,23 @@ impl Outbox {
         Some(merged)
     }
 
+    /// Whether a change waits that a server of catalog format `format` can read ([`Outbox::take_push_for`]).
+    pub fn has_for(&self, format: u32) -> bool {
+        if format >= 28 { !self.is_empty() } else { self.iter().any(|s| s.readable_at(format)) }
+    }
+
     /// The ops to push, in order, and what they were (for [`Outbox::acked`]). A photo waiting to
     /// be added goes as `catalog` has it.
     pub fn take_push(&mut self, limit: usize, catalog: &Catalog) -> (Vec<Op>, Pushed) {
+        self.take_push_for(limit, catalog, crate::journal::SYNC_VERSION)
+    }
+
+    /// [`Outbox::take_push`] for a server that keeps catalog format `format`: a change it can't read waits here until
+    /// the server is updated, and the others go.
+    pub fn take_push_for(&mut self, limit: usize, catalog: &Catalog, format: u32) -> (Vec<Op>, Pushed) {
         let (mut ops, mut pushed, mut gone) = (Vec::new(), Vec::new(), Vec::new());
         for (i, cell) in self.slots.iter_mut().enumerate() {
-            let Some(s) = cell else { continue };
+            let Some(s) = cell.as_mut().filter(|s| s.readable_at(format)) else { continue };
             if ops.len() >= limit {
                 break;
             }
@@ -994,10 +1049,11 @@ impl Outbox {
             }
             Slot::Change(e) => {
                 // applying ours hands back the server's value (its inverse)
-                let Ok(theirs) = catalog.apply(e.latest.clone()) else { return false };
+                let Ok(undo) = catalog.apply(e.latest.clone()) else { return false };
+                let theirs = replaced(&e.latest, &undo).clone();
                 let merged = merge_ops(&e.base, &e.latest, &theirs);
                 if merged != e.latest {
-                    let back = catalog.apply(theirs.clone()).and_then(|_| catalog.apply(merged.clone()));
+                    let back = catalog.apply(undo).and_then(|_| catalog.apply(merged.clone()));
                     match back {
                         Ok(_) => e.latest = merged,
                         // (can't happen: the same value set three times) keep ours, as before the merge
@@ -1036,7 +1092,8 @@ impl Outbox {
 
 /// Bring this device's local state from `from` (the catalog it had) into `to` (the server's
 /// state it is switching to): Local records, where each photo's file is on this disk and its
-/// file name, its History, and which Local folders were browsed.
+/// file name, its History, its lens lookup and sidecar bookkeeping, and which Local folders were
+/// browsed.
 pub fn carry_local(from: &Catalog, to: &mut Catalog) {
     for (id, old) in &from.photos {
         if old.local {
@@ -1075,6 +1132,8 @@ fn carry_photo(old: &Arc<Photo>, p: &mut Arc<Photo>) {
     q.history_cursor = cursor_kept(old, q);
     q.local_baseline = old.local_baseline;
     q.stand_in_for = old.stand_in_for.clone();
+    q.lens_checked = old.lens_checked.clone();
+    q.sidecar_read_profile = old.sidecar_read_profile.clone();
     // (`==` takes `0.0` for `-0.0`: such a photo keeps this device's zero, which renders the same)
     if **p == **old {
         *p = old.clone();

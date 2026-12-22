@@ -99,7 +99,7 @@ impl RenderDngJob {
                 return (out, true);
             }
             let to = Destination { dir, exact: None };
-            let files = run_batch(vec![item], &self.opts, &to, write, &|path| Path::new(path).exists(), true, &mut |_, _| true);
+            let files = run_batch(vec![item], &self.opts, &to, write, crate::export::Disk::native(), true, &mut |_, _| true);
             let result = files.and_then(|files| {
                 let f = files.first().ok_or("nothing was written")?;
                 if let Some(e) = f.get("error").and_then(Value::as_str) {

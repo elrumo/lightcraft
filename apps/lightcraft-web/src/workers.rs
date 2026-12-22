@@ -28,7 +28,9 @@ use wasm_bindgen::prelude::*;
 
 use crate::backend::Backend;
 use crate::health::{MAX_RESTARTS, restart_delay_ms};
-use crate::wire::{CacheWatch, ExportWire, MAX_PIPELINE, ThumbIndex, WireJob, WorkerCore, WorkerSlots, choose_worker, thumb_storage_key};
+use crate::wire::{
+    CacheWatch, ExportWire, MAX_PIPELINE, ProfileSlots, ThumbIndex, WireJob, WorkerCore, WorkerSlots, choose_worker, thumb_storage_key,
+};
 
 /// Storage key of the thumbnail index.
 pub const THUMB_INDEX: &str = "thumbs/index.json";
@@ -64,7 +66,13 @@ pub fn worker_main(store: String) {
     wasm_bindgen_futures::spawn_local(async move {
         let backend = match store.as_str() {
             "memory" => None,
-            _ => Backend::open(store == "idb").await.map_err(|e| log::warn!("render worker: no storage ({e})")).ok(),
+            _ => match Backend::open(store == "idb").await {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    log::warn!("render worker: no storage ({e})");
+                    None
+                }
+            },
         };
         let s = scope.clone();
         let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
@@ -101,8 +109,9 @@ async fn read_original(backend: &Option<Backend>, job: &WireJob) -> Result<Optio
 }
 
 /// Run an export message (`{id, export}`: an [`ExportWire`] as JSON): render the photo at its output
-/// size, encode it with the engine's encoder, and post `{id, ok, bytes, w, h, ms, heap}` with the
-/// file's bytes transferred. `heap`: the module's memory, which only grows, so the page can see
+/// size, encode it with the engine's encoder, and post `{id, ok, bytes, w, h, limitQuality, ms, heap}` with
+/// the file's bytes transferred. `limitQuality`: the JPEG quality a file-size limit settled on, left out without
+/// a limit. `heap`: the module's memory, which only grows, so the page can see
 /// what an export costs a worker.
 async fn handle_export(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Backend>, id: JsValue, text: String) {
     let t0 = now();
@@ -122,6 +131,9 @@ async fn handle_export(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Opt
             set(&out, "w", &(file.width as u32).into());
             set(&out, "h", &(file.height as u32).into());
             set(&out, "bytes", &bytes);
+            if let Some(q) = file.limit_quality {
+                set(&out, "limitQuality", &u32::from(q).into());
+            }
             transfer = Array::of1(&bytes.buffer());
         }
         Err(e) => {
@@ -148,6 +160,9 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
     set(&out, "id", &id);
     let job: Result<WireJob, String> =
         get(&msg, "job").as_string().ok_or("no job".to_string()).and_then(|j| serde_json::from_str(&j).map_err(|e| e.to_string()));
+    // the profile it brings is taken in now, before anything is awaited, so jobs take theirs in the order they were
+    // sent (the order the main thread's mirror of this worker followed)
+    let job = job.and_then(|job| CORE.with(|c| c.borrow_mut().receive_profile(&job)).map(|()| job));
     let mut transfer = Array::new();
     let result: Result<(Rendered, u32), String> = async {
         let job = job?;
@@ -156,7 +171,14 @@ async fn handle(scope: &web_sys::DedicatedWorkerGlobalScope, backend: Option<Bac
         if job.thumb_cached
             && let (Some(b), Some(key)) = (&backend, job.thumb_key())
         {
-            match b.read(&key).await.ok().flatten().and_then(|bytes| lightcraft_preview::decode_jpeg(&bytes)) {
+            let cached = match b.read(&key).await {
+                Ok(bytes) => bytes.and_then(|bytes| lightcraft_preview::decode_jpeg(&bytes)),
+                Err(e) => {
+                    log::warn!("render worker: reading {key}: {e}");
+                    None
+                }
+            };
+            match cached {
                 Some(image) => {
                     let histogram = Histogram::of_srgb8(&image);
                     return Ok((Rendered { image, histogram, deep: None }, 0));
@@ -233,6 +255,8 @@ struct W {
     restarts: u32,
     /// When a dead worker may be started again (ms on the page's clock).
     retry_at: f64,
+    /// The imported profiles the worker holds, as it holds them (see [`ProfileSlots`]).
+    profiles: ProfileSlots<()>,
 }
 
 struct Inner {
@@ -345,7 +369,16 @@ impl Workers {
                     continue;
                 }
             };
-            w.0.borrow_mut().workers.push(W { worker, ready: false, dead: false, busy: None, generation: 0, restarts: 0, retry_at: 0.0 });
+            w.0.borrow_mut().workers.push(W {
+                worker,
+                ready: false,
+                dead: false,
+                busy: None,
+                generation: 0,
+                restarts: 0,
+                retry_at: 0.0,
+                profiles: ProfileSlots::default(),
+            });
             slots.commit();
             failed = 0;
         }
@@ -452,6 +485,8 @@ impl Workers {
                     w.generation = generation;
                     w.dead = false;
                     w.busy = None;
+                    // (a new worker holds no imported profile yet)
+                    w.profiles = ProfileSlots::default();
                     g.restarted += 1;
                 }
                 Err(e) => {
@@ -674,6 +709,9 @@ impl RenderOffload for Workers {
         // The namespace also changes when a new library's cache starts again at generation zero.
         wire.cache_generation = g.index.namespace();
         wire.thumb = disk_key.clone();
+        // the profile's content only to a worker that doesn't hold it; its mirror moves on once the job is posted
+        let mut profiles = g.workers.get(i).map(|w| w.profiles.clone()).unwrap_or_default();
+        wire.ship_profile(&mut profiles);
         let Ok(text) = serde_json::to_string(&wire) else { return Some(job) };
         g.next_id = g.next_id.wrapping_add(1);
         let id = g.next_id;
@@ -686,6 +724,7 @@ impl RenderOffload for Workers {
             log::warn!("render worker {i}: {e:?}");
             return Some(job);
         }
+        w.profiles = profiles;
         w.busy = Some(Busy {
             disk_key,
             namespace,

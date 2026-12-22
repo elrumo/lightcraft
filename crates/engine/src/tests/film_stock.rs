@@ -59,13 +59,10 @@ fn the_film_goes_to_the_sidecar_and_comes_back_from_one_another_app_wrote() {
     write_png(&src.join("scan.png"), 3);
     let sidecar = src.join("scan.xmp");
     // as AnalogExif writes it: its schema's `#` URI, a prefix of its own, and fields LightCraft doesn't keep
-    std::fs::write(
-        &sidecar,
-        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    let by_analogexif = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
   <rdf:Description rdf:about="" xmlns:ae="http://analogexif.sourceforge.net/ns#" ae:Film="Ilford HP5 Plus" ae:Developer="ID-11"/>
- </rdf:RDF></x:xmpmeta>"#,
-    )
-    .unwrap();
+ </rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(&sidecar, by_analogexif).unwrap();
     let mut s = Session::new().with_fs();
     run(&mut s, "library.import", json!({"paths": [src.to_string_lossy()]}));
     let id = s.catalog.photos().next().unwrap().id;
@@ -75,13 +72,21 @@ fn the_film_goes_to_the_sidecar_and_comes_back_from_one_another_app_wrote() {
     run(&mut s, "photo.setMeta", json!({"ids": [id.0], "filmStock": "Kodak Tri-X 400"}));
     let text = std::fs::read_to_string(&sidecar).unwrap();
     let read = lightcraft_meta::parse_xmp(&text).unwrap();
-    assert_eq!(read.metadata.film.as_deref(), Some("Kodak Tri-X 400"), "{text}");
+    assert_eq!(read.metadata.film.stock.as_deref(), Some("Kodak Tri-X 400"), "{text}");
     assert!(text.contains(r#"ae:Developer="ID-11""#), "the other app's fields are kept:\n{text}");
 
-    // cleared here, the file keeps its film: a photo imported before LightCraft read it never had it to clear
+    // cleared here, it goes from the file under both of its names (`AnalogExif:Film` and `lc:filmStock`)
     run(&mut s, "photo.setMeta", json!({"ids": [id.0], "filmStock": ""}));
     let text = std::fs::read_to_string(&sidecar).unwrap();
-    assert_eq!(lightcraft_meta::parse_xmp(&text).unwrap().metadata.film.as_deref(), Some("Kodak Tri-X 400"), "{text}");
+    assert_eq!(lightcraft_meta::parse_xmp(&text).unwrap().metadata.film.stock, None, "{text}");
+    assert!(!text.contains("Tri-X") && text.contains(r#"ae:Developer="ID-11""#), "the other app's fields are kept:\n{text}");
+
+    // a film LightCraft never wrote stays: a photo imported before LightCraft read it never had it to clear
+    std::fs::write(&sidecar, by_analogexif).unwrap();
+    run(&mut s, "photo.rate", json!({"ids": [id.0], "rating": 3}));
+    let text = std::fs::read_to_string(&sidecar).unwrap();
+    let read = lightcraft_meta::parse_xmp(&text).unwrap().metadata;
+    assert_eq!((read.film.stock.as_deref(), read.rating), (Some("Ilford HP5 Plus"), Some(3)), "{text}");
     let _ = std::fs::remove_dir_all(&src);
 }
 

@@ -4,7 +4,7 @@ use std::cmp::Ordering::Equal;
 
 use serde::{Deserialize, Serialize};
 
-use crate::search::TextQuery;
+use crate::search::{TextQuery, contains_ci};
 use crate::{AlbumId, Catalog, ColorLabel, Flag, MediaKind, Photo, PhotoId};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,10 +32,12 @@ pub enum HiddenMode {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Filter {
-    /// Free-text search: every word must match filename, title, caption, keywords, camera, lens,
+    /// Free-text search: every word must match filename, title, caption, keywords or synonyms, camera, lens, film stock,
+    /// film camera, film lens,
     /// place fields or format; place names and dates are understood in context ("photos in madrid
     /// in june", see [`crate::search`]). Tokens like `rating:3`, `rating:>=3`, `flag:pick`, `iso:>800`,
     /// `camera:x2`, `place:madrid`, `near:40.4,-3.7,5` are fielded.
+    /// `keyword:travel` includes the named keyword and its descendants. `-keyword:travel` excludes them.
     pub text: String,
     pub rating: u8,
     pub rating_op: RatingOp,
@@ -56,6 +58,10 @@ pub struct Filter {
     /// Any of these labels (the filter bar's multi-select); empty = no constraint.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<ColorLabel>,
+    /// The photos without a colour label, as one more choice of the `labels` multi-select (the
+    /// filter bar's No label button): a photo passes with one of `labels` or with no label.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unlabeled: bool,
     /// Any of these flags (the filter bar's multi-select: Picked and Unflagged hide only the
     /// rejects); empty = no constraint.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_empty")]
@@ -64,6 +70,9 @@ pub struct Filter {
     pub edited: Option<bool>,
     /// Protected in the camera (`true`) or not (`false`): [`Photo::locked`].
     pub locked: Option<bool>,
+    /// Virtual copies only (`true`) or originals only (`false`); `None` = both (#5029).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub virtual_copy: Option<bool>,
     pub album: Option<AlbumId>,
     /// Show "Recently Deleted" instead of the library.
     pub deleted: bool,
@@ -87,6 +96,9 @@ pub struct Filter {
     pub library_folder: Option<String>,
     /// A keyword; hierarchical keywords match their children too (`travel` finds `travel|italy`).
     pub keyword: Option<String>,
+    /// Only photos without a value for this field (one of [`crate::rules::MISSING_FIELDS`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
     /// A person: photos with a named face region of this name (case-insensitive), as read from XMP.
     pub person: Option<String>,
     /// Several people at once (HB-939): photos showing these people ([`Photo::people`]; names compared trimmed and
@@ -108,6 +120,11 @@ pub struct Filter {
     pub film_stock: Option<String>,
     /// Lens (case-insensitive substring).
     pub lens: Option<String>,
+    /// Film camera and film lens (case-insensitive substrings of the photo's film notes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub film_camera: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub film_lens: Option<String>,
     /// Capture date range, inclusive: `dateFrom` is compared as a lower bound (`2026-04-01`),
     /// `dateTo` as a prefix upper bound (`2026-04` includes all of April).
     pub date_from: Option<String>,
@@ -176,10 +193,15 @@ pub enum SortKey {
     EditDate,
     FileName,
     Rating,
+    /// Picks first in descending order, rejects first in ascending order.
+    Flag,
     FileSize,
     /// A shuffle fixed by [`Sort::seed`]: the same seed always gives the same order, and photos
     /// added or edited later never reshuffle the others. Pick a new seed to reshuffle.
     Random,
+    /// Custom Order: the order set by hand in a regular album ([`Catalog::album_photo_order`]).
+    /// Anywhere else (no album, a smart album) it sorts by capture date.
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,11 +219,13 @@ impl Sort {
     /// Which of two photos comes first in this order (never `Equal` for two photos: the id decides last).
     pub fn order(&self, a: &Photo, b: &Photo) -> std::cmp::Ordering {
         let o = match self.key {
-            SortKey::CaptureDate => a.captured.cmp(&b.captured).then_with(|| a.imported.cmp(&b.imported)),
+            // `Custom` only reaches here outside a Custom Order (see [`Catalog::query_keeping`]): capture date
+            SortKey::CaptureDate | SortKey::Custom => a.captured.cmp(&b.captured).then_with(|| a.imported.cmp(&b.imported)),
             SortKey::ImportDate => a.imported.cmp(&b.imported),
             SortKey::EditDate => a.edited.cmp(&b.edited),
             SortKey::FileName => cmp_name(&a.file_name, &b.file_name),
             SortKey::Rating => a.rating.cmp(&b.rating),
+            SortKey::Flag => flag_rank(a.flag).cmp(&flag_rank(b.flag)),
             SortKey::FileSize => a.file_size.cmp(&b.file_size),
             SortKey::Random => shuffle_rank(self.seed, a.id).cmp(&shuffle_rank(self.seed, b.id)),
         }
@@ -251,6 +275,14 @@ impl Sort {
     }
 }
 
+fn flag_rank(flag: Flag) -> u8 {
+    match flag {
+        Flag::Reject => 0,
+        Flag::None => 1,
+        Flag::Pick => 2,
+    }
+}
+
 impl Default for Sort {
     fn default() -> Self {
         Sort { key: SortKey::CaptureDate, ascending: false, group: crate::GroupBy::Auto, seed: 0 }
@@ -277,6 +309,10 @@ pub(crate) struct Prepared {
     only: Option<std::collections::HashSet<PhotoId>>,
     /// The search text, compiled.
     text: TextQuery,
+    /// [`Filter::lens`] lower-cased, once per pass rather than once per photo.
+    lens: Option<String>,
+    /// [`Filter::film_camera`] and [`Filter::film_lens`] lower-cased, once per pass.
+    film: [Option<String>; 2],
     /// A pass over the library, which makes the text kept for each photo when it isn't ([`Catalog::search_text`]).
     whole: bool,
     /// [`Filter::rule_set`] with its rules in the order to test them ([`crate::RuleSet::by_cost`]);
@@ -304,23 +340,41 @@ impl Hay<'_> {
         }
     }
 
+    fn keyword(&self, value: &str, quoted: bool) -> bool {
+        self.p.meta.keywords.iter().any(|k| crate::keywords::is_under(k, value))
+            || (!value.is_empty()
+                && self.cat.matches_synonym(&self.p.meta.keywords, |s| {
+                    // In keyword:Zebra Crossing the second word is a separate
+                    // text token. Quotes ask for the entire synonym as a phrase.
+                    crate::keywords::same(s, value) || (!quoted && s.split_whitespace().any(|w| crate::keywords::same(w, value)))
+                }))
+    }
+
     /// Whether `t` (lower-cased) is in one field of the photo ([`crate::index::PhotoText::contains`]): a word with NUL
     /// is read from the fields themselves, for the joined text separates them with NUL.
     fn contains(&self, t: &str) -> bool {
-        if t.contains('\0') { crate::index::PhotoText::field_contains(self.p, t) } else { self.text().contains(t) }
+        let direct = if t.contains('\0') { crate::index::PhotoText::field_contains(self.p, t) } else { self.text().contains(t) };
+        direct || self.cat.matches_synonym(&self.p.meta.keywords, |s| contains_ci(s, t))
     }
 }
 
 impl Filter {
-    /// The labels that `label` and `labels` let through together (they AND), in `labels`' order;
-    /// `None` when neither is set, empty when they exclude each other. The chip and the filter
+    /// The labels that `label` and `labels` (with [`Filter::unlabeled`]) let through together (they
+    /// AND), in `labels`' order; `None` when neither is set, empty when they exclude each other or
+    /// only the photos without a label pass ([`Filter::unlabeled_shown`]). The chip and the filter
     /// bar's buttons show this, so they match what is filtered.
     pub fn labels_shown(&self) -> Option<Vec<ColorLabel>> {
-        match (self.label, self.labels.is_empty()) {
+        match (self.label, self.labels.is_empty() && !self.unlabeled) {
             (None, true) => None,
             (Some(l), true) => Some(vec![l]),
             (l, false) => Some(self.labels.iter().copied().filter(|x| l.is_none_or(|l| l == *x)).collect()),
         }
+    }
+
+    /// Whether the photos without a label are let through by the label rules: [`Filter::unlabeled`]
+    /// is on and `label` (one colour) doesn't exclude them. The No label button is lit by this.
+    pub fn unlabeled_shown(&self) -> bool {
+        self.unlabeled && self.label.is_none()
     }
 
     /// Human-readable summary of the active rules (smart album tooltips, `album.list`).
@@ -402,8 +456,9 @@ impl Filter {
         if let Some(l) = self.label {
             v.push(format!("label {}", format!("{l:?}").to_lowercase()));
         }
-        if !self.labels.is_empty() {
-            v.push(format!("label {}", self.labels.iter().map(|l| format!("{l:?}").to_lowercase()).collect::<Vec<_>>().join(" or ")));
+        if !self.labels.is_empty() || self.unlabeled {
+            let names = self.labels.iter().map(|l| format!("{l:?}").to_lowercase()).chain(self.unlabeled.then(|| "none".to_string()));
+            v.push(format!("label {}", names.collect::<Vec<_>>().join(" or ")));
         }
         if let Some(k) = self.kind {
             v.push(format!("kind {}", format!("{k:?}").to_lowercase()));
@@ -414,13 +469,19 @@ impl Filter {
         if let Some(l) = self.locked {
             v.push(if l { "locked".into() } else { "not locked".into() });
         }
+        if let Some(c) = self.virtual_copy {
+            v.push(if c { "virtual copies".into() } else { "originals".into() });
+        }
         for (name, val) in [
             ("keyword", &self.keyword),
+            ("missing", &self.missing),
             ("person", &self.person),
             ("place", &self.place),
             ("camera", &self.camera),
             ("film", &self.film_stock),
             ("lens", &self.lens),
+            ("film camera", &self.film_camera),
+            ("film lens", &self.film_lens),
             ("date", &self.date),
             ("folder", &self.library_folder),
             ("imported", &self.imported),
@@ -462,6 +523,11 @@ impl Filter {
         out
     }
 
+    /// Both the filter picker and the smart album editor can test for absent metadata.
+    pub fn tests_missing_metadata(&self) -> bool {
+        self.missing.is_some() || self.rule_set.as_ref().is_some_and(|r| r.reads("missing"))
+    }
+
     /// Whether matches depend on the clock (only "in the last…" rules do).
     pub fn depends_on_now(&self) -> bool {
         self.rule_set.as_ref().is_some_and(crate::RuleSet::depends_on_now)
@@ -478,6 +544,8 @@ impl Filter {
                 root: self.library_root(),
                 only: None,
                 text: TextQuery::parse(&self.text),
+                lens: self.lens_lowered(),
+                film: self.film_lowered(),
                 whole: false,
                 rules: None,
                 people: self.people_keys(),
@@ -492,6 +560,8 @@ impl Filter {
             root: self.library_root(),
             only: None,
             text: TextQuery::parse(&self.text),
+            lens: self.lens_lowered(),
+            film: self.film_lowered(),
             whole: false,
             rules: self.ordered_rules(cat),
             people: self.people_keys(),
@@ -516,10 +586,22 @@ impl Filter {
             root: self.library_root(),
             only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()),
             text: TextQuery::parse(&self.text),
+            lens: self.lens_lowered(),
+            film: self.film_lowered(),
             whole: true,
             rules: self.ordered_rules(cat),
             people: self.people_keys(),
         }
+    }
+
+    /// [`Filter::lens`] lower-cased (once per pass, see [`Prepared`]).
+    fn lens_lowered(&self) -> Option<String> {
+        self.lens.as_deref().map(str::to_lowercase)
+    }
+
+    /// The film camera and film lens filters, lower-cased (once per pass, see [`Prepared`]).
+    fn film_lowered(&self) -> [Option<String>; 2] {
+        [&self.film_camera, &self.film_lens].map(|w| w.as_deref().map(str::to_lowercase))
     }
 
     /// [`Filter::library_folder`] as a folder identity ([`folder_key`]); `None` without a choice.
@@ -581,12 +663,15 @@ impl Filter {
         if self.edited.is_some_and(|e| e != p.is_edited()) || self.locked.is_some_and(|l| l != p.locked) {
             return false;
         }
+        if self.virtual_copy.is_some_and(|c| c != p.copy_of.is_some()) {
+            return false;
+        }
         if let Some(rs) = &self.rule_set
             && !prepared.rules.as_ref().unwrap_or(rs).matches(p, cat)
         {
             return false;
         }
-        if !self.labels.is_empty() && !p.label.is_some_and(|l| self.labels.contains(&l)) {
+        if (!self.labels.is_empty() || self.unlabeled) && !p.label.map_or(self.unlabeled, |l| self.labels.contains(&l)) {
             return false;
         }
         if !self.flags.is_empty() && !self.flags.contains(&p.flag) {
@@ -630,10 +715,17 @@ impl Filter {
         {
             return false;
         }
-        if let Some(l) = &self.lens
-            && !p.meta.lens.to_lowercase().contains(&l.to_lowercase())
+        if let Some(l) = &prepared.lens
+            && !contains_ci(&p.meta.lens, l)
         {
             return false;
+        }
+        for (want, have) in prepared.film.iter().zip([p.meta.film_camera(), p.meta.film_lens()]) {
+            if let Some(w) = want
+                && !contains_ci(have, w)
+            {
+                return false;
+            }
         }
         if let Some(d) = &self.date
             && !p.captured.as_deref().is_some_and(|c| c.starts_with(d.as_str()))
@@ -652,6 +744,11 @@ impl Filter {
         }
         if let Some(d) = &self.imported_from
             && p.imported.as_str() < d.as_str()
+        {
+            return false;
+        }
+        if let Some(key) = &self.missing
+            && crate::rules::missing_value(p, key) != Some(true)
         {
             return false;
         }
@@ -687,13 +784,180 @@ impl Filter {
             return true;
         }
         let hay = Hay { p, cat, whole: prepared.whole, kept: std::cell::OnceCell::new(), own: std::cell::OnceCell::new() };
-        prepared.text.matches_with(p, &|t| hay.contains(t))
+        prepared.text.matches_with(p, &|t| hay.contains(t), &|k, quoted| hay.keyword(k, quoted))
     }
 }
 
-/// Case-insensitive file name order without allocating (compares per-character lowercase via `char::to_lowercase`).
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many name comparisons were handed to the Unicode lower-casing (`cmp_name` on this thread).
+    pub(crate) static CASE_FOLDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// File name order, without allocating: letters ignore case (per-character `char::to_lowercase`) and
+/// a run of digits counts as one number, so `IMG_2.jpg` comes before `IMG_10.jpg` (#4881). Numbers
+/// of any length compare, as no run is parsed into an integer. Where two names differ only in
+/// leading zeros (`a1`, `a01`), the one with fewer comes first.
+///
+/// A sort by file name compares nothing else, and a sort by a date comes to the names of the photos that tie on it (a
+/// burst, one import batch), so walking two `to_lowercase` iterators was most of what sorting a big library by name
+/// cost. An ASCII letter lower-cases to the one ASCII letter that `eq_ignore_ascii_case` says it is, so the names'
+/// common start (bytes equal but for ASCII case) is skipped byte by byte, back to the start of a run of digits it ends
+/// in (a number is compared whole); the rest is compared in ASCII lower case when it is ASCII in both names, and only
+/// otherwise through the Unicode tables. The order is the same as comparing the whole names through the tables.
 pub fn cmp_name(a: &str, b: &str) -> std::cmp::Ordering {
-    a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase))
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let mut same = ab.iter().zip(bb).take_while(|(x, y)| x.is_ascii() && x.eq_ignore_ascii_case(y)).count();
+    // (the skipped bytes are ASCII, so every point in them is a character boundary)
+    while same > 0 && ab.get(same - 1).is_some_and(u8::is_ascii_digit) {
+        same -= 1;
+    }
+    let (rest_a, rest_b) = (a.get(same..).unwrap_or_default(), b.get(same..).unwrap_or_default());
+    if rest_a.is_ascii() && rest_b.is_ascii() {
+        let lower = |c: u8| char::from(c.to_ascii_lowercase());
+        return cmp_natural(rest_a.bytes().map(lower), rest_b.bytes().map(lower));
+    }
+    #[cfg(test)]
+    CASE_FOLDED.with(|n| n.set(n.get() + 1));
+    cmp_natural(rest_a.chars().flat_map(char::to_lowercase), rest_b.chars().flat_map(char::to_lowercase))
+}
+
+/// [`cmp_name`] of two names already in lower case, character by character.
+pub(crate) fn cmp_natural(x: impl Iterator<Item = char>, y: impl Iterator<Item = char>) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let mut x = x.peekable();
+    let mut y = y.peekable();
+    // the first difference in leading zeros, said only when the names are otherwise the same
+    let mut zeros = Equal;
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return zeros,
+            (None, Some(_)) => return Less,
+            (Some(_), None) => return Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let (by_value, by_zeros) = cmp_number(&mut x, &mut y);
+                if by_value != Equal {
+                    return by_value;
+                }
+                zeros = zeros.then(by_zeros);
+            }
+            (Some(c), Some(d)) => {
+                if c != d {
+                    return c.cmp(&d);
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
+/// Compare the runs of ASCII digits at the front of `x` and `y` by value, consuming both: → (by
+/// value, by leading zeros, fewer first).
+fn cmp_number(
+    x: &mut std::iter::Peekable<impl Iterator<Item = char>>,
+    y: &mut std::iter::Peekable<impl Iterator<Item = char>>,
+) -> (std::cmp::Ordering, std::cmp::Ordering) {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    fn leading_zeros(it: &mut std::iter::Peekable<impl Iterator<Item = char>>) -> usize {
+        let mut n = 0;
+        while it.next_if_eq(&'0').is_some() {
+            n += 1;
+        }
+        n
+    }
+    let by_zeros = leading_zeros(x).cmp(&leading_zeros(y));
+    // the significant digits: a longer run is the larger number; at equal length the first digit that differs decides
+    let mut first_difference = Equal;
+    loop {
+        match (x.next_if(char::is_ascii_digit), y.next_if(char::is_ascii_digit)) {
+            (Some(c), Some(d)) => first_difference = first_difference.then(c.cmp(&d)),
+            (Some(_), None) => return (Greater, by_zeros),
+            (None, Some(_)) => return (Less, by_zeros),
+            (None, None) => return (first_difference, by_zeros),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NamePart {
+    Char(char),
+    Num { digits: String, zeros: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NameKey(Vec<NamePart>);
+
+impl NameKey {
+    pub(crate) fn new(s: &str) -> Self {
+        let mut parts = Vec::new();
+        let mut it = s.chars().flat_map(char::to_lowercase).peekable();
+        while let Some(&c) = it.peek() {
+            if c.is_ascii_digit() {
+                let mut zeros = 0;
+                while it.next_if_eq(&'0').is_some() {
+                    zeros += 1;
+                }
+                let mut digits = String::new();
+                while let Some(d) = it.next_if(char::is_ascii_digit) {
+                    digits.push(d);
+                }
+                parts.push(NamePart::Num { digits, zeros });
+            } else {
+                parts.push(NamePart::Char(c));
+                it.next();
+            }
+        }
+        Self(parts)
+    }
+
+    fn first_char(&self, idx: usize) -> Option<char> {
+        match self.0.get(idx)? {
+            NamePart::Char(c) => Some(*c),
+            NamePart::Num { zeros, digits } => {
+                if *zeros > 0 {
+                    Some('0')
+                } else {
+                    digits.chars().next()
+                }
+            }
+        }
+    }
+}
+
+impl Ord for NameKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let mut zeros_tie = Equal;
+        let len = self.0.len().max(other.0.len());
+        for i in 0..len {
+            match (self.0.get(i), other.0.get(i)) {
+                (None, None) => return zeros_tie,
+                (None, Some(_)) => return Less,
+                (Some(_), None) => return Greater,
+                (Some(NamePart::Num { digits: da, zeros: za }), Some(NamePart::Num { digits: db, zeros: zb })) => {
+                    let by_val = da.len().cmp(&db.len()).then_with(|| da.cmp(db));
+                    if by_val != Equal {
+                        return by_val;
+                    }
+                    zeros_tie = zeros_tie.then(za.cmp(zb));
+                }
+                _ => {
+                    let (Some(ca), Some(cb)) = (self.first_char(i), other.first_char(i)) else { continue };
+                    if ca != cb {
+                        return ca.cmp(&cb);
+                    }
+                }
+            }
+        }
+        zeros_tie
+    }
+}
+
+impl PartialOrd for NameKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl Catalog {
@@ -715,8 +979,30 @@ impl Catalog {
             .map(|p| p.as_ref())
             .filter(|p| filter.matches_in(p, self, &prepared) || (keep.contains(&p.id) && within.matches_in(p, self, &within_prepared)))
             .collect();
-        sort.sort_photos(&mut v);
+        if let Some(rank) = self.custom_rank(filter, sort) {
+            let at = |p: &Photo| rank.get(&p.id).copied().unwrap_or(usize::MAX);
+            v.sort_by(|a, b| {
+                let o = at(a).cmp(&at(b)).then(a.id.cmp(&b.id));
+                if sort.ascending { o } else { o.reverse() }
+            });
+        } else if sort.key == SortKey::FileName {
+            // `Sort::order` for `FileName` is (`cmp_name`, id), reversed when descending. Ids are
+            // unique, so that order is total and descending is exactly the reverse of ascending.
+            v.sort_by_cached_key(|p| (NameKey::new(&p.file_name), p.id));
+            if !sort.ascending {
+                v.reverse();
+            }
+        } else {
+            sort.sort_photos(&mut v);
+        }
         v.into_iter().map(|p| p.id).collect()
+    }
+
+    /// Where each photo of the album sits in its Custom Order, when `sort` is [`SortKey::Custom`] and `filter`
+    /// looks into a regular album; `None` for every other query (they sort by [`Sort::order`]).
+    fn custom_rank(&self, filter: &Filter, sort: &Sort) -> Option<std::collections::HashMap<PhotoId, usize>> {
+        let album = filter.album.filter(|a| sort.key == SortKey::Custom && self.has_custom_order(*a))?;
+        Some(self.album_photo_order(album).into_iter().enumerate().map(|(i, p)| (p, i)).collect())
     }
 
     /// The list `was` (a [`Catalog::query`] of `filter` in `sort` order, or a [`Catalog::query_keeping`]), after ops
@@ -726,6 +1012,17 @@ impl Catalog {
     /// the query would give, without asking every photo again.
     pub fn follow(&self, was: &[PhotoId], touched: &[PhotoId], filter: &Filter, sort: &Sort, within: Option<&Filter>) -> Vec<PhotoId> {
         let listed: std::collections::HashSet<PhotoId> = was.iter().copied().filter(|id| touched.binary_search(id).is_ok()).collect();
+        // a Custom Order isn't a property of each photo: the album's ranks stand in for `sort.order` (an edit that
+        // changes the order itself touches no single photo, so it is never followed)
+        let rank = self.custom_rank(filter, sort);
+        let before = |a: &Photo, b: &Photo| match &rank {
+            Some(rank) => {
+                let at = |p: &Photo| rank.get(&p.id).copied().unwrap_or(usize::MAX);
+                let o = at(a).cmp(&at(b)).then(a.id.cmp(&b.id));
+                (if sort.ascending { o } else { o.reverse() }).is_lt()
+            }
+            None => sort.order(a, b).is_lt(),
+        };
         let mut ids: Vec<PhotoId> = was.iter().copied().filter(|id| !listed.contains(id)).collect();
         let (prepared, within_prepared) = (filter.prepare_one(self), within.map(|w| w.prepare_one(self)));
         for id in touched {
@@ -733,7 +1030,7 @@ impl Catalog {
             let kept = within.zip(within_prepared.as_ref()).is_some_and(|(w, wp)| listed.contains(id) && w.matches_in(p, self, wp));
             if filter.matches_in(p, self, &prepared) || kept {
                 // (the list is in order without the touched photos, and stays so as each is put back)
-                let at = ids.partition_point(|other| self.photo(*other).is_some_and(|o| sort.order(o, p).is_lt()));
+                let at = ids.partition_point(|other| self.photo(*other).is_some_and(|o| before(o, p)));
                 ids.insert(at, *id);
             }
         }
@@ -754,6 +1051,22 @@ impl Catalog {
         }
         let photos: Vec<&Photo> = self.photos().map(|p| p.as_ref()).filter(|p| self.shows(p)).collect();
         TextQuery::parse(&filter.text).understood(&photos)
+    }
+
+    /// Whether the album can have a Custom Order (a regular album, not a smart album or folder).
+    pub fn has_custom_order(&self, id: AlbumId) -> bool {
+        self.album(id).is_some_and(|a| !a.folder && a.smart.is_none())
+    }
+
+    /// The album's photos in Custom Order: [`crate::Album::photo_order`] (members only), then the
+    /// photos it doesn't list in the order they were added. Empty for smart albums and folders.
+    pub fn album_photo_order(&self, id: AlbumId) -> Vec<PhotoId> {
+        let Some(a) = self.album(id).filter(|_| self.has_custom_order(id)) else { return Vec::new() };
+        let members: std::collections::HashSet<PhotoId> = a.photos.iter().copied().collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<PhotoId> = a.photo_order.iter().copied().filter(|p| members.contains(p) && seen.insert(*p)).collect();
+        out.extend(a.photos.iter().copied().filter(|p| seen.insert(*p)));
+        out
     }
 
     /// Year → month → day counts for the "By Date" section (newest first).
@@ -856,13 +1169,7 @@ impl Catalog {
 
     /// All keywords with usage counts, sorted by name.
     pub fn keywords(&self) -> Vec<(String, usize)> {
-        let mut m: std::collections::BTreeMap<String, usize> = Default::default();
-        for p in self.photos().filter(|p| self.shows(p)) {
-            for k in &p.meta.keywords {
-                *m.entry(k.clone()).or_default() += 1;
-            }
-        }
-        m.into_iter().collect()
+        self.keyword_index().counts().map(|(k, c)| (k.to_owned(), c)).collect()
     }
 
     /// The people named on faces in the library (MWG regions read from XMP): how many photos each
@@ -875,12 +1182,13 @@ impl Catalog {
 
     /// [`Self::people`] among the photos `filter` lets through (its `person` and `people` are ignored): what the
     /// People view offers while other filters (a date, a rating, an album…) are active, so picking
-    /// a person never ends in an empty grid.
+    /// a person never ends in an empty grid. Only the library's photos: a file only browsed in a
+    /// folder, or a deleted photo, holds no one (a person's page looks at the library).
     pub fn people_in(&self, filter: &Filter) -> Vec<Person> {
         let filter = Filter { person: None, people: Vec::new(), ..filter.clone() };
         let mut m: std::collections::HashMap<String, (Person, f64)> = Default::default();
         let prepared = filter.prepare(self);
-        for p in self.photos().filter(|p| filter.matches_in(p, self, &prepared)) {
+        for p in self.photos().filter(|p| p.in_library() && filter.matches_in(p, self, &prepared)) {
             let mut seen: Vec<String> = Vec::new();
             for r in p.meta.regions.iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
                 let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
@@ -934,6 +1242,7 @@ impl Catalog {
             ids,
             stacked,
             |id| self.stack_id_of(id),
+            crate::dates::GroupBy::None,
             |_, id| {
                 let shown = self.photo(id).map(|p| Filter::people_shown(&keys, p)).unwrap_or_default();
                 let key = format!("people:{}", shown.iter().filter_map(|&i| keys.get(i).map(String::as_str)).collect::<Vec<_>>().join("+"));

@@ -13,6 +13,13 @@
 //! taken in Kelvin order ([`KelvinPresets::from_unordered`]). On the PowerShot G1 X Mark III's nine settings the
 //! curve reads the as-shot levels within 5 % of the camera's own `ColorTempAsShot`.
 //!
+//! Canon CR3s list the same presets in the `ColorData` of the maker note (layout by `ColorDataVersion`, see
+//! craft-raw's `cr3`). Panasonic and Leica RW2s store, in tag `0x0027`, neutral multipliers for named lights (D55 and
+//! studio tungsten, which are 5500 K and 3200 K: craft-raw's `rw2`), and Pentax PEFs a table of presets
+//! keyed by temperature in maker note tag `0x0221` (craft-raw's `pef`); each gives the same
+//! curve, the two-point ones through [`KelvinPresets::from_neutral_lights`]. All tag numbers were found with a
+//! black-box `exiftool` run; the layouts were read from the bytes of the sample files.
+//!
 //! The model, in `(ln R/G, ln B/G)` of the multipliers ([`KelvinPresets::temp_tint`]):
 //! - The presets (three or more) are joined piecewise linearly, with mired linear along each segment and the end segments
 //!   extended. On every Sony body measured, mired is nearly linear in arc length along the whole curve (2500 K to
@@ -52,8 +59,10 @@ const MAX_TINT: f64 = 150.0;
 /// Models whose white balance is edited in Kelvin through their presets, as (brand, Exif model without the brand),
 /// each checked to carry them: the Sony bodies on 80–150 own photos each, or the public corpus samples for the
 /// ILCE-3500 and ILCE-7S; the Canon PowerShot G1 X Mark III on a reporter's nine photos, one per white-balance
-/// setting (issue #157 of a downstream fork). A camera with measured matrices (`crate::spectral`) is read through
-/// those instead.
+/// setting (issue #157 of a downstream fork); the other Canon bodies listed here when every sample file of the
+/// model (CR2 or CR3) stored a ColorData version with the presets, those with only some files or none left out
+/// (the Fujifilm X-Trans III bodies are in [`FUJI_MODELS`]). A camera with measured matrices (`crate::spectral`)
+/// is read through those instead.
 const MODELS: &[(&str, &str)] = &[
     ("SONY", "DSC-RX10"),
     ("SONY", "ILCA-77M2"),
@@ -74,6 +83,68 @@ const MODELS: &[(&str, &str)] = &[
     ("CANON", "PowerShot G1 X Mark III"),
     // `ColorData` version 13, the EOS 5D Mark IV's layout (a body with measured matrices, read through those)
     ("CANON", "EOS 80D"),
+    ("CANON", "EOS 1000D"),
+    ("CANON", "EOS 1100D"),
+    ("CANON", "EOS 1200D"),
+    ("CANON", "EOS 1300D"),
+    ("CANON", "EOS 2000D"),
+    ("CANON", "EOS 30D"),
+    ("CANON", "EOS 4000D"),
+    ("CANON", "EOS 450D"),
+    ("CANON", "EOS 500D"),
+    ("CANON", "EOS 550D"),
+    ("CANON", "EOS 650D"),
+    ("CANON", "EOS 700D"),
+    ("CANON", "EOS 750D"),
+    ("CANON", "EOS 760D"),
+    ("CANON", "EOS 77D"),
+    ("CANON", "EOS 800D"),
+    ("CANON", "EOS 850D"),
+    ("CANON", "EOS 90D"),
+    ("CANON", "EOS DIGITAL REBEL XS"),
+    ("CANON", "EOS DIGITAL REBEL XSi"),
+    ("CANON", "EOS KISS M"),
+    ("CANON", "EOS Kiss F"),
+    ("CANON", "EOS Kiss X3"),
+    ("CANON", "EOS Kiss X4"),
+    ("CANON", "EOS Kiss X80"),
+    ("CANON", "EOS M100"),
+    ("CANON", "EOS M2"),
+    ("CANON", "EOS M200"),
+    ("CANON", "EOS M5"),
+    ("CANON", "EOS M50"),
+    ("CANON", "EOS M50m2"),
+    ("CANON", "EOS M6"),
+    ("CANON", "EOS M6 Mark II"),
+    ("CANON", "EOS R100"),
+    ("CANON", "EOS R3"),
+    ("CANON", "EOS R50 V"),
+    ("CANON", "EOS R6 Mark III"),
+    ("CANON", "EOS R7"),
+    ("CANON", "EOS REBEL T1i"),
+    ("CANON", "EOS REBEL T2i"),
+    ("CANON", "EOS REBEL T3"),
+    ("CANON", "EOS REBEL T4i"),
+    ("CANON", "EOS REBEL T5"),
+    ("CANON", "EOS REBEL T5i"),
+    ("CANON", "EOS REBEL T7i"),
+    ("CANON", "EOS Rebel T100"),
+    ("CANON", "EOS Rebel T6"),
+    ("CANON", "EOS Rebel T6i"),
+    ("CANON", "EOS Rebel T6s"),
+    ("CANON", "EOS Rebel T7"),
+    ("CANON", "EOS Rebel T7i"),
+    ("CANON", "EOS-1D Mark II N"),
+    ("CANON", "EOS-1D Mark III"),
+    ("CANON", "EOS-1D X"),
+    ("CANON", "EOS-1D X Mark III"),
+    ("CANON", "PowerShot G5 X Mark II"),
+    ("CANON", "PowerShot G7 X Mark II"),
+    ("CANON", "PowerShot G7 X Mark III"),
+    ("CANON", "PowerShot G9 X Mark II"),
+    ("CANON", "PowerShot SX70 HS"),
+    ("CANON", "PowerShot V1"),
+    ("HASSELBLAD", "Lunar"),
 ];
 
 /// Fujifilm's X-Trans III bodies, whose raws carry the camera's own neutral multipliers for Illuminant A and D65
@@ -84,9 +155,7 @@ const FUJI_MODELS: &[&str] = &["X-T20", "X-T2", "X-Pro2", "X-E3", "X-H1", "X100F
 
 /// Olympus bodies whose maker note carries the twelve `WB_RBLevels<K>` entries (`vendor::orf`), the Exif model as the
 /// files write it (the spelling differs from body to body: `E-M10MarkII`, but `E-M10 Mark III`): one CC0 file of each
-/// checked, the E-M5 Mark II on its high-resolution ORF. Those that decode today are the E-1, E-300, E-330, E-400, E-500 and
-/// XZ-2 and the high-resolution files of the E-M5 Mark II and PEN-F; the others have the scale ready for a decoder and edit
-/// as before until then (a raw shown from its JPEG has no white balance to change).
+/// checked, the E-M5 Mark II on its high-resolution ORF.
 const OLYMPUS_MODELS: &[&str] = &[
     "E-1",
     "E-3",
@@ -146,6 +215,23 @@ const OLYMPUS_MODELS: &[&str] = &[
 /// OM Digital Solutions bodies with the same table (Exif make `OM Digital Solutions`): one CC0 file of each checked.
 const OM_MODELS: &[&str] = &["OM-1", "OM-1MarkII", "OM-3", "OM-5", "OM-5MarkII", "TG-7"];
 
+/// Brands whose every body of a format that stores its presets is covered, with the models that do not store them.
+/// A covered model whose file lacks the presets reads as D65 (about 6500 K) instead of relative, so only formats
+/// whose files nearly always carry them are here. Counted over 9,439 Sony, Panasonic, Leica and Pentax raws (the
+/// reporter samples, CC0 raw.pixls.us, the held-out raw.pixls.us NC set and a private library), header decode:
+/// - Sony ARW: 622 of 674 files carry the SR2 presets. The other 52 are lossless-compressed ARWs stored as linear
+///   RGB (YCbCr tiles), for which craft-raw reads no presets; those bodies' other files carry them. The DSC-R1 (SR2)
+///   has none.
+/// - Panasonic RW2 and Leica RWL: all 8,535 files carry the white balance table.
+/// - Pentax PEF: every body from the K10D on carries `KelvinWB_*`; the 2003–2006 bodies before it and the K-3 Mark
+///   III Monochrome do not.
+const BRANDS: &[(&str, &[&str])] = &[
+    ("SONY", &["DSC-R1"]),
+    ("PANASONIC", &[]),
+    ("LEICA", &[]),
+    ("PENTAX", &["*ist D", "*ist DS", "*ist DS2", "*ist DL", "*ist DL2", "K100D", "K100D Super", "K110D", "K-3 Mark III Monochrome"]),
+];
+
 /// Whether a raw of this Exif make and model is edited in Kelvin through its presets (when it has no colour
 /// matrices of its own or measured: see [`crate::spectral::find`], which comes first), from the file's presets or
 /// built-in ones ([`crate::kelvin_builtin`]).
@@ -155,21 +241,30 @@ pub fn covers(make: Option<&str>, model: &str) -> bool {
     }
     let model = model.trim();
     let brand = make.and_then(|m| m.split_whitespace().next());
-    let bare_of = |b: &str| {
+    // the model without a leading brand word ("SONY ILCE-7S" -> "ILCE-7S")
+    let bare = |b: &str| {
         model
             .get(..b.len())
             .zip(model.get(b.len()..))
             .filter(|(p, rest)| p.eq_ignore_ascii_case(b) && rest.starts_with(' '))
-            .map_or(model, |(_, rest)| rest.trim_start())
+            .map(|(_, rest)| rest.trim_start())
     };
-    let listed = MODELS.iter().any(|(b, m)| brand.is_none_or(|x| x.eq_ignore_ascii_case(b)) && bare_of(b).eq_ignore_ascii_case(m));
     // A DxO demosaiced DNG keeps the Fujifilm model but carries DxO as its make.
-    let fuji = brand.is_none_or(|b| b.eq_ignore_ascii_case("FUJIFILM") || b.eq_ignore_ascii_case("DxO"))
-        && FUJI_MODELS.iter().any(|m| bare_of("FUJIFILM").eq_ignore_ascii_case(m));
-    let olympus =
-        brand.is_none_or(|b| b.eq_ignore_ascii_case("OLYMPUS")) && OLYMPUS_MODELS.iter().any(|m| bare_of("OLYMPUS").eq_ignore_ascii_case(m));
-    let om = brand.is_none_or(|b| b.eq_ignore_ascii_case("OM")) && OM_MODELS.iter().any(|m| bare_of("OM").eq_ignore_ascii_case(m));
-    listed || fuji || olympus || om
+    let of = |b: &str| brand.is_none_or(|x| x.eq_ignore_ascii_case(b));
+    let named = |b: &str, m: &str| bare(b).unwrap_or(model).eq_ignore_ascii_case(m);
+    MODELS.iter().any(|(b, m)| of(b) && named(b, m))
+        || ((of("FUJIFILM") || of("DxO")) && FUJI_MODELS.iter().any(|m| named("FUJIFILM", m)))
+        || (of("OLYMPUS") && OLYMPUS_MODELS.iter().any(|m| named("OLYMPUS", m)))
+        || (of("OM") && OM_MODELS.iter().any(|m| named("OM", m)))
+        || BRANDS.iter().any(|(b, skip)| {
+            // the brand is the make, or leads the model (Ricoh's Pentax bodies: make RICOH, model "PENTAX K-3 Mark III")
+            let rest = match (brand, bare(b)) {
+                (Some(x), _) if x.eq_ignore_ascii_case(b) => bare(b).unwrap_or(model),
+                (_, Some(rest)) => rest,
+                _ => return false,
+            };
+            !skip.iter().any(|s| rest.eq_ignore_ascii_case(s))
+        })
 }
 
 /// How Lightroom's white balance reads a body's white next to the photo's own Kelvin scale (its presets,
@@ -295,9 +390,15 @@ const LIGHTROOM: &[(&str, &str, LightroomScale)] = &[
     ("LEICA CAMERA AG", "LEICA Q (Typ 116)", LightroomScale::at(1.488, -2.0)),
 ];
 
+/// Brands of [`BRANDS`] whose scale is used as Lightroom wrote it: Panasonic's and Leica's raws store a neutral pair,
+/// and Leica's and Pentax's bodies also write DNGs with matrices of their own.
+// ponytail: a Pentax PEF does read a curve through its presets, but the camera's name is all there is to go by here;
+// passing the raw's format would let a PEF take `PRESET_CURVE`.
+const NO_PRESET_CURVE: &[&str] = &["PANASONIC", "LEICA", "PENTAX"];
+
 /// The Lightroom scale of this camera (make and model joined by a space): the measured one ([`LIGHTROOM`]), else
 /// [`PRESET_CURVE`] for a body whose Kelvin scale is a curve through its presets. `None` for a scale used as
-/// Lightroom wrote it (measured matrices, a Fujifilm neutral pair, a file's own matrices) or a body without one.
+/// Lightroom wrote it (measured matrices, a neutral pair, a file's own matrices) or a body without one.
 pub fn lightroom_scale(camera: &str) -> Option<LightroomScale> {
     let words: Vec<&str> = camera.split_whitespace().collect();
     let measured = (1..words.len()).find_map(|i| {
@@ -305,15 +406,25 @@ pub fn lightroom_scale(camera: &str) -> Option<LightroomScale> {
         LIGHTROOM.iter().find(|(m, name, _)| make.eq_ignore_ascii_case(m) && model.eq_ignore_ascii_case(name)).map(|(_, _, scale)| *scale)
     });
     // (the matrices come first where a body has both, as in the engine's choice of scale)
-    let pair = words.last().is_some_and(|w| FUJI_MODELS.iter().any(|m| w.eq_ignore_ascii_case(m)));
-    measured.or_else(|| (covers_camera(camera) && !pair && crate::spectral::find_camera(camera).is_none()).then_some(PRESET_CURVE))
+    let as_written = words.last().is_some_and(|w| FUJI_MODELS.iter().any(|m| w.eq_ignore_ascii_case(m)))
+        || words.iter().any(|w| NO_PRESET_CURVE.iter().any(|b| w.eq_ignore_ascii_case(b)));
+    measured.or_else(|| (covers_camera(camera) && !as_written && crate::spectral::find_camera(camera).is_none()).then_some(PRESET_CURVE))
 }
 
 /// [`covers`] for make and model joined by a space, as the catalog keeps them (`"SONY ILCA-99M2"`).
 pub fn covers_camera(camera: &str) -> bool {
     let words: Vec<&str> = camera.split_whitespace().collect();
+    // a skipped model ends the string: no split may cover it ("PENTAX *ist" + "DS" would read as a PENTAX body "DS")
+    let skipped = BRANDS.iter().any(|(b, skip)| {
+        skip.iter().any(|s| {
+            let n = s.split_whitespace().count();
+            words.len() > n
+                && words[words.len() - n..].join(" ").eq_ignore_ascii_case(s)
+                && words[..words.len() - n].iter().any(|w| w.eq_ignore_ascii_case(b))
+        })
+    });
     // the make can be several words ("NIKON CORPORATION"), so try every split, as `spectral::find_camera` does
-    (1..words.len()).any(|i| covers(Some(&words[..i].join(" ")), &words[i..].join(" "))) || covers(None, camera)
+    !skipped && ((1..words.len()).any(|i| covers(Some(&words[..i].join(" ")), &words[i..].join(" "))) || covers(None, camera))
 }
 
 /// Most points a curve keeps (Canon writes about seven at a stated temperature, Sony five).
@@ -327,6 +438,9 @@ pub struct KelvinPresets {
     /// ([`Self::from_neutral_pair`]); the points are then the line between them at five temperatures.
     #[serde(default)]
     pair: Option<[[f32; 3]; 2]>,
+    /// The two lights' chromaticities (warmer first) when the pair is not A and D65.
+    #[serde(default)]
+    lights: Option<[[f64; 2]; 2]>,
 }
 
 /// Illuminant A and D65 as chromaticities (CIE).
@@ -347,6 +461,11 @@ fn locus_uv(t: f64) -> (f64, f64) {
 }
 
 impl KelvinPresets {
+    /// Heap storage retained by the calibrated temperature/multiplier points.
+    pub fn bytes(&self) -> usize {
+        self.points.capacity().saturating_mul(std::mem::size_of::<(f32, [f32; 3])>())
+    }
+
     /// `points` as (Kelvin, multipliers), ascending in Kelvin; `None` unless they make a curve: three to
     /// [`MAX_POINTS`] of them, positive multipliers, red rising and blue falling from one preset to the next.
     pub fn new(points: impl IntoIterator<Item = (f32, [f32; 3])>) -> Option<KelvinPresets> {
@@ -357,7 +476,11 @@ impl KelvinPresets {
                 let (a, b) = (log_point(w[0].1), log_point(w[1].1));
                 w[0].0 < w[1].0 && b[0] > a[0] && b[1] < a[1]
             });
-        ok.then(|| KelvinPresets { points: points.into_iter().map(|(k, m)| (k, [m[0] / m[1], 1.0, m[2] / m[1]])).collect(), pair: None })
+        ok.then(|| KelvinPresets {
+            points: points.into_iter().map(|(k, m)| (k, [m[0] / m[1], 1.0, m[2] / m[1]])).collect(),
+            pair: None,
+            lights: None,
+        })
     }
 
     /// A curve from presets in any order, as a camera lists them by name (Canon's Daylight, Shade, Cloudy, …):
@@ -387,12 +510,23 @@ impl KelvinPresets {
     /// plus the tint the two lights themselves have (A is on the locus, D65 is about +9.5 off it). No other camera's
     /// data is involved. `None` for unusable multipliers or two that make no curve.
     pub fn from_neutral_pair(a: [f32; 3], d65: [f32; 3]) -> Option<KelvinPresets> {
+        Self::from_neutral_lights([A_XY, D65_XY], [a, d65])
+    }
+
+    /// [`Self::from_neutral_pair`] for any two lights of known chromaticity, the warmer first (Panasonic stores
+    /// its D55 and ISO studio tungsten whites): `None` unless the lights are at least 300 K apart.
+    pub fn from_neutral_lights(lights: [Xy; 2], m: [[f32; 3]; 2]) -> Option<KelvinPresets> {
+        let [a, d65] = m;
         if !usable(a) || !usable(d65) {
+            return None;
+        }
+        let (ta, td) = (cct::xy_to_temp_tint(lights[0]).0, cct::xy_to_temp_tint(lights[1]).0);
+        if (ta + 300.0).partial_cmp(&td) != Some(std::cmp::Ordering::Less) {
             return None;
         }
         let (a, d65) = ([a[0] / a[1], 1.0, a[2] / a[1]], [d65[0] / d65[1], 1.0, d65[2] / d65[1]]);
         let (pa, pd) = (log_point(a), log_point(d65));
-        let (ma, md) = (1e6 / cct::xy_to_temp_tint(A_XY).0, 1e6 / cct::xy_to_temp_tint(D65_XY).0);
+        let (ma, md) = (1e6 / ta, 1e6 / td);
         let points = POINT_KELVIN.map(|k| {
             let f = (1e6 / k as f64 - ma) / (md - ma);
             let q = [pa[0] + f * (pd[0] - pa[0]), pa[1] + f * (pd[1] - pa[1])];
@@ -400,11 +534,14 @@ impl KelvinPresets {
         });
         let mut out = KelvinPresets::new(points)?;
         out.pair = Some([a, d65]);
+        if lights != [A_XY, D65_XY] {
+            out.lights = Some(lights.map(|l| [l.x, l.y]));
+        }
         Some(out)
     }
 
     /// [`Self::temp_tint`] for a neutral pair (see [`Self::from_neutral_pair`]).
-    fn pair_temp_tint(pair: [[f32; 3]; 2], q: [f64; 2]) -> Option<(f64, f64)> {
+    fn pair_temp_tint(pair: [[f32; 3]; 2], lights: [Xy; 2], q: [f64; 2]) -> Option<(f64, f64)> {
         let (pa, pd) = (log_point(pair[0]), log_point(pair[1]));
         let d = [pd[0] - pa[0], pd[1] - pa[1]];
         let len = d[0].hypot(d[1]);
@@ -417,7 +554,7 @@ impl KelvinPresets {
         let r = [q[0] - pa[0], q[1] - pa[1]];
         let along = (r[0] * t[0] + r[1] * t[1]) / len;
         let off = r[0] * n[0] + r[1] * n[1];
-        let ((ta, tint_a), (td, tint_d)) = (cct::xy_to_temp_tint(A_XY), cct::xy_to_temp_tint(D65_XY));
+        let ((ta, tint_a), (td, tint_d)) = (cct::xy_to_temp_tint(lights[0]), cct::xy_to_temp_tint(lights[1]));
         let ((u0, v0), (u1, v1)) = (locus_uv(ta), locus_uv(td));
         let tint_per_len = cct::TINT_SCALE * (u1 - u0).hypot(v1 - v0) / len;
         let mired = 1e6 / ta + along * (1e6 / td - 1e6 / ta);
@@ -432,7 +569,8 @@ impl KelvinPresets {
         }
         let q = log_point(wb_multipliers);
         if let Some(pair) = self.pair {
-            let (t, tint) = Self::pair_temp_tint(pair, q)?;
+            let lights = self.lights.map_or([A_XY, D65_XY], |l| l.map(|p| Xy::new(p[0], p[1])));
+            let (t, tint) = Self::pair_temp_tint(pair, lights, q)?;
             return Some((t, tint.clamp(-MAX_TINT, MAX_TINT)));
         }
         let last = self.points.len().saturating_sub(2);
@@ -487,6 +625,14 @@ pub fn as_shot_white(color: &ColorData, wb_multipliers: Option<[f32; 3]>) -> Opt
 mod tests {
     use super::*;
 
+    #[test]
+    fn retained_points_include_spare_capacity() {
+        let mut presets = a99m2();
+        let used = presets.points.len();
+        presets.points.reserve_exact(128);
+        assert!(presets.bytes() >= (used + 128) * std::mem::size_of::<(f32, [f32; 3])>());
+    }
+
     /// The ILCA-99M2's presets (every file of the body carries the same).
     fn a99m2() -> KelvinPresets {
         let g = |r: f32, b: f32| [r / 1024.0, 1.0, b / 1024.0];
@@ -498,6 +644,21 @@ mod tests {
             (8500.0, g(3136.0, 1300.0)),
         ])
         .unwrap()
+    }
+
+    #[test]
+    fn neutral_lights_read_back_and_reject_close_lights() {
+        let (warm, cool) = (cct::temp_tint_to_xy(3200.0, 0.0), cct::temp_tint_to_xy(5500.0, 0.0));
+        let (a, d) = ([1.0, 1.0, 2.4], [1.4, 1.0, 1.7]);
+        let p = KelvinPresets::from_neutral_lights([warm, cool], [a, d]).unwrap();
+        assert!((p.temp_tint(a).unwrap().0 - 3200.0).abs() < 40.0);
+        assert!((p.temp_tint(d).unwrap().0 - 5500.0).abs() < 40.0);
+        assert!(p.temp_tint(a).unwrap().0 < p.temp_tint([1.2, 1.0, 2.0]).unwrap().0);
+        // lights less than 300 K apart, or in the wrong order, make no line
+        assert_eq!(KelvinPresets::from_neutral_lights([cool, warm], [d, a]), None);
+        assert_eq!(KelvinPresets::from_neutral_lights([warm, cct::temp_tint_to_xy(3400.0, 0.0)], [a, d]), None);
+        // A and D65 as the lights are the plain pair
+        assert_eq!(KelvinPresets::from_neutral_lights([A_XY, D65_XY], [a, d]), KelvinPresets::from_neutral_pair(a, d));
     }
 
     #[test]
@@ -583,11 +744,11 @@ mod tests {
         assert_eq!(KelvinPresets::from_unordered([(5000.0, g(1400.0, 1400.0)), (6000.0, g(1500.0, 1300.0))]), None);
         assert_eq!(KelvinPresets::from_unordered(std::iter::empty()), None);
         // a stored curve with a repeated point (only deserializing can make one) reads without dividing by zero
-        let bad = KelvinPresets { points: vec![(5000.0, g(1400.0, 1400.0)); 3], pair: None };
+        let bad = KelvinPresets { points: vec![(5000.0, g(1400.0, 1400.0)); 3], pair: None, lights: None };
         assert_eq!(bad.temp_tint(g(1400.0, 1400.0)), None);
-        assert_eq!(KelvinPresets { points: vec![], pair: None }.temp_tint(g(1400.0, 1400.0)), None);
+        assert_eq!(KelvinPresets { points: vec![], pair: None, lights: None }.temp_tint(g(1400.0, 1400.0)), None);
         // and so does a stored neutral pair with equal endpoints
-        let same = KelvinPresets { points: vec![], pair: Some([[1.0, 1.0, 1.0]; 2]) };
+        let same = KelvinPresets { points: vec![], pair: Some([[1.0, 1.0, 1.0]; 2]), lights: None };
         assert_eq!(same.temp_tint(g(1400.0, 1400.0)), None);
     }
 
@@ -693,6 +854,11 @@ mod tests {
         for c in ["FUJIFILM X-T20", "DxO X-T2", "NIKON CORPORATION NIKON D200", "Canon Canon EOS 5D Mark III", "SONY ILCE-7M2", "SONY", ""] {
             assert_eq!(lightroom_scale(c), None, "{c}");
         }
+        // bodies covered by their brand: Sony's are curves through presets, the others neutral pairs or DNGs' matrices
+        assert_eq!(lightroom_scale("SONY DSC-RX10M4"), Some(PRESET_CURVE));
+        for c in ["Panasonic DC-G9M2", "LEICA CAMERA AG D-LUX 7", "Leica Camera AG LEICA M11", "RICOH PENTAX K-1 Mark II"] {
+            assert!(covers_camera(c) && lightroom_scale(c).is_none(), "{c}");
+        }
         // a DNG's make as its file writes it, in either case
         assert_eq!(lightroom_scale("Leica Camera AG LEICA M10").map(|s| s.kelvin_ratio), Some(0.976));
         assert_eq!(lightroom_scale("RICOH IMAGING COMPANY, LTD. PENTAX KP").map(|s| s.tint_offset), Some(15.0));
@@ -715,7 +881,7 @@ mod tests {
         for c in ["FUJIFILM X-T20", "Fujifilm X-T2", "FUJIFILM X100F", "FUJIFILM X-H1", "FUJIFILM X-Pro2", "FUJIFILM X-E3", "FUJIFILM X-A5"] {
             assert!(covers_camera(c), "{c}");
         }
-        for c in ["FUJIFILM X-T3", "FUJIFILM X-T30", "SONY X-T20", "FUJIFILM GFX 100"] {
+        for c in ["FUJIFILM X-T3", "FUJIFILM X-T30", "Canon X-T20", "FUJIFILM GFX 100"] {
             assert!(!covers_camera(c), "{c}");
         }
     }
@@ -737,18 +903,43 @@ mod tests {
             "SONY ILCA-77M2",
             "SONY SLT-A33",
             "ILCA-99M2",
+            "SONY ILCE-7M3",
+            "SONY DSC-RX10M4",
+            "Panasonic DC-G9M2",
+            "LEICA CAMERA AG D-LUX 7",
             "Sony ilca-99m2",
             "Canon Canon PowerShot G1 X Mark III",
             "Canon PowerShot G1 X Mark III",
+            "Canon EOS R7",
+            "Canon EOS DIGITAL REBEL XSi",
+            "RICOH PENTAX K-1 Mark II",
+            "PENTAX K-7",
+            "PENTAX K10D",
         ] {
             assert!(covers_camera(c), "{c}");
         }
-        for c in
-            ["SONY ILCE-7M3", "SONY DSC-RX10M4", "Canon SLT-A33", "", "SONY", "Canon Canon PowerShot G1 X Mark II", "SONY PowerShot G1 X Mark III"]
-        {
+        for c in [
+            "SONY DSC-R1",
+            "Sony DSC-R1",
+            "DSC-R1",
+            "NIKON Z6",
+            "Canon SLT-A33",
+            "",
+            "SONY",
+            "Canon Canon PowerShot G1 X Mark II",
+            "NIKON PowerShot G1 X Mark III",
+            "PENTAX *ist DS",
+            "PENTAX K100D Super",
+            "RICOH PENTAX K-3 Mark III Monochrome",
+            "PENTAX K-3 Mark III Monochrome",
+            "PENTAX Corporation PENTAX K110D",
+        ] {
             assert!(!covers_camera(c), "{c}");
         }
         assert!(covers(Some("SONY"), "ILCA-99M2") && covers(None, "ILCA-99M2") && !covers(Some("NIKON CORPORATION"), "ILCA-99M2"));
+        // the Pentax bodies before the K10D write no Kelvin presets, so they stay relative
+        assert!(!covers(Some("PENTAX Corporation"), "PENTAX *ist DS") && !covers(Some("PENTAX Corporation"), "PENTAX K110D"));
+        assert!(covers(Some("PENTAX Corporation"), "PENTAX K10D"));
     }
 
     /// Olympus and OM System bodies whose files carry the preset table are covered, under any of their makes; the older bodies

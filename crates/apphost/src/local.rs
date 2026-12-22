@@ -8,10 +8,56 @@ use serde::Serialize;
 /// The built-in places, by name and folder inside the home folder (`""`: the home folder).
 pub const BUILTIN: [(&str, &str); 4] = [("Pictures", "Pictures"), ("Desktop", "Desktop"), ("Downloads", "Downloads"), ("Home", "")];
 
-/// Whether two paths name the same folder, however they are spelled (separators, trailing
-/// slash, `.`/`..`, drive-letter case; see `lightcraft_catalog::query::folder_key`).
+/// Whether two paths name the same folder, however they are spelled. Local uses native path identity: the catalog's
+/// cross-platform normalization would reinterpret a literal backslash as a separator on Unix.
 pub fn same_folder(a: &str, b: &str) -> bool {
-    a == b || lightcraft_catalog::query::folder_key(a) == lightcraft_catalog::query::folder_key(b)
+    a == b || folder_key(a) == folder_key(b)
+}
+
+#[cfg(windows)]
+pub use lightcraft_catalog::query::{folder_key, folder_rest, folder_within};
+
+/// A folder's identity on this system: `.`, `..`, repeated and trailing separators resolved, a backslash kept as part
+/// of a name.
+#[cfg(not(windows))]
+pub fn folder_key(path: &str) -> String {
+    use std::path::{Component, Path, PathBuf};
+    // Keep the older aliases that have no native Unix root. A real Unix path
+    // starts with '/', so backslashes inside it are always literal.
+    if path.starts_with('\\') || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()) {
+        return lightcraft_catalog::query::folder_key(path);
+    }
+    let path = Path::new(path);
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if normal.file_name().is_some_and(|n| n != "..") => {
+                normal.pop();
+            }
+            Component::ParentDir if path.has_root() => {}
+            other => normal.push(other),
+        }
+    }
+    normal.to_string_lossy().into_owned()
+}
+
+/// The names below folder `root` that lead to `path`; `None` when `path` is not at or inside `root`.
+#[cfg(not(windows))]
+pub fn folder_rest(path: &str, root: &str) -> Option<Vec<String>> {
+    let root = folder_key(root);
+    if root.is_empty() {
+        return None;
+    }
+    let path = folder_key(path);
+    Some(std::path::Path::new(&path).strip_prefix(root).ok()?.iter().map(|part| part.to_string_lossy().into_owned()).collect())
+}
+
+/// Whether `path` is folder `root` or lies somewhere inside it.
+#[cfg(not(windows))]
+pub fn folder_within(path: &str, root: &str) -> bool {
+    let root = folder_key(root);
+    !root.is_empty() && std::path::Path::new(&folder_key(path)).starts_with(root)
 }
 
 /// `sub` inside `home`, joined with the platform's separator like the paths browsing gives back.
@@ -102,7 +148,6 @@ pub fn local_places_with_unlisted(
     hidden: &[String],
     unlisted: &[String],
 ) -> LocalPlaces {
-    use lightcraft_catalog::query::{folder_key, folder_within};
     let is_hidden = |p: &str| hidden.iter().any(|h| same_folder(h, p));
     let listed_below = |current: &str, root: &str| {
         folder_within(current, root) && !unlisted.iter().any(|h| !same_folder(h, root) && folder_within(current, h) && folder_within(h, root))
@@ -281,6 +326,16 @@ mod tests {
         }
         let l = local_places(builtin(), &[], Some("/home/example/Pictures/Trip"), None, &["/home/example".into()]);
         assert_eq!((names(&l.places), l.owner), (vec!["Pictures"], Some(0)));
+    }
+
+    /// A backslash is a letter of a Unix folder name, not a separator.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_backslash_in_a_unix_folder_name_is_literal() {
+        assert!(!same_folder("/photos/a\\b", "/photos/a/b"));
+        assert!(!folder_within("/photos/a\\b", "/photos/a"));
+        assert_eq!(folder_rest("/photos/./a\\b/", "/photos"), Some(vec!["a\\b".to_string()]));
+        assert!(same_folder("/photos/x/../a/", "/photos/a"));
     }
 
     #[test]

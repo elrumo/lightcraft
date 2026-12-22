@@ -1,26 +1,64 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use super::albums::refuse_photos;
 use super::dates::browse_all_photos;
-use super::rows::{INDENT_STEP, Inside, Row, Said, out_of_sight, tree_inside, tree_open, tree_toggle};
-use super::sections::header_h;
-use super::{Icon, KeywordNode, LibrarySource, LightcraftApp, SECTION_GAP, Sense, Tokens, heading, json, pos2, vec2};
+use super::rows::{
+    MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open_with, side_list, tree_inside, tree_open,
+};
+use super::sections::plain_header;
+use super::{KeywordNode, LightcraftApp, json};
+
+/// The id of the open state of the Server Folders row `path`.
+fn server_open_key(path: &str) -> egui::Id {
+    egui::Id::unique(("server-folder-open", path.to_string()))
+}
 
 /// The user's library folders on the sync server, as folders (photos found there in place): a
 /// click shows a folder's photos (and those below it), the triangle opens it. Under My Photos'
 /// rows, before the sections, while the server has any.
 pub(super) fn server_folders_section(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let t = Tokens::get(ui.ctx());
     let folders = app.caches.server_folders(&app.session.catalog);
     if folders.is_empty() {
         return;
     }
-    ui.add_space(SECTION_GAP);
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), header_h(ui)), Sense::hover());
-    heading(ui, pos2(r.left() + 18.0, r.center().y), "Server Folders", t.semibold(13.5), t.text_label);
-    server_folder_rows(app, ui, &folders, "", 0.0, None);
+    plain_header(ui, "Server Folders");
+    let mut rows = Vec::new();
+    flatten_server_folders(ui, &folders, "", 0, &mut rows, None);
+    let chosen = app.session.filter.server_folder.clone();
+    let spec = SideSpec::new("server-folders", crate::i18n::tr("Server Folders"), app.ui.show_counts).selected(chosen.as_deref());
+    let out = side_list(ui, spec, rows);
+    if let Some(path) = out.focused_key.clone() {
+        let target = if has_server_folders_in(&folders, &path) {
+            super::FocusedFolder::Branch { kind: "serverFolder", open_id: server_open_key(&path), key: path }
+        } else {
+            super::FocusedFolder::Leaf
+        };
+        super::set_focused_folder(ui.ctx(), target);
+    }
+    let mut request = None;
+    for event in out.events {
+        match event {
+            SideEvent::Open { key, open } => {
+                let all = ui.input(|i| i.modifiers.alt);
+                set_tree_open_with(ui, server_open_key(&key), open, all);
+            }
+            SideEvent::Activate(path) => {
+                // the whole library, narrowed to the folder (like By Date)
+                let sel = chosen.as_deref() == Some(path.as_str());
+                browse_all_photos(app, !sel);
+                let v = if sel { serde_json::Value::Null } else { json!(path) };
+                let _ = app.run("library.filter", json!({"serverFolder": v}));
+            }
+            SideEvent::Menu { key, at } => request = Some((key, MenuAt::Point(at))),
+        }
+    }
+    host_menu(ui, "server-folders", crate::i18n::tr("Server Folders"), out.response.as_ref(), request, |ui, path| {
+        server_folder_menu(app, ui, path);
+    });
 }
 
 /// The folders directly in `parent` (`""`: the library folders themselves).
-fn server_folder_children<'a>(all: &'a std::collections::BTreeMap<String, usize>, parent: &str) -> Vec<(&'a str, usize)> {
+fn server_folder_children<'a>(all: &'a BTreeMap<String, usize>, parent: &str) -> Vec<(&'a str, usize)> {
     let prefix = if parent.is_empty() { String::new() } else { format!("{parent}/") };
     all.range(prefix.clone()..)
         .take_while(|(k, _)| k.starts_with(&prefix))
@@ -29,123 +67,180 @@ fn server_folder_children<'a>(all: &'a std::collections::BTreeMap<String, usize>
         .collect()
 }
 
+/// Whether the server folder `path` has folders inside it.
+fn has_server_folders_in(all: &BTreeMap<String, usize>, path: &str) -> bool {
+    let prefix = format!("{path}/");
+    all.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
+}
+
+/// The rows of the server folders in `parent` and, for the open ones, of the folders inside them.
 /// `above`: what holds for these rows from the rows above them ([`tree_inside`]).
-fn server_folder_rows(
-    app: &mut LightcraftApp,
-    ui: &mut egui::Ui,
-    all: &std::collections::BTreeMap<String, usize>,
-    parent: &str,
-    indent: f32,
-    above: Option<Said>,
-) {
+fn flatten_server_folders(ui: &egui::Ui, all: &BTreeMap<String, usize>, parent: &str, depth: usize, rows: &mut Vec<SideRow>, above: Option<Said>) {
     for (path, count) in server_folder_children(all, parent) {
         let name = path.rsplit('/').next().unwrap_or(path);
-        let open_id = egui::Id::unique(("server-folder-open", path.to_string()));
-        let mut open = tree_open(ui, open_id, false, above);
-        let sel = app.session.filter.server_folder.as_deref() == Some(path);
-        let resp = Row::new(&format!("serverFolder:{path}"), Icon::Folder, name).count(Some(count)).selected(sel).indent(indent).show(app, ui);
-        let has_children = all.range(format!("{path}/")..).next().is_some_and(|(k, _)| k.starts_with(&format!("{path}/")));
+        let group = has_server_folders_in(all, path);
+        let open = group && tree_open(ui, server_open_key(path), false, above);
+        let mut row = SideRow::new(format!("serverFolder:{path}"), "folder", name)
+            .key(path)
+            .count(Some(count))
+            .depth(depth)
+            .tip(format!("{path} on the sync server (with the folders in it)"));
+        if group {
+            row = row.group(open, format!("serverFolderToggle:{path}"));
+        }
+        rows.push(row);
+        if open && depth < MAX_DEPTH {
+            flatten_server_folders(ui, all, path, depth + 1, rows, tree_inside(ui, server_open_key(path), above));
+        }
+    }
+}
+
+/// A server folder's context menu: its photos as an album, kept offline, or their originals fetched.
+fn server_folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
+    let ids = |c: &lightcraft_catalog::Catalog| -> Vec<u64> {
+        c.photos()
+            .filter(|p| !p.deleted && p.server_path.as_deref().is_some_and(|sp| lightcraft_catalog::query::in_server_folder(sp, path)))
+            .map(|p| p.id.0)
+            .collect()
+    };
+    if entry("server-folder", crate::i18n::tr("Create Album from Folder")).show(ui) {
+        let ids = ids(&app.session.catalog);
+        if let Ok(r) = app.run("album.create", json!({"name": path.rsplit('/').next().unwrap_or(path)})) {
+            let _ = app.run("album.addPhotos", json!({"id": r["id"], "ids": ids}));
+        }
+    }
+    if app.services.sync_exec.is_some() && app.session.sync_state().is_some() {
+        if entry("server-folder", crate::i18n::tr("Make Available Offline")).show(ui) {
+            let ids = ids(&app.session.catalog);
+            let _ = app.run("photo.makeAvailableOffline", json!({"ids": ids, "on": true}));
+        }
+        if entry("server-folder", crate::i18n::tr("Download Originals")).show(ui) {
+            let ids = ids(&app.session.catalog);
+            let _ = app.run("sync.downloadOriginals", json!({"ids": ids}));
+        }
+    }
+}
+
+/// The widget id of a keyword's row: `keyword:<path>`.
+fn row_id(path: &str) -> String {
+    format!("keyword:{path}")
+}
+
+/// Whether the keyword `path` is open: what the user last chose this session (leaves have no
+/// open state to look up).
+fn open_key(path: &str) -> egui::Id {
+    egui::Id::unique(("kw-open", path.to_lowercase()))
+}
+
+/// The rows of `nodes` and, for the open ones, of the keywords inside them; `paths` maps each
+/// row's key back to its keyword, and `branches` tracks which rows actually have children.
+fn flatten(
+    ui: &egui::Ui,
+    nodes: &[KeywordNode],
+    depth: usize,
+    rows: &mut Vec<SideRow>,
+    paths: &mut HashMap<String, String>,
+    branches: &mut HashSet<String>,
+    above: Option<Said>,
+) {
+    for n in nodes {
+        let id = row_id(&n.path);
+        let has_children = !n.children.is_empty();
+        let open = has_children && tree_open(ui, open_key(&n.path), false, above);
+        let inside = if has_children { tree_inside(ui, open_key(&n.path), above) } else { None };
+        let tip = keyword_tip(&n.path, has_children);
+        let mut row = SideRow::new(id.clone(), "pin", n.name.clone()).count(Some(n.count)).depth(depth).tip(tip);
         if has_children {
-            tree_toggle(ui, &resp, indent, open_id, &mut open, format!("serverFolderToggle:{path}"), name, Inside::OpensAndFolds);
+            row = row.group(open, format!("keywordToggle:{}", n.path));
+            branches.insert(id.clone());
         }
-        let resp = resp.on_hover_text(format!("{path} on the sync server (with the folders in it)"));
-        if resp.clicked() {
-            // the whole library, narrowed to the folder (like By Date)
-            if !sel && !matches!(app.session.source, LibrarySource::All) {
-                let _ = app.run("library.source", json!({"kind": "all"}));
-            }
-            let v = if sel { serde_json::Value::Null } else { json!(path) };
-            let _ = app.run("library.filter", json!({"serverFolder": v}));
+        paths.insert(id, n.path.clone());
+        rows.push(row);
+        if open && depth < MAX_DEPTH {
+            flatten(ui, &n.children, depth + 1, rows, paths, branches, inside);
         }
-        resp.context_menu(|ui| {
-            let ids = |c: &lightcraft_catalog::Catalog| -> Vec<u64> {
-                c.photos()
-                    .filter(|p| !p.deleted && p.server_path.as_deref().is_some_and(|sp| lightcraft_catalog::query::in_server_folder(sp, path)))
-                    .map(|p| p.id.0)
-                    .collect()
-            };
-            if ui.button(crate::i18n::tr("Create Album from Folder")).clicked() {
-                let ids = ids(&app.session.catalog);
-                if let Ok(r) = app.run("album.create", json!({"name": name})) {
-                    let _ = app.run("album.addPhotos", json!({"id": r["id"], "ids": ids}));
-                }
-            }
-            if app.services.sync_exec.is_some() && app.session.sync_state().is_some() {
-                if ui.button(crate::i18n::tr("Make Available Offline")).clicked() {
-                    let ids = ids(&app.session.catalog);
-                    let _ = app.run("photo.makeAvailableOffline", json!({"ids": ids, "on": true}));
-                }
-                if ui.button(crate::i18n::tr("Download Originals")).clicked() {
-                    let ids = ids(&app.session.catalog);
-                    let _ = app.run("sync.downloadOriginals", json!({"ids": ids}));
-                }
-            }
-        });
-        let inside = tree_inside(ui, open_id, above);
-        crate::motion::fold(ui, open_id, open, |ui| server_folder_rows(app, ui, all, path, indent + 16.0, inside));
     }
 }
 
 /// "Keywords": the library's keyword tree with photo counts (`a|b|c` keywords nest). A click
 /// filters the grid by the keyword (children included), the triangle opens a level, and the
 /// context menu renames, merges or deletes the keyword across the library.
-pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[KeywordNode], indent: f32, above: Option<Said>) {
-    for n in nodes {
-        // leaves (most keywords) have no open state to look up
-        let open_id = (!n.children.is_empty()).then(|| egui::Id::unique(("kw-open", n.path.to_lowercase())));
-        let mut open = open_id.is_some_and(|k| tree_open(ui, k, false, above));
-        let id = format!("keyword:{}", n.path);
-        if !out_of_sight(app, ui, &id, &n.name, Some(n.count), indent, false) {
-            keyword_row(app, ui, n, &id, indent, open_id, &mut open);
-        }
-        if let Some(open_id) = open_id {
-            let inside = tree_inside(ui, open_id, above);
-            crate::motion::fold(ui, open_id, open, |ui| keyword_rows(app, ui, &n.children, indent + INDENT_STEP, inside));
+pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[KeywordNode]) {
+    let chosen = app.session.filter.keyword.clone();
+    let mut rows = Vec::new();
+    let mut paths = HashMap::new();
+    let mut branches = HashSet::new();
+    flatten(ui, nodes, 0, &mut rows, &mut paths, &mut branches, None);
+    // the chosen keyword's row, however its path is cased
+    let selected = rows
+        .iter()
+        .find(|row| paths.get(&row.key).zip(chosen.as_deref()).is_some_and(|(path, k)| k.eq_ignore_ascii_case(path)))
+        .map(|row| row.key.clone());
+    let spec = SideSpec::new("keywords", crate::i18n::tr("Keywords"), app.ui.show_counts).selected(selected.as_deref());
+    let out = side_list(ui, spec, rows);
+    if let Some(key) = out.focused_key.as_deref() {
+        let target = paths
+            .get(key)
+            .filter(|_| branches.contains(key))
+            .map(|path| super::FocusedFolder::Branch { kind: "keyword", key: path.clone(), open_id: open_key(path) })
+            .unwrap_or(super::FocusedFolder::SectionLeaf(super::SidebarSection::Keywords));
+        super::set_focused_folder(ui.ctx(), target);
+    }
+    let mut request = None;
+    for event in &out.events {
+        match event {
+            SideEvent::Open { key, open } => {
+                if let Some(path) = paths.get(key) {
+                    // Alt-click opens or folds every keyword inside this one, and says so once for all of them
+                    let all = ui.input(|i| i.modifiers.alt);
+                    set_tree_open_with(ui, open_key(path), *open, all);
+                }
+            }
+            SideEvent::Activate(key) => {
+                let Some(path) = paths.get(key) else { continue };
+                let sel = selected.as_deref() == Some(key.as_str());
+                let v = if sel { serde_json::Value::Null } else { json!(path) };
+                browse_all_photos(app, !sel);
+                let _ = app.run("library.filter", json!({"keyword": v}));
+            }
+            SideEvent::Menu { key, at } => request = Some((key.clone(), MenuAt::Point(*at))),
         }
     }
+    for row in &out.shown {
+        refuse_photos(
+            app,
+            ui,
+            row.rect,
+            crate::i18n::tr("Add keywords in the Keyword List"),
+            crate::i18n::tr("Give photos a keyword in the Keyword List (Window → Keywords, K): drop them on it there"),
+        );
+    }
+    host_menu(ui, "keywords", crate::i18n::tr("Keyword"), out.response.as_ref(), request, |ui, key| {
+        let Some(path) = paths.get(key) else { return };
+        keyword_menu(app, ui, path);
+    });
 }
 
-/// One drawn row of [`keyword_rows`]; `open_id` and `open` are its triangle's when it has rows inside it.
-fn keyword_row(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &KeywordNode, id: &str, indent: f32, open_id: Option<egui::Id>, open: &mut bool) {
-    let sel = app.session.filter.keyword.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(&n.path));
-    let resp = Row::new(id, Icon::Tag, &n.name).count(Some(n.count)).selected(sel).indent(indent).show(app, ui);
-    refuse_photos(
-        app,
-        ui,
-        &resp,
-        crate::i18n::tr("Add keywords in the Keyword List"),
-        crate::i18n::tr("Give photos a keyword in the Keyword List (Window → Keywords, K): drop them on it there"),
-    );
-    if let Some(k) = open_id {
-        // (no keyword inside it has keywords of its own: there is nothing inside it to say of)
-        let inside = if n.children.iter().any(|c| !c.children.is_empty()) { Inside::OpensAndFolds } else { Inside::Alone };
-        tree_toggle(ui, &resp, indent, k, open, format!("keywordToggle:{}", n.path), &n.name, inside);
+/// A keyword's context menu: give or take the keyword on the selected photos, and rename, merge or
+/// delete it across the library.
+fn keyword_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
+    let has_sel = app.session.active().is_some();
+    if entry("keyword", crate::i18n::tr("Add to Selected Photos")).enabled(has_sel).show(ui) {
+        let _ = app.run("photo.setMeta", json!({"addKeywords": [path]}));
     }
-    let resp = resp.on_hover_text(keyword_tip(&n.path, !n.children.is_empty()));
-    if resp.clicked() {
-        let v = if sel { serde_json::Value::Null } else { json!(n.path) };
-        browse_all_photos(app, !sel);
-        let _ = app.run("library.filter", json!({"keyword": v}));
+    if entry("keyword", crate::i18n::tr("Remove from Selected Photos")).enabled(has_sel).show(ui) {
+        let _ = app.run("photo.setMeta", json!({"removeKeywords": [path]}));
     }
-    crate::widgets::context_menu(&resp, |ui| {
-        let has_sel = app.session.active().is_some();
-        if ui.add_enabled(has_sel, egui::Button::new(crate::i18n::tr("Add to Selected Photos"))).clicked() {
-            let _ = app.run("photo.setMeta", json!({"addKeywords": [n.path]}));
-        }
-        if ui.add_enabled(has_sel, egui::Button::new(crate::i18n::tr("Remove from Selected Photos"))).clicked() {
-            let _ = app.run("photo.setMeta", json!({"removeKeywords": [n.path]}));
-        }
-        ui.separator();
-        if ui.button(crate::i18n::tr("Rename Keyword…")).clicked() {
-            app.ui.dialog = Some(crate::state::Dialog::RenameKeyword { from: n.path.clone(), to: n.path.clone() });
-        }
-        if ui.button(crate::i18n::tr("Merge into…")).clicked() {
-            app.ui.dialog = Some(crate::state::Dialog::MergeKeywords { from: vec![n.path.clone()], into: String::new() });
-        }
-        if ui.button(crate::i18n::tr("Delete Keyword")).clicked() {
-            let _ = app.run("keyword.delete", json!({"keyword": n.path}));
-        }
-    });
+    rule(ui);
+    if entry("keyword", crate::i18n::tr("Rename Keyword…")).show(ui) {
+        app.ui.dialog = Some(crate::state::Dialog::RenameKeyword { from: path.to_string(), to: path.to_string() });
+    }
+    if entry("keyword", crate::i18n::tr("Merge into…")).show(ui) {
+        app.ui.dialog = Some(crate::state::Dialog::MergeKeywords { from: vec![path.to_string()], into: String::new() });
+    }
+    if entry("keyword", crate::i18n::tr("Delete Keyword")).show(ui) {
+        let _ = app.run("keyword.delete", json!({"keyword": path}));
+    }
 }
 
 /// A keyword row's hover text, on one line like the row's name (a path holding line breaks must not

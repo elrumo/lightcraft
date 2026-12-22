@@ -243,7 +243,13 @@ fn set_pack(s: &mut Session, p: &Value) -> Result<Value> {
                     if profiles.iter().any(|x| x.id == pid) {
                         failed.push(json!([file_name, format!("the profile `{display}` is in the pack already")]));
                     } else {
-                        profiles.push(LutProfile { id: pid.clone(), name: display, group: group.clone(), file: f.to_string_lossy().to_string() });
+                        profiles.push(LutProfile {
+                            id: pid.clone(),
+                            name: display,
+                            group: group.clone(),
+                            file: f.to_string_lossy().to_string(),
+                            look: None,
+                        });
                         registered.push((pid, f.clone()));
                     }
                 }
@@ -275,7 +281,7 @@ fn set_pack(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(file) = file.as_str().filter(|f| !f.is_empty()) else {
             // (its table is not on this device: known, and asked for by `pack.needed`, like an absent look)
             if !profiles.iter().chain(&aliases).any(|x| x.id == pid) {
-                aliases.push(LutProfile { id: pid, name: alias.clone(), group: group.clone(), file: String::new() });
+                aliases.push(LutProfile { id: pid, name: alias.clone(), group: group.clone(), file: String::new(), look: None });
             }
             continue;
         };
@@ -285,7 +291,7 @@ fn set_pack(s: &mut Session, p: &Value) -> Result<Value> {
         if !usable {
             failed.push(json!([alias, "the alias's table is not a readable .cube file"]));
         } else if !profiles.iter().chain(&aliases).any(|x| x.id == pid) {
-            aliases.push(LutProfile { id: pid.clone(), name: alias.clone(), group: group.clone(), file: file.to_string() });
+            aliases.push(LutProfile { id: pid.clone(), name: alias.clone(), group: group.clone(), file: file.to_string(), look: None });
             registered.push((pid, path.to_path_buf()));
         }
     }
@@ -297,7 +303,7 @@ fn set_pack(s: &mut Session, p: &Value) -> Result<Value> {
         if name.trim().is_empty() || profiles.iter().chain(&aliases).any(|x| x.id == pid) {
             continue;
         }
-        profiles.push(LutProfile { id: pid, name: name.to_string(), group: group.clone(), file: String::new() });
+        profiles.push(LutProfile { id: pid, name: name.to_string(), group: group.clone(), file: String::new(), look: None });
         absent += 1;
     }
     // a look is called what the pack's preset that sets it is called (a name of the pack's own, or one a server gave it): the

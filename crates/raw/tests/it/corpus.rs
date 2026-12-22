@@ -12,27 +12,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn corpus_root() -> PathBuf {
-    std::env::var_os("LIGHTCRAFT_CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+    std::env::var_os("LIGHTCRAFT_CORPUS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
 }
 
 /// Variants known not to decode yet (see the crate docs): matched against the lower-case file name.
 const KNOWN_UNSUPPORTED: &[&str] = &[
-    "cr3-",           // Unverified CRX coding variants; exact supported cases live in cr3_corpus.rs.
-    "orf-olympus-em", // Olympus compressed ORF
-    ".ori",           // OM Digital Solutions High Res / Pro Capture originals: the compressed ORF coding
-    // compressed ORFs of older bodies, pinned for their JPEG, lens and aspect frame (olympus_preview_corpus.rs)
-    "orf-olympus-e-30.",
-    "orf-olympus-e-3.",
-    "orf-olympus-e-p2.",
-    "orf-olympus-e-m10-mark-iv.",
-    "orf-olympus-tg-6.",
-    // compressed ORFs shot at a stated temperature, pinned for their preset table (olympus_kelvin_corpus.rs)
-    "orf-olympus-e-p3.",
-    "orf-olympus-e-pl6.",
-    "orf-olympus-e-pl7.",
-    "orf-olympus-e-m10-mark-iiis.",
-    "orf-olympus-e-pl10.",
-    "orf-om-system-om-5.",
+    "cr3-",                       // Unverified CRX coding variants; exact supported cases live in cr3_corpus.rs.
     "-he.nef",                    // Nikon High Efficiency (HE / HE★) NEF, issue #193
     "sraw",                       // Canon sRAW / mRAW
     "crw-canon-powershot-g5.crw", // Canon PowerShot G5 CRW: entropy coding anomaly (craft-libs crates/crw/clean-room/02-crw-format.md §4)

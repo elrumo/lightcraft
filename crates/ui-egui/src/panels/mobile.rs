@@ -633,7 +633,7 @@ fn all_commands(app: &LightcraftApp) -> Vec<(String, String, String, Value, bool
                     let shown = crate::menubar::display_item_label(id, params, label).to_string();
                     out.push((path.to_string(), shown, id.clone(), params.clone(), *enabled, *checked));
                 }
-                crate::menubar::MenuNode::Submenu { label, children } if depth < 6 => {
+                crate::menubar::MenuNode::Submenu { label, children, .. } if depth < 6 => {
                     walk(&format!("{path} › {}", crate::i18n::tr(label)), children, out, depth + 1);
                 }
                 _ => {}

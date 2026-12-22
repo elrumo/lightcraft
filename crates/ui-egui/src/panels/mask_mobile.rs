@@ -332,13 +332,13 @@ fn mask_column(app: &mut LightcraftApp, ctx: &egui::Context, canvas: Rect) {
             }
             // its parts, then ± (add to it or take away from it)
             for (k, c) in m.components.iter().enumerate() {
-                let (kind, icon) = masking::kind_label(&c.shape);
+                let icon = masking::kind_label(&c.shape).1;
                 let badge = match c.op {
                     MaskOp::Add => None,
                     MaskOp::Subtract => Some("−"),
                     MaskOp::Intersect => Some("∩"),
                 };
-                let name = c.name.clone().unwrap_or_else(|| crate::i18n::tr(kind).to_string());
+                let name = masking::component_label(c);
                 let resp = tile(ui, &t, &format!("component:{k}"), &name, icon, PART_TILE, false, true, badge);
                 if resp.clicked() {
                     haptics::tap(ctx, Haptic::Selection);
@@ -503,7 +503,7 @@ pub fn menus(app: &mut LightcraftApp, ctx: &egui::Context) {
     });
     let k = ctx.data(|d| d.get_temp::<usize>(Id::unique("mask-comp-menu"))).unwrap_or(0);
     let comp = mask.as_ref().and_then(|m| m.components.get(k).map(|c| (m.id, m.components.len(), c.clone())));
-    let comp_name = comp.as_ref().map(|(_, _, c)| c.name.clone().unwrap_or_else(|| crate::i18n::tr(masking::kind_label(&c.shape).0).to_string()));
+    let comp_name = comp.as_ref().map(|(_, _, c)| masking::component_label(c));
     mobile::actions(ctx, "maskComp", comp_name.as_deref(), |ui| {
         let Some((mid, n, c)) = &comp else { return };
         let run = |app: &mut LightcraftApp, p: serde_json::Value| {

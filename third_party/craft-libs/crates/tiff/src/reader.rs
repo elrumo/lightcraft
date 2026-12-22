@@ -633,24 +633,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_directory_read_whole_has_a_next_pointer() {
-        // the comparison itself, on every target: a declared count past u32::MAX never matches a small read count
-        for (declared, read, whole) in [
-            (0, 0, true),
-            (1, 1, true),
-            (8192, 8192, true),
-            (8193, 8192, false),
-            (1, 0, false),
-            ((1 << 32) + 1, 1, false),
-            ((2 << 32) + 1, 1, false),
-            ((1 << 63) + 1, 1, false),
-            (u64::MAX, 1, false),
-        ] {
-            assert_eq!(reads_every_entry(declared, read), whole, "{declared} declared, {read} read");
-        }
-    }
-
-    #[test]
     fn a_bigtiff_count_past_u32_max_never_follows_the_next_pointer() {
         // the whole chain: on 32-bit targets (wasm32) the old cast truncated these counts to 1 and followed the pointer
         for order in [ByteOrder::Little, ByteOrder::Big] {
@@ -666,38 +648,6 @@ mod tests {
             assert_eq!(whole.ifds.len(), 2, "{order:?}");
             assert_eq!(whole.ifds[1].u64(0x0101), Some(8));
         }
-    }
-
-    #[test]
-    fn directory_positions_never_overflow() {
-        // a hand-built layout the reader never produces: the iterator stops instead of overflowing
-        let hostile = DirectoryEntries { table: usize::MAX, read: 2, declared: 2, entry_size: 12 };
-        assert_eq!(hostile.positions().collect::<Vec<_>>(), vec![usize::MAX]);
-        assert_eq!(hostile.positions().nth(1), None);
-        let wide = DirectoryEntries { table: usize::MAX - 30, read: 4, declared: 4, entry_size: 12 };
-        assert_eq!(wide.positions().collect::<Vec<_>>(), vec![usize::MAX - 30, usize::MAX - 18, usize::MAX - 6]);
-        // a directory read from data lists its entries
-        let mut data = Vec::new();
-        ByteOrder::Little.put_u16(&mut data, 2);
-        data.extend([0; 24]);
-        let dir = directory_entries(&data, 0, ByteOrder::Little, false, 8192).unwrap();
-        assert_eq!(dir.positions().collect::<Vec<_>>(), vec![2, 14]);
-    }
-
-    #[test]
-    fn a_bigtiff_directory_declaring_u64_max_entries_parses_without_overflow() {
-        // 44 bytes: BigTIFF header (first IFD at 16), an entry count of u64::MAX, one 20-byte entry
-        let mut data = b"II\x2b\x00\x08\x00\x00\x00".to_vec();
-        data.extend(16u64.to_le_bytes());
-        data.extend(u64::MAX.to_le_bytes());
-        data.extend(0x0100u16.to_le_bytes());
-        data.extend(3u16.to_le_bytes());
-        data.extend(1u64.to_le_bytes());
-        data.extend([8, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(data.len(), 44);
-        let tiff = Tiff::parse(&data).unwrap();
-        assert_eq!(tiff.ifds.len(), 1);
-        assert_eq!(tiff.ifds[0].u64(0x0100), Some(8));
     }
     #[test]
     fn overlapping_ifd_tables_hit_entry_cap_instead_of_amplifying() {
@@ -722,6 +672,22 @@ mod tests {
 
         let tiff = Tiff::parse(&data).unwrap();
         assert_eq!(tiff.ifds.len(), 8, "8 IFDs parsed, 9th rejected by max_entries_total before allocation");
+    }
+
+    #[test]
+    fn a_bigtiff_directory_declaring_u64_max_entries_parses_without_overflow() {
+        // 44 bytes: BigTIFF header (first IFD at 16), an entry count of u64::MAX, one 20-byte entry
+        let mut data = b"II\x2b\x00\x08\x00\x00\x00".to_vec();
+        data.extend(16u64.to_le_bytes());
+        data.extend(u64::MAX.to_le_bytes());
+        data.extend(0x0100u16.to_le_bytes());
+        data.extend(3u16.to_le_bytes());
+        data.extend(1u64.to_le_bytes());
+        data.extend([8, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(data.len(), 44);
+        let tiff = Tiff::parse(&data).unwrap();
+        assert_eq!(tiff.ifds.len(), 1);
+        assert_eq!(tiff.ifds[0].u64(0x0100), Some(8));
     }
 
     #[test]
@@ -783,5 +749,39 @@ mod tests {
         assert_eq!(exif.u64(0x9000), Some(1));
         let gps = tiff.ifds[0].gps.as_ref().expect("GPS child present");
         assert_eq!(gps.u64(0x0000), Some(1));
+    }
+
+    #[test]
+    fn directory_positions_never_overflow() {
+        // a hand-built layout the reader never produces: the iterator stops instead of overflowing
+        let hostile = DirectoryEntries { table: usize::MAX, read: 2, declared: 2, entry_size: 12 };
+        assert_eq!(hostile.positions().collect::<Vec<_>>(), vec![usize::MAX]);
+        assert_eq!(hostile.positions().nth(1), None);
+        let wide = DirectoryEntries { table: usize::MAX - 30, read: 4, declared: 4, entry_size: 12 };
+        assert_eq!(wide.positions().collect::<Vec<_>>(), vec![usize::MAX - 30, usize::MAX - 18, usize::MAX - 6]);
+        // a directory read from data lists its entries
+        let mut data = Vec::new();
+        ByteOrder::Little.put_u16(&mut data, 2);
+        data.extend([0; 24]);
+        let dir = directory_entries(&data, 0, ByteOrder::Little, false, 8192).unwrap();
+        assert_eq!(dir.positions().collect::<Vec<_>>(), vec![2, 14]);
+    }
+
+    #[test]
+    fn only_a_directory_read_whole_has_a_next_pointer() {
+        // the comparison itself, on every target: a declared count past u32::MAX never matches a small read count
+        for (declared, read, whole) in [
+            (0, 0, true),
+            (1, 1, true),
+            (8192, 8192, true),
+            (8193, 8192, false),
+            (1, 0, false),
+            ((1 << 32) + 1, 1, false),
+            ((2 << 32) + 1, 1, false),
+            ((1 << 63) + 1, 1, false),
+            (u64::MAX, 1, false),
+        ] {
+            assert_eq!(reads_every_entry(declared, read), whole, "{declared} declared, {read} read");
+        }
     }
 }

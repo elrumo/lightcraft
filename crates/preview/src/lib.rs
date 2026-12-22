@@ -25,7 +25,7 @@ pub use disk::{DiskCache, WriteGate, decode_jpeg, encode_jpeg, jpeg_dims};
 pub use hash::{ContentHasher, Hash128, Hasher128, KnownHashes, content_hash, content_is, file_is, hash_bytes, read_file_into, read_into};
 use lightcraft_raster::Rgba8;
 pub use lru::{Lru, next_tick};
-pub use pool::JobPool;
+pub use pool::{JobPool, Wake};
 
 /// Images that deferred disk writes ([`PreviewCache::put_deferred`]) may hold waiting for the writer, in bytes. A
 /// write that would go past it is skipped (the image stays in memory; a later render writes it), so renders that

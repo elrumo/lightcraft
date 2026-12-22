@@ -2,7 +2,7 @@
 
 #[cfg(feature = "dng")]
 use crate::unpack::inflate;
-use crate::unpack::{f16_to_f32, f24_to_f32, read_u16s, undo_diff_u16, undo_float_predictor, unpack_lsb, unpack_msb, unpack_words32_msb};
+use crate::unpack::{f16_to_f32, f24_to_f32, read_u16s, undo_diff_u16, undo_float_predictor, unpack_lsb, unpack_msb, unpack_words32_msb_with};
 use crate::{Limits, RawData, RawError, Result, dctjpeg, ljpeg};
 use craft_tiff::image::{Chunk, ImageInfo, chunk_bytes};
 use craft_tiff::{ByteOrder, tags::compression as comp};
@@ -18,8 +18,8 @@ pub enum Packing {
     Lsb,
     /// Each sample stored in 16 bits in file byte order, regardless of `bits`.
     Word16,
-    /// MSB-first bit stream inside 32-bit words stored in file byte order ([`unpack_words32_msb`]); rows start on a
-    /// word boundary.
+    /// MSB-first bit stream inside 32-bit words stored in file byte order ([`unpack_words32_msb_with`](crate::unpack::unpack_words32_msb_with));
+    /// rows start on a word boundary.
     Words32Msb,
 }
 
@@ -708,6 +708,7 @@ fn unpack_chunk(
         return Err(RawError::Unsupported("floating-point predictor on integer data".into()));
     }
     let mut out = vec![0u16; row_n * ch];
+    let mut words = Vec::new();
     let (row_bytes, kind) = match (bits, packing) {
         (8, _) => (row_n, 0),
         (16, _) | (_, Packing::Word16) => (row_n * 2, 1),
@@ -723,7 +724,7 @@ fn unpack_chunk(
             0 => row.iter_mut().zip(s).for_each(|(o, &b)| *o = b as u16),
             1 => read_u16s(s, order, row),
             2 => unpack_msb(s, bits, row),
-            4 => unpack_words32_msb(s, order, bits, row),
+            4 => unpack_words32_msb_with(s, order, bits, row, &mut words),
             _ => unpack_lsb(s, bits, row),
         }
         if factor > 0 {

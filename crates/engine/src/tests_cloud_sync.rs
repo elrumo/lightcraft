@@ -437,7 +437,7 @@ fn two_devices_share_photos_edits_and_files() {
     assert_eq!(album_id >> 32, u64::from(b.sync_state().unwrap().config.space));
 
     // the active photo's smart preview comes down for the loupe
-    assert!(smart_dir.join(crate::smart::file_name(b.catalog.photo(ids[1]).unwrap())).exists());
+    assert!(smart_dir.join(crate::smart::synced_file_name(b.catalog.photo(ids[1]).unwrap())).exists());
     // and an original on request: the photo then points at the downloaded file (here only); asked by id with nothing
     // selected, as an export waits for the originals of the photos it names
     b.selection = crate::Selection::default();
@@ -882,7 +882,7 @@ fn pixel_commands_read_the_preview_when_the_original_is_not_here() {
     // (kept offline, not opened: an open photo's original comes down too)
     b.sync_offline(&[], &[ids[0]], true).unwrap();
     sync(&mut b, &mut f);
-    let smart = std::fs::read(root.join("b/Smart Previews").join(crate::smart::file_name(b.catalog.photo(ids[0]).unwrap()))).unwrap();
+    let smart = std::fs::read(root.join("b/Smart Previews").join(crate::smart::synced_file_name(b.catalog.photo(ids[0]).unwrap()))).unwrap();
     // the browser: no previews folder, and no decoder for the original, which isn't in memory
     b.media.smart_dir = None;
     assert!(b.source_now(ids[0], SourceLevel::Thumb).is_err(), "nothing to read without the preview");
@@ -999,7 +999,7 @@ fn a_browser_exports_from_the_preview_and_says_what_to_do_beyond_its_size() {
     // (kept offline, not opened: an open photo's original comes down too)
     b.sync_offline(&[], &[ids[0]], true).unwrap();
     sync(&mut b, &mut f);
-    let smart = std::fs::read(root.join("b/Smart Previews").join(crate::smart::file_name(b.catalog.photo(ids[0]).unwrap()))).unwrap();
+    let smart = std::fs::read(root.join("b/Smart Previews").join(crate::smart::synced_file_name(b.catalog.photo(ids[0]).unwrap()))).unwrap();
     // the browser: no previews folder, no originals in its storage, the preview in memory
     b.media.smart_dir = None;
     b.sync_store = Some(crate::cloud_sync::BrowserStore { prefix: "proxies/".into(), ..Default::default() });
@@ -2366,6 +2366,34 @@ fn lut_profiles_travel_with_their_files() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A profile read from XMP is not shared: it is not offered to the server, and the server's list (LUTs only) neither
+/// removes it nor deletes its file.
+#[test]
+fn a_profile_read_from_xmp_stays_when_the_servers_luts_arrive() {
+    let mut f = Fake::new();
+    let (mut a, mut b, root) = two_devices("docs-look", &mut f);
+    let cube = root.join("Warm.cube");
+    std::fs::write(&cube, CUBE).unwrap();
+    a.execute("profile.import", &json!({"paths": [cube.to_string_lossy()]})).unwrap();
+    let file = root.join("kept.xmp");
+    std::fs::write(&file, "x").unwrap();
+    let look = crate::cmd::lut_profiles::LutProfile {
+        id: "lut:my-look".into(),
+        name: "My Look".into(),
+        group: "Looks".into(),
+        file: file.to_string_lossy().to_string(),
+        look: Some(crate::cmd::lut_profiles::LookInfo::default()),
+    };
+    b.lut_profiles.push(look.clone());
+    sync(&mut a, &mut f);
+    sync(&mut b, &mut f);
+    sync(&mut a, &mut f);
+    assert_eq!(b.lut_profiles.len(), 2, "{:?}", b.lut_profiles);
+    assert!(b.lut_profiles.contains(&look) && file.exists());
+    assert_eq!(a.lut_profiles.len(), 1, "{:?}", a.lut_profiles);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A LUT imported as a `.3dl` travels as the `.cube` it was converted to, and so does a 65-point table (7.4 MB: over the
 /// old 4 MiB limit, under the new one).
 #[test]
@@ -2387,7 +2415,7 @@ fn converted_and_big_luts_travel() {
         assert_eq!(std::fs::read_to_string(&on_b.file).unwrap(), std::fs::read_to_string(&on_a.file).unwrap(), "{}", on_a.id);
         assert!(on_b.file.ends_with(".cube"));
     }
-    let v = lightcraft_pipeline::lut::get(&b.lut_profiles[0].id).unwrap().apply([0.2, 0.5, 0.9]);
+    let v = b.media.imported_profiles.lut(&b.lut_profiles[0].id).unwrap().apply([0.2, 0.5, 0.9]);
     assert!((v[0] - 0.2).abs() < 0.01 && (v[2] - 0.9).abs() < 0.01, "{v:?}");
     let _ = std::fs::remove_dir_all(&root);
 }

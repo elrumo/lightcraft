@@ -34,6 +34,8 @@ pub struct RenderJob {
     pub stages: Option<Arc<StageCache>>,
     /// Keep a full-quality result here as the photo's view preview ([`crate::Session::loupe_job`]).
     pub view_cache: Option<(Arc<PreviewCache>, Hash128)>,
+    /// The original's keys in [`Self::cache`] and [`Self::view_cache`] ([`OriginalKeys`]).
+    pub original_keys: OriginalKeys,
     /// Render for this monitor profile ([`Self::with_display`]).
     pub display: Option<Arc<crate::display::Display>>,
     /// Render the HDR picture beside the 8-bit one ([`Self::with_hdr_display`]).
@@ -59,6 +61,16 @@ pub struct RenderJob {
     pub ai_defringe: Option<crate::aidefringe::ForRender>,
     /// A bounded diagnostic at a Tone Curve input, never a cached photo render.
     pub curve_input: Option<lightcraft_pipeline::curve_input::CurveInput>,
+    /// Set for a grid thumbnail: when this says the job's original is online only ([`crate::cloud_files`]), only a
+    /// picture already kept (the thumbnail cache) may answer the job and the original is never read, since reading it
+    /// makes the cloud client download it ([`crate::Session::thumb_job`]). It is asked on the worker, and only
+    /// when no picture is kept, so the grid's thread never looks at a file.
+    pub cache_only: Option<CacheOnly>,
+    /// Gates reuse of a cached view through the display fit: when set, a view that only covers
+    /// [`Self::display_fit`] serves the job if its long edge also reaches this many pixels (within
+    /// [`VIEW_REUSE_SLACK`]). It doesn't change [`Self::request`] or the size rendered
+    /// ([`Self::with_source_edge`]).
+    pub source_edge: Option<usize>,
     /// A double exposure's layers ([`lightcraft_develop::ExposureLayer`]): each one's photo rendered by a job of its
     /// own and drawn over this job's picture, bottom to top ([`crate::Session`] builds them with the job). Empty for
     /// every other photo.
@@ -113,6 +125,37 @@ fn composite_layers(rendered: &mut Rendered, layers: &[LayerJob], request: &Rend
     rendered.histogram = Histogram::of_srgb8(&rendered.image);
 }
 
+/// The original's keys while this job's keys are salted for an offline Smart Preview; read first, never written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OriginalKeys {
+    pub cache: Option<Hash128>,
+    pub view: Option<Hash128>,
+}
+
+/// Whether the file at a path is online only ([`crate::cloud_files::path_is_placeholder`]).
+pub type OnlineOnlyCheck = fn(&std::path::Path) -> bool;
+
+/// What a grid thumbnail job needs to leave an online-only original unread ([`RenderJob::cache_only`]).
+#[derive(Clone, Copy)]
+pub struct CacheOnly {
+    /// Whether the original is online only.
+    pub check: OnlineOnlyCheck,
+    /// The job's key in the thumbnail cache at the largest size, which Build Previews keeps: shrunk, it answers a
+    /// job for a smaller size whose own picture is not kept.
+    pub larger: Option<Hash128>,
+}
+
+impl CacheOnly {
+    /// The picture kept at the larger size, shrunk to `edge`.
+    pub fn kept_larger(&self, cache: &PreviewCache, edge: usize) -> Option<Rgba8> {
+        let img = cache.get(self.larger?)?;
+        fit_cached(&img, edge, edge)
+    }
+}
+
+/// Why a [`RenderJob::cache_only`] job without a kept picture has none.
+pub const ONLINE_ONLY: &str = "the original is online only; it isn't downloaded for a thumbnail";
+
 /// `img` shrunk to fit `max_w × max_h` with a Lanczos filter (see [`RenderJob::display_fit`]).
 pub fn fit_for_display(img: &Rgba8, max_w: usize, max_h: usize) -> Rgba8 {
     use lightcraft_raster::resample::{Filter, fit};
@@ -164,6 +207,16 @@ pub struct RenderResult {
 }
 
 impl RenderJob {
+    /// Where the job's thumbnail may already be: under the original's key (see [`OriginalKeys`]), then its own.
+    pub(crate) fn cache_reads(&self) -> impl Iterator<Item = (&Arc<PreviewCache>, Hash128)> + '_ {
+        self.cache.iter().flat_map(move |(cache, own)| self.original_keys.cache.into_iter().chain([*own]).map(move |k| (cache, k)))
+    }
+
+    /// [`Self::cache_reads`] for the view preview.
+    pub(crate) fn view_reads(&self) -> impl Iterator<Item = (&Arc<PreviewCache>, Hash128)> + '_ {
+        self.view_cache.iter().flat_map(move |(cache, own)| self.original_keys.view.into_iter().chain([*own]).map(move |k| (cache, k)))
+    }
+
     /// Sample the selected curve's input using this job's source. Frontends start with a
     /// thumbnail job to reuse the thumbnail-level source. No rendered thumbnail or view cache is read
     /// or written; changing this curve or a later one retains the same diagnostic key.
@@ -190,6 +243,13 @@ impl RenderJob {
     pub fn with_display_fit(mut self, w: usize, h: usize) -> Self {
         self.display_fit = Some((w, h));
         self.key ^= ((w as u64) << 32 | h as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self
+    }
+
+    /// Don't let a cached view whose long edge is below `edge` pixels serve this job through the
+    /// display fit (see [`Self::source_edge`]). The request and its size are left as they are.
+    pub fn with_source_edge(mut self, edge: usize) -> Self {
+        self.source_edge = Some(edge);
         self
     }
 
@@ -272,6 +332,22 @@ impl RenderJob {
         self
     }
 
+    /// Render into `space` (8-bit). Gets its own result key (none changes for sRGB, and switching
+    /// back restores it) and, in another space, is never kept as the photo's preview or thumbnail.
+    pub fn with_space(mut self, space: lightcraft_pipeline::OutputSpace) -> Self {
+        use lightcraft_pipeline::OutputSpace;
+        if self.request.space != space {
+            let k = |s: OutputSpace| if s == OutputSpace::Srgb { 0 } else { (s as u64 + 1).wrapping_mul(0xa076_1d64_78bd_642f) };
+            self.key ^= k(self.request.space) ^ k(space);
+            self.request.space = space;
+        }
+        if space != OutputSpace::Srgb {
+            self.cache = None;
+            self.view_cache = None;
+        }
+        self
+    }
+
     /// The result is only drawn (an interactive draft of a view): when the GPU renderer runs on the
     /// window's device it may hand back a texture ([`RenderResult::frame`]) instead of reading the
     /// pixels back. Ignored where pixels are needed: thumbnails (cached), a full-quality render
@@ -284,7 +360,7 @@ impl RenderJob {
     /// Render with some colour grading wheels (shadows, midtones, highlights) switched off for
     /// viewing (the wheel eyes in the Edit panel). The photo's settings are untouched; the result
     /// gets its own key and is never cached as the photo's preview or thumbnail.
-    pub fn with_hidden_grading(mut self, hidden: [bool; 3]) -> Self {
+    pub fn with_hidden_grading(self, hidden: [bool; 3]) -> Self {
         if !hidden.iter().any(|h| *h) {
             return self;
         }
@@ -296,6 +372,28 @@ impl RenderJob {
             }
         }
         let bits = hidden.iter().enumerate().fold(0u64, |b, (i, h)| b | ((*h as u64) << i));
+        self.view_settings(s, bits)
+    }
+
+    /// Preview the global edits alone. The masks and their individual visibility stay on the
+    /// photo, and exporting or building a thumbnail still uses those original settings.
+    pub fn without_masks(self) -> Self {
+        if self.settings.masks.is_empty() {
+            return self;
+        }
+        let mut s = (*self.settings).clone();
+        // Global Lens Blur uses the shape of its focus mask even when that mask's own
+        // adjustments are hidden. Removing the shape would refocus the photo.
+        s.masks.retain_mut(|mask| {
+            mask.visible = false;
+            Some(mask.id) == s.lens_blur.focus_mask
+        });
+        // The three lower bits identify the hidden grading wheels.
+        self.view_settings(s, 1 << 3)
+    }
+
+    /// A temporary view needs a distinct result key and must never populate the photo's caches.
+    fn view_settings(mut self, s: DevelopSettings, bits: u64) -> Self {
         self.key ^= s.hash64() ^ self.settings.hash64() ^ bits.wrapping_mul(0xd6e8_feb8_6659_fd93);
         self.settings = Arc::new(s);
         self.cache = None;
@@ -331,8 +429,17 @@ impl RenderJob {
     /// for it is told, instead of waiting forever on a worker that died (the pool doesn't replace
     /// it, so a few such panics used to stop every render).
     pub fn run(self) -> RenderResult {
+        self.run_checked(false)
+    }
+
+    /// A preview build treats a thumbnail cache write failure as a render error.
+    pub(crate) fn run_for_preview_build(self) -> RenderResult {
+        self.run_checked(true)
+    }
+
+    fn run_checked(self, require_thumbnail: bool) -> RenderResult {
         let failed = self.failed(String::new());
-        crate::guard::catch("the render", || self.run_unguarded()).unwrap_or_else(|e| RenderResult { rendered: Err(e), ..failed })
+        crate::guard::catch("the render", || self.run_unguarded(require_thumbnail)).unwrap_or_else(|e| RenderResult { rendered: Err(e), ..failed })
     }
 
     /// [`Self::run`] for an export too big to render whole on this device, in bands of rows: each band is a window of the
@@ -347,7 +454,7 @@ impl RenderJob {
     fn run_banded_unguarded(self) -> RenderResult {
         // (a double exposure's layers are drawn over the whole picture)
         if !bandable(&self.settings, &self.request) || !self.layers.is_empty() {
-            return self.run_photo();
+            return self.run_photo(false);
         }
         let source = match self.source.load_source() {
             Ok(s) => s,
@@ -413,23 +520,17 @@ impl RenderJob {
         self
     }
 
-    /// This thumbnail from the cache: at its own size, else scaled down from a larger one (and kept at its own size).
-    fn cached(&self) -> Option<Rgba8> {
-        let (cache, key) = self.cache.as_ref()?;
-        if let Some(img) = cache.get_at(self.cache_generation, *key) {
-            return Some(Arc::unwrap_or_clone(img));
-        }
+    /// This thumbnail scaled down from a larger one in the cache ([`Self::cache_larger`]).
+    fn cached_larger(&self, cache: &PreviewCache) -> Option<Rgba8> {
         let img = self.cache_larger.iter().find_map(|k| cache.get_at(self.cache_generation, *k))?;
         let edge = self.request.max_w.max(self.request.max_h);
-        let small = shrink(&img, edge, edge);
-        cache.put_at(self.cache_generation, *key, Arc::new(small.clone()));
-        Some(small)
+        Some(shrink(&img, edge, edge))
     }
 
     /// [`Self::run_photo`], composed into its slide when this is a slide job (inside [`Self::run`]'s guard).
-    fn run_unguarded(self) -> RenderResult {
+    fn run_unguarded(self, require_thumbnail: bool) -> RenderResult {
         let slide = self.slide.clone();
-        let mut r = self.run_photo();
+        let mut r = self.run_photo(require_thumbnail);
         if let (Some(slide), Ok(rendered)) = (slide, r.rendered.as_mut()) {
             r.slide_photo = Some([rendered.image.width, rendered.image.height]);
             rendered.image = slide.compose(&rendered.image);
@@ -440,14 +541,13 @@ impl RenderJob {
 
     /// The view render kept for this job's photo and settings ([`Self::view_cache`]), fitted to the
     /// size asked for, when it is at least that big, or unchanged when it covers the job's display
-    /// fit (else `None`: render). Only for what the cached
+    /// fit and reaches its [`Self::source_edge`] if one is set (else `None`: render). Only for what the cached
     /// view is: a full-quality, 8-bit, whole-frame SDR render (the cache holds sRGB; a display
     /// profile is applied to it like to any cached picture, [`crate::display::present`]). Not for a display whose
     /// histogram counts the picture as shown ([`crate::display::Display::screen_histogram`], a Display P3 screen): its
     /// pictures are rendered into its primaries, where the sRGB cache would clip the colours outside sRGB and give the
     /// sRGB picture's histogram.
     pub fn cached_view(&self) -> Option<Rgba8> {
-        let (cache, key) = self.view_cache.as_ref()?;
         if self.request.quality != Quality::Full
             || self.request.depth != lightcraft_pipeline::OutputDepth::U8
             || self.request.window.is_some()
@@ -457,19 +557,31 @@ impl RenderJob {
         {
             return None;
         }
-        let img = cache.get_at(self.cache_generation, *key)?;
-        fit_cached(&img, self.request.max_w, self.request.max_h).or_else(|| {
-            // the loupe at rest asks for at least the preview level and shows the render shrunk to
-            // the drawn size (the display fit): a cached view that covers the drawn size is enough
-            let (fw, fh) = self.display_fit?;
-            let (w, h) = (img.width, img.height);
-            let s = (fw as f64 / w.max(1) as f64).min(fh as f64 / h.max(1) as f64);
-            (w > 0 && h > 0 && fw > 0 && fh > 0 && s <= 1.0 + VIEW_REUSE_SLACK).then(|| Arc::unwrap_or_clone(img))
+        self.view_reads().find_map(|(cache, key)| {
+            let img = cache.get_at(self.cache_generation, key)?;
+            fit_cached(&img, self.request.max_w, self.request.max_h).or_else(|| {
+                // the loupe at rest asks for at least the preview level and shows the render shrunk to
+                // the drawn size (the display fit): a cached view that covers the drawn size is enough,
+                // unless a source edge was asked for explicitly: then the view must reach that edge
+                let (fw, fh) = self.display_fit?;
+                let (w, h) = (img.width, img.height);
+                let s = (fw as f64 / w.max(1) as f64).min(fh as f64 / h.max(1) as f64);
+                let edge_met = self.source_edge.is_none_or(|edge| edge as f64 / w.max(h).max(1) as f64 <= 1.0 + VIEW_REUSE_SLACK);
+                (w > 0 && h > 0 && fw > 0 && fh > 0 && s <= 1.0 + VIEW_REUSE_SLACK && edge_met).then(|| Arc::unwrap_or_clone(img))
+            })
         })
     }
 
     /// The photo's render (without slide composition).
-    fn run_photo(self) -> RenderResult {
+    fn run_photo(self, require_thumbnail: bool) -> RenderResult {
+        let keep_thumbnail = |cache: &PreviewCache, key, image| {
+            if !cache.put_at(self.cache_generation, key, image) && require_thumbnail {
+                log::warn!("building previews: the grid thumbnail could not be kept");
+                Err("the grid thumbnail could not be kept".to_string())
+            } else {
+                Ok(())
+            }
+        };
         // the loupe: a cached view render of these settings at least this big is the render (built
         // previews and the photos prepared ahead are used, not rendered again; PERF-PREVIEW-REUSE)
         if let Some(mut image) = self.cached_view() {
@@ -496,7 +608,28 @@ impl RenderJob {
                 slide_photo: None,
             };
         }
-        if let Some(image) = self.cached() {
+        let kept = self.cache_reads().find_map(|(cache, key)| {
+            let img = cache.get_at(self.cache_generation, key)?;
+            let saved = if require_thumbnail && cache.stored_dims(key).is_none() {
+                // A failed disk write leaves a memory copy. Retry only under the job's writable key.
+                if self.original_keys.cache == Some(key) {
+                    return None;
+                }
+                keep_thumbnail(cache, key, img.clone())
+            } else {
+                Ok(())
+            };
+            Some((img, saved))
+        });
+        // (else scaled down from a larger one, and kept at its own size)
+        let kept = kept.or_else(|| {
+            let (cache, key) = self.cache.as_ref()?;
+            let small = Arc::new(self.cached_larger(cache)?);
+            let saved = keep_thumbnail(cache, *key, small.clone());
+            Some((small, saved))
+        });
+        if let Some((img, saved)) = kept {
+            let image = Arc::unwrap_or_clone(img);
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
                 request_id: self.request_id,
@@ -504,7 +637,7 @@ impl RenderJob {
                 photo: self.photo,
                 level: self.level,
                 key: self.key,
-                rendered: Ok(Rendered { image, histogram, deep: None }),
+                rendered: saved.map(|()| Rendered { image, histogram, deep: None }),
                 gpu_fallback: None,
                 loaded: None,
                 quick: None,
@@ -514,14 +647,23 @@ impl RenderJob {
                 slide_photo: None,
             };
         }
+        if let (Some(only), lightcraft_catalog::Source::File { path }) = (self.cache_only, &self.origin)
+            && (only.check)(std::path::Path::new(path))
+        {
+            if let Some((cache, _)) = &self.cache
+                && let Some(image) = only.kept_larger(cache, self.request.max_w.max(self.request.max_h))
+            {
+                let histogram = Histogram::of_srgb8(&image);
+                return RenderResult { rendered: Ok(Rendered { image, histogram, deep: None }), ..self.failed(String::new()) };
+            }
+            return self.failed(ONLINE_ONLY.to_string());
+        }
         // a face tile of an unedited raw: cut from the camera's embedded preview when it is big enough
         // (the sensor data is never read for it); of a synced photo with no preview here: cut by the server, a few KB
         // instead of its whole preview; else rendered from `source` below
         let tile = self.preview_cut.as_ref().and_then(|c| c.cut()).or_else(|| self.server_tile.as_ref().and_then(|t| t.fetch()));
         if let Some(image) = tile {
-            if let Some((cache, key)) = &self.cache {
-                cache.put_at(self.cache_generation, *key, Arc::new(image.clone()));
-            }
+            let saved = self.cache.as_ref().map_or(Ok(()), |(cache, key)| keep_thumbnail(cache, *key, Arc::new(image.clone())));
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
                 request_id: self.request_id,
@@ -529,7 +671,7 @@ impl RenderJob {
                 photo: self.photo,
                 level: self.level,
                 key: self.key,
-                rendered: Ok(Rendered { image, histogram, deep: None }),
+                rendered: saved.map(|()| Rendered { image, histogram, deep: None }),
                 gpu_fallback: None,
                 loaded: None,
                 quick: None,
@@ -557,13 +699,26 @@ impl RenderJob {
                 // in the camera's own look for the Camera Matching profile
                 let (sdr_src, info) = source.develop_input(&self.settings, self.info.clone());
                 // …with AI Defringe's correction (made on full floats: a half-float picture is widened for it)
+                let mut corrected = None;
                 let sdr_src = match &self.ai_defringe {
-                    Some(a) => match a.apply(&sdr_src.to_f32()) {
-                        Ok(img) => SourcePixels::from(img),
-                        Err(e) => return self.failed(e),
-                    },
+                    Some(a) => {
+                        let plain = sdr_src.to_f32();
+                        match a.apply(&plain) {
+                            // (a correction that changed no pixel hands back the source itself: the media cache's, not kept)
+                            Ok(img) if Arc::ptr_eq(&img, &plain) => sdr_src,
+                            Ok(img) => SourcePixels::from(corrected.insert(img).clone()),
+                            Err(e) => return self.failed(e),
+                        }
+                    }
                     None => sdr_src,
                 };
+                // The corrected picture is made per render and only weakly memoised, so the view's stage cache keeps
+                // it (else every render re-corrects and misses the stages); a render without one lets the kept one go.
+                // (not one of a whole original where going over the memory limit ends the app: it is as big as the photo's floats)
+                let too_big = self.level == SourceLevel::Full && crate::memory::export_limit().is_some();
+                if let Some(st) = &self.stages {
+                    st.keep_source(corrected.filter(|_| !too_big));
+                }
                 if let Some(input) = self.curve_input {
                     // (an over-budget brush mask fails here, as below, rather than sampling a mask missing its later strokes)
                     let rendered = lightcraft_pipeline::curve_input::render(
@@ -630,7 +785,7 @@ impl RenderJob {
                     || self.display.is_some()
                     || (self.view_cache.is_some() && self.request.quality == Quality::Full);
                 let hdr_or_src = hdr_src.as_ref().unwrap_or(src);
-                let frame = (self.on_screen && !pixels_needed && self.layers.is_empty() && gpu && gpu_renders(&self.settings, &request))
+                let frame = (self.on_screen && !pixels_needed && self.layers.is_empty() && gpu && gpu_renders(&info, &self.settings, &request))
                     .then(|| develop_on_screen(src, hdr_or_src, &info, &self.settings, &request, self.stages.as_deref()));
                 let (mut rendered, gpu_fallback, hdr) = match frame {
                     Some(OnScreen::Frame(frame, histogram)) => {
@@ -701,13 +856,19 @@ impl RenderJob {
                 let missing_denoise = self.settings.denoise_amount() > 0.0
                     && source.denoised.is_none()
                     && matches!(&self.source, SourceRef::File { denoise: Some(_), .. });
-                if let Some((cache, key)) = &self.cache
-                    && !missing_denoise
+                // A Smart Preview used after a failed original read can use different
+                // color facts. The job's keys were reserved for the original.
+                let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });
+                let can_keep = !missing_denoise && !proxy_fallback;
+                let saved = if let Some((cache, key)) = &self.cache
+                    && can_keep
                 {
-                    cache.put_at(self.cache_generation, *key, Arc::new(rendered.image.clone()));
-                }
+                    keep_thumbnail(cache, *key, Arc::new(rendered.image.clone()))
+                } else {
+                    Ok(())
+                };
                 if let Some((cache, key)) = &self.view_cache
-                    && !missing_denoise
+                    && can_keep
                     && self.request.quality == Quality::Full
                     && (display.is_none() || srgb.is_some())
                 {
@@ -728,7 +889,7 @@ impl RenderJob {
                     photo: self.photo,
                     level: self.level,
                     key: self.key,
-                    rendered: Ok(rendered),
+                    rendered: saved.map(|()| rendered),
                     gpu_fallback,
                     loaded: (!was_loaded).then_some(source),
                     quick: None,
@@ -760,7 +921,7 @@ pub fn develop_hdr(
     let src: SourcePixels = src.into();
     let peak = s.hdr.peak();
     let mut fallback = None;
-    if gpu && gpu_renders(s, req) {
+    if gpu && gpu_renders(info, s, req) {
         match lightcraft_gpu::try_render_hdr(&src, info, s, req, stages) {
             Ok((r, halves)) => match HdrPicture::from_halves(r.image.width, r.image.height, halves, peak) {
                 // (its histogram is the picture's HDR one)
@@ -782,8 +943,8 @@ pub fn develop_hdr(
 /// Whether a render of `s` for `req` can go to the GPU: masks with Shift Edge or Feather have no GPU stage, nor has a
 /// LUT profile bigger than the kernel takes ([`lightcraft_pipeline::lut::GPU_MAX_SIZE`]). (LUT profiles, Refine Edges
 /// and soft proofs render on the GPU too; the GPU renderer declines by itself what it can't draw.)
-fn gpu_renders(s: &DevelopSettings, req: &RenderRequest) -> bool {
-    lightcraft_pipeline::lut::get(&s.profile.id).is_none_or(|l| l.size <= lightcraft_pipeline::lut::GPU_MAX_SIZE)
+fn gpu_renders(info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> bool {
+    lightcraft_pipeline::lut::resolve(info, &s.profile.id).is_none_or(|l| l.size <= lightcraft_pipeline::lut::GPU_MAX_SIZE)
         && !s.masks.iter().any(|m| m.visible && (m.shift != 0.0 || m.feather > 0.0))
         // (the GPU renderer draws film effects onto its 8-bit picture only: a deep render with them is the CPU's)
         && (req.depth == lightcraft_pipeline::OutputDepth::U8 || s.film.is_default())
@@ -947,7 +1108,7 @@ fn develop_image(
     stages: Option<&StageCache>,
     gpu: bool,
 ) -> (Rendered, Option<String>) {
-    let fallback = if gpu && gpu_renders(s, req) {
+    let fallback = if gpu && gpu_renders(info, s, req) {
         match lightcraft_gpu::try_render(src, info, s, req, stages) {
             Ok(r) => return (r, None),
             Err(lightcraft_gpu::Fallback::Failed(why)) => Some(why),

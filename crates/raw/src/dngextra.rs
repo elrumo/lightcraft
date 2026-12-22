@@ -268,7 +268,7 @@ pub fn write_dng_smaller(source: &[u8], compression: DngCompression) -> Result<S
     let raw = crate::decode(source)?;
     let carry = DngCarry::from_dng(source, &raw.metadata);
     let opts = crate::DngWriteOptions { compression, ..Default::default() };
-    let (bytes, masks) = crate::dngwrite::write_dng_inner(&raw, &opts, carry.preview.as_deref(), Some(&carry))?;
+    let crate::dngwrite::Written { bytes, masks, .. } = crate::dngwrite::write_dng_inner(&raw, &opts, carry.preview.as_deref(), Some(&carry))?;
     let error = verify_rewrite(&raw, &bytes, compression, Some(&carry), masks)?;
     Ok(SmallerDng { bytes, error, masks })
 }

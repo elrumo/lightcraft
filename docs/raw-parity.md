@@ -12,6 +12,8 @@ ranked in [gaps.md](gaps.md). Details per format: [cr3.md](cr3.md), [orf-compres
 
 ## Headline
 
+The model counts below predate [shared compressed ORF support](orf-compression.md).
+
 | Measure | Value | Kind |
 |---|---:|---|
 | Adobe-listed camera models | **1,446** | measured: [raw/adobe-cameras.tsv](raw/adobe-cameras.tsv) |
@@ -22,7 +24,7 @@ ranked in [gaps.md](gaps.md). Details per format: [cr3.md](cr3.md), [orf-compres
 | Models added since 2017 (Camera Raw 10+): verified / unverified / preview / unsupported | 186 / 546 / 22 / 0 of 754 | measured |
 | **Share of photographers whose camera fully works** (decodes from sensor data), use-weighted | **~95%** | estimated: measured classes × written usage weights × per-format confidence |
 | …of which on a body we have verified | **~86%** | estimated, same weights |
-| Camera colour: Adobe profiles vs ours | 1,500 Adobe Standard profiles, 481 models with Camera Matching profiles vs **9 bundled profiles** + per-file fits + 52 spectral matrices (plus same-sensor aliases) + chart-measured matrices (1 model, the EOS D60) | measured (bundle listing, Adobe list, `assets/camera-profiles`) |
+| Camera colour: Adobe profiles vs ours | 1,500 Adobe Standard profiles, 481 models with Camera Matching profiles vs **13 bundled profiles** + per-file fits + 52 spectral matrices (plus same-sensor aliases) + chart-measured matrices (1 model, the EOS D60) | measured (bundle listing, Adobe list, `assets/camera-profiles`) |
 | Lens profiles: Adobe vs ours | **3,635 vs 0** (in-file corrections only) | measured |
 | **RAW readiness** (decoding 60%, colour 25%, lens 15%) | **~60%** (range 54–64%) | estimated, see [Scores](#scores) |
 
@@ -106,8 +108,8 @@ The sample is by camera folder, not by photographers, and a folder is a body or 
 By maker, folders that decode: Panasonic 110 of 111, Pentax 28 of 29, Leica 11 of 12, Minolta 9 of 10, Sony 92 of 102,
 Nikon 85 of 100, Canon 132 of 179 (the 47 failures: 29 CHDK dumps, 18 CRW), Fujifilm 62 of 80, Samsung 12 of 22,
 Olympus and OM System 20 of 64, Kodak 0 of 14. Every failure is a coding the decoder names, none is a panic or a wrong
-picture. The largest, compressed ORF, is the first line of the ranked list below; it is left for a derivation from the
-two patents and sample files, because a decoder written from memory of GPL decoders would not be clean-room.
+picture. The largest, compressed ORF, has a shared lossless decoder since the 2026-12-22 upstream merge ([ORF status](orf-compression.md));
+this sweep was made before it.
 
 ## By maker (measured)
 
@@ -188,7 +190,7 @@ checked (the per-model CC0 sweeps of October 2026).
 | RAF | SuperCCD (rows: S5000 … S9600; lines: S3Pro, S5Pro, S100FS, S6000fd; columns: S2Pro) | 🟡 | 11 CC0 files follow the camera JPEG (`body_corpus.rs`); the decoder demosaics in the 45° frame itself (AHD), so the Demosaic setting and AI Denoise don't apply; the S3Pro and S5Pro are decoded from their primary photodiodes only (their files hold a second, darker block of the same size after the raw block, most likely the low-sensitivity photodiodes, which isn't read); raw blocks longer than their recorded size (a wide-DR second exposure?) refused (#2063) |
 | RAF | SuperCCD SR (F700, F710, S20 Pro), DBP for GX680 | ⬜ | refused, preview (`raf_legacy.rs`; no CC0 SR sample, the GX680's matches no SuperCCD mapping) |
 | ORF | uncompressed 16-bit, 12-bit packed, two-field 12-bit, 12.8 bpp (a 3:2, 16:9 or 1:1 setting becomes the import crop, XZ-10) | ✅ | E-1, E-400, XZ-2 corpus and 19 files in `olympus_samsung_corpus.rs` (sensor hash and camera-JPEG check; the E-20, C-5050, C-8080, SP-350 and SP-500 UZ added 2026-10-24); white balance in Kelvin through the maker note's presets for the bodies that state them (`olympus_kelvin_corpus.rs`); #651 |
-| ORF | **compressed** (every Olympus / OM body since ~2008) | ⬜ | `orf.rs` refuses (upstream LightCraft added a compressed ORF decoder in #3775 and withdrew it pending a provenance review, [orf-compression](orf-compression.md)); the E-M1 and E-M10 III corpus files are `KNOWN_UNSUPPORTED`. Opens as its camera JPEG: the largest complete one (88 files, 70 bodies), turned by the container's orientation, read in the colour space the body was set to (the maker note's `ColorSpace`: 11 of the 70 bodies' files are Adobe RGB, which the Exif `ColorSpace` and the JPEG leave unsaid), lens name from the maker note when Exif has none, the camera's aspect frame as the import crop (`olympus_preview_corpus.rs`) |
+| ORF | **compressed** (every Olympus / OM body since ~2008) | 🟡 | shared lossless decoder tested on E-PL7, E-M1 and E-M10 III ([orf-compression](orf-compression.md); the earlier decoder of #3775 stays withdrawn). Modes it refuses fall back to the embedded JPEG: the largest complete one (88 files, 70 bodies), turned by the container's orientation, read in the colour space the body was set to (the maker note's `ColorSpace`: 11 of the 70 bodies' files are Adobe RGB, which the Exif `ColorSpace` and the JPEG leave unsaid), lens name from the maker note when Exif has none, the camera's aspect frame as the import crop (`olympus_preview_corpus.rs`) |
 | ORI | OM Digital Solutions' High Res and Pro Capture originals (`.ori`) | 🟡 | an ORF container with the compressed coding: imports as a preview-only raw whose reason names the ORI, develops from sensor data if its strip is an uncompressed layout; 19 CC0 files from 8 bodies, 4 pinned in `olympus_ori_corpus.rs` |
 | RW2 / RWL / RAW | formats 2, 4, 5, 6, 7, 8 and 16-bit words | ✅ | 118 bodies (#215) |
 | PEF | uncompressed, Huffman, packed 12-bit | ✅ | K10D, K-3, K-5 IIs; files without area tags lose their masked, empty and saturated border lines (#1271: KP, KF, K-3 Mark III, K-70, K-1, K-1 Mark II, K-S1, K-S2, 645Z) |
@@ -211,9 +213,9 @@ checked (the per-model CC0 sweeps of October 2026).
 | MEF | uncompressed 12-bit (Mamiya ZD) | ✅ | 1 CC0 corpus file; crop and WB from its uncompressed RGB preview (no JPEG, no WB tag); `vendor/mef.rs` |
 | DCR, MFW, DXO, TIFF raws | all | ⬜ | not imported |
 
-### Compressed ORF: support withdrawn
+### Compressed ORF
 
-The decoder introduced in #3775 has been removed pending provenance review. Earlier clean-room and derivation claims are withdrawn. Compressed files use embedded JPEG previews when available; uncompressed support remains. See [ORF status](orf-compression.md).
+The decoder introduced in #3775 has been removed pending provenance review. Earlier clean-room and derivation claims are withdrawn. The shared decoder in `craft-raw` now handles supported compressed files. See [ORF status](orf-compression.md).
 
 Public references retained from the earlier research notes: Olympus patents
 [US7333035B2](https://patents.google.com/patent/US7333035) and
@@ -235,7 +237,7 @@ Neither names ORF or specifies its file layout. These references do not establis
 | Crop masks and aspect | ✅ | DefaultCrop, Sony recorded size, Canon AspectInfo, Panasonic in-camera crops (a new import keeps the whole sensor, the frame being its import crop; photos imported before stay in the camera's frame), Nikon CropArea, measured Nikon bodies without it (D4, D90, D5000, D600, D610) | 🟡 7RM3 / 7RM4 crop origin 8–32 px off (cosmetic) |
 | Lens metadata | ✅ read for profile selection | EXIF lens fields read; used only for the in-file corrections below | 🟡 |
 | Highlight reconstruction | ✅ | neutral clip, chromaticity diffusion (`highlight.rs`); told which channels hold clipped samples (binned previews, #548) or were interpolated from them (full-size demosaic, #1328) | 🟡 tuned by eye |
-| AI denoise | ✅ Bayer and X-Trans, model bundled | Bayer only, user-installed weights, pure-Rust CPU / GPU | 🟡 no X-Trans, no shippable weights |
+| AI denoise | ✅ Bayer and X-Trans, model bundled | Bayer only, built-in classical denoiser, RawNIND weights (CC BY 4.0) as a download after accepting its terms, or user-installed weights, pure-Rust CPU / GPU | 🟡 no X-Trans |
 | Super Resolution | ✅ | — | ⬜ |
 | HDR / panorama merge to raw DNG | ✅ | linear DNG (float16 HDR) with the source's colour tags | ✅ |
 | Convert to DNG | ✅ | uncompressed or LJ92 tiles (`dngwrite.rs`) | ✅ (no lossy DNG) |
@@ -244,11 +246,11 @@ Neither names ORF or specifies its file layout. These references do not establis
 
 | Item | Adobe | LightCraft |
 |---|---|---|
-| Default profile per model | Adobe Standard for every model (1,500 profile names in the bundle) | the DNG's own matrices; for a CR3 of the 8 Canon models with spectral matrices, those and a neutral look tuned to Lightroom's brightness (no fit to the camera JPEG's picture style); else a pooled profile (**10 bundled**: EOS D60, ILCA-99M2, ILCE-7CR, ILCE-7M4, ILCE-7RM5, X-H2S, X-T4, Nikon Z 6II, Z 8 and D5300); else a guarded per-file fit to the camera's embedded JPEG; else spectral matrices (**52 models**, rawtoaces-data, and the bodies sharing their sensors: 6 Fujifilm bodies take the X-T3's (X-T30, X-T30 II, X-Pro3, X100V, X-E4, X-M5) and 2 take the X-T4's (X-S10, X-S20)) or chart-measured ones (**1 model**, the EOS D60), or, for a camera nobody measured, its maker's typical camera (the mean of the measured cameras' matrices, ΔE00 2.0 from the camera's own best matrix leaving each out in turn) with a neutral tone at the maker's exposure; a model fitted to Lightroom renders (`calibrate --references`, any maker) starts from its neutral look instead |
+| Default profile per model | Adobe Standard for every model (1,500 profile names in the bundle) | the DNG's own matrices; for a CR3 of the 8 Canon models with spectral matrices, those and a neutral look tuned to Lightroom's brightness (no fit to the camera JPEG's picture style); else a pooled profile (**13 bundled**: EOS D60, ILCA-99M2, ILCE-7CR, ILCE-7M4, ILCE-7RM5, X-H2S, X-T4, Nikon Z 6II, Z 8, D5300, D750, D780 and D90); else a guarded per-file fit to the camera's embedded JPEG; else spectral matrices (**52 models**, rawtoaces-data, and the bodies sharing their sensors: 6 Fujifilm bodies take the X-T3's (X-T30, X-T30 II, X-Pro3, X100V, X-E4, X-M5) and 2 take the X-T4's (X-S10, X-S20)) or chart-measured ones (**1 model**, the EOS D60), or, for a camera nobody measured, its maker's typical camera (the mean of the measured cameras' matrices, ΔE00 2.0 from the camera's own best matrix leaving each out in turn) with a neutral tone at the maker's exposure; a model fitted to Lightroom renders (`calibrate --references`, any maker) starts from its neutral look instead |
 | Camera Matching looks | 481 models (plus phone-maker looks) | none per picture style; the per-file JPEG fit imitates the camera's own look (the default for most raws, the Camera Look profile for CR3s that start neutral) |
 | Creative profiles | Adobe Color, Portrait, Landscape, Vivid, Monochrome… | our own looks (Color, Neutral, Vivid, Landscape, Portrait, Monochrome) |
 | DCP / dual-illuminant model | ✅ | dual-illuminant DNG colour (ColorMatrix / ForwardMatrix 1-2, CameraCalibration, AnalogBalance), HueSatMap, LookTable, ProfileToneCurve; the user's own `.dcp` files can be imported as camera profiles (`crates/raw/src/dcp.rs`), none ship with the app (clean-room); a CC0 D750 chart profile develops its charts within mean ΔE2000 3.8 / 3.4 of Lightroom with the same profile; ProfileToneCurve renders with the colour of a per-channel curve (`tone::channel_chroma`): iPhone 17 Pro ProRAW mean chroma 9.4 → 12.6 against Apple's preview 12.7, and 10.6 → 15.8 against 17.4, lightness unchanged |
-| White balance in Kelvin | ✅ for every model | absolute Kelvin where the camera has colour matrices (its own, one of the 52 spectral rows or the chart-measured EOS D60), also for files whose look is a per-file fit (#730), or where the camera's white-balance presets in the file give the scale (6 Sony bodies and the Canon PowerShot G1 X Mark III, `kelvin_presets`), or the neutral pair a Fujifilm X-Trans III RAF stores (6 bodies, #730), or the twelve `WB_RBLevels<K>` entries of an Olympus / OM System maker note (58 bodies from the E-1 of 2003 to the OM-3 of 2025 carry them; the E-1, E-300, E-330, E-400, E-500, XZ-2 and the high-resolution E-M5 Mark II and PEN-F decode today, the compressed ORFs have the scale ready for a decoder; the E-10, E-20, C-series and SP-series state none and stay relative); other raws keep the relative scale (#296) |
+| White balance in Kelvin | ✅ for every model | absolute Kelvin where the file has colour matrices of its own (DNG); a raw whose look is a per-file fit gets it only through its camera's measured matrices (one of the 52 spectral rows or the chart-measured EOS D60) or the white-balance presets the file stores (`kelvin_presets::covers`: Canon CR2/CR3 ColorData presets, Panasonic/Leica RW2, Pentax/Ricoh PEF, Sony ARW, the neutral pair a Fujifilm X-Trans III RAF stores, Hasselblad Lunar; #730), or the twelve `WB_RBLevels<K>` entries of an Olympus / OM System maker note (58 bodies from the E-1 of 2003 to the OM-3 of 2025 carry them; the E-1, E-300, E-330, E-400, E-500, XZ-2 and the high-resolution E-M5 Mark II and PEN-F decode today, the compressed ORFs have the scale ready for a decoder; the E-10, E-20, C-series and SP-series state none and stay relative); other raws keep the relative scale (#296) |
 
 **How far the default rendering is from Adobe's** (CIE ΔE; measured where stated):
 
@@ -314,7 +316,7 @@ works, from [raw/usage-weights.tsv](raw/usage-weights.tsv).
 
 | # | Camera / variant | Gain (points of photographers) | Hours | Gain per hour | Needs |
 |---:|---|---:|---:|---:|---|
-| 1 | Compressed ORF (support withdrawn) | not re-estimated | pending review | — | independently established provenance and validation; [status](orf-compression.md) |
+| 1 | Compressed ORF coverage | not re-estimated | — | — | additional modes and per-model verification. See [status](orf-compression.md) |
 | 2 | CR3: remaining CRX variants (no public file uses them) | +0.3 | 10–25 | ~0.02 | files that open as a preview, from users |
 | 3 | ~~Verify popular Nikon, Fujifilm, Canon CR2 and Pentax bodies (one CC0 file each, fix what breaks)~~ done (#1045, #1081) | (+2.0, taken) | — | — | public samples |
 | 4 | Nikon packed 14-bit under a compressed tag (Z 6II uncompressed, #769) | +0.2 | 1–2 | ~0.13 | PR #671 exists |
@@ -337,6 +339,7 @@ Beyond decoding:
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-22 | minor | Upstream LightCraft main merged through 6fec379e3: compressed ORF decodes through the shared decoder (measured on 3 bodies here, preview fallback for other modes); bundled Nikon D780, D750 and D90 profiles; the model counts above are not regenerated |
 | 2026-11-15 | minor | Upstream v0.21.1 merged: coverage regenerated with both sides' decoders (`docs/raw/coverage.py` over the union of `evidence.tsv`): 581 verified (40%), 676 unverified, 164 preview-only, 25 unsupported; ~95% of photographers' cameras fully work (86% on a verified body). Canon CRW (CIFF) decodes from upstream (craft-libs); compressed ORF stays preview-only (upstream added and withdrew a decoder, #3775); 10 bundled camera profiles (EOS D60 chart-measured); ILCE-7M3 and ILCE-6700 in-file distortion; the unverified DNG count corrected to 575 |
 | 2026-11-06 | minor | Apple ProRAW: the Camera Look profile takes the colour of the file's own preview (iPhone 17 Pro TV shot ΔE 9.1 → 3.0 against it); counts unchanged |
 | 2026-10-25 | minor | Camera support from community pull requests integrated (X-Trans III Kelvin #2514, Blackmagic DNG #1305, two-field Coolpix #672, pre-X FinePix #2316, GoPro GPR #2787) and the Olympus family work (ORI files, five more uncompressed bodies verified, ORF preview details, aspect crop); Coolpix 5700, 8400 and 8800 move from unsupported to verified; RAW: 86% of Adobe's models decode, 40% verified (575), use-weighted share unchanged at ~94% (86% on a verified body); Canon CRW (#2512) and Nikon HE (#896) held back on clean-room provenance |
@@ -361,6 +364,7 @@ Beyond decoding:
 | 2026-10-17 | minor | The EOS R6's neutral look adds a hue/saturation table fitted by `lightcraft-cli calibrate --references` to Lightroom default exports of the maintainer's photos (maintainer decision): ΔE00 against Lightroom 4.63 → 4.13 on 19 photos, 5.72 → 5.40 held out; `calibrate` reads CR3 and CR2 too; colour score unchanged |
 | 2026-10-17 | minor | Lens profiles: Canon CR3s without lens data apply the vignetting correction their camera applied to its JPEG, measured from that JPEG (19 EOS R6 photos with the RF 24-105 mm F4 L: outer corners 1.08 → 0.13 EV darker than the camera JPEG, 1.58 → 0.67 EV darker than Lightroom); lens score unchanged (~10%: vignetting only, partial, one format) |
 | 2026-10-17 | minor | Canon CR3s of the 8 models with spectral matrices start from those matrices and a neutral look (two-parameter tone curve set to Lightroom's median brightness, softened per-channel chroma) instead of a fit to the camera JPEG's picture style and Auto Lighting Optimizer: 19 EOS R6 photos against Lightroom ΔE00 5.59 → 4.63; colour score unchanged |
+| 2026-10-16 | minor | LR-PROF-CAMERACOLOR: bundled Nikon D780, D750 and D90 profiles; the count of bundled profiles corrected to 12 with #3022's ILCE-7RM5 (it still read 5) |
 | 2026-10-22 | patch | LR-PROF-IMPORT: a CC0 Nikon D750 ColorChecker profile (Calibrite PROFILER, matrix-only, Cool White Fluorescent + D55) and its chart NEFs are a pinned corpus (`D750_COLORCHECKER`); with it LightCraft develops the charts within mean ΔE2000 3.84 (flash) / 3.35 (indoor), max 7.77 / 5.24, of Lightroom Classic 15.6's renders; colour patches come out less saturated |
 | 2026-10-12 | minor | LR-PROF-IMPORT: the user's own DNG camera profiles (`.dcp`) import as camera profiles; none ship |
 | 2026-10-14 | minor | Camera-coverage sweep (#1327): 30 models verified on 40 CC0 files (`coverage_sweep_corpus.rs`, `coverage-sweep.tsv`; `docs/raw/coverage.py` 515 → 545 verified rows); the counts above are not re-measured here. Sensor verification does not establish colour parity (#1277) |

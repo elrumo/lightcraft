@@ -145,7 +145,7 @@ fn locate_all(
 fn auto_tag_tracks(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.autoTagTracks";
     let named = named_tracks(p, C, false)?;
-    let t = photos_to_tag(s, p, C)?;
+    let t = photos_to_tag(s, p, C, None)?;
     let by = store::sessions(s.tracks.items());
     if by.is_empty() {
         return Err(none_stored());

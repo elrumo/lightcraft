@@ -685,6 +685,16 @@ impl SyncState {
         self.server_format.is_some_and(|f| f < ALBUM_VEIL_FORMAT)
     }
 
+    /// The catalog format the server keeps (this build's own until it has answered a pull).
+    fn keeps_format(&self) -> u32 {
+        self.server_format.unwrap_or(lightcraft_catalog::journal::SYNC_VERSION)
+    }
+
+    /// A change waits that the server can read: those a newer format brought stay queued until the server is updated.
+    fn has_changes_to_send(&self) -> bool {
+        self.outbox.has_for(self.keeps_format())
+    }
+
     /// The server answered a pull and keeps a catalog format older than the Hidden album's.
     fn server_too_old_for_hidden(&self) -> bool {
         self.server_format.is_some_and(|f| f < HIDDEN_FORMAT)
@@ -1133,7 +1143,7 @@ impl SyncState {
             "paused"
         } else if self.error.is_some() {
             "error"
-        } else if self.control.is_some() || self.reading().is_some() || !self.outbox.is_empty() || transfers != (0, 0) || self.login.is_some() {
+        } else if self.control.is_some() || self.reading().is_some() || self.has_changes_to_send() || transfers != (0, 0) || self.login.is_some() {
             "syncing"
         } else {
             "idle"
@@ -1419,7 +1429,7 @@ struct ProxyNames {
 
 /// The mini preview's file name in the proxies folder (beside the smart preview's).
 pub fn mini_file_name(p: &Photo) -> String {
-    let mut n = crate::smart::file_name(p);
+    let mut n = crate::smart::synced_file_name(p);
     n.truncate(n.len().saturating_sub(".lcsp".len()));
     n + ".lcsm"
 }
@@ -2032,8 +2042,8 @@ impl Session {
                 } else if !st.outbox.is_empty() && st.server_too_old_for_album_veils() && st.outbox.carries_album_veils() {
                     // (an older server can't read the op, or drops the album's setting)
                     st.fail(SERVER_TOO_OLD_FOR_ALBUM_VEILS.into());
-                } else if !st.outbox.is_empty() {
-                    let (ops, pushed) = st.outbox.take_push(PUSH_LIMIT, &self.catalog);
+                } else if st.has_changes_to_send() {
+                    let (ops, pushed) = st.outbox.take_push_for(PUSH_LIMIT, &self.catalog, st.keeps_format());
                     let body = serde_json::to_string(&proto::Push { base: st.config.cursor, ops }).unwrap_or_default();
                     let t = st.http("POST", "/api/ops", Body::Json(body), None);
                     st.control = Some((t.id(), Control::Push(pushed)));
@@ -2266,7 +2276,7 @@ impl Session {
         let p = self.catalog.photo(id)?;
         if let Some(dir) = &self.media.smart_dir {
             let s = |n: String| dir.join(n).to_string_lossy().to_string();
-            return Some((s(crate::smart::file_name(p)), s(mini_file_name(p))));
+            return Some((s(crate::smart::synced_file_name(p)), s(mini_file_name(p))));
         }
         let store = self.sync_store.as_ref()?;
         let (smart, mini) = store_proxy_names(&blob_key(p)?);
@@ -2287,7 +2297,7 @@ impl Session {
     fn proxy_names(&self, p: &Photo, key: &str, have: &HashSet<String>) -> ProxyNames {
         let (smart, mini) = match &self.sync_store {
             Some(_) if self.media.smart_dir.is_none() => store_proxy_names(key),
-            _ => (crate::smart::file_name(p), mini_file_name(p)),
+            _ => (crate::smart::synced_file_name(p), mini_file_name(p)),
         };
         ProxyNames { has_smart: have.contains(&smart), has_mini: have.contains(&mini), smart, mini }
     }
@@ -3410,7 +3420,8 @@ impl Session {
                         if !is_remote(p) {
                             continue;
                         }
-                        let op = Op::Relink { id, file_name: p.file_name.clone(), source: Source::File { path: dest.clone() }, format: None };
+                        let op =
+                            Op::Relink { id, file_name: p.file_name.clone(), source: Source::File { path: dest.clone() }, format: None, kind: None };
                         if self.catalog.apply(op.clone()).is_ok() {
                             self.pending_log.push(op);
                         }

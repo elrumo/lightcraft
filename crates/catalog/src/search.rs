@@ -1,6 +1,7 @@
 //! The search field. Plain words match a photo's text (file name, title, caption, camera, lens,
-//! film stock, place fields, keywords, format); `field:value` tokens match one property (`rating:3`,
-//! `iso:>800`, `camera:x2`, `film:portra`, `date:2025`, `place:madrid`, `near:40.4,-3.7,5`, `bbox:s,w,n,e`).
+//! film stock, camera and lens, place fields, keywords, format); `field:value` tokens match one property (`rating:3`,
+//! `iso:>800`, `camera:x2`, `film:portra`, `date:2025`, `place:madrid`, `near:40.4,-3.7,5`, `bbox:s,w,n,e`), and
+//! `-keyword:` leaves a keyword out.
 //!
 //! Beyond that the field understands a little natural language, so the way people write is the way
 //! they search:
@@ -78,6 +79,11 @@ const FILLER: &[&str] = &[
 
 const MONTHS: [&str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
 
+/// Whether a lower-cased word is in a photo's text ([`TextQuery::matches_with`]).
+type TextTest<'a> = &'a dyn Fn(&str) -> bool;
+/// Whether a photo has a lower-cased keyword, given in quotes or not ([`TextQuery::matches_with`]).
+type KeywordTest<'a> = &'a dyn Fn(&str, bool) -> bool;
+
 /// A compiled search-field text.
 #[derive(Clone, Debug, Default)]
 pub struct TextQuery {
@@ -152,13 +158,14 @@ impl TextQuery {
     }
 
     pub fn matches(&self, p: &Photo) -> bool {
-        self.matches_with(p, &|t| text_contains(p, t))
+        self.matches_with(p, &|t| text_contains(p, t), &|k, _| p.meta.keywords.iter().any(|have| crate::keywords::is_under(have, k)))
     }
 
     /// [`TextQuery::matches`] with `text` saying whether a lower-cased word is in `p`'s text (the catalog's kept
-    /// text for a pass over the library, `crate::index::PhotoText`).
-    pub(crate) fn matches_with(&self, p: &Photo, text: &dyn Fn(&str) -> bool) -> bool {
-        self.any.is_empty() || self.any.iter().any(|terms| terms.iter().all(|t| t.matches(p, text)))
+    /// text for a pass over the library, `crate::index::PhotoText`), and `keyword` whether `p` has a keyword (lower-cased;
+    /// `true` when it was given in quotes): the catalog knows the keywords' synonyms, the photo alone doesn't.
+    pub(crate) fn matches_with(&self, p: &Photo, text: TextTest, keyword: KeywordTest) -> bool {
+        self.any.is_empty() || self.any.iter().any(|terms| terms.iter().all(|t| t.matches(p, text, keyword)))
     }
 
     /// The places and dates the text was read as (not plain words or `field:` tokens). A place
@@ -242,6 +249,15 @@ fn unquote(s: &str) -> &str {
 /// colon in it.
 fn is_field(w: &str) -> bool {
     !w.starts_with('"') && w.contains(':')
+}
+
+/// Whether a search text has a film token (`film:`, `stock:`, `filmstock:`, `filmcamera:` or `filmlens:`), which this
+/// build reads as a film constraint. A quoted phrase is literal text ([`is_field`]).
+pub(crate) fn has_film_token(text: &str) -> bool {
+    search_tokens(text)
+        .filter(|t| is_field(t))
+        .filter_map(|t| t.split_once(':'))
+        .any(|(field, _)| ["film", "stock", "filmstock", "filmcamera", "filmlens"].contains(&field.to_lowercase().as_str()))
 }
 
 fn parse_group(words: &[&str]) -> Vec<Term> {
@@ -366,16 +382,16 @@ fn in_places(pl: &PlaceFilter, p: &Photo) -> bool {
 }
 
 impl Term {
-    fn matches(&self, p: &Photo, text: &dyn Fn(&str) -> bool) -> bool {
+    fn matches(&self, p: &Photo, text: TextTest, keyword: KeywordTest) -> bool {
         match self {
-            Term::Field(tok) => field_matches(p, tok),
+            Term::Field(tok) => field_matches(p, tok, text, keyword),
             Term::Word(w) => w.matches(p, text),
         }
     }
 }
 
 impl Word {
-    fn matches(&self, p: &Photo, text: &dyn Fn(&str) -> bool) -> bool {
+    fn matches(&self, p: &Photo, text: TextTest) -> bool {
         (self.by_text && text(&self.text))
             || self.date.is_some_and(|d| d.matches(p.date()))
             || self.place.as_deref().is_some_and(|pl| in_places(pl, p))
@@ -387,7 +403,7 @@ fn text_contains(p: &Photo, t: &str) -> bool {
     let m = &p.meta;
     let hay = [&p.file_name, &m.title, &m.caption, &m.camera, &m.lens, &m.location, &m.city, &m.state, &m.country, &p.format];
     hay.iter().any(|h| contains_ci(h, t))
-        || contains_ci(m.film_stock(), t)
+        || [m.film_stock(), m.film_camera(), m.film_lens()].iter().any(|h| contains_ci(h, t))
         || m.keywords.iter().any(|k| contains_ci(k, t))
         || p.people().iter().any(|n| contains_ci(n, t))
 }
@@ -405,7 +421,7 @@ pub fn named(photos: impl IntoIterator<Item = impl AsRef<Photo>>, query: &str) -
 
 /// Whether `hay` contains `needle` (already lower-cased), ignoring case. ASCII text, nearly all of
 /// it, is compared in place; searching a big library on every keystroke shouldn't allocate.
-fn contains_ci(hay: &str, needle: &str) -> bool {
+pub(crate) fn contains_ci(hay: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
@@ -422,7 +438,7 @@ pub(crate) fn has_person(p: &Photo, name: &str) -> bool {
 }
 
 /// `field:value` (already lower-cased).
-fn field_matches(p: &Photo, t: &str) -> bool {
+fn field_matches(p: &Photo, t: &str, text: TextTest, keyword: KeywordTest) -> bool {
     let Some((field, quoted)) = t.split_once(':') else { return false };
     let val = unquote(quoted);
     // `>=` / `<=` before `>` / `<`: otherwise `rating:>=3` reads `=3` as the number and matches nothing
@@ -455,17 +471,20 @@ fn field_matches(p: &Photo, t: &str) -> bool {
         "iso" => p.meta.iso.is_some_and(|i| cmp(i as f64, val)),
         "f" | "aperture" => p.meta.aperture.is_some_and(|a| cmp32(a, val)),
         "focal" => p.meta.focal_mm.is_some_and(|a| cmp32(a, val)),
-        "camera" => p.meta.camera.to_lowercase().contains(val),
-        "lens" => p.meta.lens.to_lowercase().contains(val),
-        // the film a scan was shot on (`film:portra`, `film:"hp5 plus"`)
-        "film" | "stock" => contains_ci(p.meta.film_stock(), val),
-        "keyword" | "kw" => p.meta.keywords.iter().any(|k| crate::keywords::is_under(k, val)),
+        "camera" => contains_ci(&p.meta.camera, val),
+        "lens" => contains_ci(&p.meta.lens, val),
+        // the film a scan was shot on (`film:portra`, `film:"hp5 plus"`), and what exposed it
+        "film" | "stock" | "filmstock" => contains_ci(p.meta.film_stock(), val),
+        "filmcamera" => contains_ci(p.meta.film_camera(), val),
+        "filmlens" => contains_ci(p.meta.film_lens(), val),
+        // (while typing a name, an empty exclusion must not match the entire library)
+        "keyword" | "kw" | "-keyword" | "-kw" => !val.trim().is_empty() && keyword(val, quoted.starts_with('"')) != field.starts_with('-'),
         "person" | "who" => has_person(p, val),
         "type" | "kind" => format!("{:?}", p.kind).eq_ignore_ascii_case(val),
         "edited" => yes(val) == p.is_edited(),
         "date" => p.captured.as_deref().is_some_and(|c| c.get(..val.len()).is_some_and(|h| h.eq_ignore_ascii_case(val))),
         "copy" | "virtual" => yes(val) == p.copy_of.is_some(),
-        "name" | "file" => p.file_name.to_lowercase().contains(val),
+        "name" | "file" => contains_ci(&p.file_name, val),
         "gps" | "geotagged" | "located" => yes(val) == p.meta.gps.is_some(),
         "place" | "where" | "in" | "loc" | "location" => place_field(p, val, |_| true),
         "city" => place_field(p, val, |k| k == Kind::City),
@@ -475,8 +494,8 @@ fn field_matches(p: &Photo, t: &str) -> bool {
         "bbox" => in_bbox(p, val),
         // Not a known field: the colon is part of a plain word ("10:30", "Re:"), its value unquoted
         // (`re:"a b"` is the text `re:a b`).
-        _ if val.len() != quoted.len() => text_contains(p, &format!("{field}:{val}")),
-        _ => text_contains(p, t),
+        _ if val.len() != quoted.len() => text(&format!("{field}:{val}")),
+        _ => text(t),
     }
 }
 

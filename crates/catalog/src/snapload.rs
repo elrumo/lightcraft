@@ -25,7 +25,7 @@ use memchr::memmem;
 use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use crate::journal::SnapFile;
+use crate::journal::{OnePass, SnapFile};
 use crate::model::{Photo, PhotoId};
 use crate::store::RangeReader;
 
@@ -122,7 +122,8 @@ pub(crate) fn read_with(size: u64, read_at: &RangeReader, s: Settings, defaults:
     rest.extend_from_slice(head.get(..first)?);
     rest.push(b'}');
     rest.extend_from_slice(tail.get(end - tail_from + 1..)?);
-    let mut snap: SnapFile = serde_json::from_slice(&rest).ok()?;
+    // (a member this version doesn't know, wherever it is, leaves the snapshot to the plain read, which refuses it, #3962)
+    let mut snap = serde_json::from_slice::<OnePass>(&rest).ok()?.file;
     snap.catalog.photos = photos;
     Some(snap)
 }
@@ -152,8 +153,10 @@ fn next_entry(window: &[u8], from: usize) -> Option<usize> {
 /// The entries `"<id>":{…},"<id>":{…}` of one piece, if each photo has the id it is filed under.
 fn entries(piece: &[u8], defaults: Option<Arc<crate::compact::Reader>>) -> Option<Vec<(PhotoId, Arc<Photo>)>> {
     let _scope = Scope::enter();
+    // (a snapshot that names `defaults` is this fork's: its `negative` is what it says)
+    let piece = if defaults.is_some() { std::borrow::Cow::Borrowed(piece) } else { crate::journal::upstream_names(piece) };
     let _reading = crate::compact::Reading::enter(defaults);
-    let map: BTreeMap<PhotoId, Arc<Photo>> = serde_json::from_slice(&with_references(piece)).ok()?;
+    let map: BTreeMap<PhotoId, Arc<Photo>> = serde_json::from_slice(&with_references(&piece)).ok()?;
     // (every photo carries the id it is filed under, which `Catalog::repair` then need not check: a file where one does not
     // is read the plain way, and repaired there)
     map.iter().all(|(id, p)| p.id == *id).then(|| map.into_iter().collect())
@@ -380,6 +383,13 @@ mod tests {
         let misfiled = text.replacen("\"150\":{\"id\":150,", "\"150\":{\"id\":151,", 1);
         assert_ne!(misfiled, text);
         assert!(read_bytes(misfiled.as_bytes(), SMALL).is_none());
+        // a top-level member this version doesn't know, before the catalog or after it: the plain read refuses it (#3962)
+        let before = text.replacen("\"seq\":7,", "\"seq\":7,\"segments\":[],", 1);
+        let after = format!("{},\"segments\":[]}}\n", text.trim_end().strip_suffix('}').unwrap());
+        for odd in [before, after] {
+            assert!(serde_json::from_str::<serde_json::Value>(&odd).unwrap().get("segments").is_some());
+            assert!(read_bytes(odd.as_bytes(), SMALL).is_none());
+        }
         // truncated, and the albums gone
         assert!(read_bytes(bytes.get(..bytes.len() / 2).unwrap_or_default(), SMALL).is_none());
     }
@@ -421,13 +431,18 @@ mod big_snapshot_test {
         assert!(size > super::MIN_BYTES as u64, "the snapshot is {size} bytes: make the test library bigger");
 
         let store = FsStore::open(&dir).unwrap();
-        let (read, version) = Journal::read_in_pieces(&store).expect("read in pieces");
-        assert_eq!((read.seq, version), (0, crate::journal::VERSION));
-        let plain = crate::journal::read_whole(&std::fs::read(dir.join(SNAPSHOT)).unwrap()).unwrap().0;
-        assert!(read.catalog == plain.catalog, "the pieces read another catalog than the plain read");
+        let read = Journal::read_in_pieces(&store).expect("read in pieces");
+        assert_eq!((read.file.seq, read.version, read.compact, read.bytes), (0, crate::journal::VERSION, true, size));
+        let plain = crate::journal::read_snapshot(&mut MemStore::new(), &std::fs::read(dir.join(SNAPSHOT)).unwrap()).unwrap();
+        assert!(read.file.catalog == plain.file.catalog, "the pieces read another catalog than the plain read");
         let (_, opened, report) = Journal::open(Box::new(store)).unwrap();
         assert_eq!((opened.len(), report.created, report.replayed), (9000, false, 0));
         assert!(opened.to_snapshot() == live.to_snapshot(), "the opened library is not the saved one");
+        // the size of a snapshot read in pieces is known too: when it is worth compacting depends on it
+        assert_eq!(Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap().0.snapshot_bytes(), size);
+        // a `segments` folder beside it: refused, as with a snapshot read whole (#3962)
+        std::fs::create_dir(dir.join("segments")).unwrap();
+        assert!(matches!(Journal::open(Box::new(FsStore::open(&dir).unwrap())), Err(CatalogError::Newer(e)) if e.contains("\"segments\" folder")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

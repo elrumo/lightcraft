@@ -78,10 +78,11 @@ fn a_pending_crop_or_rotation_does_not_reuse_the_old_textures_aspect() {
             histogram: None,
             ms: 0.0,
             quick: None,
+            full_res: false,
             request_id: 0,
             draft: false,
             slide_photo: None,
-            view: crate::render::TexView { tex, pixels: None, hdr: None, native: None },
+            view: crate::render::TexView { tex, pixels: None, hdr: None, native: None, first_pixel: None },
         },
     );
     edit(&mut h, |d| d.crop.geometry.rect = lightcraft_geom::Rect::new(0.25, 0.2, 0.75, 0.2 + 1.0 / 3.0));

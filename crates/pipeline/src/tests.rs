@@ -1,4 +1,4 @@
-use lightcraft_develop::{DevelopSettings, controls};
+use lightcraft_develop::{DevelopSettings, Process, controls};
 use lightcraft_raster::Rgb32f;
 
 use crate::{RenderRequest, SourceInfo, render};
@@ -297,6 +297,45 @@ fn stage_cache_matches_uncached_render_through_a_slider_session() {
     // a different source buffer never hits another source's entries
     let other = Arc::new(Rgb32f::filled(src.width, src.height, [0.3, 0.3, 0.3]));
     assert_eq!(render_cached(&other, &info, &s, &full, &cache).image, render(&other, &info, &s, &full).image);
+}
+
+#[test]
+fn stage_cache_does_not_keep_its_source_alive() {
+    use crate::{StageCache, render_cached};
+    use std::sync::Arc;
+    let src = Arc::new(scene());
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    let req = RenderRequest::fit(200, 200);
+    render_cached(&src, &info, &typical_edits(), &req, &cache);
+    assert_eq!(cache.len(), 1);
+    let weak = Arc::downgrade(&src);
+    drop(src);
+    assert!(weak.upgrade().is_none(), "the stage cache kept an evicted source alive");
+    assert!(cache.is_empty(), "the dead source's stages waited for the next put");
+    // a new photo is cached on its own
+    let other = Arc::new(Rgb32f::filled(64, 48, [0.3, 0.3, 0.3]));
+    render_cached(&other, &info, &typical_edits(), &req, &cache);
+    assert_eq!(cache.len(), 1);
+}
+
+#[test]
+fn a_kept_source_keeps_its_stages_between_renders() {
+    use crate::{StageCache, render_cached};
+    use std::sync::Arc;
+    let derived = Arc::new(scene());
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    cache.keep_source(Some(derived.clone()));
+    let req = RenderRequest::fit(200, 200);
+    render_cached(&derived, &info, &typical_edits(), &req, &cache);
+    let weak = Arc::downgrade(&derived);
+    drop(derived);
+    assert!(weak.upgrade().is_some(), "the view let go of the source it was asked to keep");
+    assert_eq!(cache.len(), 1, "the kept source's stages went, so the next render would miss them");
+    cache.keep_source(None);
+    assert!(cache.is_empty(), "the stages outlived their source");
+    assert!(weak.upgrade().is_none(), "the source outlived the view's hold on it");
 }
 
 #[test]
@@ -658,17 +697,25 @@ fn refine_saturation_tames_a_contrast_curve() {
         lightcraft_geom::Point::new(0.7, 0.85),
         lightcraft_geom::Point::new(1.0, 1.0),
     ];
-    let full = render(&src, &info, &s, &req).image.data[0];
+    let curved = s.clone();
     s.curve.refine_saturation = 0.0;
-    let refined = render(&src, &info, &s, &req).image.data[0];
-    assert!(sat(full) > sat(refined), "{flat:?} {full:?} {refined:?}");
-    // the curve's tone change stays (in lightness: a weighted sum of encoded values is far off for a colour this saturated)
-    let lightness = |p: [u8; 4]| {
+    // lightness, or luminance: a weighted sum of encoded values is far off for a colour this saturated
+    let luminance = |p: [u8; 4]| {
         let lin = |v: u8| lightcraft_color::transfer::srgb_to_linear(v as f32 / 255.0);
-        let y = 0.2126 * lin(p[0]) + 0.7152 * lin(p[1]) + 0.0722 * lin(p[2]);
-        116.0 * y.cbrt() - 16.0
+        0.2126 * lin(p[0]) + 0.7152 * lin(p[1]) + 0.0722 * lin(p[2])
     };
-    assert!((lightness(full) - lightness(refined)).abs() < 2.0, "{flat:?} {full:?} {refined:?}");
+    let lightness = |p: [u8; 4]| 116.0 * luminance(p).cbrt() - 16.0;
+    for process in [Process::V15, Process::V19] {
+        let on = |s: &DevelopSettings| render(&src, &info, &DevelopSettings { process: process.version(), ..s.clone() }, &req).image.data[0];
+        let (full, refined) = (on(&curved), on(&s));
+        assert!(sat(full) > sat(refined), "{process:?}: {flat:?} {full:?} {refined:?}");
+        // the curve's tone change stays: up to V18 the lightness, from V19 the luminance
+        if process < Process::V19 {
+            assert!((lightness(full) - lightness(refined)).abs() < 2.0, "{process:?}: {full:?} {refined:?}");
+        } else {
+            assert!((luminance(full) / luminance(refined) - 1.0).abs() < 0.03, "{process:?}: {full:?} {refined:?}");
+        }
+    }
 }
 
 #[test]
@@ -939,7 +986,7 @@ fn normalize_wb_marks_kelvin_raws_and_converts_relative_values_once() {
 }
 
 /// A dual-illuminant (A / D65) camera colour model, its pixels developed for `temp` / `tint`.
-fn camera_color(temp: f64, tint: f64) -> std::sync::Arc<crate::CameraColor> {
+pub(super) fn camera_color(temp: f64, tint: f64) -> std::sync::Arc<crate::CameraColor> {
     use lightcraft_color::Mat3;
     let tags = lightcraft_raw::ColorData {
         illuminant: [17, 21],
@@ -1092,6 +1139,36 @@ fn cpu_white_balance_stages_redevelop_the_dual_illuminant_card() {
 }
 
 #[test]
+fn warm_raw_tint_stays_bright_across_the_bradford_boundary() {
+    use lightcraft_develop::{WbMode, WbScale};
+
+    // A fitted RAW camera look uses Bradford adaptation. At 2945 K the blue cone response
+    // crosses zero between +80 and +81, and a warm patch with little blue exposes the dip (#5615).
+    let info = SourceInfo { raw: true, as_shot_temp: 5500.0, legacy_relative_wb: true, ..Default::default() };
+    let src = std::sync::Arc::new(Rgb32f::filled(16, 16, [0.28, 0.20, 0.01]));
+    let req = RenderRequest::fit(16, 16);
+    let mut s = DevelopSettings::default();
+    let as_shot = mean_luma(&render(&src, &info, &s, &req).image);
+    (s.wb.mode, s.wb.temp, s.wb.scale) = (WbMode::Custom, 2945.0, WbScale::Kelvin);
+    let [before, at, after] = [79.0, 80.0, 81.0].map(|tint| {
+        s.wb.tint = tint;
+        mean_luma(&render(&src, &info, &s, &req).image)
+    });
+    assert!(before.min(at).min(after) > as_shot * 0.5, "tint +79/+80/+81: {before}, {at}, {after}, as shot: {as_shot}");
+    assert!((before - at).abs().max((at - after).abs()) < as_shot * 0.15, "tint +79/+80/+81: {before}, {at}, {after}");
+
+    // Updating a saved edit must also replace the cached white balance at the same slider position.
+    let cache = crate::StageCache::default();
+    s.wb.tint = 80.0;
+    s.process = Process::V25.version();
+    let saved = mean_luma(&crate::render_cached(&src, &info, &s, &req, &cache).image);
+    s.process = Process::LATEST.version();
+    let updated = mean_luma(&crate::render_cached(&src, &info, &s, &req, &cache).image);
+    assert!(updated > saved);
+    assert_eq!(updated, at);
+}
+
+#[test]
 fn saved_warm_green_wb_preserves_legacy_bradford_while_v11_uses_checked_fallback() {
     use crate::local::wb_matrix_for;
     use lightcraft_color::REC2020;
@@ -1129,7 +1206,7 @@ fn saved_warm_green_wb_preserves_legacy_bradford_while_v11_uses_checked_fallback
     }))
     .unwrap();
     let legacy_m = wb_matrix_for(&info, &saved).unwrap();
-    let mut v10 = DevelopSettings::default();
+    let mut v10 = DevelopSettings { process: Process::V11.version(), ..Default::default() };
     (v10.wb.mode, v10.wb.temp, v10.wb.tint) = (WbMode::Custom, 2000.0, 30.0);
     let v10_m = wb_matrix_for(&info, &v10).unwrap();
 
@@ -1218,6 +1295,145 @@ fn stored_process_numbers_render_with_a_known_process() {
                 assert!(out(&with(&s, ProcessVersion(Process::LATEST.version().0 + 7))) == latest, "newer than this build: as the latest");
             }
         }
+    }
+}
+
+/// Paint diverges from Color (and from Highlight) in both vignette directions: when darkening it
+/// lifts the black point and lowers corner contrast and saturation; when lightening it lifts
+/// channels below `1 - PAINT_LEVEL` and leaves the rest alone; amount 0 is a no-op.
+#[test]
+fn vignette_paint_style_differs_from_color() {
+    use lightcraft_develop::VignetteStyle;
+    // A 16x16 frame with a gradient, so the vignette actually covers it. Pixel (0, 0) is the
+    // corner furthest from the frame centre in the vignette's radial distance, hence the most
+    // strongly vignetted pixel; that is the one the assertions below read.
+    let src = Rgb32f::from_fn(16, 16, |x, _| {
+        let g = 0.5 + 0.4 * (x as f32 / 15.0);
+        [g, g * 0.5, g * 0.25]
+    });
+
+    let corner = |img: &lightcraft_raster::Rgba8| img.data[0];
+
+    let sat = |p: [u8; 4]| {
+        let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+        let mx = r.max(g).max(b);
+        let mn = r.min(g).min(b);
+        if mx <= 0.0 { 0.0 } else { (mx - mn) / mx }
+    };
+    let contrast = |p: [u8; 4]| {
+        let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+        r.max(g).max(b) - r.min(g).min(b)
+    };
+
+    for &amount in &[-60.0_f64, 60.0] {
+        let mut color = DevelopSettings::default();
+        color.vignette.amount = amount;
+        color.vignette.style = VignetteStyle::ColorPriority;
+        color.vignette.midpoint = 0.0;
+        color.vignette.highlights = 0.0;
+        let mut paint = color.clone();
+        paint.vignette.style = VignetteStyle::PaintOverlay;
+        let mut high = color.clone();
+        high.vignette.style = VignetteStyle::HighlightPriority;
+
+        let rc = render(&src, &SourceInfo::default(), &color, &RenderRequest::fit(16, 16));
+        let rp = render(&src, &SourceInfo::default(), &paint, &RenderRequest::fit(16, 16));
+        let rh = render(&src, &SourceInfo::default(), &high, &RenderRequest::fit(16, 16));
+
+        // (1) Paint is not the same as Color
+        let diff_paint_color = rc.image.data.iter().zip(&rp.image.data).filter(|(a, b)| a != b).count();
+        assert!(diff_paint_color > 0, "amount {amount}: Paint identical to Color ({diff_paint_color} differing pixels)");
+        // (2) Paint is not the same as HighlightPriority either
+        let diff_paint_high = rh.image.data.iter().zip(&rp.image.data).filter(|(a, b)| a != b).count();
+        assert!(diff_paint_high > 0, "amount {amount}: Paint identical to HighlightPriority ({diff_paint_high} differing pixels)");
+
+        let pc = corner(&rp.image);
+        let cc = corner(&rc.image);
+
+        // (5) every channel in range
+        for p in rp.image.data.iter().chain(rc.image.data.iter()).chain(rh.image.data.iter()) {
+            for &v in &p[..3] {
+                assert!((0..=255).contains(&v), "channel out of range: {v}");
+            }
+        }
+
+        if amount < 0.0 {
+            // (3) the black point is lifted: Paint's corner is lighter than Color's
+            let pc_sum = pc[0] as i32 + pc[1] as i32 + pc[2] as i32;
+            let cc_sum = cc[0] as i32 + cc[1] as i32 + cc[2] as i32;
+            assert!(pc_sum > cc_sum, "amount {amount}: Paint corner {pc:?} not lighter than Color {cc:?}");
+            // (4) contrast and saturation fall
+            assert!(sat(pc) < sat(cc), "amount {amount}: Paint saturation {} not < Color {}", sat(pc), sat(cc));
+            assert!(contrast(pc) < contrast(cc), "amount {amount}: Paint contrast {} not < Color {}", contrast(pc), contrast(cc));
+        }
+    }
+
+    // (6) amount = 0 is a no-op for Paint
+    let mut s = DevelopSettings::default();
+    s.vignette.amount = 0.0;
+    s.vignette.style = VignetteStyle::PaintOverlay;
+    s.vignette.midpoint = 0.0;
+    let src2 = Rgb32f::from_fn(16, 16, |x, _| [0.3 + 0.4 * (x as f32 / 15.0), 0.2, 0.1]);
+    let r_paint = render(&src2, &SourceInfo::default(), &s, &RenderRequest::fit(16, 16));
+    let mut s2 = s.clone();
+    s2.vignette.style = VignetteStyle::ColorPriority;
+    let r_color = render(&src2, &SourceInfo::default(), &s2, &RenderRequest::fit(16, 16));
+    assert_eq!(r_paint.image.data, r_color.image.data, "Paint at amount 0 differs from Color");
+
+    // (7) positive Paint lifts channels below 1 - PAINT_LEVEL and leaves the rest alone
+    let paint_corner = |src: &Rgb32f, amount: f64| {
+        let mut s = DevelopSettings::default();
+        s.vignette.amount = amount;
+        s.vignette.style = VignetteStyle::PaintOverlay;
+        s.vignette.midpoint = 0.0;
+        render(src, &SourceInfo::default(), &s, &RenderRequest::fit(16, 16)).image.data[0]
+    };
+    let dark = Rgb32f::from_fn(16, 16, |_, _| [0.05, 0.025, 0.0125]);
+    let dark0 = paint_corner(&dark, 0.0);
+    let dark60 = paint_corner(&dark, 60.0);
+    for c in 0..3 {
+        assert!(dark60[c] > dark0[c], "channel {c}: positive Paint did not lift the dark corner");
+    }
+    let bright = Rgb32f::from_fn(16, 16, |_, _| [0.98, 0.96, 0.99]);
+    let bright0 = paint_corner(&bright, 0.0);
+    let bright60 = paint_corner(&bright, 60.0);
+    assert_eq!(bright60, bright0, "positive Paint moved a channel above the paint level");
+}
+
+/// Paint is a process change: a photo saved on V20 or earlier keeps rendering it like Color, in both
+/// vignette directions; V25 renders it as its own flat paint.
+#[test]
+fn vignette_paint_style_follows_the_process() {
+    use lightcraft_develop::{Process, VignetteStyle};
+    let src = Rgb32f::from_fn(16, 16, |x, _| {
+        let g = 0.5 + 0.4 * (x as f32 / 15.0);
+        [g, g * 0.5, g * 0.25]
+    });
+    let data = |process: Process, style: VignetteStyle, amount: f64| {
+        let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
+        s.vignette.amount = amount;
+        s.vignette.style = style;
+        s.vignette.midpoint = 0.0;
+        render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(16, 16)).image.data
+    };
+    for amount in [-60.0, 60.0] {
+        for process in Process::ALL.into_iter().filter(|p| *p < Process::V25) {
+            assert_eq!(
+                data(process, VignetteStyle::PaintOverlay, amount),
+                data(process, VignetteStyle::ColorPriority, amount),
+                "{process:?} amount {amount}: Paint renders like Color before V25"
+            );
+        }
+        assert_ne!(
+            data(Process::V25, VignetteStyle::PaintOverlay, amount),
+            data(Process::V25, VignetteStyle::ColorPriority, amount),
+            "V25 amount {amount}: Paint differs from Color"
+        );
+        assert_ne!(
+            data(Process::V25, VignetteStyle::PaintOverlay, amount),
+            data(Process::V24, VignetteStyle::PaintOverlay, amount),
+            "amount {amount}: V25's Paint differs from V24's"
+        );
     }
 }
 
@@ -1420,4 +1636,219 @@ fn a_lut_profile_neither_colours_nor_strengthens_the_grain() {
         }
     }
     crate::lut::unregister(id);
+}
+
+#[test]
+fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
+    use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+    use lightcraft_geom::Point;
+    use lightcraft_raster::{Plane, Rgba8};
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    let src = Rgb32f::from_fn(4, 4, |_, _| [0.2; 3]);
+    let info = SourceInfo::default();
+    let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
+    let mut s = DevelopSettings::default();
+    s.masks.push(Mask {
+        id: 100,
+        visible: false,
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+        ..Default::default()
+    });
+    s.masks.push(Mask { id: 101, visible: true, components: Vec::new(), ..Default::default() });
+    for id in 1..=18u32 {
+        s.masks.push(Mask {
+            id,
+            visible: true,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        });
+    }
+    let req = RenderRequest { window: Some(crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 }), ..RenderRequest::fit(13_000, 13_000) };
+    let p = crate::plan(&src, &info, &s, &req);
+    let sampled = Arc::new(p.frame.sample(&src, p.w, p.h));
+    let mut planes = crate::local::Planes::default();
+    let mut prep = crate::local::prepare(
+        sampled,
+        &p,
+        req.quality,
+        None,
+        &mut planes,
+        (&mut crate::masks::AlphaCache::default(), crate::masks::AlphaKeys { geo: 0, image: 0 }),
+        None,
+    );
+    assert_eq!(prep.masks.len(), 3);
+    assert!(crate::overlay_alphas_all(crate::Overlay::None, &p, &prep).is_none());
+
+    let o = crate::Overlay::AllMasks { view: crate::MaskView::WhiteOnBlack, color: [255, 0, 0], opacity: 100 };
+    let alphas = crate::overlay_alphas_all(o, &p, &prep).unwrap();
+    assert_eq!(alphas.len(), 3);
+    assert!(alphas.iter().all(|a| matches!(a, Cow::Borrowed(_))));
+
+    // Removing one prepared mask exercises the owned fallback evaluation path.
+    prep.masks.pop();
+    let mixed = crate::overlay_alphas_all(o, &p, &prep).unwrap();
+    assert_eq!(mixed.len(), 3);
+    assert!(matches!(mixed[0], Cow::Borrowed(_)));
+    assert!(matches!(mixed[2], Cow::Owned(_)));
+
+    // Exercise the owned-slice `visualize::apply` wrapper as well as `apply_borrowed`.
+    let mut img = Rgba8 { width: 4, height: 4, data: vec![[0, 0, 0, 255]; 16] };
+    let mut a = Plane::new(4, 4);
+    a.data[0] = 1.0;
+    let mut b = Plane::new(4, 4);
+    b.data[15] = 1.0;
+    crate::visualize::apply(&mut img, o, &p, None, Some(&[a, b]));
+    assert_eq!(img.data[0], [255; 4]);
+    assert_eq!(img.data[15], [255; 4]);
+    assert_eq!(img.data[5], [0, 0, 0, 255]);
+}
+
+/// A camera look with identity luminance knots and the chroma scales `k`.
+fn chroma_look(k: [f32; 8]) -> SourceInfo {
+    let knots = std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2]);
+    let curve = crate::tone::CameraTone::new(knots).unwrap().with_chroma(k).unwrap();
+    SourceInfo { raw: true, camera_tone: Some(curve), ..Default::default() }
+}
+
+/// Chroma that drops and recovers in the highlights.
+const CHROMA_DIP: [f32; 8] = [1.15, 1.1, 1.05, 1.0, 0.9, 0.55, 0.45, 0.8];
+
+fn chroma_settings(process: Process) -> DevelopSettings {
+    let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+    s.detail.sharpen_amount = 0.0;
+    s.detail.nr_color = 0.0;
+    s
+}
+
+fn linear_samples(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> Vec<f32> {
+    let deep = render(src, info, s, req).deep.unwrap();
+    let crate::DeepSamples::F32(v) = deep.samples else { panic!("linear samples") };
+    v
+}
+
+/// A channel below luminance can fall where the camera chroma rebounds. Above
+/// luminance the opposite happens on a steep fall, even with a decreasing tail.
+/// V29 keeps every channel in order after the gamut map: in every output space,
+/// colours outside sRGB included, on a display and in HDR.
+#[test]
+fn camera_chroma_keeps_channels_in_order() {
+    let fit = RenderRequest::fit(512, 16);
+    for (ray, k, falls) in [
+        ([1.0, 1.0, 0.1], [1.0, 1.0, 1.0, 1.0, 1.0, 0.8, 0.6, 1.0], Some(2)),
+        ([1.0, 0.7, 0.4], [1.0, 1.0, 1.0, 1.0, 1.0, 0.9, 0.2, 0.1], Some(0)),
+        ([1.0, 1.0, 0.1], CHROMA_DIP, Some(2)),
+        // far outside sRGB
+        ([0.05, 1.0, 0.05], CHROMA_DIP, None),
+    ] {
+        let info = chroma_look(k);
+        let src = Rgb32f::from_fn(512, 16, |x, _| ray.map(|v| v * (0.3 + x as f32 / 512.0)));
+        if let Some(channel) = falls {
+            let req = RenderRequest { depth: crate::OutputDepth::F32Linear, ..fit };
+            // (V19 and V27, the process V29 builds on, keep the original interpolation)
+            for process in [Process::V19, Process::V27] {
+                let old = linear_samples(&src, &info, &chroma_settings(process), &req);
+                let fell = old[..512 * 3].iter().zip(&old[3..512 * 3]).skip(channel).step_by(3).any(|(a, b)| a - b > 1e-4);
+                assert!(fell, "{process:?} {ray:?}");
+            }
+        }
+        for hdr in [false, true] {
+            let mut s = chroma_settings(Process::V29);
+            s.hdr.enabled = hdr;
+            let depth = if hdr { crate::OutputDepth::F32Hdr } else { crate::OutputDepth::F32Linear };
+            for space in crate::OutputSpace::ALL {
+                let new = linear_samples(&src, &info, &s, &RenderRequest { space, depth, ..fit });
+                for (a, b) in new[..512 * 3].iter().zip(&new[3..512 * 3]) {
+                    assert!(a - b < 4e-6, "{ray:?} {space:?} HDR {hdr}: {a} to {b}");
+                }
+            }
+        }
+        let display = crate::DisplaySpace::of(crate::OutputSpace::DisplayP3, 1);
+        let shown = render(&src, &info, &chroma_settings(Process::V29), &RenderRequest { display, ..fit }).image;
+        // (8-bit and dithered: a level of noise)
+        for (a, b) in shown.data[..512].iter().zip(&shown.data[1..512]) {
+            assert!((0..3).all(|c| b[c] >= a[c].saturating_sub(1)), "{ray:?} on the display: {a:?} to {b:?}");
+        }
+    }
+}
+
+/// V29's bound is taken against sRGB whatever the destination: a colour inside
+/// sRGB exports the same through a wider space, after Saturation and a point curve
+/// too, and the curve input sample does not depend on the display.
+#[test]
+fn camera_chroma_does_not_depend_on_the_destination() {
+    use lightcraft_color::{PROPHOTO, SRGB};
+    let info = chroma_look(CHROMA_DIP);
+    let colours = [[1.0, 0.8, 0.5], [0.6, 0.8, 1.0], [1.0, 0.7, 0.8], [0.7, 1.0, 0.7], [1.0, 0.9, 0.4], [1.0, 0.6, 0.5]];
+    let src = std::sync::Arc::new(Rgb32f::from_fn(256, 6, |x, y| colours[y].map(|v: f32| v * (0.1 + x as f32 / 320.0))));
+    let mut s = chroma_settings(Process::V29);
+    s.color.saturation = 40.0;
+    s.curve.master = vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(0.5, 0.6), lightcraft_geom::Point::new(1.0, 1.0)];
+    let req = RenderRequest { depth: crate::OutputDepth::F32Linear, ..RenderRequest::fit(256, 6) };
+    let srgb = linear_samples(&src, &info, &s, &req);
+    let wide = linear_samples(&src, &info, &s, &RenderRequest { space: crate::OutputSpace::ProPhoto, ..req });
+    let m = PROPHOTO.to_space(&SRGB).to_f32();
+    let mut inside = 0;
+    for (a, w) in srgb.as_chunks::<3>().0.iter().zip(wide.as_chunks::<3>().0) {
+        if a.iter().all(|v| (0.01..0.99).contains(v)) {
+            inside += 1;
+            for (a, row) in a.iter().zip(&m) {
+                let b = row[0] * w[0] + row[1] * w[1] + row[2] * w[2];
+                assert!((a - b).abs() < 1e-4, "sRGB {a}, through ProPhoto {b}");
+            }
+        }
+    }
+    assert!(inside > 256, "{inside} pixels inside sRGB");
+
+    let input = |display| {
+        let req = RenderRequest { display, ..RenderRequest::fit(256, 6) };
+        crate::curve_input::render(&src, &info, &s, &req, None, crate::curve_input::CurveInput::Master).unwrap()
+    };
+    let (plain, p3) = (input(None), input(crate::DisplaySpace::of(crate::OutputSpace::DisplayP3, 1)));
+    assert_eq!(plain.histogram, p3.histogram);
+    assert_eq!(plain.image, p3.image);
+}
+
+/// V29 does not clip to the destination itself, so the soft-proof warnings still
+/// see the colours it cannot hold.
+#[test]
+fn camera_chroma_leaves_colours_for_the_proof_warnings() {
+    use crate::{DisplaySpace, OutputSpace, Proof};
+    let info = chroma_look([1.15, 1.1, 1.05, 1.0, 0.9, 0.7, 0.5, 0.4]);
+    let src = Rgb32f::from_fn(128, 8, |x, _| [0.05, 1.0, 0.05].map(|v| v * (0.1 + x as f32 / 320.0)));
+    let s = chroma_settings(Process::V29);
+    let fit = RenderRequest::fit(128, 8);
+    let destination = RenderRequest { proof: Some(Proof { space: OutputSpace::Srgb, dest_warning: true, ..Default::default() }), ..fit };
+    let red = render(&src, &info, &s, &destination).image.data.iter().filter(|p| p[0] == 255 && p[1] == 0 && p[2] == 0).count();
+    assert!(red > 512, "{red} destination warnings");
+    let display = RenderRequest {
+        display: DisplaySpace::of(OutputSpace::DisplayP3, 1),
+        proof: Some(Proof { space: OutputSpace::Rec2020, display_warning: true, ..Default::default() }),
+        ..fit
+    };
+    // (the warning blue, its middle channel dithered)
+    let blue = render(&src, &info, &s, &display).image.data.iter().filter(|p| p[0] == 0 && (63..=65).contains(&p[1]) && p[2] == 255).count();
+    assert!(blue > 512, "{blue} display warnings");
+}
+
+/// The bound is process V29's: a photo saved with V27 (or with 21 or 28, which name no process in this
+/// build and render as V20 and V27) keeps the original interpolation; V29 changes it.
+#[test]
+fn camera_chroma_bound_starts_at_v29() {
+    use lightcraft_develop::ProcessVersion;
+    let info = chroma_look(CHROMA_DIP);
+    let src = Rgb32f::from_fn(256, 4, |x, _| [1.0, 1.0, 0.1].map(|v| v * (0.3 + x as f32 / 256.0)));
+    let req = RenderRequest { depth: crate::OutputDepth::F32Linear, ..RenderRequest::fit(256, 4) };
+    let at = |process: ProcessVersion| {
+        let s = DevelopSettings { process, ..chroma_settings(Process::V29) };
+        linear_samples(&src, &info, &s, &req)
+    };
+    assert_eq!(ProcessVersion(21).process(), Process::V20);
+    assert_eq!(ProcessVersion(28).process(), Process::V27);
+    let v27 = at(Process::V27.version());
+    assert_eq!(at(ProcessVersion(28)), v27, "a saved 28 renders as V27");
+    assert_eq!(at(ProcessVersion(21)), at(Process::V20.version()), "a saved 21 renders as V20");
+    let v29 = at(Process::V29.version());
+    assert!(v27.iter().zip(&v29).any(|(a, b)| (a - b).abs() > 1e-4), "V29 bounds the camera chroma, V27 does not");
 }

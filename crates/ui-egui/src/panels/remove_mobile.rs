@@ -150,7 +150,7 @@ fn bottom_bar(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens) {
 /// The tool's tile beside its Size, then Feather and Opacity for Heal and Clone (and the Visualize
 /// Spots threshold while that is on). With a spot selected, they are that spot's.
 fn panel(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens) {
-    let Some(d) = app.session.active().and_then(|id| app.session.develop_of(id)) else { return };
+    let Some((id, d)) = app.session.active().and_then(|id| app.session.develop_of(id).map(|d| (id, d))) else { return };
     ui.spacing_mut().item_spacing.y = 0.0;
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIRST_ROW_H), Sense::hover());
     let tile_r = Rect::from_min_size(pos2(row.left() + 16.0, row.top() + 8.0), vec2(TILE, TILE));
@@ -158,9 +158,9 @@ fn panel(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens) {
     // Size takes the rest of the row, level with the tile
     let size_r = Rect::from_min_max(pos2(tile_r.right() + 2.0, tile_r.top() + 4.0), pos2(row.right(), row.bottom()));
     let mut size = ui.new_child(UiBuilder::new().max_rect(size_r).layout(egui::Layout::top_down(egui::Align::Min)));
-    super::right::spot_sliders(app, &mut size, &d, &["size"]);
+    super::right::spot_sliders(app, &mut size, id, &d, &["size"]);
     if tool(app).1 != SpotMode::Remove {
-        super::right::spot_sliders(app, ui, &d, &["feather", "opacity"]);
+        super::right::spot_sliders(app, ui, id, &d, &["feather", "opacity"]);
     } else {
         ui.add_space(6.0);
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 0)).show(ui, |ui| {

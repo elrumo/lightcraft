@@ -190,7 +190,7 @@ fn menu_ids(app: &LightcraftApp) -> Vec<String> {
         for n in nodes {
             match n {
                 crate::menubar::MenuNode::Item { id, .. } => out.push(id.clone()),
-                crate::menubar::MenuNode::Submenu { label, children } => {
+                crate::menubar::MenuNode::Submenu { label, children, .. } => {
                     out.push(format!("@{label}"));
                     walk(children, out);
                 }

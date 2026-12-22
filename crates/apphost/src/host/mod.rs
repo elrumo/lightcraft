@@ -1203,7 +1203,7 @@ impl Engine {
                 let keep: HashSet<PhotoId> =
                     p.get("thumbs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).map(PhotoId).collect();
                 let max = p.get("max").and_then(Value::as_u64).map_or(MAX_THUMBS, |n| n.clamp(1, 100_000) as usize);
-                self.sched.evict_thumbs(&keep, max);
+                self.sched.evict_thumbs_beyond(&keep, max);
                 self.thumbs_wanted.retain(|id, _| keep.contains(id));
                 Ok(json!({}))
             }
@@ -1399,8 +1399,8 @@ impl Engine {
         }
     }
 
-    /// Inspect or import a Lightroom catalog (`library.inspectLightroom` / `library.importLightroom`
-    /// `{path, updateExisting?}`, `path` the `.lrcat` or a folder holding it): `None` (answered when
+    /// Inspect or import a Lightroom catalog (`library.inspectLightroom` `{path, typesOnly?}` / `library.importLightroom`
+    /// `{path, updateExisting?, albumsOnly?, fileTypes?}`, `path` the `.lrcat` or a folder holding it): `None` (answered when
     /// it ends) or the error now. `{status: true, cancel?}`: what runs or last ran, at once.
     fn start_lightroom(&mut self, id: u64, call: Option<&Sender<Event>>, command: &str, p: &Value) -> Option<Event> {
         let path = p.get("path").and_then(Value::as_str);
@@ -1417,11 +1417,11 @@ impl Engine {
         let wake: crate::lightroom::Wake = Arc::new(|| {});
         let words = |w: &'static str| w.to_string();
         let started = if command == "library.inspectLightroom" {
-            self.lightroom.start_inspect(&self.session, &path, wake, &words)
+            lightcraft_engine::lightroom_catalog::types_only(p)
+                .and_then(|types_only| self.lightroom.start_inspect(&self.session, &path, types_only, wake, &words))
         } else {
-            let update = p.get("updateExisting").and_then(Value::as_bool).unwrap_or(false);
-            let albums_only = p.get("albumsOnly").and_then(Value::as_bool).unwrap_or(false);
-            self.lightroom.start_import(&mut self.session, &path, update, albums_only, wake, &words)
+            crate::lightroom::ImportOptions::from_params(p)
+                .and_then(|options| self.lightroom.start_import(&mut self.session, &path, options, wake, &words))
         };
         match started {
             Ok(_) => {

@@ -1,6 +1,6 @@
 //! The Settings dialog (⌘,): General, Import, Performance (incl. where AI masks run), Display,
-//! Interface, Slideshow, Faces, AI Denoise, Sync, AI Models, AI Defringe. A filter above the
-//! sidebar finds a section on whatever tab it is.
+//! Interface, Slideshow, Map, Faces, AI Denoise, Sync, AI Models, AI Defringe, AI Agents. A filter
+//! above the sidebar finds a section on whatever tab it is.
 //!
 //! Changes apply immediately (no OK/Cancel). Where they are stored:
 //! - **app settings** ([`crate::state::AppSettings`]: startup view, delete confirmation, GPU,
@@ -11,7 +11,9 @@
 //! - **library settings** (import defaults, XMP sidecars, thumbnail cache size, slideshow
 //!   playback) go through the `library.preferences` / `library.xmpPreferences` /
 //!   `slideshow.playback` commands into the library's `prefs.json`,
-//!   so they travel with the library.
+//!   so they travel with the library;
+//! - **agent settings** (AI Agents) in `agent-settings.json` in the config folder, where
+//!   `lightcraft-cli mcp` reads them too (`lightcraft_engine::agent_settings`).
 
 use egui::{Align, Color32, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
@@ -24,15 +26,20 @@ use crate::sync_ui::SignOutHow;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
+mod agents;
 mod appearance;
+mod controls;
 mod display;
 mod general;
+pub(crate) use general::{program_field_focused, program_field_targeted};
 mod import;
 mod libraries;
+mod map;
 mod performance;
 mod slideshow;
 mod widgets;
 
+use agents::agents_tab;
 #[allow(unused_imports)]
 pub(crate) use appearance::*;
 pub use display::display_profile;
@@ -40,8 +47,11 @@ pub(super) use display::view_options;
 use display::{display_tab, interface_tab};
 use general::general_tab;
 use import::import_tab;
-pub(crate) use libraries::{can_switch_library, free_name};
-pub use libraries::{forget_library, library_name, new_library, open_library, open_library_name, recent_libraries, remember_library};
+pub(crate) use libraries::{can_switch_library, check_new_library, free_name};
+pub use libraries::{
+    forget_library, library_name, new_library, open_library, open_library_name, recent_libraries, recent_library_labels, remember_library,
+};
+use map::map_tab;
 use performance::performance_tab;
 use slideshow::slideshow_tab;
 pub(crate) use widgets::*;
@@ -59,11 +69,13 @@ pub const TABS: &[(&str, &str)] = &[
     ("display", "Display"),
     ("interface", "Interface"),
     ("slideshow", "Slideshow"),
+    ("map", "Map"),
     ("faces", "Faces"),
     ("denoise", "AI Denoise"),
     ("sync", "Sync"),
     ("models", "AI Models"),
     ("aidefringe", "AI Defringe"),
+    ("agents", "AI Agents"),
 ];
 
 /// Preview cache sizes offered (MB; 0 = automatic: room for every photo of the library).
@@ -71,9 +83,16 @@ const CACHE_SIZES: [u32; 8] = [512, 1024, 2048, 4096, 8192, 51_200, 204_800, 0];
 
 const LABEL_W: f32 = 150.0;
 
-/// The dialog body for `tab`: on the desktop the sidebar ([`sidebar`], which switches `tab`) beside
-/// the open section, which scrolls on its own within [`desktop_height`]`(max_height)`.
-pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_height: f32) {
+/// The page of `tab`, without its title (the sidebar in [`window`] switches `tab`).
+pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &str) {
+    let t = Tokens::get(ui.ctx());
+    tab_page(app, ui, &t, tab, true);
+}
+
+/// The Settings window: on the desktop the sidebar ([`sidebar`], which switches `tab`) beside the
+/// open section, which scrolls on its own within [`desktop_height`]`(max_height)`; on the phone the
+/// list of sections and their pages.
+pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_height: f32) {
     if crate::is_compact(ui.ctx()) {
         phone_body(app, ui, tab);
         return;
@@ -89,9 +108,25 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_he
     let filter_id = egui::Id::unique("settings-filter");
     let pass = ui.ctx().cumulative_pass_nr();
     let kept: Option<Filter> = ui.data(|d| d.get_temp(filter_id));
-    let mut filter = kept.filter(|k| k.pass.checked_add(1) == Some(pass)).unwrap_or_default();
+    let mut filter = kept.filter(|k| k.pass == pass || k.pass.checked_add(1) == Some(pass)).unwrap_or_default();
     filter.pass = pass;
     let had_text = !filter.text.is_empty();
+    let to_first = controls::live(ui) && ui.is_enabled() && crate::text_field::focused(ui.ctx(), "field:settingsFilter") && {
+        use craft::ui::runtime::keys::{self, Intent, MoveMods, NavMove};
+        let id = Some(crate::text_field::id("field:settingsFilter"));
+        let mut intents = keys::intents_of(ui.ctx(), id, false);
+        let down = intents.take_exact(&Intent::Move(NavMove::Down, MoveMods::PLAIN));
+        if down {
+            keys::settle(ui.ctx(), id, &intents);
+        }
+        down || ui.input(|i| i.key_pressed(egui::Key::ArrowDown))
+    };
+    let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape))
+        || (controls::live(ui)
+            && ui.is_enabled()
+            && had_text
+            && !crate::dialogs::popup_open(ui.ctx())
+            && craft::ui::runtime::keys::with_window_intents(ui.ctx(), false, |intents| intents.take(craft::ui::runtime::keys::Intent::Cancel)));
     let width = (ui.ctx().content_rect().width() - 80.0).clamp(560.0, 860.0);
     let (outer, _) = ui.allocate_exact_size(vec2(width, desktop_height(max_height)), Sense::hover());
     let side = Rect::from_min_size(outer.min, vec2(SIDEBAR_W, outer.height()));
@@ -114,12 +149,12 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_he
     // (in the box, or on a section that was found); the focus goes back to the box. Not while the
     // dialog is disabled behind a prompt or the library window: that owns the keys (`dialogs::show`).
     let owns_keys = ui.is_enabled();
-    let escape = owns_keys && had_text && !crate::widgets::escape_taken(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let escape = owns_keys && had_text && !crate::widgets::escape_taken(ui.ctx()) && escape_pressed;
     if owns_keys && (typed.cancelled() || escape) {
         filter.text.clear();
         if had_text {
             crate::widgets::take_escape(ui.ctx());
-            typed.response.request_focus();
+            crate::text_field::focus(ui.ctx(), "field:settingsFilter");
         }
     }
     // (an emptied filter forgets what it read: the pages are read afresh the next time it is
@@ -128,7 +163,6 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_he
         filter.sections = None;
     }
     // ↓ in the box goes to the first section found; Return opens it
-    let to_first = typed.response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
     let open_first = typed.ending == Some(crate::text_field::Ending::Return);
     // With something typed, the page gives way to the sections found, of whatever tab.
     let words = filter.text.trim().to_lowercase();
@@ -198,11 +232,16 @@ fn tab_page(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, tab: &str, s
         "display" => display_tab(app, ui, t),
         "interface" => interface_tab(app, ui, t),
         "slideshow" => slideshow_tab(app, ui, t, slide_preview),
+        "map" => {
+            display::map_online_rows(app, ui, t);
+            map_tab(app, ui, t);
+        }
         "faces" => crate::panels::faces::settings_tab(app, ui, t),
         "denoise" => crate::panels::denoise::settings_tab(app, ui, t),
         "aidefringe" => crate::panels::aidefringe::settings_tab(app, ui, t),
         "sync" => sync_tab(app, ui, t),
         "models" => crate::panels::ai_models::tab(app, ui, t),
+        "agents" => agents_tab(app, ui, t),
         _ => general_tab(app, ui, t),
     }
 }
@@ -314,6 +353,8 @@ pub(crate) fn blurb(tab: &str) -> &'static str {
         "denoise" => "Clean the noise out of raw photos with an AI model that runs on this computer.",
         "aidefringe" => "Take colour fringes off edges with an AI model that runs on this computer.",
         "models" => "Download, turn on and remove the optional AI models.",
+        "map" => "Where the map's pictures come from, and what it shows.",
+        "agents" => "What AI agents connected to LightCraft may do.",
         "sync" => "Keep this library in step with your other devices through your own LightCraft server.",
         _ => "Language, your library, how LightCraft starts, and the editors it hands photos to.",
     }
@@ -538,31 +579,28 @@ pub(crate) fn menu_row(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, val
     });
 }
 
-/// One choice of a [`select`] (`button:{id}-{i}` on the phone); true when chosen.
+/// One choice of a [`select`] (`button:{id}-{i}`); true when chosen.
 pub(crate) fn option(ui: &mut egui::Ui, id: &str, i: usize, selected: bool, label: &str) -> bool {
     if crate::is_compact(ui.ctx()) {
-        mobile::row_checked(ui, &format!("{id}-{i}"), None, label, true, Some(selected))
-    } else {
-        ui.selectable_label(selected, label).clicked()
+        return mobile::row_checked(ui, &format!("{id}-{i}"), None, label, true, Some(selected));
     }
+    crate::widgets::menu_row(ui, ("settings-option", id, i), Some(&format!("button:{id}-{i}")), label, None, selected, true)
 }
 
-/// A choice from a list (`option`s, `group`s): a combo box beside the label on the desktop
-/// (`combo:{id}`), a pull-down menu on the phone.
-pub(crate) fn select(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, value: String, items: impl FnOnce(&mut egui::Ui)) {
+/// A choice from a list (`option`s, `group`s): a closed box beside the label on the desktop
+/// (`combo:{id}`) that opens a menu, a pull-down menu on the phone.
+pub(crate) fn select(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, value: String, items: impl FnMut(&mut egui::Ui)) {
     if crate::is_compact(ui.ctx()) {
         menu_row(ui, t, id, label, &value, items);
         return;
     }
     row(ui, t, label, |ui| {
-        let r = crate::widgets::combo_box(id).width(220.0).selected_text(value).show_ui(ui, items);
-        crate::widgets::name_combo(&r.response, label);
-        register(ui, format!("combo:{id}"), r.response.rect);
+        crate::widgets::dropdown_menu(ui, &format!("combo:{id}"), crate::i18n::tr(label), &value, Some(220.0), items);
     });
 }
 
 /// A labelled choice among a few `options`: mutually exclusive buttons on the desktop
-/// (`button:{id}-{i}`; a combo box `combo:{id}` when there are more than [`PICK_BUTTONS`]), a
+/// (`button:{id}-{i}`; a closed list `combo:{id}` when there are more than [`PICK_BUTTONS`]), a
 /// pull-down menu on the phone. True when it changed.
 pub(crate) fn pick<V: PartialEq + Copy>(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, options: &[(V, &str)], value: &mut V) -> bool {
     if !crate::is_compact(ui.ctx()) && options.len() <= PICK_BUTTONS {
@@ -626,9 +664,7 @@ pub(crate) fn info(ui: &mut egui::Ui, t: &Tokens, label: &str, value: &str, colo
 /// or red when it `destroys` something). True when tapped.
 pub(crate) fn action(ui: &mut egui::Ui, t: &Tokens, id: &str, label: &str, enabled: bool, destroys: bool) -> bool {
     if !crate::is_compact(ui.ctx()) {
-        let r = ui.add_enabled(enabled, egui::Button::new(crate::i18n::tr(label)));
-        register(ui, format!("button:{id}"), r.rect);
-        return r.clicked();
+        return controls::button(ui, id, label, enabled);
     }
     let label = crate::i18n::tr(label);
     let (r, resp) = tap_row(ui, t, id, label, ROW, 16.0, enabled);
@@ -657,17 +693,22 @@ pub(crate) fn text_row(
     password: bool,
     width: f32,
 ) -> crate::text_field::TextFieldResponse {
-    let compact = crate::is_compact(ui.ctx());
     let widget = format!("field:{id}");
     row(ui, t, label, |ui| {
         let field = crate::text_field::TextField::singleline(&widget, value).hint(crate::i18n::tr(hint_text)).password(password);
-        let field = if compact {
-            field.frame(false).font(egui::FontId::proportional(17.0)).horizontal_align(egui::Align::Max).width(ui.available_width())
-        } else {
-            field.width(width.min(ui.available_width()))
-        };
+        let field = row_field(ui, field, width);
         widgets::field(ui, field)
     })
+}
+
+/// `field` as a row's own: `width` wide on the desktop; on the phone frameless and right-aligned over
+/// the rest of the row.
+pub(crate) fn row_field<'a>(ui: &egui::Ui, field: crate::text_field::TextField<'a>, width: f32) -> crate::text_field::TextField<'a> {
+    if crate::is_compact(ui.ctx()) {
+        field.frame(false).font(egui::FontId::proportional(17.0)).horizontal_align(egui::Align::Max).width(ui.available_width())
+    } else {
+        field.width(width.min(ui.available_width()))
+    }
 }
 
 /// The share of the page's room the pinned slide preview of the Slideshow section takes.
@@ -771,6 +812,10 @@ fn sections(app: &mut LightcraftApp, now: f64) -> Vec<Section> {
         }
     }
     let scratch = egui::Context::default();
+    if let Err(error) = app.try_install_framework(&scratch) {
+        log::warn!("Settings filter: {error}");
+        return Vec::new();
+    }
     scratch.data_mut(|d| d.insert_temp(egui::Id::unique(READING_FOR_FILTER), true));
     crate::theme::install_fonts(&scratch);
     // (tall enough that no page is cut off: what is outside the screen is not drawn)
@@ -820,49 +865,38 @@ fn sections(app: &mut LightcraftApp, now: f64) -> Vec<Section> {
 fn results(ui: &mut egui::Ui, found: &[Section], words: &str, open_first: bool, focus_first: bool) -> Option<(&'static str, String)> {
     let t = Tokens::get(ui.ctx());
     if found.is_empty() {
-        ui.add_space(8.0);
+        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+        ui.add_space(gap.item);
         ui.label(RichText::new(crate::i18n::tr("No setting matches what is typed.")).color(t.text_label));
         hint(ui, &t, "Try one word, or part of one: the names of tabs and sections, labels and explanations are all looked through.");
         return None;
     }
-    let mut chosen = open_first.then(|| found.first().map(|first| (first.tab, first.name.clone()))).flatten();
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Props as _, Show as _, Sizing};
+    use craft::ui::runtime::focus::{self, FocusTarget};
+
+    let real = controls::live(ui);
+    let mut chosen = (real && ui.is_enabled() && open_first).then(|| found.first().map(|first| (first.tab, first.name.clone()))).flatten();
     for (place, section) in found.iter().enumerate() {
-        let fill = ui.painter().add(egui::Shape::Noop);
-        let row = ui
-            .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(3.0);
-                ui.add(egui::Label::new(RichText::new(section.title()).font(t.semibold(13.0)).color(t.text)).selectable(false));
-                // (what of it has a word that was typed; its heading is in the line above already)
-                let heading = crate::i18n::tr(&section.name);
-                let with: Vec<&str> = section
-                    .texts
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|text| *text != heading && words.split_whitespace().any(|word| text.to_lowercase().contains(word)))
-                    .take(2)
-                    .collect();
-                for text in with {
-                    ui.add(egui::Label::new(RichText::new(text).size(11.0).color(t.text_dim)).selectable(false).truncate());
-                }
-                ui.add_space(3.0);
-            })
-            .response;
-        if focus_first && place == 0 {
-            row.request_focus();
+        let heading = crate::i18n::tr(&section.name);
+        let detail = section
+            .texts
+            .iter()
+            .map(String::as_str)
+            .filter(|text| *text != heading && words.split_whitespace().any(|word| text.to_lowercase().contains(word)))
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let id = egui::Id::unique(("settings-result", section.tab, &section.name));
+        if real && ui.is_enabled() && focus_first && place == 0 {
+            focus::request(ui.ctx(), FocusTarget::Id(id));
         }
-        let around = row.rect.expand2(egui::vec2(6.0, 0.0));
-        if row.hovered() || row.has_focus() {
-            ui.painter().set(fill, egui::Shape::rect_filled(around, egui::CornerRadius::same(4), t.hover));
-        }
-        if row.has_focus() {
-            ui.painter().rect_stroke(around, egui::CornerRadius::same(4), egui::Stroke::new(2.0, t.text), egui::StrokeKind::Inside);
-        }
-        row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, section.title()));
-        register(ui, format!("settingsFound:{}:{}", section.tab, section.name), row.rect);
-        if row.clicked() {
-            chosen = Some((section.tab, section.name.clone()));
+        let row = Button::new(section.title()).id(id).detail(detail).align(craft::ui::primitives::HAlign::Start).sizing(Sizing::FillWidth).show(ui);
+        if real {
+            crate::widgets::register_response(format!("settingsFound:{}:{}", section.tab, section.name), row.response.rect, &row.response);
+            if ui.is_enabled() && row.clicked() {
+                chosen = Some((section.tab, section.name.clone()));
+            }
         }
     }
     chosen
@@ -879,6 +913,7 @@ mod tests {
     fn text_after_escape(enabled: bool) -> String {
         let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
         let ctx = egui::Context::default();
+        crate::app::install_runtime(&ctx).expect("fresh filter test runtime");
         crate::theme::install_fonts(&ctx);
         let mut tab = "general".to_string();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
@@ -888,7 +923,7 @@ mod tests {
                 if !enabled {
                     ui.disable();
                 }
-                body(app, ui, &mut tab, 800.0);
+                window(app, ui, &mut tab, 800.0);
             });
             output.textures_delta.clear();
         };

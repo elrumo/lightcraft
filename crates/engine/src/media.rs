@@ -35,18 +35,24 @@ mod render;
 mod session;
 mod settings_hash;
 mod source;
+mod tone_match;
 
 pub use cache::DenoiseIndex;
+pub(crate) use cache::chosen_lens;
 #[cfg(test)]
 pub(crate) use cache::rendered_budget;
+pub(crate) use cache::{FailedScan, FlatScan, scan_fingerprint};
 pub use clip_thumbs::{ClipThumbAsk, ClipThumbDrawer, set_host_clip_drawer};
-pub(crate) use quick::shrink;
 pub use quick::{QuickJob, QuickSource, clip_cover, content_key, lens_key, source_info};
-pub use render::{RenderJob, RenderResult, ScreenFrame, develop, develop_hdr, develop_reporting, develop_reporting_hdr, fit_cached, fit_for_display};
+pub(crate) use quick::{decoder_key, shrink};
+pub use render::{
+    ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame, develop, develop_hdr, develop_reporting, develop_reporting_hdr, fit_cached,
+    fit_for_display,
+};
 pub(crate) use render::{band_pixels, bandable_at};
 #[cfg(test)]
 pub(crate) use session::export_source_edge;
-pub(crate) use session::{export_binned_edge, export_binned_need, export_source_pixels};
+pub(crate) use session::{FrameRead, export_binned_edge, export_binned_need, export_source_pixels};
 #[cfg(test)]
 use settings_hash::SETTINGS_HASH_ENTRIES;
 use settings_hash::SettingsHashes;
@@ -56,13 +62,33 @@ pub use source::{
     MakeProduct, PairLoader, PreviewLoader, ProbeInfo, ProxyBytes, RENDER_CACHE_VERSION, RawDecode, ReducedLoader, SourceLevel, SourceRef,
     THUMB_SIZES, ThumbAsk, Twin, default_disk_cache_bytes, face_edge, hdr_from_gain, hdr_from_sdr, thumb_bucket,
 };
+pub(crate) use source::{disk_cache_bytes, preview_extra_bytes};
+
+/// Inputs to the automatic film measurement besides the preview pixels.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct NegativeFrame {
+    crop: lightcraft_develop::Crop,
+    orientation: lightcraft_geom::Orientation,
+    neutral: bool,
+    border: f64,
+}
+
+impl From<&DevelopSettings> for NegativeFrame {
+    fn from(d: &DevelopSettings) -> Self {
+        Self { crop: d.crop, orientation: d.orientation, neutral: d.film_negative.measure_neutral, border: d.film_negative.measure_border }
+    }
+}
 
 pub struct MediaCache {
     settings_hashes: SettingsHashes,
     /// Decoded thumbnail-level sources (LRU by bytes).
     thumbs: Lru<PhotoId, DecodedSource>,
-    /// Decoded preview-level sources with their last use ([`lightcraft_preview::next_tick`]).
-    previews: Vec<(PhotoId, DecodedSource, u64)>,
+    /// Decoded previews, last use ([`lightcraft_preview::next_tick`]) and any frame that failed
+    /// automatic film measurement. The failure expires with the pixels.
+    previews: Vec<(PhotoId, DecodedSource, u64, Option<NegativeFrame>)>,
+    /// Frames that failed automatic film measurement on a read that may not be cached (a batch, a
+    /// paste), with the fingerprint of the scan read. Dropped when a preview of other pixels arrives.
+    unmeasurable_scans: HashMap<PhotoId, (NegativeFrame, Hash128)>,
     /// The last full-resolution originals (exports, zoomed views; ~300 MB each at 24 MP), with
     /// their last use. Normally one; see [`Self::set_full_capacity`].
     full: Vec<(PhotoId, DecodedSource, u64)>,
@@ -83,6 +109,9 @@ pub struct MediaCache {
     pub reduced_loader: Option<ReducedLoader>,
     pub file_probe: Option<FileProbe>,
     pub preview_loader: Option<PreviewLoader>,
+    /// Whether a file is online only in a cloud folder ([`crate::cloud_files::path_is_placeholder`]; tests swap it):
+    /// grid thumbnails then come only from the thumbnail cache ([`RenderJob::cache_only`]).
+    pub online_only: fn(&std::path::Path) -> bool,
     /// Reads a photo file's bytes (Photo Merge); `None` = the local file system.
     pub file_bytes: Option<crate::merge::ByteReader>,
     /// A synced photo's preview files kept in memory, for when the original isn't here (the browser;
@@ -93,6 +122,8 @@ pub struct MediaCache {
     /// Whether originals (and smart previews) are on disk: cached and checked off the UI thread
     /// in the app (see [`crate::availability`]).
     pub availability: crate::availability::Availability,
+    /// Compatible, decodable smart previews: background-checked for UI status in the app.
+    pub smart_availability: crate::smart::Availability,
     scenes: Vec<lightcraft_scenes::Scene>,
     /// Rendered thumbnails (memory, plus disk once a library is attached).
     pub rendered: Arc<PreviewCache>,
@@ -127,6 +158,10 @@ pub struct MediaCache {
     pub(crate) facts: facts_store::FactsStore,
     /// Imported camera profiles by id ([`crate::cmd::dcp_profiles`]), handed to the decoder of photos using them.
     pub camera_profiles: std::collections::HashMap<String, LoadedCameraProfile>,
+    /// The imported creative profiles (`.cube` LUTs, profiles read from XMP) a render can resolve a profile id to
+    /// ([`crate::cmd::lut_profiles`]): this session's own catalogue. Each render job takes a snapshot of it
+    /// ([`MediaCache::with_profiles`]) for its pixels and its cache keys alike.
+    pub imported_profiles: lightcraft_pipeline::imported::ImportedProfiles,
 }
 
 #[cfg(test)]

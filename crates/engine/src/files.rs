@@ -35,6 +35,7 @@ pub use preview::{
     EmbeddedJpeg, PreviewRead, embedded_jpeg, embedded_preview_srgb, fs_preview_loader, load_embedded_preview, preview_window,
     set_host_preview_decoder,
 };
+pub(crate) use probe::embedded_packet;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use probe::load_video_poster;
 #[cfg(not(target_arch = "wasm32"))]

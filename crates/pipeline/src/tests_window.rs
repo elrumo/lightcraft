@@ -133,6 +133,28 @@ fn spatial_adjustments_agree_inside_the_halo() {
     }
 }
 
+// Given process V19's Highlights (relative to the frame's tonal range), a window takes the range of the whole frame,
+// not of its own pixels: a window over the bright or the dark part renders as the full render does there
+#[test]
+fn highlights_take_the_frames_range_not_the_windows() {
+    let mut s = DevelopSettings::default();
+    assert!(s.process.process() >= lightcraft_develop::Process::V19);
+    controls::set(&mut s, "light.highlights", -100.0);
+    for (x, y) in [(0, 0), (W - 400, H - 300), (300, 180)] {
+        check("highlights", &s, PixelWindow { x, y, w: 400, h: 300 }, 6, 0.8);
+    }
+}
+
+// Given process V19's Highlights, a thumbnail and a large render measure the same frame range
+#[test]
+fn highlights_range_is_the_same_for_small_and_large_renders() {
+    let mut s = DevelopSettings::default();
+    controls::set(&mut s, "light.highlights", -60.0);
+    let range = |w: usize, h: usize| crate::plan(&scene(), &SourceInfo::default(), &s, &RenderRequest::fit(w, h)).hs_range.expect("range");
+    let (small, large) = (range(160, 120), range(W, H));
+    assert!((small.lo - large.lo).abs() < 1e-4 && (small.hi - large.hi).abs() < 1e-4, "{small:?} {large:?}");
+}
+
 // Given a huge virtual frame (48000 px: an 800 % zoom), only the window is rendered
 #[test]
 fn a_window_of_a_huge_frame_is_cheap() {
@@ -402,6 +424,25 @@ fn a_spot_by_a_crops_edge_matches_the_whole_render() {
         let mut s = with_spot(mode, (0.21, 0.5), Some((0.05, 0.1)));
         s.crop.geometry.rect = lightcraft_geom::Rect::new(0.2, 0.1, 0.9, 0.95);
         check_whole(&format!("{mode:?}"), &s, PixelWindow { x: 0, y: 220, w: 160, h: 200 }, 1, 0.1);
+    }
+}
+
+// Given a saved spot without a source at the photo's edge, two windows reaching that edge show the same: such spots keep
+// the source they always had (new sources are picked differently, near edges). (This fork finds such a spot a source; a
+// whole render ranks them at its own size, a window on the small render of the whole photo.)
+#[test]
+fn an_auto_source_spot_at_the_edge_does_not_depend_on_the_window() {
+    use lightcraft_develop::SpotMode;
+    for mode in [SpotMode::Remove, SpotMode::Heal] {
+        let s = with_spot(mode, (0.99, 0.5), None);
+        let (a, b) = (PixelWindow { x: 700, y: 200, w: 260, h: 240 }, PixelWindow { x: 780, y: 230, w: 180, h: 180 });
+        let (ia, ib) = (window(&s, a), window(&s, b));
+        let differ = |y: usize, x: usize| {
+            let (p, q) = (ia.get(b.x - a.x + x, b.y - a.y + y), ib.get(x, y));
+            (0..3).map(|k| p[k].abs_diff(q[k])).max().unwrap_or(0)
+        };
+        let max = (0..b.h).flat_map(|y| (0..b.w).map(move |x| (y, x))).map(|(y, x)| differ(y, x)).max().unwrap_or(0);
+        assert!(max <= 2, "{mode:?}: overlapping windows disagree by up to {max}");
     }
 }
 

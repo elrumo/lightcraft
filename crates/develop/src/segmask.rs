@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -23,9 +24,10 @@ pub struct SegMask {
     pub side: u32,
     /// The grid's bytes (quantized, deflated, base64), unless this is a reference into the
     /// snapshot's shared grid table (`grid` is set and `data` is empty). Shared: every undo step of
-    /// the photo holds the whole settings, and so would hold its own copy.
+    /// the photo holds the whole settings, and so would hold its own copy, and the masks that refer to
+    /// one grid of a snapshot hold its bytes once (#5998).
     #[serde(default)]
-    pub data: std::sync::Arc<str>,
+    pub data: Arc<str>,
     /// The part of the image the grid covers, normalized `[x0, y0, x1, y1]` (`None` = all of
     /// it). A zoomed-in pass over one object covers just its surroundings, at a higher
     /// resolution than a pass over the whole photo.
@@ -251,7 +253,7 @@ pub struct SpotFill {
     /// Linear value of code 255.
     pub scale: f32,
     /// (shared, as [`SegMask::data`]: a photo with many AI strokes keeps one copy of each, not one per undo step)
-    pub data: std::sync::Arc<str>,
+    pub data: Arc<str>,
     /// The fill is in the photo's plain light: the decode before its per-pixel edits (no Camera Matching look, no
     /// camera local tone map, the camera's as-shot white; Denoise is in it). A render puts on it the steps the photo got
     /// before the place the fill goes in, in their order, so a profile, local tone or white balance change made after

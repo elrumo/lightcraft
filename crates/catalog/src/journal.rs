@@ -42,6 +42,19 @@
 //!   `<= N` are skipped as stale;
 //! - after the log rewrite: the new snapshot + exactly the records `> N`.
 //!
+//! **When to compact** ([`SnapshotPolicy`]): a snapshot rewrites the whole catalog, so it is due
+//! when the log has grown to a share of the snapshot's size, not after a fixed number of changes.
+//! Writing then stays proportional to what changed: an import rewrites a few times the final
+//! snapshot in all, where compacting every 2000 records rewrote it once per 2000 photos. (That
+//! holds up to a snapshot of four times [`SnapshotPolicy::log_cap_bytes`], 1 GB; beyond it the log
+//! reaches the cap first, and the snapshot is rewritten once per 256 MB of log.)
+//! Over a store whose append rewrites the whole file ([`Store::appends_in_place`] false: the
+//! browser's) the journal compacts by the log's length alone ([`SnapshotPolicy::whole_file_appends`]).
+//!
+//! Closing a library compacts its log too, unless the snapshot is large and the log still short
+//! ([`Journal::wants_snapshot_on_close`]): quitting after a few changes doesn't rewrite a large
+//! catalog, and after a quit a log is never left long.
+//!
 //! At most one snapshot is in flight; a synchronous [`Journal::snapshot`] and dropping the journal
 //! first wait for it, so an older snapshot can never replace a newer one.
 //!
@@ -50,7 +63,10 @@
 //! The snapshot's `version` is the catalog format, and it covers the log beside it: the log has
 //! no header of its own, and is appended to under a snapshot of this build's format. (Except
 //! for a library left in an older format because its files could not be kept or its upgrade
-//! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it.)
+//! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
+//! except that a snapshot must upgrade it before appending what its readers cannot replay: source
+//! facts, measured lens shading, missing-metadata smart album filters, film fields (film notes, film
+//! rules and film search tokens) and DNG origins, all of format 28.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -79,7 +95,35 @@
 //! | 22 | hidden albums and albums left out of All Photos (this fork) | `Op::SetAlbumHidden`, `Op::SetAlbumLeftOut`, `Album.hidden`, `Album.left_out` (an older build would show a hidden album's photos everywhere) |
 //! | 23 | a double exposure layer's own edits (this fork, card #452) | `ExposureLayer.edits` (an older build would drop them and sync the layer back following its photo's edits) |
 //! | 24 | stand-ins in the catalog (this fork, card #573): the file a photo developed through a stand-in DNG was developed from | `Op::SetStandIn`, `Photo.stand_in_for` (it was the engine's `stand-ins.json`; an older build would drop it and show the photo in the library's Derived folder). Device-local, never synced: `SYNC_VERSION` stays 23 |
-//! | 28 | upstream's formats 14 and 15, merged into this fork (numbered above upstream's 27; 25 to 27 name none here): bursts arranged by hand in Assisted Culling; the denoiser chosen per photo | `Analysis.rank`, `DevelopSettings.enhance.denoise_model` (an older build would drop them) |
+//! | 28 | upstream's formats 14 to 27, merged into this fork under one number above both lines (what each part was in upstream's own numbering is in brackets) | The list below. An older build would drop the fields and refuse the ops |
+//!
+//! What format 28 carries:
+//! - bursts arranged by hand in Assisted Culling (14): `Analysis.rank`;
+//! - the denoiser chosen per photo (15): `DevelopSettings.enhance.denoise_model`;
+//! - a lens lookup that found nothing isn't repeated at every start (16, #3767): `Op::SetLensChecked`, `Photo.lens_checked`;
+//! - lens profiles chosen by hand (17, #1049): `EmbeddedLens.source = chosen`;
+//! - probed source classification and white balance on Relink and Reload (18): `Op::Relink.kind`, `Op::SetSourceWb`,
+//!   `Photo.source_relative_wb`;
+//! - the measurement border kept per photo (19): `FilmNegative.measure_border` (`DevelopSettings.film_negative`; upstream's
+//!   own files say `negative`, with a `preset` in it, and are read into it: `negative` here is this fork's conversion);
+//! - lens shading stored as measured attenuation (20): `EmbeddedVignette.k` also accepts an attenuation model;
+//! - smart albums with missing metadata (21): `Filter.missing` and Missing Value rules at any level of a rule set;
+//! - History's Import step is marked, so an older edit labelled Import is trimmed as an edit (22, #4203): `HistoryStep.start`;
+//! - the profile a photo had when another app's sidecar was read (23): `Op::SetSidecarReadProfile`, `Photo.sidecar_read_profile`;
+//! - film toning controls kept per photo (24): `FilmNegative.separation`, `highlight_hue`, `highlight_amount`,
+//!   `highlight_reach`, `shadow_hue`, `shadow_amount`, `shadow_reach`, `mid_hue`, `mid_amount`, `highlight_rolloff`,
+//!   `shadow_rolloff`;
+//! - film stock, film camera and film lens (25, #5897): `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens`;
+//! - Custom Order of an album's photos (26): `Op::SetAlbumPhotoOrder`, `Album.photo_order`;
+//! - raw duplicate detection after conversion (27): `Photo.dng_origin`, `Op::SetDngOrigin`.
+//!
+//! **Numbers that two lines used.** Formats 10 to 24 mean one thing in a library of this fork (the table) and another in
+//! one of upstream's (10 to 13: row 15; 14 to 24: the list above); 25 to 27 are upstream's alone. Both kinds open, and are
+//! upgraded: every field either line added is `#[serde(default)]`, every op either added is known here, and nothing in
+//! a library of one line reads as something else in the other, so the number decides nothing about what is read. One
+//! thing depends on whose a library is: from upstream's 15 on, an edit without a denoiser pin has none on purpose, and in this
+//! fork's libraries before 28 it comes from a build that had no pins (it gets one at the upgrade). There the content decides,
+//! not the number: `records_denoisers`.
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -113,12 +157,21 @@
 //!   (the snapshot, and the log up to where it ended then) and is not written when it can't. Those
 //!   files stay even if that snapshot then fails and the library is still in its old format.
 //!   Until the new snapshot is written, ops carrying a denoiser pin use a journal tag older
-//!   builds refuse. Otherwise they would accept the op and silently drop the new field.
+//!   builds refuse (while the library is below the format that records denoiser choices), and so do History's
+//!   Import step and an album with a Custom Order (`Op::AddAlbum`, alone or in a batch), each with a tag
+//!   of its own. Otherwise they would accept the op and silently drop the new field.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
 //!   is never mistaken for a torn tail or damage. (Builds up to v0.2.0 refuse a v2 snapshot with
 //!   "unsupported format".)
+//! - **An unknown layout is refused, untouched** (#3962): a snapshot at a readable version with a
+//!   top-level key other than `format`, `version`, `seq`, `defaults` and `catalog`, or a `segments` folder
+//!   next to it, fails [`Journal::open`] with [`CatalogError::Newer`] the same way — the photos may
+//!   live where this version doesn't look, and the upgrade rewrite would save an empty catalog.
+//!   The `segments` folder is refused with no `catalog.snap` at all too (with or without a log):
+//!   a new, empty snapshot would otherwise be written beside it. A store that can't tell whether
+//!   the folder is there fails the open with that error instead of guessing.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -129,6 +182,32 @@ use crate::{Catalog, CatalogError, Op, Result};
 pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
+// The format each upstream feature came with. Upstream numbered them 15, 18, 20, 21, 22, 25, 26 and 27; this fork's own
+// 14 to 24 are other things, and a build of either line may meet a library left in its old format, so all of them are 28
+// here: no number below it says that its readers know the feature.
+/// The format that records the denoiser chosen per photo (`Enhance.denoise_model`).
+const DENOISER_FORMAT_VERSION: u32 = 28;
+/// The format that records and replays source facts (`Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb`).
+const SOURCE_FACTS_FORMAT_VERSION: u32 = 28;
+/// The format that records and replays measured lens shading (`VignettePolynomial::Attenuation`); an older reader
+/// refuses the whole library on one.
+const ATTENUATION_FORMAT_VERSION: u32 = 28;
+/// The format that records and replays smart album filters on missing metadata (`Filter.missing`); an older reader
+/// silently drops the constraint.
+const MISSING_FORMAT_VERSION: u32 = 28;
+/// The format that marks History's Import step (`HistoryStep.start`).
+const START_STEP_FORMAT_VERSION: u32 = 28;
+/// The format that records and replays film notes, film rules and film search tokens.
+const FILM_FORMAT_VERSION: u32 = 28;
+/// The format that records and replays an album's Custom Order (`Album.photo_order`); an older reader keeps the
+/// album and silently drops its order.
+const ALBUM_ORDER_FORMAT_VERSION: u32 = 28;
+/// The format that journals the original raw hash with its converted DNG.
+const DNG_ORIGIN_FORMAT_VERSION: u32 = 28;
+/// Upstream's own numbers for the formats that record the denoiser chosen per photo, below this fork's 28: from
+/// [`UPSTREAM_DENOISER_FORMAT`] on, and those above [`FORK_LAST_FORMAT`] (this fork's last before 28) are upstream's alone.
+const UPSTREAM_DENOISER_FORMAT: u32 = 15;
+const FORK_LAST_FORMAT: u32 = 24;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
 pub const VERSION: u32 = 28;
@@ -140,7 +219,8 @@ pub const VERSION: u32 = 28;
 /// v14's `Photo.origin` goes over the protocol, so it is 14; v15's mask, lens and Lens Blur fields do too, so it is
 /// 15 (its shared grid table is only in `catalog.snap`); v16's text and behind-the-subject layers do too, v17's shape and drawing layers, v18's type options, v19's layer styles, v20's layer subjects and names and v21's layer groups, so it is 21; v22's hidden and left-out albums
 /// too, so it is 22; v23's layer edits too, so it is 23. v24's stand-ins are this device's (a path, like a photo's file), never
-/// sent: it stayed 23. v28 brings upstream's `Analysis.rank` and `Enhance.denoise_model`, which go over the protocol: 28.
+/// sent: it stayed 23. v28 brings upstream's formats 14 to 27 (see the format table), whose ops and fields go over the
+/// protocol: 28.
 pub const SYNC_VERSION: u32 = 28;
 
 /// How far into `catalog.snap` its header may reach: `"catalog":` comes after the develop defaults (a few KB).
@@ -155,15 +235,58 @@ const PULL_WINDOW: usize = 4 << 20;
 const PULL_WINDOW_MAX: usize = 256 << 20;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
+///
+/// The log is worth compacting once it is long (`max_records` or `max_bytes`) **and** has grown
+/// to `1 / snapshot_share` of the snapshot it would replace; or, whatever the snapshot's size,
+/// once it reaches `log_cap_bytes` (what opening the library has to replay stays bounded).
 #[derive(Clone, Copy, Debug)]
 pub struct SnapshotPolicy {
     pub max_records: u64,
     pub max_bytes: u64,
+    /// The log must also have reached this share of the snapshot's size: 4 = a quarter of it.
+    /// 0: no such condition (a long log is compacted whatever the snapshot's size).
+    pub snapshot_share: u64,
+    /// A log this large is compacted in any case, with one exception: after a compaction fails, the next
+    /// attempt waits for another `max_records` records, so the log can pass this size while writes keep failing.
+    pub log_cap_bytes: u64,
+    /// Closing the library compacts whatever log there is while the snapshot is at most this
+    /// large (rewriting it is quick, and the next open has nothing to replay). A larger snapshot
+    /// is rewritten on close only once the log is long (`max_records` or `max_bytes`): after a
+    /// quit, a log is never longer than that, so what a damaged record in it can cost stays what
+    /// it was. (A session that ends without a quit leaves the log as long as it had grown.)
+    pub close_bytes: u64,
 }
 
 impl Default for SnapshotPolicy {
     fn default() -> Self {
-        SnapshotPolicy { max_records: 2000, max_bytes: 16 << 20 }
+        SnapshotPolicy { max_records: 2000, max_bytes: 16 << 20, snapshot_share: 4, log_cap_bytes: 256 << 20, close_bytes: 64 << 20 }
+    }
+}
+
+impl SnapshotPolicy {
+    /// The policy for a store whose append rewrites the whole log ([`Store::appends_in_place`] is `false`: the
+    /// browser's): compacted by the log's length alone, the rule before the share (`snapshot_share` 0), so a save
+    /// never rewrites more than a log of 2000 records or 16 MB, however large the snapshot is.
+    pub fn whole_file_appends() -> Self {
+        SnapshotPolicy { snapshot_share: 0, ..SnapshotPolicy::default() }
+    }
+
+    /// Whether a log of `records` records and `bytes` bytes is due for compaction into a snapshot
+    /// that is now `snapshot_bytes` long.
+    pub fn due(&self, records: u64, bytes: u64, snapshot_bytes: u64) -> bool {
+        if bytes >= self.log_cap_bytes {
+            return true;
+        }
+        let share = match self.snapshot_share {
+            0 => true,
+            n => bytes >= snapshot_bytes / n,
+        };
+        self.long(records, bytes) && share
+    }
+
+    /// A log of this length is long (`max_records` or `max_bytes`), whatever the snapshot's size.
+    pub fn long(&self, records: u64, bytes: u64) -> bool {
+        records >= self.max_records || bytes >= self.max_bytes
     }
 }
 
@@ -288,6 +411,8 @@ pub struct Journal {
     /// `seq` of the last durable op.
     seq: u64,
     snapshot_seq: u64,
+    /// Size of `catalog.snap` (0: none yet).
+    snapshot_bytes: u64,
     /// The snapshot in the store is still in an older format (`Some(format)`): the library was
     /// not upgraded at open, because its files could not be kept or the upgrade could not be
     /// written. A later snapshot (a compaction, or closing) writes the upgrade then,
@@ -364,11 +489,41 @@ fn record(seq: u64, body: String) -> String {
     format!("{{\"seq\":{seq},\"crc\":{crc},\"op\":{body}}}")
 }
 
-/// A log-only tag for an edit whose snapshot does not yet protect its denoiser pin.
+/// A log-only tag for an edit the snapshot of a library left in an older format does not yet protect: an older build
+/// that knows no such op refuses the library instead of dropping what the edit holds.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ProtectedOp<T> {
+    /// A denoiser pin.
     PinnedDenoise { change: T },
+    /// History's Import step, marked [`HistoryStep::start`](crate::HistoryStep::start): an upstream build of its
+    /// formats 15 to 21 reads `PinnedDenoise` and would drop the marker, so this tag is another one.
+    StartStep { change: T },
+    /// An album with a Custom Order: an upstream build of its formats 15 to 25 reads `PinnedDenoise` and
+    /// `StartStep` and would keep the album and drop its order, so this tag is another one.
+    PinnedAlbumOrder { change: T },
+}
+
+impl<T> ProtectedOp<T> {
+    fn change(self) -> T {
+        match self {
+            ProtectedOp::PinnedDenoise { change } | ProtectedOp::StartStep { change } | ProtectedOp::PinnedAlbumOrder { change } => change,
+        }
+    }
+}
+
+fn has_start_step(op: &Op) -> bool {
+    match op {
+        Op::AddPhoto { photo } => photo.history.iter().any(|h| h.start),
+        Op::SetHistory { history, .. } => history.iter().any(|h| h.start),
+        Op::PushHistory { step, .. } => step.start,
+        Op::Batch { ops } => ops.iter().any(has_start_step),
+        _ => false,
+    }
+}
+
+fn has_attenuation(lens: &lightcraft_develop::EmbeddedLens) -> bool {
+    lens.vignette.is_some_and(|v| matches!(v.k, lightcraft_develop::VignettePolynomial::Attenuation { .. }))
 }
 
 fn has_denoiser_pin(op: &Op) -> bool {
@@ -379,6 +534,15 @@ fn has_denoiser_pin(op: &Op) -> bool {
         Op::SetHistory { history, .. } => history.iter().any(|h| h.settings.enhance.denoise_model.is_some()),
         Op::PushHistory { step, .. } => step.settings.enhance.denoise_model.is_some(),
         Op::Batch { ops } => ops.iter().any(has_denoiser_pin),
+        _ => false,
+    }
+}
+
+/// An album with a Custom Order: an older build would keep the album and drop its order.
+fn has_album_order(op: &Op) -> bool {
+    match op {
+        Op::AddAlbum { album } => !album.photo_order.is_empty(),
+        Op::Batch { ops } => ops.iter().any(has_album_order),
         _ => false,
     }
 }
@@ -414,10 +578,35 @@ fn decode_line(line: &str) -> Line {
     if crc32fast::hash(body.as_bytes()) != crc {
         return Line::Bad;
     }
-    match serde_json::from_str(body).or_else(|_| serde_json::from_str(body).map(|ProtectedOp::PinnedDenoise { change }| change)) {
+    let body = &*upstream_names(body.as_bytes());
+    match serde_json::from_slice(body).or_else(|_| serde_json::from_slice(body).map(ProtectedOp::change)) {
         Ok(op) => Line::Record(seq, op),
         Err(_) => Line::Newer(seq),
     }
+}
+
+/// `json` (a catalog, a piece of one, or an op) as LightCraft wrote it, with upstream's film-model negative conversion
+/// under the name it has here (`film_negative`). Upstream keeps it as `negative`, the name of this fork's own conversion:
+/// read as that, a photo would lose its conversion and get another. The content tells them apart: only upstream's names a
+/// film `preset`, before anything nested. (A quote inside a JSON string is escaped, so no text of the user's matches.)
+pub(crate) fn upstream_names(json: &[u8]) -> Cow<'_, [u8]> {
+    const THEIRS: &[u8] = b"\"negative\":{";
+    let mut out = Vec::new();
+    let mut from = 0;
+    for at in memchr::memmem::find_iter(json, THEIRS) {
+        let inside = at + THEIRS.len();
+        let own = json.get(inside..).and_then(|rest| rest.split(|b| matches!(b, b'{' | b'}')).next()).unwrap_or_default();
+        if memchr::memmem::find(own, b"\"preset\":").is_some() {
+            out.extend_from_slice(json.get(from..at).unwrap_or_default());
+            out.extend_from_slice(b"\"film_negative\":{");
+            from = inside;
+        }
+    }
+    if from == 0 {
+        return Cow::Borrowed(json);
+    }
+    out.extend_from_slice(json.get(from..).unwrap_or_default());
+    Cow::Owned(out)
 }
 
 /// The error for a library written by a newer LightCraft.
@@ -431,18 +620,23 @@ thread_local! {
     pub(crate) static RESYNC_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Total bytes of candidate suffixes `resync` may decode per damaged line: every attempt reads
-/// the rest of the line, so trying every candidate of a crafted line would make
+/// Total bytes of candidate suffixes `resync` may decode per damaged line: every
+/// attempt reads the rest of the line, so trying every candidate of a crafted line would make
 /// [`Journal::open`] quadratic in the line length (CWE-407). The budget is far above any
 /// fragment-plus-retry a failed append can leave, but caps the stall; past it the line reads as
 /// damage, which is handled safely.
 pub(crate) const MAX_SCAN: usize = 64 << 20;
 
+/// Total bytes of candidate suffixes `resync` may decode in one [`Journal::open`], across all its damaged lines (#5997):
+/// about two seconds of decoding, and far above what the fragments and retries of failed appends add up to in a real log,
+/// so a real log is not cut short by it. Past it the line reads as damage, which is handled safely.
+pub(crate) const MAX_OPEN_SCAN: usize = 1 << 30;
+
 /// A line that doesn't decode but ends with a whole record: a fragment of a failed append followed
 /// by the record that retried it (the retry re-encodes the same ops with the same `seq`s). Returns
 /// the fragment's length and the record, if that record continues the log (`seq <= last + 1`).
 /// The record's CRC must match, so damage is never mistaken for it.
-fn resync(line: &[u8], last: u64) -> Option<(usize, (u64, Op))> {
+fn resync(line: &[u8], last: u64, budget: &mut usize) -> Option<(usize, (u64, Op))> {
     const START: &[u8] = b"{\"seq\":";
     // The retry record starts with the `{"seq":` marker, but that marker can also occur inside
     // the op body (a smart-album rule value such as `{"seq":1}`); then the last occurrence is
@@ -478,8 +672,13 @@ fn resync(line: &[u8], last: u64) -> Option<(usize, (u64, Op))> {
         let Some(suffix) = line.get(i..) else { continue };
         scanned = match scanned.checked_add(suffix.len()) {
             Some(total) if total <= MAX_SCAN => total,
-            _ => break, // the budget is spent: stop trying further candidates
+            _ => break, // the line's budget is spent: stop trying further candidates
         };
+        let Some(left) = budget.checked_sub(suffix.len()) else {
+            *budget = 0; // so is the open's: `Journal::open` keeps the log when it sees this, rather than cut a tail it didn't finish reading
+            break;
+        };
+        *budget = left;
         let Ok(text) = std::str::from_utf8(suffix) else { continue };
         #[cfg(test)]
         RESYNC_CANDIDATES.with(|c| c.set(c.get() + 1));
@@ -651,6 +850,44 @@ fn snap_header(bytes: &[u8]) -> std::result::Result<SnapHeader, serde_json::Erro
     serde_json::from_slice(bytes)
 }
 
+/// The top-level keys a `catalog.snap` of this format may have. Anything else means the library is
+/// laid out in a way this version doesn't read (#3962): ignoring the key would load part of it and
+/// the upgrade-on-open rewrite would then save that part over the whole. (`defaults`: from v13, [`crate::compact`].)
+const SNAP_KEYS: [&str; 5] = ["format", "version", "seq", "defaults", "catalog"];
+/// A folder next to `catalog.snap` that this format never writes (a segment-file layout keeps the
+/// photos there). Its presence means the snapshot alone isn't the library (#3962).
+const SEGMENTS: &str = "segments";
+
+/// The reason every unknown-layout refusal ends with (#3962).
+const LAYOUT: &str = "this library's layout isn't one this version reads";
+
+/// Refuse a library whose layout this version doesn't read, before anything reads it into the
+/// catalog or writes to it: a top-level key in `catalog.snap` outside [`SNAP_KEYS`] (`snap`), or a
+/// [`SEGMENTS`] folder next to it — also when there is no `catalog.snap` (`snap` is `None`), where
+/// a new empty one would otherwise be written beside the folder. Without this guard such a library
+/// loads as an empty catalog and the first snapshot overwrites it (#3962). A store that can't tell
+/// whether the folder is there fails the open with its error: guessing "no" would let it write.
+fn refuse_unknown_layout(store: &mut dyn Store, snap: Option<&[u8]>) -> Result<()> {
+    if let Some(bytes) = snap {
+        // (values are skipped, not built; only reached when the one-pass read in `read_snapshot`
+        // didn't finish, to give the same answer the checks give in order)
+        type Keys = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
+        let keys: Keys = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
+        if let Some(key) = keys.keys().find(|k| !SNAP_KEYS.contains(&k.as_str())) {
+            return Err(newer(format!("{SNAPSHOT} has a top-level {key:?} this version doesn't know: {LAYOUT}")));
+        }
+    }
+    refuse_segments_folder(store)
+}
+
+/// The [`SEGMENTS`] half of [`refuse_unknown_layout`].
+fn refuse_segments_folder(store: &mut dyn Store) -> Result<()> {
+    if store.has_folder(SEGMENTS).map_err(io)? {
+        return Err(newer(format!("the library has a {SEGMENTS:?} folder next to {SNAPSHOT}: {LAYOUT}")));
+    }
+    Ok(())
+}
+
 /// The whole `catalog.snap` (after [`SnapHeader`] was checked; `format` and `version` are ignored).
 #[derive(serde::Deserialize)]
 pub(crate) struct SnapFile {
@@ -658,20 +895,150 @@ pub(crate) struct SnapFile {
     pub(crate) catalog: Catalog,
 }
 
-/// `catalog.snap` read whole, and its catalog format: the header first (a newer snapshot may not parse as this
-/// version's catalog), then the catalog, its settings patched onto the header's defaults when it names them.
-pub(crate) fn read_whole(bytes: &[u8]) -> Result<(SnapFile, u32)> {
+/// `catalog.snap` read, and what its header says.
+pub(crate) struct Loaded {
+    pub(crate) file: SnapFile,
+    /// Its catalog format.
+    pub(crate) version: u32,
+    /// Its settings are written against the `defaults` its header names ([`crate::compact`]): only this fork's builds
+    /// write them so, from their format 13 on.
+    pub(crate) compact: bool,
+    /// Its size.
+    pub(crate) bytes: u64,
+}
+
+/// `catalog.snap` read in one pass, when it is the snapshot this build writes: an object whose
+/// `format` and `version` come before `catalog`, are this format and a readable version, and with
+/// no key outside [`SNAP_KEYS`] and none twice. Then the catalog is built straight from the bytes,
+/// with no pass beforehand to check the stamp and the keys (#3989: a large catalog was parsed
+/// twice on every open), its settings patched onto the header's `defaults` when it names them (they
+/// come before `catalog`, or the pass stops). Anything else stops the pass at once ([`OnePass::deserialize`] errs), and
+/// [`read_snapshot`] runs the checks one by one instead, so every outcome and its message stay what
+/// the checks in order give.
+pub(crate) struct OnePass {
+    version: u32,
+    compact: bool,
+    pub(crate) file: SnapFile,
+}
+
+impl<'de> serde::Deserialize<'de> for OnePass {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        d.deserialize_map(OnePassVisitor)
+    }
+}
+
+struct OnePassVisitor;
+
+impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
+    type Value = OnePass;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a catalog snapshot laid out as this version writes it")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<OnePass, A::Error> {
+        use serde::de::Error;
+        // (the messages are never shown: any error here sends `read_snapshot` to the checks)
+        let stop = || A::Error::custom("not this build's snapshot layout");
+        let (mut format, mut version, mut seq, mut catalog) = (None::<String>, None::<u32>, None::<u64>, None::<Catalog>);
+        // (`Some(None)`: a `null`, which names no defaults, as the header reads it)
+        let mut defaults = None::<Option<serde_json::Value>>;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "format" if format.is_none() => format = Some(map.next_value()?),
+                "version" if version.is_none() => version = Some(map.next_value()?),
+                "seq" if seq.is_none() => seq = Some(map.next_value()?),
+                // (after the catalog they would come too late for its settings)
+                "defaults" if defaults.is_none() && catalog.is_none() => defaults = Some(map.next_value()?),
+                // the catalog only once the stamp says this version can read it
+                "catalog" if catalog.is_none() && format.as_deref() == Some(FORMAT) && version.is_some_and(|v| v <= VERSION) => {
+                    let reader = match &defaults {
+                        Some(Some(d)) => Some(std::sync::Arc::new(crate::compact::Reader::new(d.clone()).map_err(A::Error::custom)?)),
+                        _ => None,
+                    };
+                    let _reading = crate::compact::Reading::enter(reader);
+                    catalog = Some(map.next_value()?)
+                }
+                // an unknown or repeated key, or the catalog before a readable stamp
+                _ => return Err(stop()),
+            }
+        }
+        match (version, seq, catalog) {
+            (Some(version), Some(seq), Some(catalog)) => {
+                Ok(OnePass { version, compact: matches!(defaults, Some(Some(_))), file: SnapFile { seq, catalog } })
+            }
+            _ => Err(stop()),
+        }
+    }
+}
+
+/// Read `catalog.snap` and check it, in order: the stamp ([`SnapHeader`]: a snapshot of another
+/// format is corrupt, a newer version is refused), then the layout ([`refuse_unknown_layout`]: an
+/// unknown top-level key or a [`SEGMENTS`] folder is refused), then the catalog itself, its settings
+/// patched onto the header's defaults when it names them. One parse
+/// when the file is laid out as this build writes it ([`OnePass`]); otherwise each check parses
+/// the bytes it needs, as before. Nothing is written either way.
+pub(crate) fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<Loaded> {
+    let size = bytes.len() as u64;
+    let bytes = &*upstream_names(bytes);
+    if let Ok(one) = serde_json::from_slice::<OnePass>(bytes) {
+        // format, version and keys were checked during the pass; the folder is all that's left
+        refuse_segments_folder(store)?;
+        return Ok(Loaded { file: one.file, version: one.version, compact: one.compact, bytes: size });
+    }
     let corrupt = |e: serde_json::Error| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}"));
-    let h = snap_header(bytes).map_err(corrupt)?;
+    // the header first: a newer snapshot may not parse as this version's catalog (read from the whole file, not from
+    // the bytes before the catalog, so `defaults` written after it are found too)
+    let h: SnapHeader = serde_json::from_slice(bytes).map_err(corrupt)?;
     if h.format != FORMAT {
         return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: not a LightCraft catalog (format {:?})", h.format)));
     }
     if h.version > VERSION {
         return Err(newer(format!("{SNAPSHOT} is catalog format v{}", h.version)));
     }
+    // a readable stamp, but a layout this version doesn't read: refused untouched (#3962)
+    refuse_unknown_layout(store, Some(bytes))?;
     let _reading = crate::compact::Reading::enter(h.reader().map_err(corrupt)?);
-    let s: SnapFile = serde_json::from_slice(bytes).map_err(corrupt)?;
-    Ok((s, h.version))
+    let file: SnapFile = serde_json::from_slice(bytes).map_err(corrupt)?;
+    Ok(Loaded { file, version: h.version, compact: h.defaults.is_some(), bytes: size })
+}
+
+/// Whether a library in the older format `from` already says which denoiser each of its edits uses, so that one without a
+/// pin has none on purpose; if not, the upgrade pins them ([`Catalog::pin_legacy_denoise`]).
+///
+/// Upstream records the pin from its format 15 on, this fork only from 28 on, and 15 to 24 are formats of both. The content
+/// tells whose a library is: this fork's snapshots name the develop defaults in their header (`compact`) and upstream's
+/// never do. Only a library of this fork that was never compacted has none (its first snapshot is empty, `log_only`: every
+/// photo comes from the log). There the edits tell: upstream pins each edit with denoise as it is made, and this fork's
+/// builds before 28 never did, so a pin anywhere is upstream's.
+fn records_denoisers(from: u32, compact: bool, log_only: bool, catalog: &Catalog) -> bool {
+    if from < UPSTREAM_DENOISER_FORMAT {
+        return false;
+    }
+    if from > FORK_LAST_FORMAT {
+        return true;
+    }
+    !compact && (!log_only || catalog.photos().any(|p| p.settings_holders().any(|s| s.enhance.denoise_model.is_some())))
+}
+
+/// Whether a photo carries a film stock, film camera or film lens, which an older build drops on replay.
+fn has_film_notes(meta: &crate::Meta) -> bool {
+    !(meta.film_stock().is_empty() && meta.film_camera().is_empty() && meta.film_lens().is_empty())
+}
+
+/// Whether a smart album's filter tests a film field which an older build ignores (it would match more photos).
+fn names_film_field(filter: &crate::Filter) -> bool {
+    fn in_set(set: &crate::RuleSet) -> bool {
+        set.rules.iter().any(|rule| match rule {
+            crate::Rule::Group { group } => in_set(group),
+            crate::Rule::Field { field, .. } => matches!(field.as_str(), "filmStock" | "filmCamera" | "filmLens"),
+        })
+    }
+    filter.film_stock.is_some()
+        || filter.film_camera.is_some()
+        || filter.film_lens.is_some()
+        || filter.rule_set.as_ref().is_some_and(in_set)
+        || crate::search::has_film_token(&filter.text)
 }
 
 impl Journal {
@@ -679,13 +1046,15 @@ impl Journal {
     /// can read ranges, the snapshot is a big one of this build's format or older, and the pieces read well.
     /// `None` for everything else, including a snapshot that is damaged or newer: [`Journal::open`] reads those whole,
     /// and says what is wrong with them.
-    pub(crate) fn read_in_pieces(store: &dyn Store) -> Option<(SnapFile, u32)> {
+    /// (The layout's `segments` folder is still to be checked: [`refuse_segments_folder`].)
+    pub(crate) fn read_in_pieces(store: &dyn Store) -> Option<Loaded> {
         let (size, read_at) = store.ranged_reader(SNAPSHOT)?;
         let h = snap_header(&read_at(0, usize::try_from(size).ok()?.min(HEADER_BYTES)).ok()?).ok()?;
         if h.format != FORMAT || h.version > VERSION {
             return None;
         }
-        Some((crate::snapload::read(size, &read_at, h.reader().ok()?)?, h.version))
+        let file = crate::snapload::read(size, &read_at, h.reader().ok()?)?;
+        Some(Loaded { file, version: h.version, compact: h.defaults.is_some(), bytes: size })
     }
 
     /// Open (or create) the catalog in `store`: load the snapshot, replay the log, repair a torn
@@ -729,15 +1098,19 @@ impl Journal {
         report.created = snap.is_none() && pieces.is_none() && log.is_none();
         report.kept_files = store.keeps_replaced_formats();
         let loaded = match (pieces, snap.as_deref()) {
-            (Some((s, version)), _) => Some((s, version, false)),
-            (None, Some(bytes)) => {
-                let (s, version) = read_whole(bytes)?;
-                Some((s, version, true))
+            // (its stamp and its keys were checked as it was read; the folder is all that's left)
+            (Some(loaded), _) => {
+                refuse_segments_folder(store.as_mut())?;
+                Some((loaded, false))
             }
+            // stamp, then layout (#3962), then catalog: refused untouched at any of them
+            (None, Some(bytes)) => Some((read_snapshot(store.as_mut(), bytes)?, true)),
             (None, None) => None,
         };
+        let snapshot_bytes = loaded.as_ref().map_or(0, |(l, _)| l.bytes);
+        let compact = loaded.as_ref().is_some_and(|(l, _)| l.compact);
         let (mut catalog, snapshot_seq, snapshot_version) = match loaded {
-            Some((s, version, check_photo_ids)) => {
+            Some((Loaded { file: s, version, .. }, check_photo_ids)) => {
                 // a seq this high can't come from real use; the next record's seq would wrap
                 if s.seq > MAX_SEQ {
                     return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: seq {} is out of range", s.seq)));
@@ -749,20 +1122,27 @@ impl Journal {
                 }
                 (catalog, s.seq, Some(version))
             }
-            None => (Catalog::new(), 0, None),
+            None => {
+                // no snapshot: refused all the same, or a fresh one would be written beside the segments
+                refuse_unknown_layout(store.as_mut(), None)?;
+                (Catalog::new(), 0, None)
+            }
         };
         report.snapshot_seq = snapshot_seq;
+        let log_only = catalog.is_empty();
+        let policy = if store.appends_in_place() { SnapshotPolicy::default() } else { SnapshotPolicy::whole_file_appends() };
         let mut j = Journal {
             store,
             seq: snapshot_seq,
             snapshot_seq,
+            snapshot_bytes,
             behind: None,
             behind_at: (0, 0),
             kept_pending: None,
             kept_written: Vec::new(),
             log_records: 0,
             log_bytes: 0,
-            policy: SnapshotPolicy::default(),
+            policy,
             stats: PersistStats::default(),
             pending: None,
             retry_at_records: 0,
@@ -771,7 +1151,8 @@ impl Journal {
             index: Vec::new(),
             pull_window: PULL_WINDOW,
             saved_revision: None,
-            snapshot_due: false,
+            // a repaired snapshot is only repaired in memory: the next compaction or the quit writes it
+            snapshot_due: !report.repaired.is_empty(),
         };
         let log = log.unwrap_or_default();
 
@@ -780,6 +1161,8 @@ impl Journal {
         let mut good_end = 0usize;
         let mut damaged_at: Option<usize> = None;
         let mut needs_newline = false;
+        // one budget for every damaged line of this log, so a crafted log can't spend it again on each line (#5997)
+        let mut resync_budget = MAX_OPEN_SCAN;
         while pos < log.len() {
             let (line_end, next, has_nl) = match log[pos..].iter().position(|b| *b == b'\n') {
                 Some(i) => (pos + i, pos + i + 1, true),
@@ -793,7 +1176,7 @@ impl Journal {
             }
             let mut record = line.and_then(decode_record);
             if record.is_none()
-                && let Some((at, r)) = resync(&log[pos..line_end], j.seq)
+                && let Some((at, r)) = resync(&log[pos..line_end], j.seq, &mut resync_budget)
             {
                 // the torn start of a failed append, then the retried records (older builds
                 // appended them right after the fragment)
@@ -833,7 +1216,8 @@ impl Journal {
                             Ok(Line::Bad) | Err(_) => {}
                         }
                     }
-                    if rest_has_good {
+                    // (a spent resync budget means the line was not fully looked at: kept as damage, not cut as a torn tail)
+                    if rest_has_good || resync_budget == 0 {
                         damaged_at = Some(pos);
                     }
                     break;
@@ -854,8 +1238,10 @@ impl Journal {
         // is appended: a snapshot in this format makes older builds refuse the library instead
         // of misreading ops or dropping fields they don't know.
         let older = (!report.created && snapshot_version != Some(VERSION)).then(|| snapshot_version.unwrap_or(0));
-        if older.is_some() {
-            catalog.pin_legacy_denoise(resolve)?;
+        if let Some(from) = older {
+            if !records_denoisers(from, compact, log_only, &catalog) {
+                catalog.pin_legacy_denoise(resolve)?;
+            }
             // (a snapshot read in pieces is read whole once more, to be kept byte for byte before the upgrade)
             if snap.is_none() && snapshot_version.is_some() {
                 snap = j.store.read(SNAPSHOT).map_err(io)?;
@@ -893,7 +1279,10 @@ impl Journal {
             // tiny: written directly, not counted as a compaction
             let empty = format!("{{\"format\":\"{FORMAT}\",\"version\":{VERSION},\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
             match j.store.write_atomic(SNAPSHOT, empty.as_bytes()) {
-                Ok(()) => true,
+                Ok(()) => {
+                    j.snapshot_bytes = empty.len() as u64;
+                    true
+                }
                 Err(e) => {
                     log::warn!("catalog: can't write the new library's snapshot: {e}");
                     // Until its first snapshot is durable, even a new library is log-only.
@@ -903,9 +1292,11 @@ impl Journal {
             }
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
-            // again). Appends are not refused meanwhile: refusing them would leave a library
-            // whose files can't be copied (little room left) unable to save anything. What is
-            // appended is this build's ops; the files kept when a later snapshot upgrades it are
+            // again). Only ops older readers cannot replay (source facts, lens shading, missing-metadata
+            // filters, film fields and DNG origins, all of format 28) must wait for an upgrade
+            // ([`Journal::needs_snapshot_for`]): refusing every append would
+            // leave a library whose files can't be copied (little room left) unable to save anything.
+            // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
             if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, Upgrade::May)? {
                 report.upgraded_from = Some(from);
@@ -1105,10 +1496,63 @@ impl Journal {
         std::mem::take(&mut self.kept_written)
     }
 
+    /// A preset can outlive a session in the same way as an album. Older
+    /// readers of the library would silently ignore a missing-field filter or a film filter.
+    pub fn needs_snapshot_for_filter(&self, filter: &crate::Filter) -> bool {
+        self.behind.is_some_and(|version| {
+            (version < MISSING_FORMAT_VERSION && filter.tests_missing_metadata()) || (version < FILM_FORMAT_VERSION && names_film_field(filter))
+        })
+    }
+
+    /// DNG origins need format 28 before a conversion can be journaled.
+    pub fn needs_snapshot_for_dng_origin(&self) -> bool {
+        self.behind.is_some_and(|version| version < DNG_ORIGIN_FORMAT_VERSION)
+    }
+
+    /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
+    /// must upgrade it first: source facts, measured lens shading, smart album filters on missing
+    /// metadata, film notes and film rules and DNG origins, all of format 28. Always false when
+    /// the library is in this build's format. Other format changes need not block writes when an
+    /// upgrade is deferred.
+    pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
+        let Some(behind) = self.behind else { return false };
+        let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
+        let shading = behind < ATTENUATION_FORMAT_VERSION;
+        let origin = self.needs_snapshot_for_dng_origin();
+
+        let film = behind < FILM_FORMAT_VERSION;
+        let mut pending: Vec<_> = ops.iter().collect();
+        while let Some(op) = pending.pop() {
+            match op {
+                Op::SetDngOrigin { .. } if origin => return true,
+                Op::AddPhoto { photo } if origin && photo.dng_origin.is_some() => return true,
+                Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
+                Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || (film && has_film_notes(&photo.meta)) => return true,
+                Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
+                Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,
+                Op::SetMeta { meta, .. } if film && has_film_notes(meta) => return true,
+                Op::SetAlbumRules { rules, .. } if (film && names_film_field(rules)) || self.needs_snapshot_for_filter(rules) => return true,
+                Op::AddAlbum { album }
+                    if album.smart.as_deref().is_some_and(|f| (film && names_film_field(f)) || self.needs_snapshot_for_filter(f)) =>
+                {
+                    return true;
+                }
+                Op::Batch { ops } => pending.extend(ops),
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Append ops (already applied to the live catalog) durably, in order.
     pub fn append(&mut self, ops: &[Op]) -> Result<()> {
         if ops.is_empty() {
             return Ok(());
+        }
+        if self.needs_snapshot_for(ops) {
+            return Err(CatalogError::Io(format!(
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, missing-metadata filters, film fields or DNG origins"
+            )));
         }
         let t0 = web_time::Instant::now();
         let mut buf = String::new();
@@ -1119,7 +1563,11 @@ impl Journal {
             if (self.log_records + i as u64).is_multiple_of(INDEX_STEP) {
                 indexed.push((seq, self.log_bytes + buf.len() as u64));
             }
-            let line = if self.behind.is_some() && has_denoiser_pin(op) {
+            let line = if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::PinnedAlbumOrder { change: op }).unwrap_or_default())
+            } else if self.behind.is_some_and(|version| version < START_STEP_FORMAT_VERSION) && has_start_step(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::StartStep { change: op }).unwrap_or_default())
+            } else if self.behind.is_some_and(|version| version < DENOISER_FORMAT_VERSION) && has_denoiser_pin(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedDenoise { change: op }).unwrap_or_default())
             } else {
                 encode_record(seq, op)
@@ -1209,6 +1657,7 @@ impl Journal {
         self.seq = seq;
         self.snapshot_seq = seq;
         self.saved_revision = Some(catalog.revision);
+        self.snapshot_bytes = timing.bytes;
         self.upgraded_later();
         let t2 = web_time::Instant::now();
         let kept = if keep_bytes == 0 { Vec::new() } else { self.log_tail(keep_bytes) };
@@ -1333,6 +1782,7 @@ impl Journal {
         let t1 = web_time::Instant::now();
         self.snapshot_seq = p.seq;
         self.saved_revision = Some(p.revision);
+        self.snapshot_bytes = timing.bytes;
         self.upgraded_later();
         if let Err(e) = self.store.write_atomic(LOG, &p.tail) {
             // the log stays whole (stale records are skipped on load); compact again later
@@ -1357,6 +1807,7 @@ impl Journal {
 
     fn record_snapshot(&mut self, t: SnapshotTiming) {
         self.snapshot_due = false;
+        self.snapshot_bytes = t.bytes;
         self.stats.snapshots += 1;
         self.stats.last_snapshot = t;
         self.stats.max_snapshot_ms = self.stats.max_snapshot_ms.max(t.total_ms);
@@ -1402,10 +1853,27 @@ impl Journal {
     pub fn wants_snapshot(&self) -> bool {
         self.pending.is_none()
             && self.log_records >= self.retry_at_records
-            && (self.snapshot_due
-                || self.unwritten().is_some()
-                || self.log_records >= self.policy.max_records
-                || self.log_bytes >= self.policy.max_bytes)
+            && (self.snapshot_due || self.unwritten().is_some() || self.policy.due(self.log_records, self.log_bytes, self.snapshot_bytes))
+    }
+
+    /// Whether closing the library should compact the log: the snapshot is in an older format
+    /// than this build's (an upgrade at open could not write it), or records are held back or an
+    /// append failed (a snapshot is a fresh file holding everything, so it saves what the log's
+    /// thread couldn't write), or there is a log and the snapshot is small enough to rewrite in
+    /// passing ([`SnapshotPolicy::close_bytes`]) or the log is long ([`SnapshotPolicy::long`];
+    /// during a session it may grow further, to its share of the snapshot, but after a quit it
+    /// isn't left that long). Nothing is lost either way: what isn't compacted stays in the log
+    /// and is replayed on open.
+    pub fn wants_snapshot_on_close(&self) -> bool {
+        self.behind.is_some()
+            || self.snapshot_due
+            || self.unwritten().is_some()
+            || (self.log_records > 0 && (self.snapshot_bytes <= self.policy.close_bytes || self.policy.long(self.log_records, self.log_bytes)))
+    }
+
+    /// Size of `catalog.snap` as last written or loaded (0: none yet).
+    pub fn snapshot_bytes(&self) -> u64 {
+        self.snapshot_bytes
     }
 
     pub fn seq(&self) -> u64 {
@@ -1440,6 +1908,7 @@ impl Journal {
         let place = self.index.partition_point(|e| e.0 <= after.saturating_add(1));
         let mut offset = place.checked_sub(1).and_then(|i| self.index.get(i)).map_or(0, |e| e.1);
         let mut window = self.pull_window.max(1);
+        let mut resync_budget = MAX_OPEN_SCAN;
         while let Some(chunk) = self.store.read_range(LOG, offset, window).map_err(io)? {
             // a window ends mid-record unless it reached the end of the log
             let at_end = chunk.len() < window;
@@ -1457,7 +1926,8 @@ impl Journal {
                 let Ok(line) = std::str::from_utf8(line) else { continue };
                 let line = line.trim_end_matches('\r');
                 // (a fragment of a failed append may precede the record on its line: `resync`)
-                let Some((seq, op)) = decode_record(line).or_else(|| resync(line.as_bytes(), u64::MAX - 1).map(|(_, r)| r)) else { continue };
+                let retried = |budget: &mut usize| resync(line.as_bytes(), u64::MAX - 1, budget).map(|(_, r)| r);
+                let Some((seq, op)) = decode_record(line).or_else(|| retried(&mut resync_budget)) else { continue };
                 if seq > after && seq <= self.seq {
                     out.push((seq, op));
                     if out.len() >= limit {
@@ -1529,10 +1999,23 @@ mod tests_resync {
         }
         let fragment = line.len();
         line.extend_from_slice(record.as_bytes());
-        assert_eq!(resync(&line, 4).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+        assert_eq!(resync(&line, 4, &mut MAX_OPEN_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
         // a retry is still recognised past `last`: the fragment logs nothing valid, but the CRC
         // matches, so the double `Some` is only reached with `last >= 4`
-        assert_eq!(resync(&line, 100).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+        assert_eq!(resync(&line, 100, &mut MAX_OPEN_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+    }
+
+    /// #5997: the scan budget is shared by the damaged lines of one log: what one line spends is gone for the next.
+    #[test]
+    fn resync_spends_one_budget_across_lines() {
+        let record = encode_record(5, &Op::Batch { ops: vec![] });
+        let mut line = Vec::from(b"torn fragment" as &[u8]);
+        line.extend_from_slice(record.as_bytes());
+        let mut budget = record.len() + 10;
+        assert!(resync(&line, 4, &mut budget).is_some(), "the first line fits the budget");
+        assert!(budget < record.len(), "and spends it: {budget}");
+        assert!(resync(&line, 4, &mut budget).is_none(), "the next line finds it gone");
+        assert_eq!(budget, 0, "and says so, so that `open` keeps the log instead of cutting it");
     }
 
     /// A retry record whose op body holds more than eight nested `{"seq":` markers (a
@@ -1557,6 +2040,6 @@ mod tests_resync {
         let mut line = Vec::from(b"torn fragment" as &[u8]);
         let fragment = line.len();
         line.extend_from_slice(record.as_bytes());
-        assert_eq!(resync(&line, 4).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+        assert_eq!(resync(&line, 4, &mut MAX_OPEN_SCAN.clone()).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
     }
 }

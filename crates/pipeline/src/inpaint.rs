@@ -55,7 +55,24 @@ struct Level {
 /// (the caller falls back to healing from `hint`).
 #[allow(clippy::too_many_arguments)]
 pub fn fill(img: &Rgb32f, bx: usize, by: usize, bw: usize, bh: usize, mask: &[bool], r: f32, hint: (f32, f32), seed: u64) -> Option<Vec<[f32; 3]>> {
-    synthesis(img, bx, by, bw, bh, mask, r, hint, seed, true)
+    synthesis(img, bx, by, bw, bh, mask, r, hint, seed, true, false)
+}
+
+/// [`fill`] of an image that keeps the sign of its samples (raw shadows before colour noise reduction, process V20): the
+/// fill keeps the sign of what it copies too, so it averages like the shadow around it, not lighter.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_signed(
+    img: &Rgb32f,
+    bx: usize,
+    by: usize,
+    bw: usize,
+    bh: usize,
+    mask: &[bool],
+    r: f32,
+    hint: (f32, f32),
+    seed: u64,
+) -> Option<Vec<[f32; 3]>> {
+    synthesis(img, bx, by, bw, bh, mask, r, hint, seed, true, true)
 }
 
 /// [`fill`] of a picture of detail about a level (Generative Expand's grain), with the patches as they were copied: the
@@ -73,7 +90,7 @@ pub fn fill_detail(
     hint: (f32, f32),
     seed: u64,
 ) -> Option<Vec<[f32; 3]>> {
-    synthesis(img, bx, by, bw, bh, mask, r, hint, seed, false)
+    synthesis(img, bx, by, bw, bh, mask, r, hint, seed, false, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -88,7 +105,11 @@ fn synthesis(
     hint: (f32, f32),
     seed: u64,
     rebuild: bool,
+    signed: bool,
 ) -> Option<Vec<[f32; 3]>> {
+    // the perceptual encoding and back (`signed`: odd around 0, else 0 and below are black)
+    let enc = |c: f32| if signed { c.abs().sqrt().copysign(c) } else { c.max(0.0).sqrt() };
+    let dec = |v: f32| if signed { v * v.abs() } else { v.max(0.0).powi(2) };
     let (iw, ih) = (img.width as i64, img.height as i64);
     if mask.len() != bw.checked_mul(bh)? || bw == 0 || bh == 0 || !r.is_finite() || r <= 0.0 {
         return None;
@@ -120,7 +141,7 @@ fn synthesis(
     let s0 = (w.saturating_mul(h) as f32 / MAX_WORK as f32).sqrt().max(1.0);
     let (fw, fh, px, hole) = boxed(w, h, s0, |x, y| {
         let (ax, ay) = (rx0 + x as i64, ry0 + y as i64);
-        (!in_hole(ax, ay)).then(|| img.data.get(ay as usize * img.width + ax as usize).copied().unwrap_or_default().map(|c| c.max(0.0).sqrt()))
+        (!in_hole(ax, ay)).then(|| img.data.get(ay as usize * img.width + ax as usize).copied().unwrap_or_default().map(enc))
     });
     let fine = Level { w: fw, h: fh, px, hole, k: s0 };
     // coarser levels: hole radius 4, 8, 16 … px while clearly below the finest's
@@ -193,11 +214,11 @@ fn synthesis(
                     }
                 }
                 let (cx, cy) = cell(ax, ay);
-                if n > 0.0 { s.map(|c| (c / n).max(0.0).sqrt()) } else { fine.px[cy * fine.w + cx] }
+                if n > 0.0 { s.map(|c| enc(c / n)) } else { fine.px[cy * fine.w + cx] }
             };
             let c = correction(ax, ay);
             if let Some(o) = out.get_mut(i) {
-                *o = std::array::from_fn(|k| (root[k] + c[k]).max(0.0).powi(2));
+                *o = std::array::from_fn(|k| dec(root[k] + c[k]));
             }
         }
     }
@@ -638,6 +659,24 @@ mod tests {
         }
         // pixels outside the hole are untouched
         assert_eq!(at(60, 60), img.get(60, 60));
+    }
+
+    /// The signed synthesis treats what is below 0 as it treats what is above: a negated picture gives the negated fill,
+    /// and one with nothing below 0 the usual fill (whose own values below 0 are black).
+    #[test]
+    fn a_signed_fill_is_the_same_on_either_side_of_zero() {
+        let noise = |x: usize, y: usize| ((x.wrapping_mul(7919) ^ y.wrapping_mul(104_729)) % 97) as f32 / 97.0 * 0.02;
+        let (n, r) = (96usize, 12.0f32);
+        let mask = disc(n, n, (48.0, 48.0), r);
+        let picture = |shift: f32, sign: f32| Rgb32f::from_fn(n, n, |x, y| [sign * (noise(x, y) - shift), sign * (noise(y, x) - shift), 0.0]);
+        let signed = |img: &Rgb32f| fill_signed(img, 0, 0, n, n, &mask, r, (3.0 * r, 0.0), 5).unwrap();
+        let close = |a: &[[f32; 3]], b: &[[f32; 3]]| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-6);
+        let (up, down) = (signed(&picture(0.01, 1.0)), signed(&picture(0.01, -1.0)));
+        assert!(up.iter().zip(&mask).any(|(p, m)| *m && p[0] < 0.0), "the fill keeps the sign of what it copies");
+        assert!(close(&up, &down.iter().map(|p| p.map(|c| -c)).collect::<Vec<_>>()));
+        let plain = picture(0.0, 1.0);
+        let floored: Vec<[f32; 3]> = signed(&plain).iter().map(|p| p.map(|c| c.max(0.0))).collect();
+        assert!(close(&floored, &fill(&plain, 0, 0, n, n, &mask, r, (3.0 * r, 0.0), 5).unwrap()));
     }
 
     /// A hole in a wall lit unevenly (a soft falloff of light, as round a shadow or in a vignette) is filled in the

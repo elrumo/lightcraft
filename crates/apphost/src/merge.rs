@@ -51,6 +51,11 @@ pub enum Done {
 pub struct Runner {
     pub preview: Option<Task>,
     pub merging: Option<Task>,
+    /// A cancelled preview whose thread has not ended yet. No new preview starts until it has, so a slider drag never
+    /// has several full-size decodes running at once.
+    pub retiring: Option<Task>,
+    /// The preview asked for meanwhile (the latest one only): [`Runner::poll`] starts it.
+    waiting: Option<(MergeOptions, Vec<PhotoId>)>,
     /// The photos and options whose preview failed: not tried again until either changes (or the
     /// dialog opens again and clears it).
     pub failed: Option<(Vec<PhotoId>, MergeOptions)>,
@@ -95,17 +100,22 @@ pub fn spawn(session: &Session, options: &MergeOptions, ids: &[PhotoId], preview
 impl Runner {
     /// A preview or a merge is running.
     pub fn busy(&self) -> bool {
-        self.preview.is_some() || self.merging.is_some()
+        self.preview.is_some() || self.merging.is_some() || self.retiring.is_some() || self.waiting.is_some()
     }
 
-    /// The preview being drawn, or the photos and options of the one that failed: nothing to start for them.
+    /// The preview being drawn or waiting its turn, or the photos and options of the one that failed: nothing to start for them.
     pub fn wants_preview(&self, options: &MergeOptions, ids: &[PhotoId]) -> bool {
-        self.preview.as_ref().map(|t| &t.options) != Some(options) && !self.failed.as_ref().is_some_and(|(i, o)| i == ids && o == options)
+        let current = self.preview.as_ref().map(|t| &t.options).or(self.waiting.as_ref().map(|w| &w.0));
+        current != Some(options) && !self.failed.as_ref().is_some_and(|(i, o)| i == ids && o == options)
     }
 
-    /// Draw a preview of `options`, dropping the one being drawn.
+    /// Draw a preview of `options`, dropping the one being drawn (and starting once its thread has ended).
     pub fn preview(&mut self, session: &Session, options: &MergeOptions, ids: &[PhotoId]) -> Result<(), String> {
         self.cancel_preview();
+        if self.retiring.is_some() {
+            self.waiting = Some((options.clone(), ids.to_vec()));
+            return Ok(());
+        }
         match spawn(session, options, ids, true) {
             Ok(t) => {
                 self.failed = None;
@@ -119,9 +129,13 @@ impl Runner {
         }
     }
 
+    /// Drop the preview being drawn or waiting. One being drawn is kept in `retiring` until its thread ends.
     pub fn cancel_preview(&mut self) {
+        self.waiting = None;
         if let Some(t) = self.preview.take() {
             t.stop();
+            // (none is there: a preview starts only once the last one's thread has ended)
+            self.retiring = Some(t);
         }
     }
 
@@ -157,6 +171,16 @@ impl Runner {
     /// activity row on; `stage` words its stage ("Aligning"…) for the row.
     pub fn poll(&mut self, session: &mut Session, stage: &dyn Fn(&str) -> String) -> Vec<Done> {
         let mut done = Vec::new();
+        // a cancelled preview is done once its thread has sent its result or gone
+        if self.retiring.as_ref().is_some_and(|t| !matches!(t.rx.try_recv(), Err(TryRecvError::Empty))) {
+            self.retiring = None;
+        }
+        if self.retiring.is_none()
+            && let Some((options, ids)) = self.waiting.take()
+            && let Err(e) = self.preview(session, &options, &ids)
+        {
+            done.push(Done::Preview { options, result: Err(e) });
+        }
         if let Some(t) = &self.preview {
             match t.rx.try_recv() {
                 Ok(r) => {

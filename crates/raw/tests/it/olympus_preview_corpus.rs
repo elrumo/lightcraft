@@ -1,4 +1,4 @@
-//! What a compressed Olympus ORF, which opens as its embedded JPEG, gives the library: five CC0 files from raw.pixls.us
+//! What a compressed Olympus ORF gives the library next to its sensor data: five CC0 files from raw.pixls.us
 //! (URLs and SHA-256 in `RAW_SAMPLES`, xtask/src/main.rs; downloaded into the gitignored corpus/raw by `cargo xtask
 //! corpus --download`), one per thing worth pinning. The other 83 Olympus and OM System files of the archive that were
 //! swept on 2026-10-24 (88 files from 70 bodies, from the E-3 to the OM-3, the 19 `.ori` included) agree with these
@@ -15,7 +15,7 @@
 //! Missing files are reported as skipped.
 
 use lightcraft_geom::Orientation;
-use lightcraft_raw::{RawError, decode, embedded_preview, olympus_aspect_frame};
+use lightcraft_raw::{decode, embedded_preview, olympus_aspect_frame};
 use std::path::{Path, PathBuf};
 
 fn corpus() -> PathBuf {
@@ -87,7 +87,9 @@ fn compressed_olympus_files_give_their_jpeg_lens_orientation_and_aspect_frame() 
             continue;
         };
         let name = e.file;
-        assert!(matches!(decode(&bytes), Err(RawError::Unsupported(_))), "{name}: compressed, shown from its JPEG");
+        if let Err(e) = decode(&bytes) {
+            panic!("{name}: craft-raw decodes the compressed stream: {e}");
+        }
         let jpeg = embedded_preview(&bytes).unwrap_or_else(|| panic!("{name}: no camera JPEG"));
         assert_eq!(jpeg_size(&jpeg), e.preview, "{name}: the largest JPEG of the file");
         let m = lightcraft_meta::extract(&bytes);

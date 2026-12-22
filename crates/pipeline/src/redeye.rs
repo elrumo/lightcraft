@@ -12,12 +12,13 @@
 //! where it is red, so iris and catchlights stay) and darkens it; pet eye replaces the disc with a
 //! dark pupil and can add a catchlight.
 
-use lightcraft_develop::RedEye;
+use lightcraft_develop::{DevelopSettings, Process, RedEye};
 use lightcraft_geom::{Orientation, Point};
 use lightcraft_raster::{PixelView, Rgb32f};
 
 use crate::for_rows;
 use crate::geometry::Frame;
+use crate::negative::Pixels;
 
 /// `f32`s per eye in [`EyeK::words`] (the GPU parameter layout).
 pub const EYE_WORDS: usize = 9;
@@ -79,7 +80,11 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
 /// Find the pupil inside `eye`'s ellipse on `src` (the EXIF-oriented source; `o` = the user
 /// orientation, `ow × oh` = the oriented image size in any unit).
 pub fn detect<'a>(src: impl Into<PixelView<'a>>, o: Orientation, ow: f64, oh: f64, eye: &RedEye) -> Pupil {
-    let src: PixelView<'a> = src.into();
+    detect_in(src.into(), o, ow, oh, eye, None)
+}
+
+/// [`detect`], reading each sampled pixel of a negative's scan as the positive it renders as.
+fn detect_in(src: PixelView<'_>, o: Orientation, ow: f64, oh: f64, eye: &RedEye, negative: Option<&Pixels>) -> Pupil {
     let (sw, sh) = (src.width(), src.height());
     let long = ow.max(oh);
     let (rx, ry) = (eye.rx.max(1e-4), eye.ry.max(1e-4));
@@ -101,7 +106,8 @@ pub fn detect<'a>(src: impl Into<PixelView<'a>>, o: Orientation, ow: f64, oh: f6
             }
             let s = oriented_to_source(o, n);
             let (px, py) = ((s.x * sw as f64) as usize, (s.y * sh as f64) as usize);
-            samples.push((n, src.get(px.min(sw - 1), py.min(sh - 1)).unwrap_or_default()));
+            let c = src.get(px.min(sw - 1), py.min(sh - 1)).unwrap_or_default();
+            samples.push((n, negative.map_or(c, |p| p.convert(c))));
         }
     }
     if samples.is_empty() {
@@ -137,16 +143,20 @@ pub fn detect<'a>(src: impl Into<PixelView<'a>>, o: Orientation, ow: f64, oh: f6
     Pupil { center: Point::new(x / total as f64, y / total as f64), radius: (frac * rx * ry).sqrt(), found: true }
 }
 
-/// Resolve the eyes for a `w × h` render of `frame` (`ppl` = output pixels per long-edge unit).
-pub fn resolve(src: PixelView<'_>, eyes: &[RedEye], orientation: Orientation, frame: &Frame, w: usize, h: usize, ppl: f64) -> Vec<EyeK> {
+/// Resolve the eyes of `s` for a `w × h` render of `frame` (`ppl` = output pixels per long-edge
+/// unit). `src` is the source as it is: a negative is converted here, where it is read.
+pub fn resolve(src: PixelView<'_>, s: &DevelopSettings, frame: &Frame, w: usize, h: usize, ppl: f64) -> Vec<EyeK> {
+    let eyes = &s.red_eye;
     if eyes.is_empty() {
         return Vec::new();
     }
+    // (photos of the processes before V16 keep the pupil found on the scan of this fork's own Negative)
+    let negative = Pixels::of(s).filter(|_| s.process.process() >= Process::V16 || !crate::negative::density_active(s));
     let to_out = frame.norm_to_out(w, h);
     eyes.iter()
         .take(lightcraft_develop::MAX_RED_EYES)
         .map(|e| {
-            let p = detect(src, orientation, frame.ow, frame.oh, e);
+            let p = detect_in(src, s.orientation, frame.ow, frame.oh, e, negative.as_ref());
             let r = (p.radius * (0.5 + e.pupil_size.clamp(0.0, 100.0) / 100.0)).min(e.rx.max(e.ry) * 1.1);
             let c = to_out.apply(p.center);
             let r_px = (r * ppl) as f32;
@@ -250,12 +260,38 @@ mod tests {
     }
 
     #[test]
+    fn a_negatives_pupil_is_found_on_the_positive() {
+        use crate::negative::{positive, scan_of};
+        // a scan of the eye: each colour is where it sits between black and white in the positive
+        let (pupil, iris, skin) = (scan_of([0.8, 0.15, 0.15]), scan_of([0.35, 0.3, 0.25]), scan_of([0.8, 0.6, 0.5]));
+        let scan = Rgb32f::from_fn(200, 100, |x, y| {
+            let d = ((x as f32 + 0.5 - 90.0).powi(2) + (y as f32 + 0.5 - 52.0).powi(2)).sqrt();
+            if d < 6.0 {
+                pupil
+            } else if d < 12.0 {
+                iris
+            } else {
+                skin
+            }
+        });
+        let mut on = DevelopSettings::default();
+        on.film_negative.enabled = true;
+        on.red_eye.push(RedEye { center: Point::new(0.47, 0.5), rx: 0.1, ry: 0.08, ..Default::default() });
+        let mut off = on.clone();
+        off.film_negative.enabled = false;
+        let run = |img: &Rgb32f, s: &DevelopSettings| resolve(PixelView::from(img), s, &Frame::new(200, 100, s, true), 200, 100, 200.0);
+        let of_positive = run(&positive(&scan, &on), &off);
+        assert_ne!(of_positive, run(&scan, &off), "the fixture tells the scan from the positive");
+        assert_eq!(run(&scan, &on), of_positive);
+    }
+
+    #[test]
     fn at_most_max_red_eyes_render() {
         // a sidecar, preset or agent can hold any number; each one costs a pass over every pixel (issue #2556)
         let src = eye_image(40, 20, 18.0, 10.0, 2.0, [0.5, 0.04, 0.04]);
         let s = lightcraft_develop::DevelopSettings { red_eye: vec![RedEye::default(); 10_000], ..Default::default() };
         let frame = Frame::new(40, 20, &s, true);
-        let eyes = resolve(PixelView::from(&src), &s.red_eye, Orientation::Normal, &frame, 40, 20, 40.0);
+        let eyes = resolve(PixelView::from(&src), &s, &frame, 40, 20, 40.0);
         assert_eq!(eyes.len(), lightcraft_develop::MAX_RED_EYES);
     }
 

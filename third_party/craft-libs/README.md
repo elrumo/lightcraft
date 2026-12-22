@@ -1,9 +1,9 @@
 # third_party/craft-libs
 
-Five crates from [storytold/craft-libs](https://github.com/storytold/craft-libs) based on `c7a872e2f24b2c0d9aa78f25c83f342be26fcad3`, refreshed with upstream craft-libs through `b2d2a1e948c43d95aa769d4f0a06fe6b869edc39` (MIT OR Apache-2.0; see
+Five crates from [storytold/craft-libs](https://github.com/storytold/craft-libs) based on `c7a872e2f24b2c0d9aa78f25c83f342be26fcad3`, refreshed with upstream craft-libs through `ef61dfcc77558e2c2caea9664c19b35c31a54456` (MIT OR Apache-2.0; see
 `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`), merged with LightCraft fork changes:
-`craft-raw`, `craft-tiff`, `craft-heif`, `craft-metadata`, and `craft-jpeg` (copied unchanged from craft-libs
-`23acc704933a9a5619a5cd1cddc9bb1fb5a9b2d3`, the rev the root `Cargo.toml` pins, then given a faster baseline encoder:
+`craft-raw`, `craft-tiff`, `craft-heif`, `craft-metadata`, and `craft-jpeg` (first copied from craft-libs
+`23acc704933a9a5619a5cd1cddc9bb1fb5a9b2d3`, now at the same revision as the others, with a faster baseline encoder:
 a DCT on eight lanes at once, a symbol walk over the non-zero coefficients only, a bit writer that writes 32 bits at a
 time and row-wise colour conversion; the output is byte-identical, pinned by `encoded_bytes_are_pinned` and checked
 against the code it replaced by the `the_*_matches_*` tests in `src/encode.rs`).

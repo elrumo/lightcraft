@@ -49,7 +49,7 @@ impl LightcraftApp {
 
     /// Back from an external editor (or launched): pick up the files it saved. Reads `i.focused`,
     /// which `run_logic` does not refresh, so it belongs to the UI phase.
-    pub(super) fn check_external_editor(&mut self, ctx: &egui::Context) {
+    pub(crate) fn check_external_editor(&mut self, ctx: &egui::Context) {
         let focused = ctx.input(|i| i.focused);
         if focused && !self.ui.was_focused {
             self.check_external_edits(ctx);
@@ -71,7 +71,7 @@ impl LightcraftApp {
         let mb = self.ui.settings.memory_mb;
         // automatic at startup: leave the engine's default alone
         if self.memory_applied != Some(mb) && (mb > 0 || self.memory_applied.is_some()) {
-            let mb = if mb == 0 { (lightcraft_engine::memory::default_budget() >> 20) as u32 } else { mb };
+            // 0 = automatic: the default may be under the 64 MB an explicit budget needs
             let _ = self.session.execute("app.memoryBudget", &serde_json::json!({"mb": mb}));
         }
         self.memory_applied = Some(mb);

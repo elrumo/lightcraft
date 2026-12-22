@@ -6,7 +6,7 @@
 //! E-1 (2003) to the OM-3 (2025) that was checked, 58 of the archive's 70 Olympus files (the others are the compacts with a
 //! two-field layout, the E-10, the E-20 and the C-series, which state none). The camera's own stated temperature is the check: when a body
 //! was set to a Kelvin value or a preset (`WhiteBalanceTemperature`, read with exiftool run as a black-box tool), its as-shot gains
-//! must come out of the curve at that temperature. The compressed files decode no sensor data, but the table is in their maker note.
+//! must come out of the curve at that temperature.
 
 use lightcraft_raw::{RawFormat, decode, olympus_as_shot_kelvin, probe, probe_info};
 use std::path::{Path, PathBuf};

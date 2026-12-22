@@ -36,6 +36,20 @@ impl WgpuSink {
     }
 }
 
+/// The sampler egui draws a view's texture with: egui's own filters, clamped at the edges.
+pub(crate) fn view_sampler(options: egui::TextureOptions) -> wgpu::SamplerDescriptor<'static> {
+    let filter = |f: egui::TextureFilter| match f {
+        egui::TextureFilter::Nearest => wgpu::FilterMode::Nearest,
+        egui::TextureFilter::Linear => wgpu::FilterMode::Linear,
+    };
+    wgpu::SamplerDescriptor {
+        label: Some("lightcraft view"),
+        mag_filter: filter(options.magnification),
+        min_filter: filter(options.minification),
+        ..Default::default()
+    }
+}
+
 impl HdrSink for WgpuSink {
     fn upload(&self, picture: &HdrPicture, reuse: Option<egui::TextureId>) -> Option<egui::TextureId> {
         let (width, height) = (u32::try_from(picture.width).ok()?, u32::try_from(picture.height).ok()?);
@@ -72,6 +86,13 @@ impl HdrSink for WgpuSink {
         let id = self.state.renderer.write().register_native_texture(&self.state.device, &view, wgpu::FilterMode::Linear);
         textures.insert(id, texture);
         Some(id)
+    }
+
+    fn sample(&self, id: egui::TextureId, options: egui::TextureOptions) {
+        let textures = self.textures.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(texture) = textures.get(&id) else { return };
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.state.renderer.write().update_egui_texture_from_wgpu_texture_with_sampler_options(&self.state.device, &view, view_sampler(options), id);
     }
 
     fn free(&self, id: egui::TextureId) {

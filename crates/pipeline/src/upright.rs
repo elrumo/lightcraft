@@ -958,14 +958,20 @@ pub fn auto_transform<'a>(src: impl Into<PixelView<'a>>, info: &SourceInfo, s: &
     solve(mode, &analyze_source(src, info, s))
 }
 
+/// An automatic mode imported without a transform is solved from the
+/// render's input pixels. Its result can vary with source resolution.
+pub fn needs_resolution(s: &DevelopSettings) -> bool {
+    let g = &s.geometry;
+    !matches!(g.upright, Upright::Off | Upright::Guided) && g.upright_transform.is_none() && s.section_enabled("geometry")
+}
+
 /// Fill in a missing automatic Upright transform (settings from XMP/CLI that name a mode but carry no analysis).
 pub fn resolve<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a DevelopSettings) -> Cow<'a, DevelopSettings> {
-    let g = &s.geometry;
-    if matches!(g.upright, Upright::Off | Upright::Guided) || g.upright_transform.is_some() || !s.section_enabled("geometry") {
+    if !needs_resolution(s) {
         return Cow::Borrowed(s);
     }
     let mut e = s.clone();
-    e.geometry.upright_transform = Some(auto_transform(src, info, s, g.upright));
+    e.geometry.upright_transform = Some(auto_transform(src, info, s, s.geometry.upright));
     Cow::Owned(e)
 }
 

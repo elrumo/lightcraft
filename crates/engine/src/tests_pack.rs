@@ -462,10 +462,11 @@ fn a_picture_drawn_without_the_table_is_not_kept_for_the_look() {
     s.execute("develop.profile", &json!({"id": later})).unwrap();
     s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
     s.execute("develop.profile", &json!({"id": here})).unwrap();
-    let no_table = super::cmd::packs::NO_TABLE_SALT;
-    assert_ne!(s.media.camera_profile_salt(&here), no_table, "a look whose table is here is keyed by its table");
-    assert_eq!(s.media.camera_profile_salt(&later), no_table);
-    assert_eq!(s.media.camera_profile_salt("lc.color"), 0);
+    let no_table = u128::from(super::cmd::packs::NO_TABLE_SALT);
+    let photo = s.catalog.photo(a).unwrap().clone();
+    assert_ne!(s.media.camera_profile_salt(&photo, &here), no_table, "a look whose table is here is keyed by its table");
+    assert_eq!(s.media.camera_profile_salt(&photo, &later), no_table);
+    assert_eq!(s.media.camera_profile_salt(&photo, "lc.color"), 0);
     let keys = |s: &mut Session| {
         let thumb = s.thumb_job(a, 256).unwrap();
         (s.render_job(a, 300, 300, false, true).unwrap().key, thumb.cache.map(|c| c.1), s.thumb_job(b, 256).unwrap().cache.map(|c| c.1))

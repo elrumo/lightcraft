@@ -70,6 +70,8 @@ fn is_shareable(g: SettingsGroup) -> bool {
             | SettingsGroup::LensBlur
             | SettingsGroup::Geometry
             | SettingsGroup::Negative
+            | SettingsGroup::ConvertNegative
+            | SettingsGroup::NegativeMeasurement
     )
 }
 

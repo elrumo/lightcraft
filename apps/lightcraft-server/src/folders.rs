@@ -396,6 +396,8 @@ fn describe_info(file: &Found, hash: &str, info: lightcraft_engine::media::Probe
     let target = lightcraft_engine::crs::Target::for_photo(&p);
     let sc = packet.and_then(|x| sidecar::parse_sidecar(&x, target).map_err(|e| log::warn!("{}: XMP: {e}", file.key)).ok()).map(|mut sc| {
         sc.set_frame(frame);
+        // (no imported profiles here to match a look with: the settings' own profile id stays for the devices to find)
+        sc.look = None;
         sc
     });
     Ok((p, sc))
@@ -592,7 +594,7 @@ fn commit(lib: &Mutex<UserLib>, batch: &mut Vec<FileRead>, found: &HashSet<Strin
                     p.id = l.core.alloc_photo_id(SPACE);
                     if let Some(sc) = sc {
                         let sc = sc.resolve_label(l.core.catalog());
-                        sidecar::merge_into(&mut p, &sc, now);
+                        sidecar::merge_into(&mut p, &sc, &[], now);
                     }
                     // "added" is the day the photo was taken (the scan time only for an undated one)
                     p.imported = p.date().to_string();
@@ -738,8 +740,9 @@ fn reread_sidecars(lib: &Mutex<UserLib>, read: &[(Found, Option<String>, Option<
                     sc.set_frame(*frame);
                     sc.hold_unframed_crop();
                 }
+                sc.look = None; // (as in `describe_info`)
                 let sc = sc.resolve_label(l.core.catalog());
-                ops.extend(sidecar::sidecar_ops(p, &sc, now, sidecar::READ_LABEL).into_iter().map(|op| (op, i)));
+                ops.extend(sidecar::sidecar_ops(p, &sc, &[], now, sidecar::READ_LABEL).into_iter().map(|op| (op, i)));
             }
             Err(e) => log::warn!("{}: XMP: {e}", f.key),
         }

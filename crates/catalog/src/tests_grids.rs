@@ -80,7 +80,7 @@ fn masked_catalog(steps: usize) -> (Catalog, Vec<Op>, PhotoId, String) {
         let op = Op::Batch {
             ops: vec![
                 Op::SetDevelop { id, settings: settings.clone(), label: "Exposure".into(), edited: Some(format!("t{i}")) },
-                Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings, at: None } },
+                Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings, at: None, start: false } },
             ],
         };
         c.apply(op.clone()).unwrap();
@@ -153,6 +153,30 @@ fn log_records_keep_their_grids_inline() {
     let (_, loaded, report) = open(&m);
     assert_eq!(report.replayed, 3, "the photo and the two edits");
     assert_eq!(loaded.to_snapshot(), live.to_snapshot());
+}
+
+/// #5998: settings that differ but refer to one grid of a snapshot share its bytes, so a snapshot can't expand into a
+/// copy per reference.
+#[test]
+fn different_settings_referring_to_one_grid_share_its_bytes() {
+    let (live, _, id, _) = masked_catalog(3);
+    let m = MemStore::new();
+    let mut journal = open(&m).0;
+    journal.snapshot(&live).unwrap();
+    // the original is gone first: a loaded value equal to one still held would be that one
+    drop(live);
+    let (_, loaded, _) = open(&m);
+    let p = loaded.photo(id).unwrap();
+    let data: Vec<Arc<str>> = p
+        .history
+        .iter()
+        .map(|h| match &h.settings.masks[0].components[0].shape {
+            MaskShape::Object { seg: Some(seg), .. } => seg.data.clone(),
+            _ => panic!("an Object mask"),
+        })
+        .collect();
+    assert!(data.len() > 1 && !data[0].is_empty(), "{}", data.len());
+    assert!(data.iter().all(|d| Arc::ptr_eq(d, &data[0])), "each step holds its own copy of the grid");
 }
 
 /// A reference that points past the shared table is cleared (the mask renders nothing, like any
@@ -229,7 +253,7 @@ fn versions_share_the_grid_too() {
     let settings = Arc::new(settings_with_seg(seg, 0.5));
     let versions =
         Op::SetVersions { id, versions: vec![Version { name: "v".into(), created: "2026-01-01".into(), settings: settings.clone(), auto: false }] };
-    let history = Op::PushHistory { id, step: HistoryStep { label: "e".into(), settings, at: None } };
+    let history = Op::PushHistory { id, step: HistoryStep { label: "e".into(), settings, at: None, start: false } };
     let mut live = Catalog::new();
     for op in [&add, &versions, &history] {
         live.apply(op.clone()).unwrap();
@@ -266,7 +290,7 @@ fn import_look_masks_share_the_table_and_resolve_on_load() {
     let mut photo = Photo::new(id, Source::File { path: "/p/2.jpg".into() }, "2.jpg", "JPEG", 60, 40, "2026-01-01");
     photo.develop = edit.clone();
     photo.import_look = Some(Arc::new(look));
-    photo.history.push(HistoryStep { label: "Exposure".into(), settings: edit, at: None });
+    photo.history.push(HistoryStep { label: "Exposure".into(), settings: edit, at: None, start: false });
     let add = Op::AddPhoto { photo: Box::new(photo) };
     let mut live = Catalog::new();
     live.apply(add.clone()).unwrap();
@@ -408,7 +432,7 @@ fn resolved_grid_references_share_equal_settings() {
         let name = format!("{n}.jpg");
         ops.push(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 0 }, &name, "JPEG", 60, 40, "2026-01-01")) });
         ops.push(Op::SetDevelop { id, settings: settings.clone(), label: "Exposure".into(), edited: Some("t".into()) });
-        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings: settings.clone() } });
+        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings: settings.clone(), at: None, start: false } });
         ops.push(Op::SetVersions {
             id,
             versions: vec![Version { name: "v".into(), created: "2026-01-01".into(), settings: settings.clone(), auto: false }],
@@ -451,7 +475,7 @@ fn a_masked_photos_settings_share_with_its_last_step_after_a_long_history() {
     let mut last = Arc::new(DevelopSettings::default());
     for i in 1..=10u32 {
         last = Arc::new(settings_with_seg(seg.clone(), f64::from(i) * 0.1));
-        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings: last.clone() } });
+        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings: last.clone(), at: None, start: false } });
     }
     ops.push(Op::SetDevelop { id, settings: last, label: "Exposure".into(), edited: Some("t".into()) });
     for op in &ops {

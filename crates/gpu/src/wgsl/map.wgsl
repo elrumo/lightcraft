@@ -22,6 +22,16 @@ fn log_lum_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroup
     dst[i] = log_lum(rgb_a(i));
 }
 
+// The guide of luminance NR (`local::apply_luminance`): `log_lum` of the pixel clamped to black.
+@compute @workgroup_size(256)
+fn log_lum_pos_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let i = lin_index(g, nw);
+    if (i >= pu(0u)) {
+        return;
+    }
+    dst[i] = log_lum(max(rgb_a(i), vec3<f32>(0.0)));
+}
+
 // `dark_of`: the dark channel (dehaze).
 @compute @workgroup_size(256)
 fn dark_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
@@ -140,32 +150,16 @@ fn xguided_apply(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workg
     }
 }
 
-// White balance: 3×3 matrix (P[1] = has matrix, P[2..11] row-major), clamped at 0. P[11] != 0: blown highlights stay
-// white, a pixel whose darkest channel is between P[12] and P[13] going to its brightest balanced channel
-// (`local::Balance::apply`).
 @compute @workgroup_size(256)
-fn wb_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+fn clamp_rgb_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let i = lin_index(g, nw);
-    if (i >= pu(0u)) {
-        return;
+    if (i < pu(0u)) {
+        put_rgb(i, max(rgb_a(i), vec3<f32>(0.0)));
     }
-    let src = rgb_a(i);
-    var c = src;
-    if (pu(1u) != 0u) {
-        c = vec3<f32>(
-            pf(2u) * src.x + pf(3u) * src.y + pf(4u) * src.z,
-            pf(5u) * src.x + pf(6u) * src.y + pf(7u) * src.z,
-            pf(8u) * src.x + pf(9u) * src.y + pf(10u) * src.z,
-        );
-        let t = (min(src.x, min(src.y, src.z)) - pf(12u)) / (pf(13u) - pf(12u));
-        if (pu(11u) != 0u && t > 0.0) {
-            c = c + (vec3<f32>(max(c.x, max(c.y, c.z))) - c) * min(t, 1.0);
-        }
-    }
-    put_rgb(i, max(c * 1.0, vec3<f32>(0.0)));
 }
 
-// Luminance NR: scale by 2^((f − l)·k) (a: image, b: log luminance l, c: filtered f). P[1] = k.
+// Luminance NR (`local::apply_luminance`): scale by 2^((f − l)·k).
+// a: image, b: log luminance of the clamped pixel l (`log_lum_pos_k`), c: filtered f. P[1] = k.
 @compute @workgroup_size(256)
 fn nr_lum(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let i = lin_index(g, nw);
@@ -173,7 +167,9 @@ fn nr_lum(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) 
         return;
     }
     let d = (c[i] - b[i]) * pf(1u);
-    put_rgb(i, rgb_a(i) * exp2(d));
+    // (no gain where the signed luminance is at or below zero: process V20's signed samples)
+    let c0 = rgb_a(i);
+    put_rgb(i, select(c0, c0 * exp2(d), lum2020(c0) > 0.0));
 }
 
 // Chromaticity rgb / Y.

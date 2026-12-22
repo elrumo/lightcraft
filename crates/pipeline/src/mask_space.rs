@@ -3,7 +3,7 @@
 //! [`turn`] follows a quarter turn or flip of the photo (Rotate Left / Right). Gradients, brush
 //! strokes and clicks move point by point; stored AI segmentations are resampled.
 
-use lightcraft_develop::{Mask, MaskShape, SegMask};
+use lightcraft_develop::{Mask, MaskShape, SegMask, SpotFill};
 use lightcraft_geom::{Orientation, Point};
 
 use crate::geometry::Frame;
@@ -140,6 +140,113 @@ pub fn turn(m: &mut Mask, turn: Orientation) {
         }
     }
     remap(m, &fwd, &back, delta, true);
+}
+
+/// A normalized point of the oriented photo, moved by `turn`.
+fn turned(turn: Orientation, p: Point) -> Point {
+    let (x, y) = turn.map(p.x, p.y, 1.0, 1.0);
+    Point::new(x, y)
+}
+
+/// Turn a fixed Lens Blur area with the oriented photo, preserving its position under warps.
+pub fn turn_focus_area(area: &mut lightcraft_develop::FocusArea, turn: Orientation, from: &Frame, to: &Frame) {
+    let (f, t) = (from.for_mask(true), to.for_mask(true));
+    area.center = carried(turn, &f, &t, area.center);
+    if !turn.to_parts().1.is_multiple_of(2) {
+        std::mem::swap(&mut area.rx, &mut area.ry);
+    }
+}
+
+/// Turn a Lens Blur brush stroke with the oriented photo, preserving its points under warps.
+pub fn turn_lens_blur_stroke(stroke: &mut lightcraft_develop::BrushStroke, turn: Orientation, from: &Frame, to: &Frame) {
+    let (f, t) = (from.for_mask(true), to.for_mask(true));
+    for point in &mut stroke.points {
+        *point = carried(turn, &f, &t, *point);
+    }
+}
+
+/// A normalized offset (a vector, not a place) under `turn`: the image of its tip less the
+/// image of the origin, so a flip or quarter turn changes its direction but not where it starts.
+fn turned_offset(turn: Orientation, v: Point) -> Point {
+    let (o, t) = (turned(turn, Point::new(0.0, 0.0)), turned(turn, v));
+    Point::new(t.x - o.x, t.y - o.y)
+}
+
+/// Where a place `p` of the transformed image of `from` is in that of `to` after `turn`. It turns
+/// on the photo (before the warp), as masks do, because lens corrections and perspective make a
+/// plain turn of the transformed image land on other content. `f` and `t` are the
+/// [`Frame::for_mask`] views of the old and new frames; without a warp they change nothing.
+fn carried(turn: Orientation, f: &Frame, t: &Frame, p: Point) -> Point {
+    t.mask_to_norm(turned(turn, f.norm_to_mask(p)))
+}
+
+/// Follow `turn` (the change of the user orientation) for a heal spot, from the frame `from`
+/// it was placed in to the frame `to`: its target points and its source place are on the
+/// transformed image, so they stay on their content through a warp, as do the picture (AI Remove)
+/// and the object's shape it may carry. Its size (a long-edge fraction) doesn't change.
+pub fn turn_spot(spot: &mut lightcraft_develop::Spot, turn: Orientation, from: &Frame, to: &Frame) {
+    if turn == Orientation::Normal {
+        return;
+    }
+    let (f, t) = (from.for_mask(true), to.for_mask(true));
+    // the source place is the first point plus the offset; the new offset is between their new places
+    let source = match (spot.points.first(), spot.source_offset) {
+        (Some(p0), Some(o)) => Some(carried(turn, &f, &t, Point::new(p0.x + o.x, p0.y + o.y))),
+        _ => None,
+    };
+    spot.points.iter_mut().for_each(|p| *p = carried(turn, &f, &t, *p));
+    if let (Some(s), Some(p0)) = (source, spot.points.first()) {
+        spot.source_offset = Some(Point::new(s.x - p0.x, s.y - p0.y));
+    }
+    let fwd = |p: Point| carried(turn, &f, &t, p);
+    let back = |p: Point| carried(turn.inverse(), &t, &f, p);
+    if let Some(new) = spot.fill.as_ref().and_then(|old| moved_fill(old, turn.swaps_axes(), &fwd, &back)) {
+        spot.fill = Some(new);
+    }
+    if let Some(new) = spot.shape.as_ref().and_then(|old| moved(old, &fwd, &back, None)) {
+        spot.shape = Some(new);
+    }
+}
+
+/// A spot's stored picture resampled onto the new frame, as [`moved`] does a segmentation: the box around the mapped
+/// one, its sides swapped (`swap`) when the axes are, each pixel the old picture's where its centre maps back (a plain
+/// quarter turn or flip moves the pixels as they are). `None` when the data is damaged (it is kept as it is).
+fn moved_fill(f: &SpotFill, swap: bool, fwd: &dyn Fn(Point) -> Point, back: &dyn Fn(Point) -> Point) -> Option<SpotFill> {
+    let (r, data) = (f.bounds()?, f.pixels()?);
+    let old = lightcraft_raster::Rgb32f { width: f.w as usize, height: f.h as usize, data };
+    let b = map_rect(r, fwd);
+    if !(b[2] > b[0] && b[3] > b[1]) {
+        return None;
+    }
+    let (w, h) = if swap { (old.height, old.width) } else { (old.width, old.height) };
+    let (sx, sy) = (old.width as f64 / (r[2] - r[0]), old.height as f64 / (r[3] - r[1]));
+    let px: Vec<[f32; 3]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (((i % w) as f64 + 0.5) / w as f64, ((i / w) as f64 + 0.5) / h as f64);
+            let o = back(Point::new(b[0] + x * (b[2] - b[0]), b[1] + y * (b[3] - b[1])));
+            old.sample_bilinear(((o.x - r[0]) * sx) as f32, ((o.y - r[1]) * sy) as f32)
+        })
+        .collect();
+    SpotFill::from_linear(w, h, b, &px).map(|new| SpotFill { plain: f.plain, ..new })
+}
+
+/// Follow `turn` for a red-eye correction, from the frame `from` to `to`: its centre stays on
+/// its content through a warp, its radii (long-edge fractions along x and y) swap when the axes
+/// do (ignoring the warp's local scale), and the catchlight offset (in pupil radii, the same
+/// unit on both axes) turns as a vector on the screen, through the flips.
+pub fn turn_red_eye(eye: &mut lightcraft_develop::RedEye, turn: Orientation, from: &Frame, to: &Frame) {
+    if turn == Orientation::Normal {
+        return;
+    }
+    let (f, t) = (from.for_mask(true), to.for_mask(true));
+    eye.center = carried(turn, &f, &t, eye.center);
+    if turn.swaps_axes() {
+        std::mem::swap(&mut eye.rx, &mut eye.ry);
+    }
+    // the renderer adds the catchlight offset in output pixels, after the flips: mirror it out
+    // of the old frame's flips, turn it, and mirror it into the new frame's
+    let mirror = |v: Point, f: &Frame| Point::new(if f.flip_h { -v.x } else { v.x }, if f.flip_v { -v.y } else { v.y });
+    eye.catchlight = eye.catchlight.map(|c| mirror(turned_offset(turn, mirror(c, from)), to));
 }
 
 /// Move every place `m` stores: `fwd` maps an old point to the new frame, `back` a new point to
@@ -322,6 +429,47 @@ mod tests {
         turn(&mut m, Orientation::Rotate270);
         let MaskShape::Radial { center, angle, .. } = &m.components[0].shape else { panic!() };
         assert!((center.x - p.x).abs() < 1e-9 && (center.y - p.y).abs() < 1e-9 && *angle == 10.0);
+    }
+
+    /// A spot's stored picture (AI Remove) and object shape turn with its points: a quarter turn moves the picture's
+    /// pixels as they are, and turning back gives what was there.
+    #[test]
+    fn a_turned_spot_takes_its_picture_and_shape_along() {
+        let s = DevelopSettings::default();
+        let turned_s = DevelopSettings { orientation: Orientation::Rotate90, ..s.clone() };
+        let (from, to) = (Frame::new(300, 200, &s, false), Frame::new(300, 200, &turned_s, false));
+        let (w, h) = (6usize, 4usize);
+        let px: Vec<[f32; 3]> = (0..w * h).map(|i| [0.02 + 0.04 * i as f32, 0.3, 0.9 - 0.03 * i as f32]).collect();
+        let mut fill = SpotFill::from_linear(w, h, [0.1, 0.2, 0.4, 0.5], &px).unwrap();
+        fill.plain = true;
+        let p = Point::new(0.25, 0.35);
+        let spot = lightcraft_develop::Spot { points: vec![p], fill: Some(fill.clone()), shape: Some(seg_at(p)), ..Default::default() };
+        let mut turned = spot.clone();
+        turn_spot(&mut turned, Orientation::Rotate90, &from, &to);
+        // a quarter turn clockwise: (x, y) → (1 − y, x)
+        let want = Point::new(0.65, 0.25);
+        assert!((turned.points[0].x - want.x).abs() < 1e-9 && (turned.points[0].y - want.y).abs() < 1e-9, "{:?}", turned.points);
+        let c = centre_of(turned.shape.as_ref().unwrap());
+        assert!((c.x - want.x).abs() < 0.04 && (c.y - want.y).abs() < 0.04, "{c:?}");
+        let f = turned.fill.as_ref().unwrap();
+        assert_eq!((f.w as usize, f.h as usize, f.plain), (h, w, true));
+        assert!(f.rect.iter().zip([0.5, 0.1, 0.8, 0.4]).all(|(a, b)| (a - b).abs() < 1e-9), "{:?}", f.rect);
+        let (old, new) = (fill.pixels().unwrap(), f.pixels().unwrap());
+        for y in 0..h {
+            for x in 0..w {
+                let (a, b) = (old[y * w + x], new[x * h + (h - 1 - y)]);
+                assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3), "pixel {x}, {y}: {a:?} became {b:?}");
+            }
+        }
+        turn_spot(&mut turned, Orientation::Rotate270, &to, &from);
+        let back = turned.fill.as_ref().unwrap();
+        assert_eq!((back.w, back.h), (fill.w, fill.h));
+        assert!(back.pixels().unwrap().iter().flatten().zip(old.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-3));
+        // a damaged picture is kept as it is
+        let mut bad = lightcraft_develop::Spot { fill: Some(SpotFill { data: "not base64".into(), ..fill }), ..spot };
+        let before = bad.fill.clone();
+        turn_spot(&mut bad, Orientation::Rotate90, &from, &to);
+        assert_eq!(bad.fill, before);
     }
 
     #[test]

@@ -531,6 +531,9 @@ mod tests {
             rate_per_min: 0,
             age_ms: 4000,
             photo: Some(5),
+            waiting: false,
+            place: 0,
+            lane: None,
             failed: vec![1],
         };
         let tasks = vec![

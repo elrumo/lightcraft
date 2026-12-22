@@ -29,10 +29,10 @@ mod tone;
 #[cfg(test)]
 pub(crate) use colour::{PROFILE_PROXY, dng_colour, dng_tone_eligible};
 #[cfg(test)]
-use colour::{PROXY, starting_colour_with};
+use colour::{PROXY, starting_colour_at, starting_colour_with};
 pub(crate) use colour::{
-    camera_matched, correspondence_correction, dng_tone_curve, file_local_look, previewless_tone, starting_colour, starting_colour_tags,
-    with_starting_colour,
+    camera_matched, correspondence_correction, dng_tone_curve, file_local_look, previewless_tone, starting_colour, starting_colour_at_file_gain,
+    starting_colour_tags, with_starting_colour,
 };
 pub(crate) use hue_sat::HueSat;
 #[cfg(test)]
@@ -42,15 +42,17 @@ pub(crate) use look_fit::fit_preview;
 #[cfg(test)]
 use look_fit::{
     FIT_PREVIEW_MAX_PIXELS, ProxyFrame, at_most, camera_vignetting_amount, clips_more, correct_vignetting, fit_dng_tone, fit_look, fit_look_with,
-    sony_dro_off_tone, vignetting_gains, with_dro_off_tone, with_pooled_tone, with_profile_colour, without_clipped,
+    fit_preview_with, measured_colour, sony_dro_off_tone, vignetting_gains, with_dro_off_tone, with_pooled_tone, with_profile_colour,
+    without_clipped,
 };
 pub(crate) use look_fit::{fit_neutral, neutral_pairs};
 #[cfg(test)]
 use mono::{fit_dark_tone, fit_tone_only, monochrome, monochrome_look, to_prophoto};
 #[cfg(test)]
 use pairs::{
-    Attempt, Pairs, TONE_FITS, collect_pairs, colour_pair, displayed, fit_attempt, fit_pairs, fit_pairs_ordered, fit_pairs_with, fit_partial,
-    fit_tone_with_shadows, luma, rank_correlation_ties, search_ordered,
+    Attempt, Pairs, TONE_FITS, ToneExtras, collect_pairs, colour_pair, displayed, fit_attempt, fit_pairs, fit_pairs_ordered, fit_pairs_with,
+    fit_partial, fit_partial_on, fit_partial_with, fit_tone_choices, fit_tone_with_shadows, jpeg_clipped, luma, rank_correlation_ties,
+    search_ordered,
 };
 #[cfg(test)]
 pub(crate) use proxy::LensGeometry;
@@ -123,7 +125,21 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// ranked within chromaticity classes), not whole, for a DNG's tone fit too, and a CR3 proxy gets the gain where its
 /// framed pixels come from; geometry-gated external lens and camera framing for JPEG calibration correspondences; a
 /// fitted matrix whose rows aren't led by their own channel is refused (#3973).
-pub const LOOK_VERSION: u32 = 29;
+/// 30 to 38: not used, so that a proxy of upstream's look versions 30 to 38 is not taken for one of this fork's.
+/// 39: upstream's look versions 29 to 38: resolved lens geometry can align a CR3's camera-JPEG colour and tone samples
+/// against the existing framing fallback; the bundled NIKON D780, D750 and D90 profiles; the conditional-median tone
+/// fallback is refused when its pooling holds more than half a stop of the scene at one level
+/// (`tone::MAX_POOLED_STOPS`); a look fitted to the camera JPEG (the Camera Matching profile of a CR3 too) is fitted and
+/// rendered at unit gain, without the file's baseline exposure on it (a Fujifilm RAF's `RawExposureBias`, +0.72 EV on an
+/// X-T50), so the fit keeps the brightest unclipped pixels; a fitted matrix that tints grey by more than
+/// MAX_NEUTRAL_TINT is refitted with the smallest neutral anchor that brings grey back (#5230); a well-measured minority
+/// colour may determine the per-photo matrix (#4972); older Nikon NEFs (D70) are fitted with the as-shot white balance
+/// the decoder now reads (#6035); highly saturated camera JPEG pixels can be left out of the per-photo tone fit (#4898);
+/// the partial look is retried with unclipped bright pairs, with clipping checked in the decoded JPEG's colour space and
+/// the retry's holdouts kept out of chroma training (#631); a partial look of a model with measured spectral matrices
+/// and no camera profile takes their colour instead of the generic one, and keeps the generic partial look when that
+/// misses the gates.
+pub const LOOK_VERSION: u32 = 39;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

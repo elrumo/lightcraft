@@ -194,10 +194,15 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
     write_dng_with_preview(raw, opts, None)
 }
 
+/// [`write_dng`] with the stored dimensions, after any lossy crop or resize.
+pub fn write_dng_with_size(raw: &RawImage, opts: &DngWriteOptions) -> Result<(Vec<u8>, (usize, usize))> {
+    write_dng_inner(raw, opts, None, None).map(|w| (w.bytes, w.size))
+}
+
 /// [`write_dng`] with a JPEG preview (a rendering of the same picture, any size, sRGB) in a reduced-resolution sub-IFD,
 /// where converters and [`crate::embedded_preview`] look for it.
 fn write_dng_with_preview(raw: &RawImage, opts: &DngWriteOptions, preview: Option<&[u8]>) -> Result<Vec<u8>> {
-    write_dng_inner(raw, opts, preview, None).map(|(bytes, _)| bytes)
+    write_dng_inner(raw, opts, preview, None).map(|w| w.bytes)
 }
 
 /// [`write_dng`] that also writes what a [`crate::DngCarry`] holds (a source's Exif IFD, maker note, DNG private data,
@@ -205,17 +210,19 @@ fn write_dng_with_preview(raw: &RawImage, opts: &DngWriteOptions, preview: Optio
 /// left out when the compression changes the picture's geometry (`LossyJpeg`). Not checked: [`crate::write_dng_smaller`]
 /// does the rewrite of a whole file and decodes the result again.
 pub fn write_dng_carrying(raw: &RawImage, opts: &DngWriteOptions, carry: &crate::DngCarry) -> Result<Vec<u8>> {
-    write_dng_inner(raw, opts, carry.preview.as_deref(), Some(carry)).map(|(bytes, _)| bytes)
+    write_dng_inner(raw, opts, carry.preview.as_deref(), Some(carry)).map(|w| w.bytes)
 }
 
-/// The writer: the bytes and how many semantic masks they hold.
+/// What [`write_dng_inner`] wrote: the file, how many semantic masks it holds and the picture's stored dimensions.
+pub(crate) struct Written {
+    pub bytes: Vec<u8>,
+    pub masks: usize,
+    pub size: (usize, usize),
+}
+
+/// The writer.
 #[allow(clippy::cognitive_complexity)] // fork code that predates the lint; split it when it is next reworked
-pub(crate) fn write_dng_inner(
-    raw: &RawImage,
-    opts: &DngWriteOptions,
-    preview: Option<&[u8]>,
-    carry: Option<&crate::DngCarry>,
-) -> Result<(Vec<u8>, usize)> {
+pub(crate) fn write_dng_inner(raw: &RawImage, opts: &DngWriteOptions, preview: Option<&[u8]>, carry: Option<&crate::DngCarry>) -> Result<Written> {
     raw.validate()?;
     if let DngCompression::Jxl { distance, .. } = opts.compression {
         if raw.cfa.is_some() || raw.cpp != 3 || !matches!(raw.data, RawData::U16(_)) {
@@ -533,7 +540,7 @@ pub(crate) fn write_dng_inner(
         sub.set_image(ImageData::Strips { rows_per_strip: ph, strips: vec![jpeg.to_vec()] });
         ifd.add_sub_ifd(sub);
     }
-    Ok((TiffWriter::new(opts.order, false).write(&[ifd])?, masks))
+    Ok(Written { bytes: TiffWriter::new(opts.order, false).write(&[ifd])?, masks, size: (raw.width, raw.height) })
 }
 
 fn write_profile_tags(ifd: &mut IfdBuilder, raw: &RawImage, order: ByteOrder) {

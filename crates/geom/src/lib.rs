@@ -7,6 +7,7 @@
 
 mod crop;
 mod crop_drag;
+mod geo;
 pub mod guides;
 mod homography;
 mod real;
@@ -14,7 +15,8 @@ mod real;
 pub use crop::{
     AUTO_CROP_MIN_SCALE, CropGeometry, EXPAND_MAX, crop_around, crop_cover_angle, crop_fit_angle, max_inscribed_scale, straighten_for_line,
 };
-pub use crop_drag::{CropHandle, MAX_RATIO, MIN_CROP_FRACTION, drag_crop, drag_crop_in, drag_crop_with};
+pub use crop_drag::{CropHandle, MAX_RATIO, MIN_CROP_FRACTION, crop_box, drag_crop, drag_crop_in, drag_crop_with};
+pub use geo::LatLon;
 pub use homography::Homography;
 pub use real::{Interval, Real};
 

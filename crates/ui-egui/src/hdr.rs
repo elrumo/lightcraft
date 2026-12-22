@@ -17,6 +17,9 @@ pub trait HdrSink: Send + Sync {
     /// A texture of `picture`. `reuse`: the texture made for this slot's previous picture, to write
     /// into when it is the same size (the id stays the same). `None`: the device refused.
     fn upload(&self, picture: &HdrPicture, reuse: Option<egui::TextureId>) -> Option<egui::TextureId>;
+    /// Draw the texture `id` with `options` from now on (a new one is sampled linearly): nearest
+    /// magnification shows a native-resolution photo's own pixels past 100 % (#2643).
+    fn sample(&self, _id: egui::TextureId, _options: egui::TextureOptions) {}
     /// The texture of an id [`Self::upload`] returned is not needed any more.
     fn free(&self, id: egui::TextureId);
 }
@@ -25,6 +28,7 @@ pub trait HdrSink: Send + Sync {
 pub struct HdrTex {
     pub id: egui::TextureId,
     pub size: [usize; 2],
+    options: egui::TextureOptions,
     sink: Arc<dyn HdrSink>,
 }
 
@@ -36,8 +40,16 @@ impl HdrTex {
         let reusable = reuse.filter(|r| r.size == size);
         match sink.upload(picture, reusable.as_ref().map(|r| r.id)) {
             Some(id) if reusable.as_ref().is_some_and(|r| r.id == id) => reusable,
-            Some(id) => Some(HdrTex { id, size, sink: sink.clone() }),
+            Some(id) => Some(HdrTex { id, size, options: egui::TextureOptions::LINEAR, sink: sink.clone() }),
             None => None,
+        }
+    }
+
+    /// Sample it with `options` from now on ([`HdrSink::sample`]).
+    pub(crate) fn sample(&mut self, options: egui::TextureOptions) {
+        if self.options != options {
+            self.sink.sample(self.id, options);
+            self.options = options;
         }
     }
 }
@@ -74,6 +86,10 @@ pub(crate) mod recorder {
             *n += 1;
             self.log.lock().unwrap().push(format!("new {} {}x{}", *n, p.width, p.height));
             Some(egui::TextureId::User(*n))
+        }
+
+        fn sample(&self, id: egui::TextureId, options: egui::TextureOptions) {
+            self.log.lock().unwrap().push(format!("sample {id:?} {:?}", options.magnification));
         }
 
         fn free(&self, id: egui::TextureId) {

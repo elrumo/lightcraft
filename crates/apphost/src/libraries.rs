@@ -1,7 +1,7 @@
 //! The libraries a frontend switches between: egui's File ▸ Open Library…, New Library… and Open
 //! Recent Library, and a native frontend's list of libraries (`host.libraries`, `host.library.*`).
-//! What is shared: switching (the library asked for is checked before the open one is closed, and
-//! the open one comes back when the other still fails), a new library's folder, the recent list
+//! What is shared: switching (the library asked for is checked, and loaded, before the open one is
+//! left), a new library's folder, the recent list
 //! (the app keeps it with its own settings and passes it in), and a library described without
 //! opening it: its name, whether it is there, when it last changed and the server it syncs with.
 
@@ -57,6 +57,18 @@ pub fn free_name(location: &Path, base: &str) -> PathBuf {
 /// the default library inside a `picked` location (one chosen in a dialog), else `location` itself.
 /// The folder must not hold a library already, nor anything else. Returns the folder, made.
 pub fn new_dir(location: &Path, name: Option<&str>, picked: bool) -> Result<PathBuf, String> {
+    let dir = new_dir_path(location, name, picked)?;
+    make_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Make the folder [`new_dir_path`] gave.
+pub fn make_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: can't create the library folder: {e}", dir.display()))
+}
+
+/// The folder [`new_dir`] would make, or why it would refuse, checked without making anything.
+pub fn new_dir_path(location: &Path, name: Option<&str>, picked: bool) -> Result<PathBuf, String> {
     let dir = match name {
         Some(n) => location.join(valid_name(n)?),
         None if picked => free_name(location, lightcraft_engine::library::DEFAULT_NAME),
@@ -71,7 +83,6 @@ pub fn new_dir(location: &Path, name: Option<&str>, picked: bool) -> Result<Path
     if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!("{}: the folder isn't empty; choose an empty folder or a new name", dir.display()));
     }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: can't create the library folder: {e}", dir.display()))?;
     Ok(dir)
 }
 
@@ -135,25 +146,17 @@ pub struct Switched {
     pub previous: Option<PathBuf>,
 }
 
-/// Close the open library and open the one at `path` (a library is made there when the folder
+/// Open the library at `path` in place of the open one (a library is made there when the folder
 /// holds none). It is checked first ([`Session::check_library`]: not a Lightroom catalog, a
-/// readable folder, not open in another program), so a refusal leaves the open library as it was;
-/// if opening it still fails, the previous library is opened again (both errors are said if that
-/// fails too). The error keeps the engine's kind (`LibraryInUse`, `LightroomCatalog`…), its
-/// message the path.
+/// readable folder, not open in another program), and the open library is only left once the other
+/// has loaded ([`Session::switch_library`]): a refusal or a catalog that fails to load leaves it as
+/// it was. The error keeps the engine's kind (`LibraryInUse`, `LightroomCatalog`…), its message the
+/// path.
 pub fn switch(session: &mut Session, path: &Path) -> Result<Switched, EngineError> {
     let dir = session.check_library(path).map_err(|e| at(path, e))?;
     // the library being left goes in the recent list too (also when it was opened at launch)
     let previous = session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
-    session.close_library()?;
-    if let Err(e) = session.open_library(&dir, false) {
-        let err = at(&dir, e);
-        let Some(prev) = previous else { return Err(err) };
-        return match session.open_library(&prev, false) {
-            Ok(_) => Err(err),
-            Err(e) => Err(EngineError::Other(format!("{err}; reopening the previous library {} failed too: {e}", prev.display()))),
-        };
-    }
+    session.switch_library(&dir).map_err(|e| at(&dir, e))?;
     Ok(Switched { dir, previous })
 }
 

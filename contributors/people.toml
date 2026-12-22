@@ -19,6 +19,9 @@ real_name = "Álvaro HN"
 display_name = "Álvaro HN"
 sync_github_name = false
 
+[people.csidirop]
+sync_github_name = true
+
 [people.echelon]
 real_name = "Brandon Thomas"
 display_name = "Brandon Thomas"
@@ -107,3 +110,17 @@ display_name = "Pizhy"
 
 [people.gmrmad1]
 real_name = "Madhav Agarwal"
+
+[people.DAnaeto]
+display_name = "DAnaeto"
+
+[people.ahti123]
+sync_github_name = true
+
+[people.waterdropxel]
+sync_github_name = true
+
+[people.SamLovick]
+real_name = "Sam Lovick"
+display_name = "Sam Lovick"
+sync_github_name = false

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use js_sys::{Object, Promise, Uint8Array};
 use lightcraft_apphost::export::{Pending, Prepared};
-use lightcraft_engine::export::{BatchPlacer, Exported, PreparedExport};
+use lightcraft_engine::export::{BatchPlacer, Disk, Exported, PreparedExport};
 use lightcraft_ui_egui::ExportRunner;
 use serde_json::json;
 use wasm_bindgen::JsCast;
@@ -120,7 +120,7 @@ async fn run(prepared: Prepared, pending: Pending, store: String, ctx: egui::Con
     // (the downloads are made here, on the page: a file is offered to the browser as it is placed)
     let mut write = |path: &str, bytes: &[u8]| crate::web::download(path, bytes);
     let exists = |_: &str| false;
-    let mut placer = BatchPlacer::new(&opts, &to, &mut write, &exists, false, total);
+    let mut placer = BatchPlacer::new(&opts, &to, &mut write, Disk::with_exists(&exists), false, total);
     let mut error = None;
     for (i, item) in items.into_iter().enumerate() {
         if pending.cancel.load(Ordering::Relaxed) {
@@ -197,17 +197,19 @@ async fn make(item: PreparedExport, worker: &mut Option<ExportWorker>, store: &s
     let Ok(text) = serde_json::to_string(&ExportWire::from_parts(&name, &parts)) else {
         return Made::Failed(format!("{name}: the export could not be described to the worker"));
     };
+    let location_removed = parts.location_removed.clone();
     drop(parts);
     match w.call(&text, cancel).await {
         Ok(reply) if get(&reply, "ok").is_truthy() => {
             let (width, height) = (get(&reply, "w").as_f64().unwrap_or(0.0) as usize, get(&reply, "h").as_f64().unwrap_or(0.0) as usize);
             let bytes = Uint8Array::new(&get(&reply, "bytes")).to_vec();
+            let limit_quality = get(&reply, "limitQuality").as_f64().map(|q| q as u8);
             count(|s| {
                 s.on_worker += 1;
                 s.last_worker_ms = get(&reply, "ms").as_f64().unwrap_or(0.0);
                 s.peak_heap = s.peak_heap.max(get(&reply, "heap").as_f64().unwrap_or(0.0));
             });
-            Made::Done(Exported { file_name: name, bytes, width, height, sidecars: Vec::new(), gpu_fallback: None })
+            Made::Done(Exported { file_name: name, bytes, width, height, sidecars: Vec::new(), gpu_fallback: None, location_removed, limit_quality })
         }
         // the worker is well and says why this photo failed
         Ok(reply) => Made::Failed(get(&reply, "err").as_string().unwrap_or_else(|| format!("{name}: the export worker failed"))),

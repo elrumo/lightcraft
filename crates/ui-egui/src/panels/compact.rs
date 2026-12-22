@@ -678,10 +678,12 @@ fn to_screen_bottom(ui: &mut egui::Ui, fill: egui::Color32) -> Option<egui::Ui> 
 fn overlays(app: &mut LightcraftApp, ctx: &egui::Context) {
     let ctx = ctx.clone();
     super::second::show(app, &ctx);
-    super::notices::show(app, &ctx);
     super::sync_status::show(app, &ctx);
-    super::dialogs::show(app, &ctx, false);
+    // (About and Save Effect are framework dialogs, which need an enabled parent of their own)
+    super::dialogs::host_ui(&ctx, egui::Id::unique("compact-dialogs"), |root| super::dialogs::show_root(app, root, false));
     super::library_problem::show(app, &ctx, false);
+    // the prompt last, above every other modal: the last one shown takes the window's hits
+    super::notices::show(app, &ctx);
     crate::import::progress(app, &ctx);
     crate::import::scan_progress(app, &ctx);
     crate::export_task::poll(app, &ctx);

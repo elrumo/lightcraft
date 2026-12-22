@@ -121,9 +121,10 @@ fn micro(points: usize, pending: bool) {
                     histogram: None,
                     ms: 0.0,
                     quick: None,
+                    full_res: false,
                     request_id: 0,
                     draft: false,
-                    view: TexView { tex: texture.clone(), pixels: None, hdr: None, native: None },
+                    view: TexView { tex: texture.clone(), pixels: None, hdr: None, native: None, first_pixel: Some(egui::Color32::GRAY) },
                     slide_photo: None,
                 },
             );

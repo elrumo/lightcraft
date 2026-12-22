@@ -98,7 +98,7 @@ fn visible(h: &mut Headless) -> Vec<u64> {
 
 #[test]
 fn tapping_a_marker_shows_its_photos_in_the_grid() {
-    let (mut h, ids) = map(Services::default(), json!({"view": "map"}));
+    let (mut h, ids) = map(Services::default(), json!({"view": "map", "filmstrip": false}));
     // at street level Madrid's two central photos are one marker, 14 m apart
     look_at(&mut h, 40.4169, -3.7035, 15.0);
     let on_screen = markers(&h);
@@ -119,7 +119,7 @@ fn tapping_a_marker_shows_its_photos_in_the_grid() {
 
 #[test]
 fn tapping_a_single_photo_marker_shows_that_photo() {
-    let (mut h, ids) = map(Services::default(), json!({"view": "map"}));
+    let (mut h, ids) = map(Services::default(), json!({"view": "map", "filmstrip": false}));
     look_at(&mut h, 48.8584, 2.2945, 14.0);
     assert_eq!(markers(&h), vec![format!("marker:{}", ids[3])], "Paris only");
     let r = h.request("ui.clickWidget", json!({"id": format!("marker:{}", ids[3])}), T);
@@ -157,7 +157,7 @@ fn a_marker_of_several_photos_is_a_picture_of_several_of_them() {
 
 #[test]
 fn tapping_a_marker_keeps_the_square_grid() {
-    let (mut h, ids) = map(Services::default(), json!({"view": "map"}));
+    let (mut h, ids) = map(Services::default(), json!({"view": "map", "filmstrip": false}));
     h.app.ui.grid_mode = ViewMode::SquareGrid;
     look_at(&mut h, 48.8584, 2.2945, 14.0);
     h.request("ui.clickWidget", json!({"id": format!("marker:{}", ids[3])}), T);

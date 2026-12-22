@@ -30,6 +30,7 @@ const FIELDS_WITHOUT_DEVELOP: &[&str] = &[
     "flag",
     "label",
     "text",
+    "missing",
     // an album rule reads what that album holds: see `Catalog::filter_reads_develop`
     "album",
     "virtualCopy",
@@ -65,6 +66,8 @@ const FIELDS_WITHOUT_DEVELOP: &[&str] = &[
     "exposureBias",
     "cameraSerial",
     "filmStock",
+    "filmCamera",
+    "filmLens",
     "location",
     // the fork's "Place (from GPS)": the nearest place name of a photo's GPS position
     "place",
@@ -72,6 +75,8 @@ const FIELDS_WITHOUT_DEVELOP: &[&str] = &[
     "state",
     "country",
     "hasGps",
+    "gpsArea",
+    "gpsRadius",
     "sharpness",
     "bestOfGroup",
 ];
@@ -215,7 +220,8 @@ mod tests {
         s.light.exposure = 1.0;
         let set =
             Op::SetDevelop { id: PhotoId(1), settings: Arc::new(s.clone()), label: "Exposure".into(), edited: Some("2026-02-01T00:00:00".into()) };
-        let step = Op::PushHistory { id: PhotoId(1), step: crate::HistoryStep { label: "Exposure".into(), settings: Arc::new(s), at: None } };
+        let step =
+            Op::PushHistory { id: PhotoId(1), step: crate::HistoryStep { label: "Exposure".into(), settings: Arc::new(s), at: None, start: false } };
         c.apply(Op::Batch { ops: vec![set, step] }).unwrap();
         assert_eq!((c.revision, c.library_revision), (rev + 1, lib), "a develop edit leaves the library revision");
         c.apply(Op::SetRating { id: PhotoId(1), rating: 3 }).unwrap();

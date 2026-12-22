@@ -1,4 +1,4 @@
-use crate::{FocusPoint, Metadata, Orientation, Rect, Region, XmpData};
+use crate::{FilmNotes, FocusPoint, Metadata, Orientation, Rect, Region, XmpData};
 
 pub(crate) fn rect_from_craft(r: craft_metadata::Rect) -> Rect {
     Rect { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }
@@ -74,10 +74,10 @@ pub(crate) fn from_craft(m: craft_metadata::Metadata) -> Metadata {
         hierarchical_keywords: m.hierarchical_keywords,
         rating: m.rating,
         label: m.label,
-        film: m.film,
+        film: FilmNotes { stock: m.film, ..Default::default() },
         regions: m.regions.into_iter().map(region_from_craft).collect(),
         focus: m.focus.map(focus_from_craft),
-        // (LightCraft's own property, read from the packet's `lc:` properties: `xmp::parse_xmp`)
+        // (LightCraft's own properties, read from the packet: `xmp::parse_xmp` and `xmp_from_craft`)
         lens_corrected: false,
     }
 }
@@ -124,7 +124,8 @@ pub(crate) fn to_craft(m: &Metadata) -> craft_metadata::Metadata {
         hierarchical_keywords: m.hierarchical_keywords.clone(),
         rating: m.rating,
         label: m.label.clone(),
-        film: m.film.clone(),
+        // (AnalogExif's `Film`, next to the `lc:filmStock` that `write_xmp_lc` writes)
+        film: m.film.stock.clone().filter(|stock| !stock.trim().is_empty()),
         regions: m.regions.iter().map(region_to_craft).collect(),
         focus: m.focus.as_ref().map(focus_to_craft),
         fuji_recipe: None,
@@ -133,5 +134,18 @@ pub(crate) fn to_craft(m: &Metadata) -> craft_metadata::Metadata {
 
 pub(crate) fn xmp_from_craft(d: craft_metadata::XmpData) -> XmpData {
     let lc_settings = d.properties.get("lc:settings").and_then(|v| v.first()).cloned();
-    XmpData { metadata: from_craft(d.metadata), lc_settings, properties: d.properties, values: d.values }
+    let lc = |name: &str| d.properties.get(&format!("lc:{name}")).and_then(|v| v.first()).cloned();
+    let mut metadata = from_craft(d.metadata);
+    let film = FilmNotes {
+        // AnalogExif's `Film` first: it is the one another app can have changed since LightCraft wrote both
+        stock: metadata.film.stock.take().or_else(|| lc("filmStock")),
+        camera: lc("filmCamera"),
+        lens: lc("filmLens"),
+        scan_camera: lc("scanCamera"),
+        scan_lens: lc("scanLens"),
+        scan_make: lc("scanMake"),
+        scan_lens_make: lc("scanLensMake"),
+    };
+    metadata.film = film;
+    XmpData { metadata, lc_settings, properties: d.properties, values: d.values }
 }

@@ -4,7 +4,7 @@
 use crate::icc::{self, IccColorModel, IccKind};
 use crate::space::{NamedSpace, SourceSpace, SpaceOrigin, Trc};
 use crate::{DecodeOptions, Decoded, Error, Format, Result, exif};
-use lightcraft_raster::resample::{Filter, fit};
+use lightcraft_raster::resample::{Filter, fit_size, resize};
 use lightcraft_raster::{Image, Plane, Rgb32f, par_rows};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +118,19 @@ pub(crate) fn finish(format: Format, raw: Raw, meta: Meta, source_dims: (u32, u3
         a
     });
 
+    let target = opts.max_size.and_then(|(mw, mh)| {
+        if mw == 0 || mh == 0 || (raw.width <= mw as usize && raw.height <= mh as usize) {
+            return None;
+        }
+        let factor = (raw.width as f64 / mw as f64).max(raw.height as f64 / mh as f64);
+        // Keep detail near the output resolution and avoid aliasing finer detail.
+        let filter = if factor >= 2.0 { Filter::Lanczos3 } else { Filter::Mitchell };
+        // Reduced JPEGs round each side up separately. Fit the original
+        // aspect so odd dimensions give the same result at every scale.
+        let (w, h) = if format == Format::Jpeg { (source_dims.0 as usize, source_dims.1 as usize) } else { (raw.width, raw.height) };
+        let (tw, th) = fit_size(w, h, mw as usize, mh as usize);
+        Some((tw.min(raw.width), th.min(raw.height), filter))
+    });
     let parsed_icc = meta.icc.as_deref().and_then(icc::parse);
     if let Some(d) = finish_half(format, &raw, ch, &meta, parsed_icc.as_ref(), float, opts) {
         drop(raw);
@@ -128,7 +141,8 @@ pub(crate) fn finish(format: Format, raw: Raw, meta: Meta, source_dims: (u32, u3
     } else if raw.model == Model::Cmyk {
         cmyk(&raw, ch, meta.icc.as_deref(), parsed_icc.as_ref(), meta.icc_invalid)
     } else {
-        rgb_or_gray(&raw, ch, &meta, parsed_icc.as_ref(), float)
+        let preview = target.filter(|&(tw, _, _)| format == Format::Jpeg && !raw.alpha && tw <= raw.width / 2);
+        rgb_or_gray(&raw, ch, &meta, parsed_icc.as_ref(), float, preview)
     };
 
     // (the decoder's samples are converted: give them back before the image is unpremultiplied and fitted)
@@ -146,15 +160,9 @@ pub(crate) fn finish(format: Format, raw: Raw, meta: Meta, source_dims: (u32, u3
     let summary = meta.exif.as_deref().map(exif::summarize).unwrap_or_default();
     let orientation = meta.orientation.or(summary.orientation).filter(|o| (1..=8).contains(o)).unwrap_or(1);
 
-    let (image, alpha) = match opts.max_size {
-        Some((mw, mh)) if (image.width as u32 > mw || image.height as u32 > mh) && mw > 0 && mh > 0 => {
-            let factor = (image.width as f64 / mw as f64).max(image.height as f64 / mh as f64);
-            // (Lanczos at 2:1 and more as well: a box average there halves the contrast of
-            // detail near the output's resolution limit and aliases what is finer)
-            let f = if factor >= 2.0 { Filter::Lanczos3 } else { Filter::Mitchell };
-            let img = fit(&image, mw as usize, mh as usize, f);
-            let alpha = alpha.map(|a| fit(&a, mw as usize, mh as usize, f));
-            (img, alpha)
+    let (image, alpha) = match target {
+        Some((tw, th, filter)) if (image.width, image.height) != (tw, th) => {
+            (resize(&image, tw, th, filter), alpha.map(|a| resize(&a, tw, th, filter)))
         }
         _ => (image, alpha),
     };
@@ -237,6 +245,30 @@ fn to_rgb_passthrough(raw: &Raw, ch: usize) -> Rgb32f {
     img
 }
 
+/// Pixel `i` of interleaved 8-bit samples made linear through one LUT per channel.
+#[inline]
+fn linear8(luts: &[Vec<f32>], v: &[u8], i: usize, gray: bool) -> [f32; 3] {
+    if gray {
+        let l = luts[1][v[i] as usize];
+        [l, l, l]
+    } else {
+        [luts[0][v[i] as usize], luts[1][v[i + 1] as usize], luts[2][v[i + 2] as usize]]
+    }
+}
+
+/// [`linearize`] of 8-bit samples, fitted to `size` as it goes: each source row is made linear as the resample asks for
+/// it, so a small preview never holds the full floating-point picture.
+fn linearize_fitted(raw: &Raw, v: &[u8], ch: usize, trc: &[Trc; 3], (tw, th, filter): (usize, usize, Filter)) -> Rgb32f {
+    let gray = raw.model == Model::Gray;
+    let w = raw.width;
+    let luts: Vec<Vec<f32>> = trc.iter().map(|t| t.lut8()).collect();
+    lightcraft_raster::resample::downsample_rows((w, raw.height), (tw, th), filter, |y, row: &mut [[f32; 3]]| {
+        for (x, o) in row.iter_mut().enumerate() {
+            *o = linear8(&luts, v, (y * w + x) * ch, gray);
+        }
+    })
+}
+
 /// Per-channel linearization via LUTs (8/16-bit) or direct evaluation (float), each linear pixel stored as `out` makes
 /// it (the pixel itself, or its working-space colour in half floats).
 fn linearize<T: Copy + Default + Send>(raw: &Raw, ch: usize, trc: &[Trc; 3], out: impl Fn([f32; 3]) -> T + Sync + Send) -> Image<T> {
@@ -248,13 +280,7 @@ fn linearize<T: Copy + Default + Send>(raw: &Raw, ch: usize, trc: &[Trc; 3], out
             let luts: Vec<Vec<f32>> = trc.iter().map(|t| t.lut8()).collect();
             par_rows(&mut img.data, w, |y, row| {
                 for (x, o) in row.iter_mut().enumerate() {
-                    let i = (y * w + x) * ch;
-                    *o = out(if gray {
-                        let l = luts[1][v[i] as usize];
-                        [l, l, l]
-                    } else {
-                        [luts[0][v[i] as usize], luts[1][v[i + 1] as usize], luts[2][v[i + 2] as usize]]
-                    });
+                    *o = out(linear8(&luts, v, (y * w + x) * ch, gray));
                 }
             });
         }
@@ -318,9 +344,20 @@ enum Linear {
     Done(Rgb32f),
 }
 
-fn rgb_or_gray(raw: &Raw, ch: usize, meta: &Meta, info: Option<&icc::IccInfo>, float: bool) -> (Rgb32f, SourceSpace) {
+/// An RGB or gray decode made linear, fitted to `preview` on the way when there is one and the samples are 8-bit.
+fn rgb_or_gray(
+    raw: &Raw,
+    ch: usize,
+    meta: &Meta,
+    info: Option<&icc::IccInfo>,
+    float: bool,
+    preview: Option<(usize, usize, Filter)>,
+) -> (Rgb32f, SourceSpace) {
     match rgb_or_gray_plan(raw, ch, meta, info, float) {
-        (Linear::Curves(t), space) => (linearize(raw, ch, &t, |p| p), space),
+        (Linear::Curves(t), space) => match (preview, &raw.buf) {
+            (Some(size), Buf::U8(v)) => (linearize_fitted(raw, v, ch, &t, size), space),
+            _ => (linearize(raw, ch, &t, |p| p), space),
+        },
         (Linear::Done(img), space) => (img, space),
     }
 }
@@ -328,6 +365,7 @@ fn rgb_or_gray(raw: &Raw, ch: usize, meta: &Meta, info: Option<&icc::IccInfo>, f
 /// What [`rgb_or_gray`] does with the samples, and the space it gives them.
 fn rgb_or_gray_plan(raw: &Raw, ch: usize, meta: &Meta, info: Option<&icc::IccInfo>, float: bool) -> (Linear, SourceSpace) {
     let gray = raw.model == Model::Gray;
+
     if let (Some(bytes), Some(info)) = (meta.icc.as_deref(), info) {
         match (&info.kind, gray) {
             (IccKind::MatrixTrc { to_xyz_d50, trc }, false) => {

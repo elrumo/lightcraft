@@ -10,13 +10,14 @@
 //! main thread keeps the index (sizes, recency) and prunes it to the native cache's budget
 //! ([`ThumbIndex`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 
 use lightcraft_engine::catalog::Source;
 use lightcraft_engine::develop::{DevelopSettings, EmbeddedLens};
 use lightcraft_engine::export::{ExportOptions, Exported, RenderParts, encode_render_export};
 use lightcraft_engine::media::{DecodedSource, MediaCache, RenderJob, SourceLevel, SourceRef};
+use lightcraft_engine::pipeline::imported::{ImportedProfile, ImportedProfiles, ProfileContent};
 use lightcraft_engine::pipeline::{OutputDepth, OutputSpace, Quality, RenderRequest, Rendered, SourceInfo, StageCache};
 use lightcraft_preview::{Hash128, Lru, PreviewCache};
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,9 @@ pub struct WireJob {
     /// The size the photo is catalogued with, for the frame its raw is developed in (`SourceRef::File::catalogued`).
     #[serde(default)]
     pub catalogued: Option<(u32, u32)>,
+    /// The original's exact `(w, h)` (`SourceInfo::native_size`).
+    #[serde(default)]
+    pub native_size: Option<(usize, usize)>,
     pub settings: Arc<DevelopSettings>,
     pub max_w: usize,
     pub max_h: usize,
@@ -68,7 +72,8 @@ pub struct WireJob {
     /// Render only this window `[x, y, w, h]` of the output `max_w × max_h` describes (a zoomed view).
     #[serde(default)]
     pub window: Option<[usize; 4]>,
-    /// The colour space and sample format of an export's render (previews: sRGB, 8-bit).
+    /// The colour space and sample format of the render: an export's own, the space the scopes measure in (previews:
+    /// sRGB, 8-bit, as for a job sent before the fields existed).
     #[serde(default)]
     pub space: OutputSpace,
     #[serde(default)]
@@ -78,6 +83,81 @@ pub struct WireJob {
     /// Shrink with the sharp filter (an export's, upstream #2970), not a preview's soft one.
     #[serde(default)]
     pub sharp: bool,
+    /// The imported profile the job renders with, from its snapshot ([`SourceInfo::profiles`]): the worker renders
+    /// with it, so its pixels are the ones the job's keys (salted with the profile's fingerprint) stand for. `None`:
+    /// the settings use no imported profile (or one this photo's camera can't use, which renders without it).
+    #[serde(default)]
+    pub profile: Option<WireProfile>,
+}
+
+/// An imported profile crossing to a worker: its id and fingerprint, and its content unless the worker already holds
+/// it ([`ProfileSlots`]: large tables aren't sent with every job).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireProfile {
+    pub id: String,
+    /// [`ImportedProfile::fingerprint`], in hex.
+    pub fingerprint: String,
+    pub content: Option<ProfileContent>,
+}
+
+impl WireProfile {
+    pub fn fingerprint(&self) -> Option<u128> {
+        u128::from_str_radix(&self.fingerprint, 16).ok()
+    }
+
+    /// The profile its content describes, checked against its fingerprint.
+    fn build(&self) -> Result<Arc<ImportedProfile>, String> {
+        let content = self.content.clone().ok_or_else(|| format!("profile {}: its content wasn't sent", self.id))?;
+        let mut one = ImportedProfiles::default();
+        one.set(&self.id, content.registration()?);
+        let p = one.get(&self.id).cloned().ok_or_else(|| format!("profile {}: nothing to render with", self.id))?;
+        if Some(p.fingerprint) != self.fingerprint() {
+            return Err(format!("profile {}: its content doesn't match its fingerprint", self.id));
+        }
+        Ok(p)
+    }
+}
+
+/// How many imported profiles a worker keeps between jobs, by fingerprint.
+pub const PROFILE_SLOTS: usize = 4;
+
+/// The profiles a worker holds, least recently used first. The main thread keeps a mirror for each worker (the same
+/// rule, touched in the same order: once per job sent to it, as the worker does on receipt), so it sends a profile's
+/// content only to a worker that doesn't hold it.
+#[derive(Clone)]
+pub struct ProfileSlots<T> {
+    held: VecDeque<(u128, T)>,
+}
+
+impl<T> Default for ProfileSlots<T> {
+    fn default() -> Self {
+        ProfileSlots { held: VecDeque::new() }
+    }
+}
+
+impl<T: Clone> ProfileSlots<T> {
+    /// The one with fingerprint `fp`, now the most recently used.
+    pub fn touch(&mut self, fp: u128) -> Option<T> {
+        let i = self.held.iter().position(|(f, _)| *f == fp)?;
+        let e = self.held.remove(i)?;
+        let v = e.1.clone();
+        self.held.push_back(e);
+        Some(v)
+    }
+
+    /// The one with fingerprint `fp`, as it is.
+    pub fn peek(&self, fp: u128) -> Option<T> {
+        self.held.iter().find(|(f, _)| *f == fp).map(|(_, v)| v.clone())
+    }
+
+    /// Hold `v` as `fp`, the most recently used; the least recently used goes beyond [`PROFILE_SLOTS`].
+    pub fn put(&mut self, fp: u128, v: T) {
+        self.held.retain(|(f, _)| *f != fp);
+        self.held.push_back((fp, v));
+        while self.held.len() > PROFILE_SLOTS {
+            self.held.pop_front();
+        }
+    }
 }
 
 impl WireJob {
@@ -111,6 +191,7 @@ impl WireJob {
                 SourceRef::File { catalogued, .. } => *catalogued,
                 _ => None,
             },
+            native_size: job.info.native_size,
             settings: job.settings.clone(),
             max_w: job.request.max_w,
             max_h: job.request.max_h,
@@ -125,6 +206,23 @@ impl WireJob {
             depth: job.request.depth,
             curve_input: job.curve_input,
             sharp: job.request.downscale == lightcraft_engine::pipeline::Downscale::Sharp,
+            profile: job.info.profiles.get(&job.settings.profile.id).map(|p| WireProfile {
+                id: job.settings.profile.id.clone(),
+                fingerprint: format!("{:x}", p.fingerprint),
+                content: Some(p.content()),
+            }),
+        }
+    }
+
+    /// Send the profile's content only if the worker whose mirror is `known` doesn't hold it; touch the mirror as the
+    /// worker will touch its own on receipt. Call once per job sent, after the post succeeded.
+    pub fn ship_profile(&mut self, known: &mut ProfileSlots<()>) {
+        let Some(p) = self.profile.as_mut() else { return };
+        let Some(fp) = p.fingerprint() else { return };
+        if known.touch(fp).is_some() {
+            p.content = None;
+        } else {
+            known.put(fp, ());
         }
     }
 
@@ -137,6 +235,7 @@ impl WireJob {
             relative_wb: self.relative_wb,
             legacy_relative_wb: self.legacy_relative_wb,
             native_long: self.native_long,
+            native_size: self.native_size,
             ..Default::default()
         }
     }
@@ -149,6 +248,7 @@ impl WireJob {
             quality: if self.draft { Quality::Draft } else { Quality::Full },
             apply_crop: self.apply_crop,
             overlay: lightcraft_engine::pipeline::Overlay::from_parts(self.overlay.0, self.overlay.1),
+            // (previews are sRGB, 8-bit; the scopes' render is in the space they measure in, an export's in its own)
             space: self.space,
             depth: self.depth,
             proof: None,
@@ -158,11 +258,24 @@ impl WireJob {
         }
     }
 
+    /// The photo's profile chosen by hand, which its raw is decoded with ([`lightcraft_engine::media::RawDecode::lens`]).
+    fn chosen_lens(&self) -> Option<EmbeddedLens> {
+        self.lens.filter(|l| l.source == lightcraft_engine::develop::LensSource::Chosen)
+    }
+
     /// Identifies the decoded source this job needs.
     fn source_key(&self) -> String {
         match &self.origin {
             Source::File { path } => {
-                format!("{}:{:?}:{}:{}:{path}", self.cache_generation, self.source_identity, self.max_edge, self.settings.removes_hot_pixels())
+                // (a profile chosen by hand is part of the decode: the camera look is fitted with it)
+                let chosen = format!("{:?}", self.chosen_lens());
+                format!(
+                    "{}:{:?}:{}:{}:{chosen}:{path}",
+                    self.cache_generation,
+                    self.source_identity,
+                    self.max_edge,
+                    self.settings.removes_hot_pixels()
+                )
             }
             Source::Demo { scene } => format!("{}:{:?}:{}:demo:{scene}", self.cache_generation, self.source_identity, self.max_edge),
         }
@@ -223,15 +336,48 @@ pub struct WorkerCore {
     sources: Lru<String, DecodedSource>,
     media: MediaCache,
     stages: HashMap<String, Arc<StageCache>>,
+    /// The imported profiles jobs brought (see [`ProfileSlots`]).
+    profiles: ProfileSlots<Arc<ImportedProfile>>,
 }
 
 impl Default for WorkerCore {
     fn default() -> Self {
-        WorkerCore { sources: Lru::new(WORKER_SOURCE_BYTES), media: MediaCache::default(), stages: HashMap::new() }
+        WorkerCore { sources: Lru::new(WORKER_SOURCE_BYTES), media: MediaCache::default(), stages: HashMap::new(), profiles: ProfileSlots::default() }
     }
 }
 
 impl WorkerCore {
+    /// Take in the profile a job brings, on its receipt (in the order the jobs were sent, as the main thread's mirror
+    /// of this worker was touched): its content held when sent, else the one held made the most recently used.
+    pub fn receive_profile(&mut self, job: &WireJob) -> Result<(), String> {
+        let Some(p) = &job.profile else { return Ok(()) };
+        let fp = p.fingerprint().ok_or_else(|| format!("profile {}: no fingerprint", p.id))?;
+        if p.content.is_some() {
+            let built = p.build()?;
+            self.profiles.put(fp, built);
+        } else {
+            let _ = self.profiles.touch(fp);
+        }
+        Ok(())
+    }
+
+    /// The job's snapshot of its imported profile: the one held under its fingerprint, else the content sent with it.
+    fn job_profiles(&self, job: &WireJob) -> Result<ImportedProfiles, String> {
+        let Some(p) = &job.profile else { return Ok(ImportedProfiles::default()) };
+        let held = p.fingerprint().and_then(|fp| self.profiles.peek(fp));
+        let profile = match held {
+            Some(h) => h,
+            None if p.content.is_some() => p.build()?,
+            None => return Err(format!("profile {}: this worker doesn't hold it", p.id)),
+        };
+        Ok(ImportedProfiles::only(&p.id, profile))
+    }
+
+    /// The job's source facts with its profile snapshot: what it renders with.
+    fn job_info(&self, job: &WireJob) -> Result<SourceInfo, String> {
+        Ok(SourceInfo { profiles: self.job_profiles(job)?, ..job.info() })
+    }
+
     /// The content hash of the original to read from storage before [`WorkerCore::render`], if
     /// the job needs one that isn't decoded yet.
     pub fn needs_original(&mut self, job: &WireJob) -> Option<String> {
@@ -280,16 +426,17 @@ impl WorkerCore {
                         let src = DecodedSource::proxy(image, camera_tone, camera_match, local_tone);
                         if small && job.max_edge > lightcraft_engine::cloud_sync::MINI_EDGE {
                             // the smart preview is on its way: don't keep the stand-in
-                            let (image, info) = src.develop_input(&job.settings, job.info());
+                            let (image, info) = src.develop_input(&job.settings, self.job_info(job)?);
                             return Ok(lightcraft_engine::pipeline::render(&image, &info, &job.settings, &job.request()));
                         }
                         src
                     }
                     (Source::File { .. }, Some(bytes)) => {
                         let outliers = job.settings.removes_hot_pixels();
-                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, catalogued: job.catalogued };
+                        let lens = job.chosen_lens();
+                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, catalogued: job.catalogued, lens: lens.as_ref() };
                         let (image, info) = lightcraft_engine::files::load_bytes_decoded(bytes, job.max_edge, with)?;
-                        DecodedSource { outliers, ..DecodedSource::new(Arc::new(image), Some(info)) }
+                        DecodedSource { outliers, lens, ..DecodedSource::new(Arc::new(image), Some(info)) }
                     }
                     (Source::File { path }, None) => {
                         return Err(format!("{path}: original not in browser storage and no preview of it has come down yet"));
@@ -310,7 +457,7 @@ impl WorkerCore {
             None => src,
         };
         // (in the camera's own look for the Camera Matching profile)
-        let (image, info) = src.develop_input(&job.settings, job.info());
+        let (image, info) = src.develop_input(&job.settings, self.job_info(job)?);
         if let Some(input) = job.curve_input {
             let stages = job.stages.as_ref().map(|view| self.stages.entry(view.clone()).or_default().clone());
             // (checks the brush budget at the diagnostic's own size, so an over-budget mask fails as below)
@@ -368,7 +515,10 @@ impl ThumbIndex {
         self.entries.drain().map(|(key, _)| key).collect()
     }
     pub fn from_json(bytes: &[u8]) -> ThumbIndex {
-        let mut i: ThumbIndex = serde_json::from_slice(bytes).unwrap_or_default();
+        let mut i: ThumbIndex = serde_json::from_slice(bytes).unwrap_or_else(|e| {
+            log::warn!("thumbnail index is unreadable, starting empty: {e}");
+            ThumbIndex::default()
+        });
         i.total = i.entries.values().map(|e| e.0).sum();
         i
     }
@@ -724,6 +874,29 @@ mod tests {
         }
     }
 
+    // Review of #5517: a scopes job in another colour space renders in it on a worker too, as in-process; a job sent
+    // before the field existed renders sRGB
+    #[test]
+    fn a_job_in_another_space_renders_in_it_on_a_worker() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let job = s.thumb_job(id, 128).unwrap().with_space(OutputSpace::DisplayP3);
+        let wire = WireJob::from_job(&job, false, "Scopes");
+        let wire: WireJob = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+        assert_eq!(wire.request().space, OutputSpace::DisplayP3);
+        let mut core = WorkerCore::default();
+        let p3 = core.render(&wire, None).unwrap();
+        // (the CPU reference, as `wire_job_renders_like_the_engine` uses)
+        let source = job.source.load_source().unwrap();
+        let native = lightcraft_engine::pipeline::render(&source.image, &source.info_or(job.info), &job.settings, &job.request);
+        assert_eq!(p3.image.data, native.image.data, "rendered in Display P3, as in-process");
+        let mut old = serde_json::to_value(&wire).unwrap();
+        old.as_object_mut().unwrap().remove("space");
+        let old: WireJob = serde_json::from_value(old).unwrap();
+        assert_eq!(old.request().space, OutputSpace::Srgb);
+        assert_ne!(core.render(&old, None).unwrap().image.data, p3.image.data, "sRGB is another rendering");
+    }
+
     #[test]
     fn wire_job_renders_like_the_engine() {
         let mut s = Session::with_demo();
@@ -768,6 +941,7 @@ mod tests {
             lens: None,
             native_long: None,
             catalogued: None,
+            native_size: None,
             settings: Arc::new(DevelopSettings::default()),
             max_w: 32,
             max_h: 32,
@@ -782,6 +956,7 @@ mod tests {
             depth: Default::default(),
             curve_input: None,
             sharp: false,
+            profile: None,
         };
         let mut core = WorkerCore::default();
         assert_eq!(core.needs_original(&job).as_deref(), Some(hash.as_str()));
@@ -875,6 +1050,7 @@ mod tests {
             lens: None,
             native_long: None,
             catalogued: None,
+            native_size: None,
             settings: Arc::new(DevelopSettings::default()),
             max_w: size,
             max_h: size,
@@ -889,6 +1065,7 @@ mod tests {
             depth: Default::default(),
             curve_input: None,
             sharp: false,
+            profile: None,
         };
         assert_eq!(proxy_keys(&hash, 512)[0], format!("proxies/{hash}.lcsm"), "the mini preview first for thumbnails");
         assert_eq!(proxy_keys(&hash, 2560)[0], format!("proxies/{hash}.lcsp"));
@@ -918,5 +1095,122 @@ mod tests {
         let j = ThumbIndex::from_json(&i.to_json());
         assert_eq!((j.len(), j.total()), (2, 200));
         assert!(j.contains("a") && j.contains("d"));
+    }
+
+    /// A profile read from XMP with a colour table, imported into `s` from a file in `dir`; its id.
+    fn import_table_profile(s: &mut Session, dir: &std::path::Path) -> String {
+        use lightcraft_engine::pipeline::color_table::decode::encode::table;
+        let text = table(9, |c| [c[1], c[0], c[2]], (0, 1, 0, 0.0, 2.0));
+        let xmp = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+   crs:PresetType="Look" crs:UUID="5EB05EB05EB05EB05EB05EB05EB05EB0" crs:SupportsAmount="True" crs:Contrast2012="+20"
+   crs:RGBTable="00112233445566778899AABBCCDDEEFF" crs:Table_00112233445566778899AABBCCDDEEFF="{text}">
+  <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">Web swap</rdf:li></rdf:Alt></crs:Name>
+  <crs:Group><rdf:Alt><rdf:li xml:lang="x-default">Web wire test</rdf:li></rdf:Alt></crs:Group>
+ </rdf:Description></rdf:RDF></x:xmpmeta>"#
+        );
+        let _ = std::fs::create_dir_all(dir);
+        let path = dir.join("web-swap.xmp");
+        std::fs::write(&path, xmp).unwrap();
+        s.execute("profile.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
+        s.lut_profiles.iter().find(|p| p.name == "Web swap").expect("imported").id.clone()
+    }
+
+    /// A worker renders a photo that uses an imported profile (its look and colour table) as the main thread's
+    /// inline path does: the job's snapshot of the profile crosses the worker boundary, so the pixels the worker
+    /// stores under the job's keys (salted with the profile's fingerprint) are the profile's.
+    #[test]
+    fn a_worker_renders_the_jobs_imported_profile() {
+        let dir = std::env::temp_dir().join(format!("lc-web-wire-profile-{}", std::process::id()));
+        let mut s = Session::with_demo();
+        let profile = import_table_profile(&mut s, &dir);
+        let id = s.visible_cloned()[0];
+        s.execute("library.select", &serde_json::json!({"ids": [id.0]})).unwrap();
+        let plain = s.thumb_job(id, 96).unwrap();
+        s.execute("develop.profile", &serde_json::json!({"id": profile, "amount": 100})).unwrap();
+        let job = s.thumb_job(id, 96).unwrap();
+        let wire: WireJob = serde_json::from_str(&serde_json::to_string(&WireJob::from_job(&job, false, "Thumb")).unwrap()).unwrap();
+        let remote = WorkerCore::default().render(&wire, None).unwrap();
+        let source = job.source.load_source().unwrap();
+        let native = lightcraft_engine::pipeline::render(&source.image, &source.info_or(job.info.clone()), &job.settings, &job.request);
+        let without = lightcraft_engine::pipeline::render(&source.image, &source.info_or(plain.info.clone()), &plain.settings, &plain.request);
+        assert_ne!(native.image.data, without.image.data, "the profile changes the photo");
+        assert_eq!(remote.image.data, native.image.data, "the worker renders the profile as the inline path does");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worker renders a photo that uses an imported `.cube` LUT profile as the main thread's inline path does: the
+    /// LUT crosses with the job (a worker instance has no session, so nothing else could give it the table).
+    #[test]
+    fn a_worker_renders_the_jobs_cube_profile() {
+        let dir = std::env::temp_dir().join(format!("lc-web-wire-cube-{}", std::process::id()));
+        let pack = dir.join("Web Cube Looks");
+        let _ = std::fs::create_dir_all(&pack);
+        let mut cube = String::from("LUT_3D_SIZE 2\n");
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    cube += &format!("{g} {r} {}\n", f64::from(b) * 0.3);
+                }
+            }
+        }
+        std::fs::write(pack.join("swap.cube"), cube).unwrap();
+        let mut s = Session::with_demo();
+        let r = s.execute("profile.import", &serde_json::json!({"paths": [pack.to_string_lossy()]})).unwrap();
+        let profile = r["imported"][0]["id"].as_str().expect("imported").to_string();
+        let id = s.visible_cloned()[0];
+        s.execute("library.select", &serde_json::json!({"ids": [id.0]})).unwrap();
+        let plain = s.thumb_job(id, 96).unwrap();
+        s.execute("develop.profile", &serde_json::json!({"id": profile, "amount": 100})).unwrap();
+        let job = s.thumb_job(id, 96).unwrap();
+        let mut wire = WireJob::from_job(&job, false, "Thumb");
+        assert!(wire.profile.as_ref().is_some_and(|p| p.content.is_some()), "the LUT goes with the job");
+        wire.ship_profile(&mut ProfileSlots::default());
+        let wire: WireJob = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+        let mut core = WorkerCore::default();
+        core.receive_profile(&wire).unwrap();
+        let remote = core.render(&wire, None).unwrap();
+        let source = job.source.load_source().unwrap();
+        let native = lightcraft_engine::pipeline::render(&source.image, &source.info_or(job.info.clone()), &job.settings, &job.request);
+        let without = lightcraft_engine::pipeline::render(&source.image, &source.info_or(plain.info.clone()), &plain.settings, &plain.request);
+        assert_ne!(native.image.data, without.image.data, "the LUT changes the photo");
+        assert_eq!(remote.image.data, native.image.data, "the worker renders the LUT as the inline path does");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The job's profile crosses with its fingerprint and comes out the same (the same fingerprint, rebuilt from its
+    /// content); a worker sent it once holds it, so the next job sends only its id and fingerprint and still renders it.
+    #[test]
+    fn the_jobs_profile_snapshot_crosses_once_with_its_fingerprint() {
+        let dir = std::env::temp_dir().join(format!("lc-web-wire-snapshot-{}", std::process::id()));
+        let mut s = Session::with_demo();
+        let profile = import_table_profile(&mut s, &dir);
+        let id = s.visible_cloned()[0];
+        s.execute("library.select", &serde_json::json!({"ids": [id.0]})).unwrap();
+        s.execute("develop.profile", &serde_json::json!({"id": profile, "amount": 60})).unwrap();
+        let job = s.thumb_job(id, 96).unwrap();
+        let want = job.info.profiles.get(&profile).unwrap().fingerprint;
+        let mut mirror = ProfileSlots::<()>::default();
+        let mut core = WorkerCore::default();
+        let mut first = WireJob::from_job(&job, false, "Thumb");
+        first.ship_profile(&mut mirror);
+        let first: WireJob = serde_json::from_str(&serde_json::to_string(&first).unwrap()).unwrap();
+        let sent = first.profile.as_ref().unwrap();
+        assert!(sent.content.is_some(), "a worker that doesn't hold it gets its content");
+        assert_eq!(sent.build().unwrap().fingerprint, want, "rebuilt from its content: the same fingerprint");
+        core.receive_profile(&first).unwrap();
+        let a = core.render(&first, None).unwrap();
+        // again: the worker holds it, so only its id and fingerprint cross
+        let mut second = WireJob::from_job(&job, false, "Thumb");
+        second.ship_profile(&mut mirror);
+        let second: WireJob = serde_json::from_str(&serde_json::to_string(&second).unwrap()).unwrap();
+        assert!(second.profile.as_ref().is_some_and(|p| p.content.is_none() && p.fingerprint() == Some(want)));
+        assert!(serde_json::to_string(&second).unwrap().len() < serde_json::to_string(&first).unwrap().len());
+        core.receive_profile(&second).unwrap();
+        assert_eq!(core.render(&second, None).unwrap().image.data, a.image.data);
+        // a worker that doesn't hold it can't render it from the id alone: an error, never pixels without the profile
+        assert!(WorkerCore::default().render(&second, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

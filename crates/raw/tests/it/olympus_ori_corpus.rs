@@ -5,10 +5,9 @@
 //!
 //! An ORI is an ORF container (`IIRO`) with one single-frame strip in the compressed coding the ORFs of the same bodies use
 //! (compression 1, far fewer bytes than the samples need, a strip that starts `00 00 00 00 01 00 00`), the same maker note and
-//! a 3200 × 2400 camera JPEG. So it is recognised as an ORF, refused as a compressed ORF (the decoder is on hold: see
-//! `crates/raw/src/vendor/orf.rs`) and shown from its JPEG. Missing files are reported as skipped.
+//! a 3200 × 2400 camera JPEG. So it is recognised as an ORF and decoded as one. Missing files are reported as skipped.
 
-use lightcraft_raw::{RawError, RawFormat, decode, embedded_preview, probe, probe_info};
+use lightcraft_raw::{RawFormat, decode, embedded_preview, probe, probe_info};
 use std::path::{Path, PathBuf};
 
 fn corpus() -> PathBuf {
@@ -24,7 +23,7 @@ fn jpeg_size(jpeg: &[u8]) -> (usize, usize) {
 }
 
 #[test]
-fn ori_files_are_orf_containers_in_the_compressed_coding_with_a_camera_jpeg() {
+fn ori_files_decode_as_orf_containers_in_the_compressed_coding_with_a_camera_jpeg() {
     // (file, Exif Make, Exif Model, lens)
     let cases = [
         ("ori-olympus-e-m5-mark-ii.ori", "OLYMPUS IMAGING CORP.", "E-M5MarkII", "OLYMPUS M.45mm F1.8"),
@@ -40,11 +39,11 @@ fn ori_files_are_orf_containers_in_the_compressed_coding_with_a_camera_jpeg() {
             continue;
         };
         assert_eq!(probe(&bytes), Some(RawFormat::Orf), "{name}: recognised by its content, not its extension");
-        // refused as the coding it is, by decode and by the header probe alike
-        for e in [decode(&bytes).map(|_| ()), probe_info(&bytes).map(|_| ())] {
-            assert!(matches!(&e, Err(RawError::Unsupported(w)) if w == "Olympus compressed ORF"), "{name}: {e:?}");
-        }
-        // shown from the camera's own JPEG: the only large one in the file
+        // the header probe and the decode agree on the sensor's size
+        let raw = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let info = probe_info(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((info.width, info.height), (raw.width, raw.height), "{name}");
+        // the camera's own JPEG: the only large one in the file
         let jpeg = embedded_preview(&bytes).unwrap_or_else(|| panic!("{name}: no camera JPEG"));
         assert!(jpeg.starts_with(&[0xff, 0xd8]));
         assert_eq!(jpeg_size(&jpeg), (3200, 2400), "{name}");

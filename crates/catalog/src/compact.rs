@@ -201,8 +201,8 @@ mod tests {
                     p.import_look = Some(d.clone());
                     p.versions = vec![Version { name: "Mine".into(), created: "2026-01-02T00:00:00".into(), settings: d.clone(), auto: false }];
                     p.history = vec![
-                        HistoryStep { label: "Import".into(), settings: Arc::new(DevelopSettings::default()), at: None },
-                        HistoryStep { label: "Exposure".into(), settings: d, at: None },
+                        HistoryStep { label: "Import".into(), settings: Arc::new(DevelopSettings::default()), at: None, start: false },
+                        HistoryStep { label: "Exposure".into(), settings: d, at: None, start: false },
                     ];
                 }
                 Op::AddPhoto { photo: Box::new(p) }

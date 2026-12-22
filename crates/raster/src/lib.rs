@@ -16,8 +16,9 @@ pub mod histogram;
 pub mod morph;
 pub mod resample;
 pub mod sample;
+pub mod scope;
 
-pub use compact::{PixelView, Rgb16f, SourcePixels};
+pub use compact::{PixelView, Rgb16f, SourcePixels, WeakSource};
 pub use histogram::{HdrBins, Histogram};
 
 /// The fewest elements a task of [`par_rows`] gets, and the size below which a pass runs on the calling thread. Every
@@ -237,17 +238,27 @@ impl<T: Copy + Default> Image<T> {
     where
         T: Send + Sync,
     {
+        if o == lightcraft_geom::Orientation::Normal {
+            return self.clone();
+        }
         let (w, h) = if o.swaps_axes() { (self.height, self.width) } else { (self.width, self.height) };
         let m = orient_map(o, self.width, self.height);
         let mut out = Image::new(w, h);
-        par_rows(&mut out.data, w, |y, row| {
-            let y = y as i64;
-            for (x, px) in row.iter_mut().enumerate() {
-                let x = x as i64;
-                let (sx, sy) = (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
-                let at = usize::try_from(sx).ok().filter(|&sx| sx < self.width).zip(usize::try_from(sy).ok()).map(|(sx, sy)| sy * self.width + sx);
-                if let Some(v) = at.and_then(|i| self.data.get(i)) {
-                    *px = *v;
+        const TILE: usize = 32;
+        // A worker owns a band of rows; visit a tile at a time to reuse source cache lines.
+        par_rows(&mut out.data, w.saturating_mul(TILE), |band, rows| {
+            for x0 in (0..w).step_by(TILE) {
+                for (dy, row) in rows.chunks_mut(w).enumerate() {
+                    let y = (band * TILE + dy) as i64;
+                    for (x, px) in row.iter_mut().enumerate().skip(x0).take(TILE) {
+                        let x = x as i64;
+                        let (sx, sy) = (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
+                        let at =
+                            usize::try_from(sx).ok().filter(|&sx| sx < self.width).zip(usize::try_from(sy).ok()).map(|(sx, sy)| sy * self.width + sx);
+                        if let Some(v) = at.and_then(|i| self.data.get(i)) {
+                            *px = *v;
+                        }
+                    }
                 }
             }
         });
@@ -465,12 +476,12 @@ mod tests {
 
     #[test]
     fn orientation_matches_geom_mapping() {
-        let img = Image::<u32>::from_fn(5, 3, |x, y| (y * 10 + x) as u32);
+        let img = Image::<u32>::from_fn(65, 37, |x, y| (y * 65 + x) as u32);
         for v in 1..=8 {
             let o = Orientation::from_exif(v);
             let out = img.oriented(o);
-            for (sx, sy) in [(0usize, 0usize), (4, 0), (2, 1), (0, 2)] {
-                let (dx, dy) = o.map(sx as f64 + 0.5, sy as f64 + 0.5, 5.0, 3.0);
+            for (sx, sy) in (0..37).flat_map(|y| (0..65).map(move |x| (x, y))) {
+                let (dx, dy) = o.map(sx as f64 + 0.5, sy as f64 + 0.5, 65.0, 37.0);
                 assert_eq!(out.get(dx as usize, dy as usize), img.get(sx, sy), "orientation {v}");
             }
         }

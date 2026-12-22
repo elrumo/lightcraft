@@ -111,7 +111,7 @@ fn radius_detail_and_scale_give_the_parameters() {
 
 #[test]
 fn the_texture_band_is_left_to_texture_from_v3() {
-    let sig = |p: Process| local::plane_sigmas(&on(p), 6000.0, crate::Quality::Full).texture;
+    let sig = |p: Process| local::plane_sigmas(&on(p), 6000.0, crate::Quality::Full, false).texture;
     assert!(sig(Process::V2).is_some(), "V2 sharpens with it");
     assert_eq!(sig(Process::V3), None, "V3 sharpens with its own plane");
 }

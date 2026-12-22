@@ -274,7 +274,7 @@ fn tools(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, inline: bool) {
             Err(e) => app.toast(ui.ctx(), e),
         }
     }
-    let lock = round_button(ui, t, "cropLock", if locked { Icon::Lock } else { Icon::LockOpen }, "Lock Aspect Ratio", at(x0 + step), locked);
+    let lock = round_button(ui, t, "cropLock", if locked { Icon::LockClosed } else { Icon::LockOpen }, "Lock Aspect Ratio", at(x0 + step), locked);
     if lock.clicked() {
         let _ = app.run("crop.aspect", json!({"aspect": "toggle"}));
         haptics::tap(ui.ctx(), Haptic::Selection);

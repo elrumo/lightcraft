@@ -335,8 +335,10 @@ fn describe(f: &Received, bytes: &[u8], now: &str, who: &str) -> Result<Photo, S
         && let Some(x) = info.xmp
     {
         let target = lightcraft_engine::crs::Target::for_photo(&p);
-        if let Ok(sc) = sidecar::parse_sidecar(&x, target) {
-            sidecar::merge_into(&mut p, &sc, now);
+        if let Ok(mut sc) = sidecar::parse_sidecar(&x, target) {
+            // (no imported profiles here to match a look with: the settings' own profile id stays for the devices to find)
+            sc.look = None;
+            sidecar::merge_into(&mut p, &sc, &[], now);
         }
     }
     if p.meta.creator.trim().is_empty() && !who.is_empty() {

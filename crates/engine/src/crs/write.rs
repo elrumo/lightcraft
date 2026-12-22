@@ -145,7 +145,7 @@ fn white_balance(s: &Value, o: &mut Out) {
     if let Some(t) = at(s, "wb.temp").and_then(Value::as_f64).filter(|t| t.is_finite() && *t > 0.0) {
         let t = t.clamp(2000.0, 50000.0);
         o.attr("Temperature", number("Temperature", t), "wb.temp");
-        let shift = ((1e6 / 6500.0 - 1e6 / t) / 0.8).clamp(-100.0, 100.0);
+        let shift = ((t - 6500.0) / 100.0).clamp(-100.0, 100.0);
         o.attr("IncrementalTemperature", number("IncrementalTemperature", shift), "wb.temp");
     }
     if let Some(t) = at(s, "wb.tint").and_then(Value::as_f64).filter(|t| t.is_finite()) {

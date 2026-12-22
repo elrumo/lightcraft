@@ -9,6 +9,7 @@
 //! `ui-egui`'s `region`; the engine host plans `render.view {zoom}` with this.)
 
 use lightcraft_engine::pipeline::PixelWindow;
+use lightcraft_pipeline::geometry::Frame;
 
 /// Windows start and end on multiples of this many pixels of the zoomed frame.
 pub const SNAP: usize = 256;
@@ -28,6 +29,20 @@ pub const WINDOW_FRAME_CEILING: usize = 65536;
 pub const MIN_TEXTURE_SIDE: usize = 512;
 /// Loupe render sizes move in steps of this many pixels.
 pub const LOUPE_EDGE_STEP: usize = 64;
+
+/// The photo's own pixels as it is shown: its size after the crop and the user's rotation (what
+/// 100 % zoom and the render size limit are measured against), at least 1 × 1.
+pub fn output_px(frame: &Frame) -> [usize; 2] {
+    let (w, h) = frame.native_size();
+    let px = |v: f64| if v.is_finite() { v.round().clamp(1.0, 1e9) as usize } else { 1 };
+    [px(w), px(h)]
+}
+
+/// Render dimensions at a rounded long edge, preserving the frame's aspect to rounding.
+pub fn render_size(edge: usize, aspect: f32) -> (usize, usize) {
+    let short = |a: f32| ((edge as f32 / a).round() as usize).max(1);
+    if aspect >= 1.0 { (edge, short(aspect)) } else { (short(1.0 / aspect), edge) }
+}
 
 /// Long edge (pixels) to render the loupe at when it is drawn `wanted_px` wide on screen: that
 /// size (rounded up to [`LOUPE_EDGE_STEP`], so resizing a window doesn't re-render at every pixel),

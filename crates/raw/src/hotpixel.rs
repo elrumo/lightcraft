@@ -183,6 +183,36 @@ impl View<'_> {
         let start = usize::try_from(y.checked_mul(self.w as isize)?.checked_add(x)?).ok()?;
         self.d.get(start..start.checked_add(n)?)
     }
+    /// Every phase's same-colour neighbours as offsets in the mosaic, in the order of `phases`.
+    fn near(&self) -> Vec<Near> {
+        self.phases
+            .iter()
+            .map(|p| {
+                let mut off = [0isize; 8];
+                for (o, &(dx, dy)) in off.iter_mut().zip(&p.same) {
+                    *o = dy * self.w as isize + dx;
+                }
+                Near { off, n: p.same.len().min(8) }
+            })
+            .collect()
+    }
+    /// The values [`Self::neighbours`] gives, in the same order, for the photosite at index `i` (`y · w + x`)
+    /// whose phase is `near`.
+    #[inline]
+    fn near_values<'b>(&self, near: &Near, i: usize, buf: &'b mut [f32; 8]) -> &'b mut [f32] {
+        for (b, &o) in buf.iter_mut().zip(&near.off[..near.n]) {
+            *b = self.d[i.wrapping_add_signed(o)] as f32;
+        }
+        &mut buf[..near.n]
+    }
+}
+
+/// One phase's same-colour neighbours as offsets in the mosaic (`dy · w + dx`, at most 8), for the passes
+/// that visit every photosite: no modulo per photosite and no list to fill.
+#[derive(Clone, Copy)]
+struct Near {
+    off: [isize; 8],
+    n: usize,
 }
 
 impl RawImage {
@@ -322,15 +352,16 @@ impl RawImage {
 fn noise_model(v: &View<'_>, (x0, x1, y0, y1): (usize, usize, usize, usize), black: f32, range: f32) -> Option<Noise> {
     let bin_of = |level: f32| (((level.max(0.0) / range).sqrt() * BINS as f32) as usize).min(BINS - 1);
     let rows: Vec<usize> = (y0..y1).step_by(SAMPLE_STEP).collect();
+    let near = v.near();
     let per_row: Vec<Vec<(usize, f32, f32)>> = rows
         .par_iter()
         .map(|&y| {
-            let mut buf = Vec::with_capacity(8);
+            let mut buf = [0f32; 8];
+            let row = &near[(y % v.ph) * v.pw..][..v.pw];
             (x0..x1)
                 .step_by(SAMPLE_STEP)
                 .map(|x| {
-                    v.neighbours(x, y, &mut buf);
-                    let m = median(&mut buf);
+                    let m = median(v.near_values(&row[x % v.pw], y * v.w + x, &mut buf));
                     let level = m - black;
                     (bin_of(level), level, (v.at(x as isize, y as isize) - m).abs())
                 })
@@ -381,10 +412,11 @@ fn candidates(v: &View<'_>, (x0, x1, y0, y1): (usize, usize, usize, usize), blac
     let n = x1.saturating_sub(x0);
     // each photosite's column in the CFA pattern
     let phase_of: Vec<usize> = (x0..x1).map(|x| x % v.pw.max(1)).collect();
+    let near = v.near();
     (y0..y1)
         .into_par_iter()
         .flat_map_iter(|y| {
-            let mut buf = Vec::with_capacity(8);
+            let mut buf = [0f32; 8];
             let mut out = Vec::new();
             // (a photosite no phase reached keeps a largest neighbour no value exceeds: no candidate)
             let (mut lo, mut hi) = (vec![0u16; n], vec![u16::MAX; n]);
@@ -421,8 +453,8 @@ fn candidates(v: &View<'_>, (x0, x1, y0, y1): (usize, usize, usize, usize), blac
                 if s - max <= K_HOT * noise.sigma(min - black) {
                     continue;
                 }
-                v.neighbours(x, y, &mut buf);
-                let m = median(&mut buf);
+                let Some(nb) = near.get((y % v.ph.max(1)) * v.pw + x % v.pw.max(1)) else { continue };
+                let m = median(v.near_values(nb, y * v.w + x, &mut buf));
                 if s - max > K_HOT * noise.sigma(m - black) {
                     out.push((x, y, m.round().clamp(0.0, u16::MAX as f32) as u16));
                 }
@@ -744,7 +776,13 @@ mod tests {
         let area = (super::MARGIN, w - super::MARGIN, super::MARGIN, h - super::MARGIN);
         let noise = super::noise_model(&v, area, black, 16383.0 - black).unwrap();
         assert!(noise.sigma(9000.0) > 2.0 * noise.sigma(400.0), "the fit sees shot noise: {noise:?}");
-        // the full test on every photosite
+        let full = full_test(&v, area, black, noise);
+        assert!(full.len() >= 10, "the edge has candidates to find: {}", full.len());
+        assert_eq!(super::candidates(&v, area, black, noise), full);
+    }
+
+    /// The candidate test written out plainly, on every photosite of `area`: what [`super::candidates`] must find.
+    fn full_test(v: &super::View<'_>, area: (usize, usize, usize, usize), black: f32, noise: super::Noise) -> Vec<(usize, usize, u16)> {
         let mut buf = Vec::new();
         let mut full = Vec::new();
         for y in area.2..area.3 {
@@ -753,11 +791,93 @@ mod tests {
                 let max = v.neighbours(x, y, &mut buf);
                 let m = super::median(&mut buf);
                 if s > max && s - max > super::K_HOT * noise.sigma(m - black) {
-                    full.push((x, y, m.round() as u16));
+                    full.push((x, y, m.round().clamp(0.0, u16::MAX as f32) as u16));
                 }
             }
         }
-        assert!(full.len() >= 10, "the edge has candidates to find: {}", full.len());
-        assert_eq!(super::candidates(&v, area, black, noise), full);
+        full
+    }
+
+    fn patterns() -> Vec<Cfa> {
+        ["RGGB", "BGGR", "GRBG", "GBRG"].into_iter().filter_map(Cfa::bayer).chain([Cfa::xtrans()]).collect()
+    }
+
+    /// The scans read the same-colour neighbours through offsets in the mosaic, a row's phases in turn: they must
+    /// be the neighbours of the phase table, in its order, at every photosite, for every pattern and row width.
+    #[test]
+    fn offsets_reach_the_neighbours_of_the_phase_table() {
+        for (w, h) in [(37usize, 29usize), (36, 30)] {
+            // every value different, so that a neighbour read in the wrong place or order shows
+            let d: Vec<u16> = (0..w * h).map(|i| (i * 7919 % 65521) as u16).collect();
+            for cfa in patterns() {
+                let phases = super::phases(&cfa);
+                let v = super::View { d: &d, w, pw: cfa.width, ph: cfa.height, phases: &phases };
+                let near = v.near();
+                let (mut want, mut buf) = (Vec::new(), [0f32; 8]);
+                for y in 2..h - 2 {
+                    for x in 2..w - 2 {
+                        v.neighbours(x, y, &mut want);
+                        let row = &near[(y % v.ph) * v.pw..][..v.pw];
+                        let got = v.near_values(&row[x % v.pw], y * w + x, &mut buf);
+                        assert_eq!(got, want.as_slice(), "{}x{} pattern at ({x}, {y})", cfa.width, cfa.height);
+                    }
+                }
+            }
+        }
+    }
+
+    /// On every pattern, with shot noise, clipped highlights, a black floor, hot photosites up to the largest count
+    /// and photosites exactly as bright as their brightest neighbour, over areas that start on every phase, the
+    /// candidates are those of the full test.
+    #[test]
+    fn candidates_match_the_full_test_for_every_pattern() {
+        let (w, h, black, white) = (160usize, 136usize, 512.0f32, 16383.0f32);
+        let mut seed = 0x6a09_e667_f3bc_c908u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut gauss = || (0..4).map(|_| (next() >> 11) as f32 / (1u64 << 53) as f32 - 0.5).sum::<f32>() * 1.732;
+        let base: Vec<u16> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                // three levels across, a clipped patch and a patch at black
+                let level = if (100..130).contains(&x) && (20..50).contains(&y) {
+                    white
+                } else if (20..50).contains(&x) && (80..110).contains(&y) {
+                    0.0
+                } else {
+                    [300.0, 2500.0, 9000.0][x * 3 / w]
+                };
+                (black + level + (4.0 * level + 100.0).sqrt() * gauss()).round().clamp(0.0, white) as u16
+            })
+            .collect();
+        for cfa in patterns() {
+            let mut d = base.clone();
+            // hot photosites, some at the largest count
+            for k in 0..200usize {
+                let (x, y) = (8 + (next() as usize) % (w - 16), 8 + (next() as usize) % (h - 16));
+                d[y * w + x] = if k % 10 == 0 { u16::MAX } else { (black + 9000.0 + 400.0 * (k % 13) as f32) as u16 };
+            }
+            let phases = super::phases(&cfa);
+            // ties: a photosite exactly as bright as its brightest same-colour neighbour is no candidate
+            for k in 0..40usize {
+                let (x, y) = (8 + 4 * (k % 30), 10 + 4 * (k / 30) * 7);
+                let p = &phases[(y % cfa.height) * cfa.width + x % cfa.width];
+                let top = p.same.iter().map(|&(dx, dy)| d[(y as isize + dy) as usize * w + (x as isize + dx) as usize]).max().unwrap_or(0);
+                d[y * w + x] = top;
+            }
+            let v = super::View { d: &d, w, pw: cfa.width, ph: cfa.height, phases: &phases };
+            let area0 = (super::MARGIN, w - super::MARGIN, super::MARGIN, h - super::MARGIN);
+            let noise = super::noise_model(&v, area0, black, white - black).unwrap();
+            for (ox, oy) in [(0, 0), (1, 1), (3, 2), (5, 7)] {
+                let area = (area0.0 + ox, area0.1 - 1, area0.2 + oy, area0.3 - 2);
+                let full = full_test(&v, area, black, noise);
+                assert!(full.len() >= 20, "{}x{}: candidates to find: {}", cfa.width, cfa.height, full.len());
+                assert_eq!(super::candidates(&v, area, black, noise), full, "{}x{} pattern, area from ({ox}, {oy})", cfa.width, cfa.height);
+            }
+        }
     }
 }

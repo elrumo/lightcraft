@@ -26,11 +26,7 @@ const MARGIN: usize = 6;
 /// coloured where white balance is strong). 12 keeps the PSNR of the outright pick on the edge tests.
 const BLEND: f32 = 12.0;
 
-pub(crate) fn ahd(m: &Mosaic) -> Rgb32f {
-    ahd_window(m, 0, 0, m.w, m.h)
-}
-
-/// The `w × h` pixels at (`x`, `y`) of [`ahd`]'s picture (inside the mosaic), demosaiced alone: every pixel comes
+/// The `w × h` pixels at (`x`, `y`) of the mosaic's picture (inside the mosaic), demosaiced alone: every pixel comes
 /// from the mosaic around it, so they are the same as when the whole picture is demosaiced and then cropped.
 pub(crate) fn ahd_window(m: &Mosaic, x: usize, y: usize, w: usize, h: usize) -> Rgb32f {
     let mut out = Rgb32f::new(w, h);

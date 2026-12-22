@@ -12,6 +12,7 @@ use std::sync::{Arc, mpsc};
 
 use lightcraft_engine::Session;
 use lightcraft_engine::activity::{Cancel, TaskGuard};
+use lightcraft_engine::lightroom_catalog::FileTypes;
 use lightcraft_engine::lightroom_job::{LightroomProgress, LightroomStep};
 use serde_json::{Value, json};
 
@@ -49,6 +50,33 @@ pub struct Task {
     phase: Phase,
     cancelled: bool,
     guard: TaskGuard,
+    /// What the frontend that started it does when it ends (its own type): handed back in [`Finished`].
+    pub follow: Option<Follow>,
+}
+
+/// A frontend's own state that travels with a [`Task`].
+pub type Follow = Box<dyn std::any::Any + Send>;
+
+/// How a catalog is imported, besides where it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportOptions {
+    pub update_existing: bool,
+    /// Only its albums, holding the photos the library has (always for a Lightroom cloud catalog).
+    pub albums_only: bool,
+    /// The originals to import, by extension; `None`: all of them.
+    pub file_types: Option<FileTypes>,
+}
+
+impl ImportOptions {
+    /// `{updateExisting?, albumsOnly?, fileTypes?}` of `library.importLightroom`.
+    pub fn from_params(p: &Value) -> Result<ImportOptions, String> {
+        let on = |key: &str| p.get(key).and_then(Value::as_bool).unwrap_or(false);
+        Ok(ImportOptions {
+            update_existing: on("updateExisting"),
+            albums_only: on("albumsOnly"),
+            file_types: lightcraft_engine::lightroom_catalog::parse_file_types(p)?,
+        })
+    }
 }
 
 impl Task {
@@ -67,7 +95,7 @@ impl Task {
             Kind::Import => "Importing Lightroom catalog",
         };
         let guard = s.activity.start("lightroom", label, Cancel::Flag(cancel.clone()));
-        let task = Self { kind, path, cancel, progress, rx, phase: Phase::Reading, cancelled: false, guard };
+        let task = Self { kind, path, cancel, progress, rx, phase: Phase::Reading, cancelled: false, guard, follow: None };
         task.refresh(words);
         task
     }
@@ -139,7 +167,7 @@ impl Task {
         })
     }
 
-    fn cancel(&mut self) {
+    pub fn cancel(&mut self) {
         self.cancelled = true;
         self.cancel.store(true, Ordering::Relaxed);
     }
@@ -156,6 +184,8 @@ impl Drop for Task {
 pub struct Finished {
     pub kind: Kind,
     pub value: Value,
+    /// The [`Task::follow`] it was given.
+    pub follow: Option<Follow>,
 }
 
 /// At most one Lightroom task, and the last one's result.
@@ -195,10 +225,20 @@ pub fn find_catalog(path: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("{}: no Lightroom catalog (.lrcat, or a Lightroom Library's Managed Catalog.mcat) there", path.display()))
 }
 
+/// A Classic catalog's report, as `library.inspectLightroom` answers it: `types_only` leaves out the originals not
+/// found, whose check reads every path (a slow drive).
+#[cfg(not(target_arch = "wasm32"))]
+fn classic_report(data: &lightcraft_engine::lightroom_catalog::CatalogImport, types_only: bool) -> Value {
+    let mut report = data.inspection(types_only);
+    report["kind"] = json!("classic");
+    report
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_inspect(
     path: PathBuf,
     temp: Option<PathBuf>,
+    types_only: bool,
     cancel: Arc<AtomicBool>,
     progress: LightroomProgress,
     tx: mpsc::Sender<Message>,
@@ -209,12 +249,12 @@ fn spawn_inspect(
         .spawn(move || {
             let result = lightcraft_engine::guard::catch("Lightroom inspect", || {
                 use lightcraft_engine::lightroom_catalog as lr;
-                // a Lightroom Classic catalog backup (`.zip`, issue #2592) is unpacked under `temp` and read there
-                if lightcraft_engine::lightroom_backup::is_backup(&path) {
-                    return lr::read_source(&path, temp.as_deref(), &cancel, &progress.catalog_total, &progress.catalog_done)
-                        .map(|data| lr::classic_report(&data));
+                if lightcraft_engine::lightroom_cloud::is_cloud(&path) {
+                    return lr::inspect_staged(&path, &cancel, &progress.catalog_total, &progress.catalog_done, &progress.stage);
                 }
-                lr::inspect_staged(&path, &cancel, &progress.catalog_total, &progress.catalog_done, &progress.stage)
+                // a Lightroom Classic catalog backup (`.zip`, issue #2592) is unpacked under `temp` and read there
+                lr::read_source(&path, temp.as_deref(), &cancel, &progress.catalog_total, &progress.catalog_done)
+                    .map(|data| classic_report(&data, types_only))
             })
             .and_then(|r| r);
             let _ = tx.send(Message::Inspected(result));
@@ -291,9 +331,17 @@ impl Runner {
         }
     }
 
-    /// Read the catalog at `path` (see [`find_catalog`]) on a worker.
+    /// Read the catalog at `path` (see [`find_catalog`]) on a worker; `types_only`: count its file types without
+    /// looking for the originals.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn start_inspect(&mut self, s: &Session, path: &Path, wake: Wake, words: &dyn Fn(&'static str) -> String) -> Result<Value, String> {
+    pub fn start_inspect(
+        &mut self,
+        s: &Session,
+        path: &Path,
+        types_only: bool,
+        wake: Wake,
+        words: &dyn Fn(&'static str) -> String,
+    ) -> Result<Value, String> {
         if self.task.is_some() {
             return Err("a Lightroom catalog task is already running".into());
         }
@@ -302,22 +350,19 @@ impl Runner {
         let progress = LightroomProgress::default();
         let (tx, rx) = mpsc::channel();
         let temp = lightcraft_engine::lightroom_catalog::backup_temp_root(s);
-        spawn_inspect(path.clone(), temp, cancel.clone(), progress.clone(), tx, wake)?;
+        spawn_inspect(path.clone(), temp, types_only, cancel.clone(), progress.clone(), tx, wake)?;
         self.last = None;
         self.task = Some(Task::new(s, Kind::Inspect, path.clone(), cancel, progress, rx, words));
         Ok(json!({"running": true, "kind": "inspect", "path": path}))
     }
 
-    /// Prepare the import of the catalog at `path` on a worker (committed in [`Runner::poll`]); with
-    /// `albums_only` (always for a Lightroom cloud catalog) only its albums, holding the photos the
-    /// library has.
+    /// Prepare the import of the catalog at `path` on a worker (committed in [`Runner::poll`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn start_import(
         &mut self,
         s: &mut Session,
         path: &Path,
-        update_existing: bool,
-        albums_only: bool,
+        options: ImportOptions,
         wake: Wake,
         words: &dyn Fn(&'static str) -> String,
     ) -> Result<Value, String> {
@@ -325,7 +370,10 @@ impl Runner {
             return Err("a Lightroom catalog task is already running".into());
         }
         let path = find_catalog(path)?;
-        let job = lightcraft_engine::lightroom_job::LightroomJob::new(s, path.clone(), update_existing, albums_only).map_err(|e| e.to_string())?;
+        let ImportOptions { update_existing, albums_only, file_types } = options;
+        let job = lightcraft_engine::lightroom_job::LightroomJob::new(s, path.clone(), update_existing, albums_only)
+            .map_err(|e| e.to_string())?
+            .with_file_types(file_types);
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = job.progress();
         let (tx, rx) = mpsc::channel();
@@ -336,7 +384,14 @@ impl Runner {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn start_inspect(&mut self, _s: &Session, _path: &Path, _wake: Wake, _words: &dyn Fn(&'static str) -> String) -> Result<Value, String> {
+    pub fn start_inspect(
+        &mut self,
+        _s: &Session,
+        _path: &Path,
+        _types_only: bool,
+        _wake: Wake,
+        _words: &dyn Fn(&'static str) -> String,
+    ) -> Result<Value, String> {
         unsupported_wasm()
     }
 
@@ -345,8 +400,7 @@ impl Runner {
         &mut self,
         _s: &mut Session,
         _path: &Path,
-        _update_existing: bool,
-        _albums_only: bool,
+        _options: ImportOptions,
         _wake: Wake,
         _words: &dyn Fn(&'static str) -> String,
     ) -> Result<Value, String> {
@@ -354,12 +408,12 @@ impl Runner {
     }
 
     /// The task is over: keep its result (with the catalog's `path`) for [`Runner::status`].
-    fn finish(&mut self, task: Task, mut value: Value) -> Finished {
+    fn finish(&mut self, mut task: Task, mut value: Value) -> Finished {
         if let Some(o) = value.as_object_mut() {
             o.entry("path").or_insert_with(|| json!(task.path));
         }
         self.last = Some(value.clone());
-        Finished { kind: task.kind, value }
+        Finished { kind: task.kind, value, follow: task.follow.take() }
     }
 
     /// On the owner thread: apply what the worker sent — commit a prepared import, start finishing
@@ -541,7 +595,7 @@ mod tests {
 
     #[test]
     fn inspect_report_keeps_empty_catalog_shape() {
-        let report = lightcraft_engine::lightroom_catalog::classic_report(&CatalogImport {
+        let catalog = CatalogImport {
             source: "synthetic.lrcat".into(),
             catalog_id: None,
             catalog_path: None,
@@ -552,12 +606,15 @@ mod tests {
             stacks: Vec::new(),
             warnings: vec!["warning".into()],
             skipped: Vec::new(),
-        });
+        };
+        let report = classic_report(&catalog, false);
+        assert_eq!(report["kind"], "classic");
         assert_eq!(report["photos"], 0);
         assert_eq!(report["collections"], 0);
         assert_eq!(report["missing"], json!([]));
         assert_eq!(report["warnings"], json!(["warning"]));
         assert_eq!(report["skipped"], json!([]));
+        assert!(classic_report(&catalog, true).get("missing").is_none(), "a type count does not look for the originals");
     }
 
     // A catalog is found from its file, its folder, or the folder holding its folder

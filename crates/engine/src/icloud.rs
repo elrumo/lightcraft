@@ -1119,7 +1119,7 @@ impl Session {
         let xmp = v.get("xmp").and_then(Value::as_str).ok_or_else(|| EngineError::Other("not an edit: no XMP".into()))?;
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let sc = crate::sidecar::parse_sidecar(xmp, crate::crs::Target::for_photo(p)).map_err(EngineError::Other)?.resolve_label(&self.catalog);
-        let mut ops = crate::sidecar::sidecar_ops(p, &sc, &(self.clock)(), LABEL);
+        let mut ops = crate::sidecar::sidecar_ops(p, &sc, &self.lut_profiles, &(self.clock)(), LABEL);
         // (Recently Deleted and Hidden: what the record says, absent = not)
         let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
         if flag("deleted") != p.deleted {

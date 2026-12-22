@@ -20,9 +20,8 @@
 //! Canon CR2 / CR3 (lossless CRX Bayer and version 0x100/0x200 C-RAW) / CRW (the CIFF bodies of 2000–2004; clean-room-derived
 //! compression, `vendor::crw`; the PowerShot G5's anomalous coding is refused), Nikon NEF/NRW (uncompressed, Huffman lossless / lossy compressed), Sony ARW (uncompressed, ARW2, lossless), Fujifilm RAF (uncompressed Bayer
 //! and X-Trans, lossless and lossy compressed), Panasonic RW2 / Leica RWL / Panasonic RAW (every raw format: compressed 4 and 6, the prefix-coded strips of 8,
-//! packed 2/5/7, the 16-bit words of the oldest bodies), Pentax PEF (uncompressed, Huffman), Olympus ORF (uncompressed: 16-bit words, 12-bit XZ-2 words,
-//! two-field 12-bit samples and 12-bit 16-byte blocks of the E-300/E-330/E-500).
-//! [`embedded_preview`] covers these containers' JPEG previews. Variants we can't decode yet (compressed Olympus ORF, CR3 unverified marker families / C-RAW configurations) return [`RawError::Unsupported`]; each vendor module documents its sources
+//! packed 2/5/7, the 16-bit words of the oldest bodies), Pentax PEF (uncompressed, Huffman), Olympus/OM System ORF (supported uncompressed and compressed sensor files through `craft-raw`).
+//! [`embedded_preview`] covers these containers' JPEG previews. Variants we can't decode yet (CR3 unverified marker families / C-RAW configurations) return [`RawError::Unsupported`]; each vendor module documents its sources
 //! (public specifications, tag-name documentation, black-box analysis of CC0 samples) and gaps. Non-DNG files carry no
 //! colour matrix: [`spectral`] has matrices fitted to measured spectral sensitivities for 52 models, and
 //! otherwise [`color`] falls back to a documented neutral model. The decoders never panic on malformed input.
@@ -66,7 +65,9 @@ pub use craft_raw::{
 };
 pub use demosaic::{Method, demosaic};
 pub use dngextra::{DngCarry, RewriteError, SmallerDng, verify_rewrite, write_dng_smaller};
-pub use dngwrite::{DngCompression, DngWriteOptions, LinearDngLook, write_dng, write_dng_carrying, write_linear_dng, write_rendered_dng};
+pub use dngwrite::{
+    DngCompression, DngWriteOptions, LinearDngLook, write_dng, write_dng_carrying, write_dng_with_size, write_linear_dng, write_rendered_dng,
+};
 pub use hotpixel::HOT_PIXEL_MAX_SHARE;
 pub use lens_metadata::LensMetadata;
 pub use lightcraft_color::Mat3;
@@ -74,6 +75,10 @@ pub use lightcraft_geom::Orientation;
 pub use lightcraft_meta::Metadata;
 pub use lightcraft_raster::Rgb32f;
 pub use opcodes::{Opcode, OpcodeLists};
+
+/// Compatibility identity for ORF support checks and cached sensor pixels. Change this when
+/// ORF support or its pixel interpretation changes, including within the same app version.
+pub const ORF_DECODER_VERSION: &str = "orf-shared-sensor-v1";
 
 use lightcraft_color::Xy;
 use serde::{Deserialize, Serialize};
@@ -252,6 +257,15 @@ pub struct ColorData {
     /// sRAW / mRAW, where `wb_multipliers` is 1): what a Kelvin scale reads the as-shot white from. Not a DNG tag.
     #[serde(default)]
     pub recorded_wb: Option<[f32; 3]>,
+    /// The as-shot multipliers (green = 1) the samples were already balanced with: Sony's downsized lossless (M / S)
+    /// ARWs store white-balanced linear YCbCr, so their `wb_multipliers` are unit and render as delivered. A white
+    /// balance scale reads As Shot from these instead. Not a DNG tag.
+    ///
+    /// Preparatory (issue #4078): nothing sets this for a decoded file yet. The RAW converter (`convert::color`)
+    /// passes `None` until a follow-up maps the value `craft-raw` reads, so real M / S files still read As Shot from
+    /// their unit multipliers. (`recorded_wb` is the same idea for Canon's files, whose reading is in use.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balanced_with: Option<[f32; 3]>,
 }
 
 /// A decoded raw image.

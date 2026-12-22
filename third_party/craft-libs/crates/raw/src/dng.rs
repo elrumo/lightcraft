@@ -5,8 +5,8 @@ use crate::gaintable::GainTableMap;
 use crate::profile::{HsvTable, ProfileLook, ToneCurve};
 use crate::tiffraw::{BinSpec, Packing, read_binned, read_image_in};
 use crate::{
-    BlackLevel, Camera, Cfa, CinemaTags, ColorData, Limits, Matrix3, Mode, Orientation, RawData, RawError, RawFormat, RawImage, Rect, Result,
-    Timecode, opcodes,
+    BlackLevel, Camera, Cfa, CinemaTags, ColorData, LevelSource, LevelSources, Limits, Matrix3, Mode, Orientation, RawData, RawError, RawFormat,
+    RawImage, RawNotices, Rect, Result, Timecode, opcodes,
 };
 use craft_tiff::image::{ImageInfo, Layout};
 use craft_tiff::tags::{self as t, photometric};
@@ -148,6 +148,7 @@ pub(crate) fn color_data(ifd0: &Ifd, raw: &Ifd, order: ByteOrder) -> ColorData {
         profile: profile_look(ifd0, raw, order),
         kelvin_presets: None,
         recorded_wb: None,
+        balanced_with: None,
     }
 }
 
@@ -200,7 +201,15 @@ pub(crate) fn is_plain_cfa_tiff(tiff: &Tiff, bytes: &[u8]) -> bool {
     if !raw.contains(t::AS_SHOT_NEUTRAL) && !tiff.ifds.first().is_some_and(|i| i.contains(t::AS_SHOT_NEUTRAL)) {
         return false;
     }
-    let Ok(info) = raw.image() else { return false };
+    let Ok(info) = raw.image() else {
+        // Recognition must not turn a damaged, otherwise supported plain CFA
+        // image into an unsupported container. Let decode_as report its layout
+        // error; these tags alone never decompress or allocate pixel samples.
+        return raw.u16(t::COMPRESSION).unwrap_or(1) == t::compression::NONE
+            && raw.u16(t::SAMPLES_PER_PIXEL).unwrap_or(1) == 1
+            && (1..=16).contains(&raw.u16(t::BITS_PER_SAMPLE).unwrap_or(1))
+            && raw.u16(t::SAMPLE_FORMAT).unwrap_or(1) != 3;
+    };
     if info.samples_per_pixel != 1 || !(1..=16).contains(&info.bits()) || info.sample_format == 3 {
         return false;
     }
@@ -315,8 +324,13 @@ fn decode_ifd(
     let bits = info.bits() as u32;
     // DNG 1.4 stores lossy JPEG at 8 bits per sample: the tiles are 8-bit baseline JPEGs whatever the tag says,
     // and reading them as a deeper sample would put the picture at the bottom of its range
-    if info.compression == t::compression::LOSSY_JPEG && bits != 8 {
-        return Err(RawError::Unsupported(format!("lossy JPEG DNG with {bits}-bit samples (DNG allows only 8)")));
+    if info.compression == t::compression::LOSSY_JPEG {
+        if bits != 8 {
+            return Err(RawError::Unsupported(format!("lossy JPEG DNG with {bits}-bit samples (DNG allows only 8)")));
+        }
+        if !matches!(cpp, 1 | 3) {
+            return Err(RawError::Unsupported(format!("lossy JPEG DNG with {cpp} samples per pixel")));
+        }
     }
     let float = info.sample_format == 3;
     // linearization table (integer data only)
@@ -339,6 +353,7 @@ fn decode_ifd(
     // (a DOUBLE past `f32::MAX` casts to infinity, which would black the picture out: ignored like a zero one)
     let mut white: Vec<f32> =
         levels(t::WHITE_LEVEL).f64s(t::WHITE_LEVEL).unwrap_or_default().into_iter().map(|v| v as f32).filter(|v| v.is_finite() && *v > 0.0).collect();
+    let white_source = if !white.is_empty() || table_max.is_some() { LevelSource::Metadata } else { LevelSource::Fallback };
     if white.is_empty() {
         white = vec![default_white];
     }
@@ -349,7 +364,13 @@ fn decode_ifd(
     };
     // (a FLOAT / DOUBLE tag can hold NaN or infinity: such a level reads as 0, in its place)
     let level = |v: f64| Some(v as f32).filter(|v| v.is_finite()).unwrap_or(0.0);
-    let mut values: Vec<f32> = levels(t::BLACK_LEVEL).f64s(t::BLACK_LEVEL).unwrap_or_default().into_iter().map(level).collect();
+    let declared_black = levels(t::BLACK_LEVEL).f64s(t::BLACK_LEVEL).unwrap_or_default();
+    let black_source = if !declared_black.is_empty() && declared_black.iter().all(|value| (*value as f32).is_finite()) {
+        LevelSource::Metadata
+    } else {
+        LevelSource::Fallback
+    };
+    let mut values: Vec<f32> = declared_black.into_iter().map(level).collect();
     // A TIFF that is not a DNG may state four black levels without `BlackLevelRepeatDim`: one per site of its 2 × 2
     // CFA, row-major (PhotoCraft's reading of Hasselblad files). In a DNG the count has to match the repeat.
     let (br, bc) = if format != RawFormat::Dng && cpp == 1 && values.len() == 4 && !levels(t::BLACK_LEVEL).contains(t::BLACK_LEVEL_REPEAT_DIM) {
@@ -369,31 +390,20 @@ fn decode_ifd(
     let (full_w, full_h) = if std::ptr::eq(pixels, raw) {
         (w, h)
     } else {
-        (raw.u64(t::IMAGE_WIDTH).unwrap_or(0) as usize, raw.u64(t::IMAGE_LENGTH).unwrap_or(0) as usize)
+        (
+            raw.u64(t::IMAGE_WIDTH).and_then(|v| usize::try_from(v).ok()).unwrap_or(0),
+            raw.u64(t::IMAGE_LENGTH).and_then(|v| usize::try_from(v).ok()).unwrap_or(0),
+        )
     };
     if full_w == 0 || full_h == 0 {
         return Err(RawError::Corrupt("raw image IFD without a size".into()));
     }
-    let active_area = match raw.u64s(t::ACTIVE_AREA).as_deref() {
-        Some([top, left, bottom, right]) if bottom > top && right > left && (*bottom as usize) <= full_h && (*right as usize) <= full_w => {
-            Rect::new(*left as usize, *top as usize, (*right - *left) as usize, (*bottom - *top) as usize)
-        }
-        _ => Rect::new(0, 0, full_w, full_h),
-    };
-    let crop = default_crop(raw, active_area);
-    let (active_area, crop) = if (full_w, full_h) == (w, h) {
-        (active_area, crop)
-    } else {
-        let (sx, sy) = (w as f64 / full_w as f64, h as f64 / full_h as f64);
-        let scale = |r: Rect| {
-            let (x, y) = ((r.x as f64 * sx).round() as usize, (r.y as f64 * sy).round() as usize);
-            let (x1, y1) = (((r.x + r.width) as f64 * sx).round() as usize, ((r.y + r.height) as f64 * sy).round() as usize);
-            Rect::new(x, y, x1.saturating_sub(x).max(1), y1.saturating_sub(y).max(1))
-        };
-        let area = scale(active_area).clipped(w, h);
-        (area, scale(crop).clipped(area.width, area.height))
-    };
+    if w > u32::MAX as usize || h > u32::MAX as usize || full_w > u32::MAX as usize || full_h > u32::MAX as usize {
+        return Err(RawError::Limit("DNG dimensions exceed u32::MAX"));
+    }
+    let (active_area, crop, default_crop_adjusted) = active_area_and_crop(raw, w, h, full_w, full_h);
 
+    let mut assumed_cfa = false;
     let cfa = if info.photometric == photometric::CFA {
         if raw.u16(t::CFA_LAYOUT).unwrap_or(1) != 1 {
             return Err(RawError::Unsupported("non-rectangular CFA layout".into()));
@@ -407,7 +417,10 @@ fn decode_ifd(
         let assumed = [0u8, 1, 1, 2];
         let pat = match raw.bytes(t::CFA_PATTERN_EP) {
             Some(p) => p,
-            None if format != RawFormat::Dng && (rows, cols) == (2, 2) => &assumed,
+            None if format != RawFormat::Dng && (rows, cols) == (2, 2) => {
+                assumed_cfa = true;
+                &assumed
+            }
             None => return Err(RawError::Corrupt("missing CFAPattern".into())),
         };
         if pat.len() != rows * cols {
@@ -505,6 +518,9 @@ fn decode_ifd(
             data
         }
     };
+    let color = color_data(ifd0, raw, tiff.order);
+    let gain_table_omitted = [raw, ifd0].iter().any(|ifd| ifd.contains(t::PROFILE_GAIN_TABLE_MAP) || ifd.contains(t::PROFILE_GAIN_TABLE_MAP_2))
+        && color.profile.gain_table_map.is_none();
     let img = RawImage {
         format,
         width,
@@ -518,7 +534,7 @@ fn decode_ifd(
         active_area,
         crop,
         orientation: Orientation::from_exif(ifd0.u16(t::ORIENTATION).unwrap_or(1)),
-        color: color_data(ifd0, raw, tiff.order),
+        color,
         wb_multipliers: None,
         linearized: table.is_some() && linearize,
         linearization_table: table,
@@ -527,8 +543,8 @@ fn decode_ifd(
         camera: Camera::from_ifd0(ifd0),
         cinema: cinema_tags(ifd0, raw),
         lens_metadata: Default::default(),
-        level_sources: Default::default(),
-        notices: Default::default(),
+        level_sources: LevelSources { black: black_source, white: white_source },
+        notices: RawNotices { default_crop_adjusted, gain_table_omitted, assumed_cfa },
     };
     img.validate_for(mode)?;
     Ok(Some(img))
@@ -594,33 +610,88 @@ fn extend_understated_strip(bytes: &[u8], info: &mut ImageInfo, raw: &Ifd) {
     }
 }
 
-/// The default crop, relative to the active area. Each tag has its own default (DNG 1.7.1, `DefaultCropOrigin`
-/// and `DefaultCropSize`): the origin (0, 0), the size the whole area, so a file with only a size crops from the
-/// area's corner. A tag that is present must hold two finite, non-negative values, and the crop must start inside
-/// the area and be at least one pixel each way; otherwise the crop is the whole active area.
-fn default_crop(raw: &Ifd, active_area: Rect) -> Rect {
-    let whole = Rect::new(0, 0, active_area.width, active_area.height);
-    let pair = |tag: u16, default: [f64; 2]| -> Option<[f64; 2]> {
-        if !raw.contains(tag) {
-            return Some(default);
+fn active_area_and_crop(raw: &Ifd, w: usize, h: usize, full_w: usize, full_h: usize) -> (Rect, Rect, bool) {
+    let active_area = match raw.u64s(t::ACTIVE_AREA).as_deref() {
+        Some(&[top, left, bottom, right]) => {
+            let coords = [top, left, bottom, right].map(|v| usize::try_from(v).ok());
+            match coords {
+                [Some(top), Some(left), Some(bottom), Some(right)]
+                    if bottom > top && right > left && top <= full_h && left <= full_w && bottom <= full_h && right <= full_w =>
+                {
+                    Rect::new(left, top, right - left, bottom - top)
+                }
+                _ => Rect::new(0, 0, full_w, full_h),
+            }
         }
-        match raw.f64s(tag).as_deref() {
-            Some([a, b]) if a.is_finite() && b.is_finite() && *a >= 0.0 && *b >= 0.0 => Some([*a, *b]),
-            _ => None,
+        _ => Rect::new(0, 0, full_w, full_h),
+    };
+    let active_area = if active_area.width == 0 || active_area.height == 0 { Rect::new(0, 0, full_w, full_h) } else { active_area };
+    let (crop, mut default_crop_adjusted) = default_crop(raw, active_area, full_w, full_h);
+    if (full_w, full_h) == (w, h) {
+        (active_area, crop, default_crop_adjusted)
+    } else {
+        let (sx, sy) = (w as f64 / full_w as f64, h as f64 / full_h as f64);
+        let scale = |r: Rect| {
+            let (x, y) = ((r.x as f64 * sx).round() as usize, (r.y as f64 * sy).round() as usize);
+            let (x1, y1) = (((r.x + r.width) as f64 * sx).round() as usize, ((r.y + r.height) as f64 * sy).round() as usize);
+            Rect::new(x, y, x1.saturating_sub(x).max(1), y1.saturating_sub(y).max(1))
+        };
+        let mut area = scale(active_area).clipped(w, h);
+        let area_fell_back = area.width == 0 || area.height == 0;
+        if area_fell_back {
+            area = Rect::new(0, 0, w, h);
         }
-    };
-    let (Some([x, y]), Some([cw, ch])) =
-        (pair(t::DEFAULT_CROP_ORIGIN, [0.0, 0.0]), pair(t::DEFAULT_CROP_SIZE, [active_area.width as f64, active_area.height as f64]))
-    else {
-        return whole;
-    };
-    if cw < 1.0 || ch < 1.0 {
-        return whole;
+        let scaled_crop = scale(crop);
+        let mut c = if area_fell_back { Rect::new(0, 0, area.width, area.height) } else { scaled_crop.clipped(area.width, area.height) };
+        if c.width == 0 || c.height == 0 {
+            c = Rect::new(0, 0, area.width, area.height);
+        }
+        if (raw.contains(t::DEFAULT_CROP_ORIGIN) || raw.contains(t::DEFAULT_CROP_SIZE)) && (area_fell_back || c != scaled_crop) {
+            default_crop_adjusted = true;
+        }
+        (area, c, default_crop_adjusted)
     }
-    // (`as usize` saturates, and `clipped` holds the origin to the area)
-    let crop =
-        Rect::new(x.round() as usize, y.round() as usize, cw.round() as usize, ch.round() as usize).clipped(active_area.width, active_area.height);
-    if crop.width == 0 || crop.height == 0 { whole } else { crop }
+}
+
+/// The default crop is relative to ActiveArea. DNG 1.7.1 defines independent
+/// defaults: origin (0, 0), size ImageWidth/ImageLength. An unusable optional crop
+/// preserves the entire active image. Valid partly overlapping rectangles retain the
+/// existing clipped-crop policy, with an explicit notice rather than silent adjustment.
+fn default_crop(raw: &Ifd, active_area: Rect, full_width: usize, full_height: usize) -> (Rect, bool) {
+    let whole = Rect::new(0, 0, active_area.width, active_area.height);
+    if !raw.contains(t::DEFAULT_CROP_ORIGIN) && !raw.contains(t::DEFAULT_CROP_SIZE) {
+        return (whole, false);
+    }
+    let pair = |tag: u16, default: [f64; 2]| -> Option<[usize; 2]> {
+        let values = if raw.contains(tag) {
+            match raw.f64s(tag).as_deref() {
+                Some([a, b]) => [*a, *b],
+                _ => return None,
+            }
+        } else {
+            default
+        };
+        // Float-to-integer casts saturate. Refuse nonfinite/unrepresentable numbers before
+        // casting so a hostile origin cannot become a seemingly valid clipped rectangle.
+        if values.iter().any(|value| !value.is_finite() || value.round() >= usize::MAX as f64) {
+            return None;
+        }
+        if values.iter().any(|value| *value < 0.0) {
+            return None;
+        }
+        Some(values.map(|value| value.round() as usize))
+    };
+    let (Some([x, y]), Some([width, height])) =
+        (pair(t::DEFAULT_CROP_ORIGIN, [0.0, 0.0]), pair(t::DEFAULT_CROP_SIZE, [full_width as f64, full_height as f64]))
+    else {
+        return (whole, true);
+    };
+    let requested = Rect::new(x, y, width, height);
+    let crop = requested.clipped(active_area.width, active_area.height);
+    if crop.width == 0 || crop.height == 0 {
+        return (whole, true);
+    }
+    (crop, crop != requested)
 }
 
 /// Pixel height over width from `DefaultScale` (horizontal, vertical): only a clear 1.5 to 4 ratio counts (the rows stretch; a wider-than-tall pixel is left alone).
@@ -630,6 +701,9 @@ fn default_scale_aspect(scale: Option<&[f64]>) -> f32 {
         _ => 1.0,
     }
 }
+
+#[cfg(test)]
+mod compat_review_tests;
 
 #[cfg(test)]
 mod tests {
@@ -742,4 +816,30 @@ mod tests {
         let mut hostile = RawData::U16(image);
         assert!(deinterleave(&mut hostile, 8, 6, 1, 1 << 20, 1).is_err());
     }
+
+    #[test]
+    fn scaled_active_area_fallback_resets_crop_to_full_replacement_area() {
+        use craft_tiff::Entry;
+        let raw = Ifd { entries: vec![Entry { tag: t::ACTIVE_AREA, offset: 0, value: Value::Long(vec![63, 63, 64, 64]) }], ..Default::default() };
+        let (area, crop, adjusted) = active_area_and_crop(&raw, 8, 8, 64, 64);
+        assert_eq!(area, Rect::new(0, 0, 8, 8));
+        assert_eq!(crop, Rect::new(0, 0, 8, 8));
+        assert!(!adjusted);
+
+        let mut entries = vec![
+            Entry { tag: t::ACTIVE_AREA, offset: 0, value: Value::Long(vec![63, 63, 64, 64]) },
+            Entry { tag: t::DEFAULT_CROP_ORIGIN, offset: 0, value: Value::Rational(vec![(0, 1), (0, 1)]) },
+            Entry { tag: t::DEFAULT_CROP_SIZE, offset: 0, value: Value::Rational(vec![(1, 1), (1, 1)]) },
+        ];
+        entries.sort_by_key(|e| e.tag);
+        let explicit_crop_raw = Ifd { entries, ..Default::default() };
+        let (area, crop, adjusted) = active_area_and_crop(&explicit_crop_raw, 8, 8, 64, 64);
+        assert_eq!(area, Rect::new(0, 0, 8, 8));
+        assert_eq!(crop, Rect::new(0, 0, 8, 8));
+        assert!(adjusted);
+    }
 }
+
+#[cfg(all(test, feature = "hasselblad"))]
+#[path = "dng/probe_review_tests.rs"]
+mod probe_review_tests;

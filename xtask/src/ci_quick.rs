@@ -47,6 +47,7 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("packaging/linux/flatpak/", &["lightcraft-ui-egui"]),
     ("docs/raw/coverage-sweep.tsv", &["lightcraft-raw"]),
     ("docs/raf-corpus.sha256", &["lightcraft-raw"]),
+    ("docs/xmp-interop.md", &["lightcraft-engine"]),
     ("xtask/src/raw_samples.rs", &["lightcraft-raw"]),
     ("crates/ui-egui/src/menus.rs", &["xtask"]),
     ("crates/ui-egui/src/menus/", &["xtask"]),
@@ -177,6 +178,16 @@ fn parse_paths_z(out: &str) -> impl Iterator<Item = Changed> + '_ {
 /// The files changed since the merge base with `base` (default `origin/main`, else `main`):
 /// committed, staged, unstaged and untracked. Returns the base description and the files.
 pub fn changed_files(root: &Path, base: Option<&str>) -> Result<(String, Vec<Changed>), String> {
+    changes(root, base, true)
+}
+
+/// [`changed_files`] without the untracked files: what CI's `--affected` compares, where anything
+/// untracked was made by the job (a checkout of another repository, generated files), not changed.
+pub fn tracked_changes(root: &Path, base: Option<&str>) -> Result<(String, Vec<Changed>), String> {
+    changes(root, base, false)
+}
+
+fn changes(root: &Path, base: Option<&str>, untracked: bool) -> Result<(String, Vec<Changed>), String> {
     let base = match base {
         Some(b) => b.to_owned(),
         None => ["origin/main", "main"]
@@ -187,11 +198,13 @@ pub fn changed_files(root: &Path, base: Option<&str>) -> Result<(String, Vec<Cha
     };
     let merge_base = git(root, &["merge-base", "HEAD", &base])?.trim().to_owned();
     let mut files = parse_name_status(&git(root, &["diff", "--name-status", "-z", "-M", &merge_base])?);
-    files.extend(parse_paths_z(&git(root, &["ls-files", "-z", "--others", "--exclude-standard"])?));
-    // a Cargo.lock changed only in the working tree doesn't make the run test everything (the module docs)
-    if files.iter().any(|f| f.path == "Cargo.lock") && git(root, &["diff", "--quiet", &merge_base, "HEAD", "--", "Cargo.lock"]).is_ok() {
-        files.retain(|f| f.path != "Cargo.lock");
-        eprintln!("  Cargo.lock has uncommitted changes only: they don't make --quick test every package (commit it, or run the full ci)");
+    if untracked {
+        files.extend(parse_paths_z(&git(root, &["ls-files", "-z", "--others", "--exclude-standard"])?));
+        // a Cargo.lock changed only in the working tree doesn't make the run test everything (the module docs)
+        if files.iter().any(|f| f.path == "Cargo.lock") && git(root, &["diff", "--quiet", &merge_base, "HEAD", "--", "Cargo.lock"]).is_ok() {
+            files.retain(|f| f.path != "Cargo.lock");
+            eprintln!("  Cargo.lock has uncommitted changes only: they don't make --quick test every package (commit it, or run the full ci)");
+        }
     }
     let short: String = merge_base.chars().take(10).collect();
     Ok((format!("{base} (merge base {short})"), files))
@@ -378,7 +391,7 @@ mod tests {
                 }
             }
         }
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask is in the workspace").to_path_buf();
+        let root = crate::root();
         // `a/b/../c` -> `a/c`, relative to the root; None outside it
         let normalize = |p: &Path| -> Option<String> {
             let mut parts: Vec<String> = Vec::new();

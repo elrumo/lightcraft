@@ -14,3 +14,6 @@ siphasher = { workspace = true }
 twox-hash = { workspace = true }
 craft-image-codecs = { workspace = true }
 log = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

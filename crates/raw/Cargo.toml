@@ -39,7 +39,7 @@ lightcraft-testkit = { workspace = true }
 proptest = { workspace = true }
 craft-jxl = { workspace = true }
 # Pinned CC0 corpus identities; not a product dependency.
-sha2 = { version = "0.10", default-features = false, features = ["std"] }
+sha2 = { version = "0.11", default-features = false }
 # Peak-heap regression tests (tests/sr2_heap.rs); not a product dependency.
 dhat = { workspace = true }
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }

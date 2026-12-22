@@ -217,6 +217,8 @@ fn fill_in(server: &mut Catalog, outbox: &mut Outbox, sid: PhotoId, l: &Photo) {
         p.history = l.history.clone();
         p.history_cursor = crate::sync::cursor_kept(l, p);
         p.local_baseline = l.local_baseline;
+        p.lens_checked = l.lens_checked.clone();
+        p.sidecar_read_profile = l.sidecar_read_profile.clone();
     }
 }
 
@@ -261,6 +263,7 @@ fn join_albums(local: &Catalog, server: &mut Catalog, outbox: &mut Outbox, photo
             let mut seen = std::collections::HashSet::new();
             a.photos.iter().filter_map(|p| photos.get(p).copied()).filter(|p| seen.insert(*p)).collect()
         };
+        let order: Vec<PhotoId> = a.photo_order.iter().filter_map(|p| photos.get(p).copied()).collect();
         match target {
             Some(id) => {
                 open.retain(|x| *x != id);
@@ -271,6 +274,10 @@ fn join_albums(local: &Catalog, server: &mut Catalog, outbox: &mut Outbox, photo
                     let mut all = have;
                     all.extend(new);
                     apply(server, outbox, Op::SetAlbumPhotos { id, photos: all });
+                }
+                // (the server's own Custom Order wins; one only this library has comes over)
+                if !order.is_empty() && server.album(id).is_some_and(|s| s.photo_order.is_empty()) {
+                    apply(server, outbox, Op::SetAlbumPhotoOrder { id, order });
                 }
                 joined.albums_merged += 1;
             }
@@ -288,6 +295,7 @@ fn join_albums(local: &Catalog, server: &mut Catalog, outbox: &mut Outbox, photo
                     order: a.order,
                     hidden: a.hidden,
                     left_out: a.left_out,
+                    photo_order: order,
                 };
                 if apply(server, outbox, Op::AddAlbum { album }) {
                     placed.insert(a.id, id);

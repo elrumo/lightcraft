@@ -21,7 +21,9 @@ which apply to work sent upstream (storytold/lightcraft). Keep the two files' sh
    When you land a feature, update its row(s) and the gap entry in the same commit, and the numbers in `ROADMAP.md` /
    `docs/target-app-parity.md` when a listed gap closes (add a row to each doc's revision history; the header line keeps only `Last reviewed`, `Target` and the `Changes` link, never a `Last updated` date or a change note, which every PR would edit and conflict on); `cargo xtask parity` (part of `ci`) checks that every `cmd:`/`ctl:` id and
    path the tracker cites still exists and that `docs/gaps.md` lists each gap once, and `cargo xtask parity --write`
-   refreshes its summary.
+   refreshes its summary. The tracker's RFC-0052 headless count is computed: a row is `yes` only when every `cmd:` it
+   cites is an engine command (not `UI_COMMANDS`); other rows may carry `` `headless:no` ``/`` `headless:partial` `` plus a
+   `` `reach:` `` (`window`, `os`, `engine-gap`), never `headless:yes`.
 5. Follow the autonomous operation protocol (`plan/execution-plan.md` §7). Don't stop to ask unless §7 lists the decision as the user's.
 
 `plan/` is gitignored (local-only). In a fresh clone without it, don't ask for it and don't stop.
@@ -119,7 +121,8 @@ of it.
 - **`unsafe` lives only in `crates/sysmem`, `crates/ios-host`, `crates/capture`, `crates/wincolor`.** `sysmem`: libSystem calls,
   `malloc_zone_pressure_relief` (returns freed allocator pages after raw decodes on older macOS; a stub on macOS
   27, see the crate docs),
-  `os_proc_available_memory` (the iOS app's memory limit), `fsync` (volumes that refuse std's `F_FULLFSYNC`, such as an SMB share), `setpriority` / `pthread_set_qos_class_self_np` (`lower_thread_priority`: the sync server's video encoder, and a device's work for its server below the High usage, run at the lowest priority; `utility_thread_priority`: a phone's background indexing runs between that and the default), `qos_class_self` / `pthread_set_qos_class_self_np` (`Qos`: a thread std starts runs at the default class, so a thread the engine or a frontend waits on takes its starter's, against priority inversions), and `mmap` / `munmap` for `ReturningAlloc`, every
+  `os_proc_available_memory` (the iOS app's memory limit),
+  `SetThreadErrorMode` (Windows: no critical-error dialog on the calling thread while it looks at a drive with no medium in it), `fsync` (volumes that refuse std's `F_FULLFSYNC`, such as an SMB share), `setpriority` / `pthread_set_qos_class_self_np` (`lower_thread_priority`: the sync server's video encoder, and a device's work for its server below the High usage, run at the lowest priority; `utility_thread_priority`: a phone's background indexing runs between that and the default), `qos_class_self` / `pthread_set_qos_class_self_np` (`Qos`: a thread std starts runs at the default class, so a thread the engine or a frontend waits on takes its starter's, against priority inversions), and `mmap` / `munmap` for `ReturningAlloc`, every
   app's global allocator (large blocks get pages of their own that go back when freed, but for a few kept for the next
   block of the same size until `release_free_memory`: macOS 27's allocator keeps freed blocks dirty in the footprint
   until the kernel needs them), and `CountingAlloc` (`ReturningAlloc` that counts the bytes in use and refuses requests past a limit:

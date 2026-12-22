@@ -193,8 +193,10 @@ impl Session {
             // (a profile whose file can't be read here isn't offered: to the others it looks removed)
             "lut-profiles" => {
                 let mut total = 0usize;
+                // (a profile read from XMP is no `.cube` text: it stays on this device)
                 self.lut_profiles
                     .iter()
+                    .filter(|p| p.look.is_none())
                     .filter_map(|p| {
                         let cube = std::fs::read_to_string(&p.file).ok().filter(|c| c.len() <= CUBE_MAX)?;
                         total = total.saturating_add(cube.len());
@@ -432,12 +434,13 @@ impl Session {
     }
 
     /// Install the LUT profiles in `items` (each carries its `.cube` text): a new one is written to
-    /// this library's `Profiles` folder and registered, one that is no longer listed goes.
+    /// this library's `Profiles` folder and registered, one that is no longer listed goes. The profiles read from XMP
+    /// aren't shared, so they stay as they are.
     fn set_lut_profiles(&mut self, items: &[Value]) {
         use crate::cmd::lut_profiles::LutProfile;
         let dir = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Profiles"));
-        let mut out: Vec<LutProfile> = Vec::new();
-        let mut seen = HashSet::new();
+        let mut out: Vec<LutProfile> = self.lut_profiles.iter().filter(|p| p.look.is_some()).cloned().collect();
+        let mut seen: HashSet<String> = out.iter().map(|p| p.id.clone()).collect();
         for v in items.iter().take(ITEMS_MAX) {
             let (Some(id), Some(cube)) = (v.get("id").and_then(Value::as_str), v.get("cube").and_then(Value::as_str)) else { continue };
             // (the id names a file: nothing that could leave the folder)
@@ -457,7 +460,7 @@ impl Session {
             if let Some(old) = self.lut_profiles.iter().find(|p| p.id == id)
                 && std::fs::read_to_string(&old.file).is_ok_and(|t| t == cube)
             {
-                out.push(LutProfile { id: id.to_string(), name, group, file: old.file.clone() });
+                out.push(LutProfile { id: id.to_string(), name, group, file: old.file.clone(), look: None });
                 continue;
             }
             let Ok(lut) = lightcraft_pipeline::lut::Lut3d::parse_cube(cube) else { continue };
@@ -472,12 +475,13 @@ impl Session {
             if std::fs::write(&file, cube).is_err() {
                 continue;
             }
-            lightcraft_pipeline::lut::register(id, lut);
-            out.push(LutProfile { id: id.to_string(), name, group, file: file.to_string_lossy().to_string() });
+            let p = LutProfile { id: id.to_string(), name, group, file: file.to_string_lossy().to_string(), look: None };
+            p.publish(&mut self.media.imported_profiles, Some(lut), None);
+            out.push(p);
         }
         for old in &self.lut_profiles {
             if !out.iter().any(|p| p.id == old.id) {
-                lightcraft_pipeline::lut::unregister(&old.id);
+                self.media.imported_profiles.remove(&old.id);
                 if dir.as_ref().is_some_and(|d| std::path::Path::new(&old.file).starts_with(d)) {
                     let _ = std::fs::remove_file(&old.file);
                 }
@@ -496,7 +500,7 @@ impl Session {
             if !shared.contains(&old.id) {
                 return true;
             }
-            lightcraft_pipeline::lut::unregister(&old.id);
+            self.media.imported_profiles.remove(&old.id);
             if dir.as_ref().is_some_and(|d| std::path::Path::new(&old.file).starts_with(d)) {
                 let _ = std::fs::remove_file(&old.file);
             }

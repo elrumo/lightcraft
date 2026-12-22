@@ -1639,13 +1639,14 @@ pub fn neutral_from_preview(photo: &lightcraft_catalog::Photo, preview: &std::pa
     use crate::media::{SourceRef, source_info};
     let edge = edge.clamp(16, SourceLevel::Preview.max_edge());
     let level = SourceLevel::for_size(edge);
+    let decoded = guard::catch("reading a preview", || crate::smart::load(preview))??;
     let job = RenderJob {
         request_id: 0,
         cache_generation: 0,
         source_key: None,
         photo: photo.id,
         level,
-        source: SourceRef::Smart { path: preview.to_path_buf() },
+        source: SourceRef::Loaded(Box::new(decoded)),
         origin: photo.source.clone(),
         info: source_info(photo),
         settings: Arc::new(DevelopSettings::default()),
@@ -1666,6 +1667,9 @@ pub fn neutral_from_preview(photo: &lightcraft_catalog::Photo, preview: &std::pa
         ai_defringe: None,
         curve_input: None,
         edited_clip: false,
+        original_keys: Default::default(),
+        cache_only: None,
+        source_edge: None,
     };
     guard::catch("rendering a photo for search", || job.run().rendered.map(|r| r.image))?
 }

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use lightcraft_ios_host::{BackgroundTask, InterfaceStyle, Lifecycle, PickKind, Picked};
 use lightcraft_ui_egui::haptics::Haptic;
+use lightcraft_ui_egui::panels::notices::{self as notices, Notice};
 use lightcraft_ui_egui::pick::{HostPicked, PickRequest};
 use lightcraft_ui_egui::prefs::PrefsWriter;
 use lightcraft_ui_egui::{LightcraftApp, PickSource, SaveDone, Services, ShareExports};
@@ -477,6 +478,7 @@ pub fn run() -> eframe::Result {
             session.set_app_memory(available);
             session.face_models_dir = lightcraft_apphost::startup::face_models_dir(std::env::var_os("HOME").as_deref());
             let mut app = LightcraftApp::new(session, services(cc.egui_ctx.clone(), inbox.clone(), &tmp));
+            app.try_install_framework(&cc.egui_ctx)?;
             match prefs {
                 Some(ui) => app.ui = ui,
                 // a first start: the phone's square grid, as Lightroom's mobile app shows a library
@@ -487,7 +489,7 @@ pub fn run() -> eframe::Result {
                 app = app.with_control(run_script(tmp.join(script), cc.egui_ctx.clone()));
             }
             lightcraft_ui_egui::i18n::set_language(app.ui.language);
-            app.notices.extend(prefs_warning);
+            app.notices.extend(prefs_warning.map(|text| Notice::new(notices::SETTINGS_FILE_PROBLEM, text)));
             let prefs = PrefsWriter::new(&app, keep_prefs_file);
             let host =
                 Rc::new(RefCell::new(Host { app, prefs, inbox, background: None, safe_area: Default::default(), style: None, status_bar: false }));
