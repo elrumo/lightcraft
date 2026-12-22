@@ -4,7 +4,7 @@ LightCraft is a clean-room, open-source, pure-Rust photo library + non-destructi
 
 **UI target default:** when the user asks for a UI change without naming the app or frontend, make it in the native LightBites SwiftUI app at `apps/lightbites-swift/`. Use LightCraft's Rust/egui UI only when they explicitly ask for LightCraft or the Rust frontend.
 
-`AGENTS.md` carries this same text plus the shared Craft house rules, contributor credits and CI workflow rules,
+`AGENTS.md` carries this same text plus the shared Craft agent rules (`craft-agents` block), contributor credits and CI workflow rules,
 which apply to work sent upstream (storytold/lightcraft). Keep the two files' shared text in step.
 
 ## Start every session here
@@ -249,7 +249,7 @@ of it.
 - Shared real-file test corpora (Photoshop-authored PSDs, etc.) live in [`storytold/photocraft-corpus`](https://github.com/storytold/photocraft-corpus). Never commit large binary fixtures to this repo; fetch them pinned by commit and sha256-verified, as PhotoCraft does with `cargo xtask corpus`.
 
 ## Testing & performance (do this often)
-- Unit/property tests next to the code; end-to-end tests drive real binaries (`crates/mcp/tests/e2e.rs`,
+- Unit/property tests next to the code; end-to-end tests drive real binaries (`crates/mcp/tests/it/e2e.rs`,
   `apps/lightcraft-cli/tests/`). New features need at least one test that would fail without them.
 - **Run the app after every user-visible change**: launch with `--control 7980`, drive it with a JSON-lines script
   (`docs/showcase/run.py file.jsonl`), take `ui.screenshot`, and look at it. Check `ui.inspect` → `perf`.

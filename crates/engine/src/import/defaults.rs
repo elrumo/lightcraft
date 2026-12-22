@@ -174,8 +174,13 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
     let base = starting_look(p, d);
     let preset = s.import_defaults.preset_for(raw, &p.meta.camera).and_then(|id| s.presets.iter().find(|x| x.id == id));
     let look = match preset {
-        // a preset carries no Upright correction (an old one may still hold one: not this photo's)
-        Some(pr) => std::sync::Arc::new(crate::upright_transfer::apply_preset(p, &base, pr, 1.0)),
+        // a preset carries no Upright correction (an old one may still hold one: not this photo's); its white balance
+        // is prepared for this photo ([`crate::presets::apply_preset_to_photo`])
+        Some(pr) => {
+            let mut after = crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, &crate::media::source_info(p));
+            crate::upright_transfer::settle(p, &base, &mut after, &pr.settings, None);
+            std::sync::Arc::new(after)
+        }
         None => std::sync::Arc::new(base),
     };
     p.develop = look.clone();

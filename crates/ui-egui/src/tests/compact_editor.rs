@@ -494,6 +494,8 @@ fn phone_mixer_swatches_share_the_width() {
     let mut h = detail([390.0, 1400.0]);
     h.app.ui.edit_group = "color".into();
     h.app.ui.toggle_flyout("mixer");
+    // (the swatches are the Mixer's Adjust ▸ Color layout, upstream's Lightroom Classic mixer; HSL is its default)
+    h.app.ui.mixer_adjust = "color".into();
     h.app.ui.sheet_detent = 2;
     h.settle(SETTLE);
     let (first, last) = (rect(&h, "mixerBand:red"), rect(&h, "mixerBand:magenta"));

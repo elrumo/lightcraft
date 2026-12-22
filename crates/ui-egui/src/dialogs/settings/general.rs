@@ -15,7 +15,7 @@ pub(crate) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
     pick(ui, t, "settingsLanguage", crate::i18n::tr("Language"), &languages, &mut app.ui.language);
     crate::i18n::set_language(app.ui.language);
     if !IOS {
-        heading(ui, t, crate::i18n::tr("Library"));
+        heading(ui, t, "Library");
         let location = match &app.session.library {
             Some(l) => l.dir.display().to_string(),
             None => crate::i18n::tr("In memory — nothing is saved").to_string(),
@@ -65,7 +65,7 @@ pub(crate) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
             );
         }
     }
-    heading(ui, t, crate::i18n::tr("Hidden"));
+    heading(ui, t, "Hidden");
     row(ui, t, "", |ui| {
         let label = if app.session.hidden.has_password() { "Change Hidden Password…" } else { "Set Hidden Password…" };
         if action(ui, t, "settingsHiddenPassword", label, true, false) {
@@ -82,7 +82,7 @@ pub(crate) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
     if ui.checkbox(&mut blur, crate::i18n::tr("Blur photos that might be sensitive in the grid")).changed() {
         let _ = app.run("library.setBlurSensitive", json!({"on": blur}));
     }
-    heading(ui, t, crate::i18n::tr("Startup"));
+    heading(ui, t, "Startup");
     pick(
         ui,
         t,
@@ -91,16 +91,16 @@ pub(crate) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
         &[(StartupView::Last, "Last view"), (StartupView::Grid, "Photo Grid"), (StartupView::Detail, "Detail View")],
         &mut app.ui.settings.startup_view,
     );
-    heading(ui, t, crate::i18n::tr("Culling"));
+    heading(ui, t, "Culling");
     check(ui, "settings.autoAdvance", &mut app.ui.auto_advance, "Auto Advance: move to the next photo after rating or flagging");
     check(ui, "settings.confirmDelete", &mut app.ui.settings.confirm_delete, "Confirm before moving photos to Recently Deleted");
     check(ui, "settings.askBeforeMove", &mut app.ui.settings.ask_before_move, "Confirm before moving photos to another folder on disk");
     if IOS {
         return;
     }
-    heading(ui, t, crate::i18n::tr("Dialogs"));
+    heading(ui, t, "Dialogs");
     check(ui, "settings.closeDialogsOutside", &mut app.ui.settings.close_dialogs_outside, "Close a dialog by clicking outside it");
-    heading(ui, t, crate::i18n::tr("External Editing"));
+    heading(ui, t, "External Editing");
     row(ui, t, crate::i18n::tr("PhotoCraft"), |ui| {
         field(
             ui,
@@ -114,7 +114,7 @@ pub(crate) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
         ui,
         t,
         crate::i18n::tr(
-            "Photo ▸ Edit In ▸ Edit in PhotoCraft (⇧⌘E, or right-click a photo) renders a copy with your edits, stacks it with the original and opens it in PhotoCraft. Save there and the copy updates here. As PSD, PhotoCraft saves straight back to it. Leave the location empty unless you use a portable copy.",
+            "Photo → Edit In → Edit in PhotoCraft (⇧⌘E, or right-click a photo) renders a copy with your edits, stacks it with the original and opens it in PhotoCraft. Save there and the copy updates here. As PSD, PhotoCraft saves straight back to it. Leave the location empty unless you use a portable copy.",
         ),
     );
     row(ui, t, crate::i18n::tr("Other editor"), |ui| {
@@ -143,7 +143,7 @@ pub(crate) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
 #[cfg(not(target_arch = "wasm32"))]
 fn lens_profiles(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     use lightcraft_engine::lensfun_download::{self, Offer};
-    heading(ui, t, crate::i18n::tr("Lens profiles"));
+    heading(ui, t, "Lens profiles");
     let running = app.session.lensfun.running();
     // (the user's own folder, LIGHTCRAFT_LENSFUN_DIR, is read instead and never replaced)
     let own = std::env::var_os(lightcraft_engine::lens_profiles::ENV).is_some_and(|v| !v.is_empty());

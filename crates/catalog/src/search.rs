@@ -152,7 +152,13 @@ impl TextQuery {
     }
 
     pub fn matches(&self, p: &Photo) -> bool {
-        self.any.is_empty() || self.any.iter().any(|terms| terms.iter().all(|t| t.matches(p)))
+        self.matches_with(p, &|t| text_contains(p, t))
+    }
+
+    /// [`TextQuery::matches`] with `text` saying whether a lower-cased word is in `p`'s text (the catalog's kept
+    /// text for a pass over the library, `crate::index::PhotoText`).
+    pub(crate) fn matches_with(&self, p: &Photo, text: &dyn Fn(&str) -> bool) -> bool {
+        self.any.is_empty() || self.any.iter().any(|terms| terms.iter().all(|t| t.matches(p, text)))
     }
 
     /// The places and dates the text was read as (not plain words or `field:` tokens). A place
@@ -360,22 +366,23 @@ fn in_places(pl: &PlaceFilter, p: &Photo) -> bool {
 }
 
 impl Term {
-    fn matches(&self, p: &Photo) -> bool {
+    fn matches(&self, p: &Photo, text: &dyn Fn(&str) -> bool) -> bool {
         match self {
             Term::Field(tok) => field_matches(p, tok),
-            Term::Word(w) => w.matches(p),
+            Term::Word(w) => w.matches(p, text),
         }
     }
 }
 
 impl Word {
-    fn matches(&self, p: &Photo) -> bool {
-        (self.by_text && text_contains(p, &self.text))
+    fn matches(&self, p: &Photo, text: &dyn Fn(&str) -> bool) -> bool {
+        (self.by_text && text(&self.text))
             || self.date.is_some_and(|d| d.matches(p.date()))
             || self.place.as_deref().is_some_and(|pl| in_places(pl, p))
     }
 }
 
+/// Whether the lower-cased word `t` is in one of `p`'s text fields (those `crate::index::PhotoText` joins).
 fn text_contains(p: &Photo, t: &str) -> bool {
     let m = &p.meta;
     let hay = [&p.file_name, &m.title, &m.caption, &m.camera, &m.lens, &m.location, &m.city, &m.state, &m.country, &p.format];

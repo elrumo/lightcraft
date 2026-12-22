@@ -365,6 +365,7 @@ impl TitleCompose {
             hdr: None,
             gpu_fallback: None,
             frame: None,
+            slide_photo: None,
         }
     }
 }

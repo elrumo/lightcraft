@@ -39,7 +39,7 @@ pub use cache::DenoiseIndex;
 #[cfg(test)]
 pub(crate) use cache::rendered_budget;
 pub(crate) use quick::shrink;
-pub use quick::{QuickJob, QuickSource, clip_cover, content_key, source_info};
+pub use quick::{QuickJob, QuickSource, clip_cover, content_key, lens_key, source_info};
 pub use render::{RenderJob, RenderResult, ScreenFrame, develop, develop_hdr, develop_reporting, develop_reporting_hdr, fit_cached, fit_for_display};
 pub(crate) use render::{band_pixels, bandable_at};
 #[cfg(test)]
@@ -153,3 +153,6 @@ mod thumbnail_hash_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod curve_input_tests;

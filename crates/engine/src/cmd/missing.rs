@@ -12,13 +12,9 @@ use serde_json::{Value, json};
 use super::{CommandSpec, always, bad, cmd, str_param};
 use crate::{Result, Session};
 
-/// The file Missing Photos checks for `p`, if it is in scope: a library photo (not in Recently
-/// Deleted, not a Local-only record seen while browsing a folder) whose original is a file.
-///
-/// Local browse records are out of scope on purpose: browsing can leave tens of thousands of
-/// them in the catalog, they never show in library views (Missing Photos included), and a
-/// folder that is gone is simply not browsed again. The sidebar count, the Missing Photos view,
-/// `library.missing` and Find Missing Photos all use this one rule.
+/// The file Missing Photos checks for `p`, if it is in scope: [`Photo::library_file`] (a library photo, not in Recently
+/// Deleted, not a Local-only record seen while browsing a folder, whose original is a file: the rule the sidebar count,
+/// the Missing Photos view, `library.missing` and Find Missing Photos all use), less the files that aren't on this disk.
 ///
 /// Photos kept by content (`web/<hash>/…`: in the browser's storage, or synced photos whose
 /// original is on the sync server) aren't files on this disk: never missing. Neither are photos whose original stays in
@@ -26,10 +22,7 @@ use crate::{Result, Session};
 /// is opened ([`crate::photo_library`]).
 pub fn checked_path(p: &Photo) -> Option<&str> {
     let in_photos = p.origin.as_ref().is_some_and(|o| o.kind == lightcraft_catalog::OriginKind::Photos);
-    match &p.source {
-        Source::File { path } if p.in_library() && !in_photos && !path.starts_with(lightcraft_catalog::sync::PATH_PREFIX) => Some(path),
-        _ => None,
-    }
+    p.library_file().filter(|path| !in_photos && !path.starts_with(lightcraft_catalog::sync::PATH_PREFIX))
 }
 
 /// Every in-scope photo's file ([`checked_path`]), without touching the disk.
@@ -162,16 +155,33 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The stored content hash of a photo, without the `:dupN` suffix duplicates get.
-fn stored_hash(p: &Photo) -> Option<&str> {
+pub(crate) fn stored_hash(p: &Photo) -> Option<&str> {
     p.content_hash.as_deref().map(|h| h.split(':').next().unwrap_or(h)).filter(|h| !h.is_empty())
 }
 
 /// Both content hashes of the file at `path` ([`lightcraft_preview::ContentHasher::both`]: a photo's stored hash may
 /// be either), if it can be read. Read in pieces: the file is whatever is on the disk, of any size (a regular file,
 /// no further than its size at open).
-fn file_hash(path: &str) -> Option<lightcraft_preview::ContentHasher> {
+pub(crate) fn file_hash(path: &str) -> Option<lightcraft_preview::ContentHasher> {
     let mut h = lightcraft_preview::ContentHasher::both();
     lightcraft_preview::read_file_into(Path::new(path), &mut h).ok().map(|()| h)
+}
+
+/// The content hash of what `r` gives, read in pieces (the hash import computes of the whole).
+#[cfg(test)]
+pub(crate) fn hash_reader(mut r: impl std::io::Read) -> Option<String> {
+    let mut hasher = lightcraft_preview::Hasher128::new();
+    let mut piece = vec![0u8; 1 << 16];
+    loop {
+        match r.read(&mut piece) {
+            Ok(0) => return Some(hasher.finish().to_string()),
+            Ok(n) => {
+                hasher.update(piece.get(..n)?);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
 }
 
 #[cfg(test)]

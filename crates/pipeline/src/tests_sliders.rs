@@ -19,6 +19,10 @@ const H: usize = 256;
 /// Controls the synthetic scene can't show, and why.
 const EXEMPT: &[(&str, &str)] = &[
     ("enhance.denoise", "mixes in the picture the AI denoise model makes (a model download); without that picture the render is the unedited one"),
+    (
+        "optics.aiDefringe",
+        "applies the correction the AI Defringe model made for the photo (a model download, `engine::aidefringe`); the pipeline never sees the amount",
+    ),
     ("hdr.maxEv", "the headroom limit shapes only the HDR rendition (an F32Hdr render, tested in tests_hdr.rs); every SDR render ignores it"),
     (
         "hdr.expand",

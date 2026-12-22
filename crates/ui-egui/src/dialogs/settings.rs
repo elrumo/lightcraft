@@ -1,5 +1,6 @@
-//! The Settings dialog (⌘,): General, Import, Performance, Display, Interface, Slideshow, Faces,
-//! AI Denoise.
+//! The Settings dialog (⌘,): General, Import, Performance (incl. where AI masks run), Display,
+//! Interface, Slideshow, Faces, AI Denoise, Sync, AI Models, AI Defringe. A filter above the
+//! sidebar finds a section on whatever tab it is.
 //!
 //! Changes apply immediately (no OK/Cancel). Where they are stored:
 //! - **app settings** ([`crate::state::AppSettings`]: startup view, delete confirmation, GPU,
@@ -62,6 +63,7 @@ pub const TABS: &[(&str, &str)] = &[
     ("denoise", "AI Denoise"),
     ("sync", "Sync"),
     ("models", "AI Models"),
+    ("aidefringe", "AI Defringe"),
 ];
 
 /// Preview cache sizes offered (MB; 0 = automatic: room for every photo of the library).
@@ -81,21 +83,79 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_he
     // the next frame, so a text box on the page being left is drawn once more and saves what was
     // typed in it (the click took the focus from it).
     let shown = tab.clone();
+    // The filter, at the top of the sidebar, finds a section on whatever tab it is. What is typed
+    // is kept from one frame of the window to the next only: Settings opened again starts with it
+    // empty.
+    let filter_id = egui::Id::unique("settings-filter");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let kept: Option<Filter> = ui.data(|d| d.get_temp(filter_id));
+    let mut filter = kept.filter(|k| k.pass.checked_add(1) == Some(pass)).unwrap_or_default();
+    filter.pass = pass;
+    let had_text = !filter.text.is_empty();
     let width = (ui.ctx().content_rect().width() - 80.0).clamp(560.0, 860.0);
     let (outer, _) = ui.allocate_exact_size(vec2(width, desktop_height(max_height)), Sense::hover());
     let side = Rect::from_min_size(outer.min, vec2(SIDEBAR_W, outer.height()));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(side), |ui| {
-        egui::ScrollArea::vertical().id_salt("settings-sidebar").auto_shrink([false, false]).show(ui, |ui| sidebar(app, ui, &t, tab));
-    });
+    let typed = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(side), |ui| {
+            let typed = crate::text_field::TextField::singleline("field:settingsFilter", &mut filter.text)
+                .hint(crate::i18n::tr("Filter settings"))
+                .width(ui.available_width())
+                .show(ui);
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().id_salt("settings-sidebar").auto_shrink([false, false]).show(ui, |ui| sidebar(app, ui, &t, tab));
+            typed
+        })
+        .inner;
+    // (a section opened from the sidebar is its page asked for: the filter gives way)
+    if *tab != shown {
+        filter.text.clear();
+    }
+    // Esc with something typed empties the filter and is used up by that, wherever the focus is
+    // (in the box, or on a section that was found); the focus goes back to the box. Not while the
+    // dialog is disabled behind a prompt or the library window: that owns the keys (`dialogs::show`).
+    let owns_keys = ui.is_enabled();
+    let escape = owns_keys && had_text && !crate::widgets::escape_taken(ui.ctx()) && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if owns_keys && (typed.cancelled() || escape) {
+        filter.text.clear();
+        if had_text {
+            crate::widgets::take_escape(ui.ctx());
+            typed.response.request_focus();
+        }
+    }
+    // (an emptied filter forgets what it read: the pages are read afresh the next time it is
+    // used, so what is found is what they show then)
+    if filter.text.trim().is_empty() {
+        filter.sections = None;
+    }
+    // ↓ in the box goes to the first section found; Return opens it
+    let to_first = typed.response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
+    let open_first = typed.ending == Some(crate::text_field::Ending::Return);
+    // With something typed, the page gives way to the sections found, of whatever tab.
+    let words = filter.text.trim().to_lowercase();
+    let now = ui.input(|i| i.time);
+    let found = (!words.is_empty()).then(|| filter.found(app, &words, now));
+    let mut goto = None;
     let line_x = (side.right() + 12.0).round() + 0.5;
     ui.painter().vline(line_x, outer.y_range(), Stroke::new(1.0, t.divider));
     let page = Rect::from_min_max(pos2(line_x + 1.0, outer.top()), outer.max);
     ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
-        let pinned = pin_slide_preview(app, ui, &t, shown.as_str(), page.height());
+        let pinned = found.is_none() && pin_slide_preview(app, ui, &t, shown.as_str(), page.height());
+        let salt = if found.is_some() { "found".to_string() } else { shown.clone() };
         // (each section starts at its top)
-        let scrolled = egui::ScrollArea::vertical().id_salt(("settings-page", shown.clone())).auto_shrink([false, false]).show(ui, |ui| {
+        let scrolled = egui::ScrollArea::vertical().id_salt(("settings-page", salt)).auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::NONE.inner_margin(Margin { left: 20 + CARD_PAD as i8, right: 10 + CARD_PAD as i8, top: 0, bottom: 12 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                if let Some(found) = &found {
+                    goto = results(ui, found, &words, open_first, to_first);
+                    return;
+                }
+                // (a section chosen that starts its tab, with no heading of its own: the page goes to its top)
+                if ui
+                    .data(|d| d.get_temp::<(&'static str, String)>(egui::Id::unique(GOTO)))
+                    .is_some_and(|(to, section)| to == shown.as_str() && section.is_empty())
+                {
+                    ui.scroll_to_cursor(Some(Align::TOP));
+                }
                 if !pinned {
                     page_header(ui, &t, shown.as_str());
                 }
@@ -105,18 +165,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_he
                     d.insert_temp(column_id(), column);
                 });
                 ui.spacing_mut().item_spacing.y = 4.0;
-                match shown.as_str() {
-                    "import" => import_tab(app, ui, &t),
-                    "performance" => performance_tab(app, ui, &t),
-                    "display" => display_tab(app, ui, &t),
-                    "interface" => interface_tab(app, ui, &t),
-                    "slideshow" => slideshow_tab(app, ui, &t, !pinned),
-                    "faces" => crate::panels::faces::settings_tab(app, ui, &t),
-                    "denoise" => crate::panels::denoise::settings_tab(app, ui, &t),
-                    "sync" => sync_tab(app, ui, &t),
-                    "models" => crate::panels::ai_models::tab(app, ui, &t),
-                    _ => general_tab(app, ui, &t),
-                }
+                tab_page(app, ui, &t, shown.as_str(), !pinned);
                 card_end(ui, &t);
                 ui.data_mut(|d| d.remove::<Column>(column_id()));
                 // (what the page took: wider than the room for it would mean a control is cut off)
@@ -125,6 +174,37 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_he
         });
         register(ui, "settings:pageRoom", scrolled.inner_rect);
     });
+    // A section chosen from what was found: its tab opens (on the next frame, as a clicked tab
+    // does), the filter is emptied, and the section's heading is scrolled to when it is drawn.
+    let goto_id = egui::Id::unique(GOTO);
+    if let Some((to, section)) = goto {
+        *tab = to.to_string();
+        filter.text.clear();
+        ui.data_mut(|d| d.insert_temp(goto_id, (to, section)));
+        ui.ctx().request_repaint();
+    } else if ui.data(|d| d.get_temp::<(&'static str, String)>(goto_id)).is_some_and(|(to, _)| to == shown.as_str()) {
+        // (the page it was for has been drawn: its heading has had its chance)
+        ui.data_mut(|d| d.remove::<(&'static str, String)>(goto_id));
+    }
+    ui.data_mut(|d| d.insert_temp(filter_id, filter));
+}
+
+/// The settings of `tab` as its page draws them, without its title (`slide_preview`: Slideshow
+/// draws its slide preview in the page; off where it is pinned above it).
+fn tab_page(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, tab: &str, slide_preview: bool) {
+    match tab {
+        "import" => import_tab(app, ui, t),
+        "performance" => performance_tab(app, ui, t),
+        "display" => display_tab(app, ui, t),
+        "interface" => interface_tab(app, ui, t),
+        "slideshow" => slideshow_tab(app, ui, t, slide_preview),
+        "faces" => crate::panels::faces::settings_tab(app, ui, t),
+        "denoise" => crate::panels::denoise::settings_tab(app, ui, t),
+        "aidefringe" => crate::panels::aidefringe::settings_tab(app, ui, t),
+        "sync" => sync_tab(app, ui, t),
+        "models" => crate::panels::ai_models::tab(app, ui, t),
+        _ => general_tab(app, ui, t),
+    }
 }
 
 /// The least room in which the page below the pinned preview still scrolls.
@@ -232,6 +312,7 @@ pub(crate) fn blurb(tab: &str) -> &'static str {
         "slideshow" => "Playback, layout, overlays and titles for slideshows, and their export.",
         "faces" => "Find the people in your photos and suggest who they are. It all happens on this computer.",
         "denoise" => "Clean the noise out of raw photos with an AI model that runs on this computer.",
+        "aidefringe" => "Take colour fringes off edges with an AI model that runs on this computer.",
         "models" => "Download, turn on and remove the optional AI models.",
         "sync" => "Keep this library in step with your other devices through your own LightCraft server.",
         _ => "Language, your library, how LightCraft starts, and the editors it hands photos to.",
@@ -253,18 +334,10 @@ pub(crate) fn phone_body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut S
         ui.multiply_opacity(k);
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.data_mut(|d| d.remove::<Card>(card_id()));
-        match tab.as_str() {
-            "general" => general_tab(app, ui, &t),
-            "import" => import_tab(app, ui, &t),
-            "performance" => performance_tab(app, ui, &t),
-            "display" => display_tab(app, ui, &t),
-            "interface" => interface_tab(app, ui, &t),
-            "slideshow" => slideshow_tab(app, ui, &t, true),
-            "faces" => crate::panels::faces::settings_tab(app, ui, &t),
-            "denoise" => crate::panels::denoise::settings_tab(app, ui, &t),
-            "sync" => sync_tab(app, ui, &t),
-            "models" => crate::panels::ai_models::tab(app, ui, &t),
-            _ => list(app, ui, &t, tab),
+        if TABS.iter().any(|(id, _)| *id == tab.as_str()) {
+            tab_page(app, ui, &t, tab.as_str(), true);
+        } else {
+            list(app, ui, &t, tab);
         }
         card_end(ui, &t);
         ui.add_space(12.0);
@@ -603,3 +676,245 @@ pub(crate) const PINNED_PREVIEW_SHARE: f32 = 0.4;
 /// What the section's title and blurb, the preview's heading, the hint under the slide, its Photo /
 /// Intro / Ending choice and the rule under it take around the slide.
 pub(crate) const PINNED_CHROME: f32 = 146.0;
+
+/// Where the section to scroll to is kept between the click on a result and its page being drawn.
+const GOTO: &str = "settings-goto";
+
+/// A section of Settings as the filter knows it: the tab it is on, its heading's English name
+/// (empty for what a tab draws above its first heading) and every piece of text it draws.
+#[derive(Clone)]
+struct Section {
+    tab: &'static str,
+    name: String,
+    texts: Vec<String>,
+}
+
+/// The filter's state between frames: what is typed, and the sections of every tab with their
+/// text, read once for the language, library and display profile they were read in. (What is
+/// typed is kept only from one pass to the next: a pass in which Settings is not drawn loses it.)
+#[derive(Clone, Default)]
+struct Filter {
+    pass: u64,
+    text: String,
+    sections: Option<(String, std::sync::Arc<Vec<Section>>)>,
+}
+
+impl Filter {
+    /// The sections that have every word of `words` (lower case), in the order of the tabs.
+    fn found(&mut self, app: &mut LightcraftApp, words: &str, now: f64) -> Vec<Section> {
+        let of = format!(
+            "{}|{}|{:?}",
+            app.ui.language.code(),
+            app.session.library.as_ref().map(|l| l.dir.display().to_string()).unwrap_or_default(),
+            // (the Display page says which profile is in use)
+            app.renderer.display_id()
+        );
+        let sections = match &self.sections {
+            Some((read_for, sections)) if *read_for == of => sections.clone(),
+            _ => {
+                let sections = std::sync::Arc::new(sections(app, now));
+                self.sections = Some((of, sections.clone()));
+                sections
+            }
+        };
+        sections.iter().filter(|section| section.has(words)).cloned().collect()
+    }
+}
+
+impl Section {
+    /// The name of the section's tab, in the language shown.
+    fn tab_name(&self) -> &'static str {
+        TABS.iter().find(|(id, _)| *id == self.tab).map_or("", |(_, label)| crate::i18n::tr(label))
+    }
+
+    /// Whether the section, with the name of its tab, has every word of `words` (lower case).
+    fn has(&self, words: &str) -> bool {
+        let all = format!("{} {}", self.tab_name(), self.texts.join(" ")).to_lowercase();
+        words.split_whitespace().all(|word| all.contains(word))
+    }
+
+    /// What the section is called in the list of what was found: its tab, then its heading.
+    fn title(&self) -> String {
+        let tab = self.tab_name();
+        if self.name.is_empty() { tab.to_string() } else { format!("{tab} › {}", crate::i18n::tr(&self.name)) }
+    }
+}
+
+/// The key [`sections`] sets in the context it reads the pages in.
+const READING_FOR_FILTER: &str = "settingsReadingForFilter";
+
+/// Whether `ctx` is the context the filter reads the pages in ([`sections`]): a page draws as usual but starts no work
+/// (a render, say) for text nobody sees.
+pub(crate) fn reading_for_filter(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(READING_FOR_FILTER))).unwrap_or(false)
+}
+
+/// Every section of every tab with the text it draws, read by drawing each tab's page once in a
+/// context of its own: nothing of it reaches the screen, the list of widgets or the window's own
+/// memory, and whatever a tab draws is found without a list kept by hand. Drawing a page asks
+/// what opening its tab asks (the smart previews folder, the installed models): the answers the
+/// app keeps (the installed denoise models) are filled as opening the tab fills them, and those a
+/// page keeps in its own context (the smart previews folder, the face models) are asked again.
+/// The pages know they are only being read ([`reading_for_filter`]): the slide preview of
+/// Slideshow is not asked to render, as nothing of it is shown. No setting is
+/// changed by it, as nothing is clicked. What a page does not draw is not found: the choices of
+/// a closed list, tooltips, and rows scrolled out of a list inside a page.
+/// How wide the filter reads a page (about a desktop section's width).
+const FILTER_PAGE_W: f32 = 560.0;
+
+fn sections(app: &mut LightcraftApp, now: f64) -> Vec<Section> {
+    fn texts(shape: &egui::Shape, out: &mut Vec<(f32, String)>) {
+        match shape {
+            egui::Shape::Text(text) => out.push((text.pos.y, text.galley.job.text.clone())),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            _ => {}
+        }
+    }
+    let scratch = egui::Context::default();
+    scratch.data_mut(|d| d.insert_temp(egui::Id::unique(READING_FOR_FILTER), true));
+    crate::theme::install_fonts(&scratch);
+    // (tall enough that no page is cut off: what is outside the screen is not drawn)
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(FILTER_PAGE_W + 32.0, 20_000.0));
+    let mut all = Vec::new();
+    for (tab, _) in TABS {
+        // (on the window's clock: what a page remembers with the time it asked is not left stamped
+        // with another)
+        let input = egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() };
+        let mut output = scratch.run_ui(input, |ui| {
+            ui.set_width(FILTER_PAGE_W);
+            tab_page(app, ui, &Tokens::get(ui.ctx()), tab, true);
+        });
+        // (the font atlas this context made is for no screen: said so, or dropping it is an error)
+        output.textures_delta.clear();
+        // the page's headings, top to bottom, and each text under the last heading above it
+        let mut headings: Vec<(f32, String)> = crate::widgets::take_registry(&scratch)
+            .into_iter()
+            .filter_map(|(id, r)| Some((r.top(), id.strip_prefix("heading:")?.to_string())))
+            .collect();
+        headings.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut drawn = Vec::new();
+        output.shapes.iter().for_each(|clipped| texts(&clipped.shape, &mut drawn));
+        drawn.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut of_tab: Vec<Section> = std::iter::once(String::new())
+            .chain(headings.iter().map(|(_, name)| name.clone()))
+            .map(|name| Section { tab, name, texts: Vec::new() })
+            .collect();
+        for (y, text) in drawn {
+            // (a text counts as under a heading from a little above the heading's own top)
+            let under = headings.iter().take_while(|(top, _)| *top <= y + 1.0).count();
+            if let Some(section) = of_tab.get_mut(under)
+                && !text.trim().is_empty()
+            {
+                section.texts.push(text);
+            }
+        }
+        all.extend(of_tab.into_iter().filter(|section| !section.texts.is_empty()));
+    }
+    all
+}
+
+/// The sections found, each a row to choose (`settingsFound:{tab}:{section}`): its tab and
+/// heading, and under them the first texts of it that have a word of `words`. Gives the section
+/// chosen, by a click, by Return or Space with the focus on it, or (`open_first`) by Return in
+/// the filter, which chooses the first. `focus_first` gives the first row the keyboard focus.
+fn results(ui: &mut egui::Ui, found: &[Section], words: &str, open_first: bool, focus_first: bool) -> Option<(&'static str, String)> {
+    let t = Tokens::get(ui.ctx());
+    if found.is_empty() {
+        ui.add_space(8.0);
+        ui.label(RichText::new(crate::i18n::tr("No setting matches what is typed.")).color(t.text_label));
+        hint(ui, &t, "Try one word, or part of one: the names of tabs and sections, labels and explanations are all looked through.");
+        return None;
+    }
+    let mut chosen = open_first.then(|| found.first().map(|first| (first.tab, first.name.clone()))).flatten();
+    for (place, section) in found.iter().enumerate() {
+        let fill = ui.painter().add(egui::Shape::Noop);
+        let row = ui
+            .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(3.0);
+                ui.add(egui::Label::new(RichText::new(section.title()).font(t.semibold(13.0)).color(t.text)).selectable(false));
+                // (what of it has a word that was typed; its heading is in the line above already)
+                let heading = crate::i18n::tr(&section.name);
+                let with: Vec<&str> = section
+                    .texts
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|text| *text != heading && words.split_whitespace().any(|word| text.to_lowercase().contains(word)))
+                    .take(2)
+                    .collect();
+                for text in with {
+                    ui.add(egui::Label::new(RichText::new(text).size(11.0).color(t.text_dim)).selectable(false).truncate());
+                }
+                ui.add_space(3.0);
+            })
+            .response;
+        if focus_first && place == 0 {
+            row.request_focus();
+        }
+        let around = row.rect.expand2(egui::vec2(6.0, 0.0));
+        if row.hovered() || row.has_focus() {
+            ui.painter().set(fill, egui::Shape::rect_filled(around, egui::CornerRadius::same(4), t.hover));
+        }
+        if row.has_focus() {
+            ui.painter().rect_stroke(around, egui::CornerRadius::same(4), egui::Stroke::new(2.0, t.text), egui::StrokeKind::Inside);
+        }
+        row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, section.title()));
+        register(ui, format!("settingsFound:{}:{}", section.tab, section.name), row.rect);
+        if row.clicked() {
+            chosen = Some((section.tab, section.name.clone()));
+        }
+    }
+    chosen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+
+    /// One pass of the Settings window with the filter holding `text` and Escape pressed, in a ui
+    /// that is disabled (`dialogs::show` does that while a prompt or the library window owns input)
+    /// or not; what the filter holds afterwards.
+    fn text_after_escape(enabled: bool) -> String {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut tab = "general".to_string();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0));
+        let mut pass = |app: &mut LightcraftApp, events: Vec<egui::Event>, enabled: bool| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                if !enabled {
+                    ui.disable();
+                }
+                body(app, ui, &mut tab, 800.0);
+            });
+            output.textures_delta.clear();
+        };
+        let filter_id = egui::Id::unique("settings-filter");
+        // (a pass draws the window, which keeps its filter for the pass after it)
+        pass(&mut app, Vec::new(), true);
+        ctx.data_mut(|d| {
+            let mut kept: Filter = d.get_temp(filter_id).expect("the window keeps its filter");
+            kept.text = "sidecar".into();
+            d.insert_temp(filter_id, kept);
+        });
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        pass(&mut app, vec![escape], enabled);
+        let kept: Filter = ctx.data(|d| d.get_temp(filter_id)).expect("the filter is kept");
+        kept.text
+    }
+
+    #[test]
+    fn escape_empties_the_filter_only_while_the_dialog_owns_the_keys() {
+        assert_eq!(text_after_escape(true), "", "Escape empties what was typed");
+        assert_eq!(text_after_escape(false), "sidecar", "behind a prompt or the library window it is not the dialog's");
+    }
+}

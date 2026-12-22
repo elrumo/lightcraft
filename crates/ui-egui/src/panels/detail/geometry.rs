@@ -291,9 +291,13 @@ struct LoupeAnim {
 /// it runs (a panel sliding) is followed; one that jumps (clicked again) starts over from where the
 /// photo is.
 pub(super) fn animated_rect(ctx: &egui::Context, anim: &mut bool, target: Rect) -> Rect {
-    const SECS: f64 = LOUPE_ZOOM_S;
+    // Reduce motion: no tween, the photo lands at once
+    let secs = f64::from(crate::motion::zoom_tween_seconds(ctx));
     let (shown_id, anim_id) = loupe_ids();
     let now = ctx.input(|i| i.time);
+    if secs <= 0.0 {
+        *anim = false;
+    }
     let r = if *anim {
         let run = ctx.data_mut(|d| {
             let from = d.get_temp::<Rect>(shown_id).unwrap_or(target);
@@ -305,7 +309,7 @@ pub(super) fn animated_rect(ctx: &egui::Context, anim: &mut bool, target: Rect) 
             d.insert_temp(anim_id, run);
             run
         });
-        let k = ((now - run.start) / SECS).clamp(0.0, 1.0) as f32;
+        let k = ((now - run.start) / secs).clamp(0.0, 1.0) as f32;
         if k >= 1.0 {
             *anim = false;
             target

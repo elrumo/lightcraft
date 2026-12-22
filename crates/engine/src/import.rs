@@ -39,16 +39,20 @@ mod commit;
 mod defaults;
 mod files;
 mod job;
+mod reads;
 mod scan;
 mod types;
 
+pub(crate) use commit::start_from_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use commit::workers;
-pub use commit::{batch_size, civil, commit_prepared, system_clock};
+pub use commit::{batch_size, civil, commit_prepared, local_civil, local_instant, system_clock};
 pub use defaults::{
     CameraDefault, DEFAULT_COLOR_NOISE_REDUCTION, ImportDefaults, apply_default_crop, apply_default_look, apply_import_defaults, has_import_look,
     import_defaults,
 };
+#[cfg(test)]
+use files::expand_knowing;
 pub use files::known_hashes;
 pub use files::{
     EXTENSIONS, Expansion, LAUNCH_PROBE_LIMIT, LaunchPath, RAW_EXTENSIONS, accept_list, clean_ignore, expand, expand_report, expand_report_ignoring,
@@ -57,7 +61,8 @@ pub use files::{
 pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
 #[cfg(test)]
 use job::PreparedItem;
-pub use job::{ImportJob, Prepared, candidate_thumb_key, import, import_with};
+pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidate_thumb_key, import, import_with};
+pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledRead, StuckReaders};
 pub(crate) use scan::scan_files;
 pub use scan::{
     ScanInput, ScanOutput, ScanProgress, browse_files, browse_order, browse_path, browse_queue, browse_queue_until, browse_scan, browse_spelling,
@@ -66,10 +71,21 @@ pub use scan::{
 #[cfg(test)]
 use scan::{library_files, library_hashes};
 pub use types::{
-    Duplicate, FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, ImportUprightMode, ImportWarning, ImportWarningCode, Kept, Moved,
-    OnDeleted, Organize,
+    BackupCopy, Duplicate, FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, ImportUprightMode, ImportWarning, ImportWarningCode,
+    Kept, Moved, OnDeleted, Organize, Skipped,
 };
+
+mod listed_folders;
+pub use listed_folders::ListedFolders;
+
+#[cfg(test)]
+#[path = "import/tests_listed_folders.rs"]
+mod tests_listed_folders;
 
 #[cfg(test)]
 #[path = "import/tests_known.rs"]
 mod tests_known;
+
+#[cfg(test)]
+#[path = "import/tests_pool.rs"]
+mod tests_pool;

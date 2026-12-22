@@ -146,7 +146,10 @@ fn main(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             paint(ui.painter(), star, Icon::Star, t.text_dim);
         }
         if resp.clicked() {
-            set(app, &ctx, json!({"rating": if f.rating == i { 0 } else { i }}));
+            // a tap on the chosen star clears the rating filter: with = or ≤ kept, no stars would mean the unrated
+            // photos (upstream's #3417), so the comparison goes back to ≥ with it
+            let patch = if f.rating == i { json!({"rating": 0, "ratingOp": "atLeast"}) } else { json!({"rating": i}) };
+            set(app, &ctx, patch);
         }
     }
     count(ui, t, r, &shown);

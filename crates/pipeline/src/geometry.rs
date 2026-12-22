@@ -40,6 +40,9 @@ pub struct Frame {
     /// `lightcraft_develop::Mask::on_photo`); otherwise they are normalized coordinates of this
     /// frame's transformed image, like spots and the crop.
     pub masks_on_photo: bool,
+    /// Filter of the area downscale ahead of the bilinear resample ([`Frame::sample`]); see
+    /// [`crate::Downscale`].
+    pub downscale: Filter,
 }
 
 /// Where a windowed [`Frame`]'s pixels sit in the full output: its offset and the full output's
@@ -102,6 +105,7 @@ impl Frame {
             view: None,
             expand,
             masks_on_photo: false,
+            downscale: Filter::Mitchell,
         };
         // (with Expand, area past the warped photo is what the fill is for; perspective is kept inside the photo with
         // Constrain Crop, and with the lens profile on too, as before)
@@ -334,8 +338,12 @@ impl Frame {
     pub fn sample_plan(&self, src_w: usize, src_h: usize, w: usize, h: usize) -> SamplePlan {
         let (ow, oh) = if self.orient.swaps_axes() { (src_h, src_w) } else { (src_w, src_h) };
         let crop_px = self.crop.rect_px(self.ow, self.oh);
-        let k = crop_px.width() / w as f64;
-        let prefilter = (k > 1.25).then(|| (((ow as f64 / k).round() as usize).max(1), ((oh as f64 / k).round() as usize).max(1)));
+        // the larger of the two axes' reductions: the prefilter then takes every axis at least as small
+        // as its output needs, so the bilinear pass after it never minifies (and aliases) either one
+        let k = (crop_px.width() / w as f64).max(crop_px.height() / h as f64);
+        // Sharp exports use their selected filter for every downscale; keep smooth previews' threshold.
+        let threshold = if self.downscale == Filter::Lanczos3 { 1.0 } else { 1.25 };
+        let prefilter = (k > threshold).then(|| (((ow as f64 / k).round() as usize).max(1), ((oh as f64 / k).round() as usize).max(1)));
         let (bw, bh) = prefilter.unwrap_or((ow, oh));
         let (sx, sy) = (bw as f64 / ow as f64, bh as f64 / oh as f64);
         let mode = if self.warp.is_some() {
@@ -345,7 +353,7 @@ impl Frame {
         } else {
             SampleMode::Affine(Affine::scale(sx, sy) * self.out_to_oriented(w, h))
         };
-        SamplePlan { ow, oh, prefilter, sx, sy, mode }
+        SamplePlan { ow, oh, prefilter, filter: self.downscale, sx, sy, mode }
     }
 
     /// The part of the source that [`Frame::sample`] of `w × h` reads with `plan`, when it can be bounded and is
@@ -383,7 +391,7 @@ impl Frame {
             Some((pw, ph)) => {
                 // the oriented pixels the prefilter's taps for those reach
                 let span = |n: usize, m: usize, a: usize, b: usize| {
-                    let w = weights(n, m, Filter::Mitchell);
+                    let w = weights(n, m, plan.filter);
                     let taps = w.get(a..b)?;
                     Some((taps.iter().map(|t| t.0).min()?, taps.iter().map(|t| t.0 + t.1.len()).max()?))
                 };
@@ -411,8 +419,8 @@ impl Frame {
             None => {
                 let base = match (plan.prefilter, self.orient) {
                     // (an upright picture is prefiltered from its rows as they are, half floats widened row by row)
-                    (Some((nw, nh)), Orientation::Normal) => std::borrow::Cow::Owned(resize_view(src, nw, nh, Filter::Mitchell)),
-                    (Some((nw, nh)), o) => std::borrow::Cow::Owned(resize(&oriented(src, o), nw, nh, Filter::Mitchell)),
+                    (Some((nw, nh)), Orientation::Normal) => std::borrow::Cow::Owned(resize_view(src, nw, nh, self.downscale)),
+                    (Some((nw, nh)), o) => std::borrow::Cow::Owned(resize(&oriented(src, o), nw, nh, self.downscale)),
                     (None, Orientation::Normal) => src.to_f32(),
                     (None, o) => std::borrow::Cow::Owned(oriented(src, o)),
                 };
@@ -438,7 +446,7 @@ impl Frame {
         let mut bases: Vec<((usize, usize), Rgb32f)> = Vec::new();
         for dims in plans.iter().filter_map(|p| p.1.prefilter) {
             if !bases.iter().any(|b| b.0 == dims) {
-                bases.push((dims, resize(o, dims.0, dims.1, Filter::Mitchell)));
+                bases.push((dims, resize(o, dims.0, dims.1, self.downscale)));
             }
         }
         plans
@@ -452,6 +460,20 @@ impl Frame {
                 frame.sample_base(base, [0.0; 2], plan, t.w, t.h)
             })
             .collect()
+    }
+
+    /// Where [`Frame::sample`] into a `w × h` output reads each plane of an output pixel from, in pixels of
+    /// the `src_w × src_h` source. `None` when its reads are not single source points: a turned source, or
+    /// a prefiltered (downscaled) one.
+    pub fn source_map(&self, src_w: usize, src_h: usize, w: usize, h: usize) -> Option<SourceMap> {
+        if self.orient != Orientation::Normal {
+            return None;
+        }
+        let plan = self.sample_plan(src_w, src_h, w, h);
+        if plan.prefilter.is_some() {
+            return None;
+        }
+        Some(SourceMap { plan, warp: self.warp.clone() })
     }
 
     /// The sampling of [`Frame::sample`] from the oriented, prefiltered source `base`, whose pixel `(0, 0)` is the
@@ -531,14 +553,47 @@ impl MaskMap {
     }
 }
 
+/// Output pixel → the source position each plane is read from ([`Frame::source_map`]).
+#[derive(Clone, Debug)]
+pub struct SourceMap {
+    plan: SamplePlan,
+    warp: Option<Warp>,
+}
+
+impl SourceMap {
+    /// Where plane `ch` of output pixel `(x, y)` is read from, in source pixels (pixel centres at `.5`);
+    /// `None` where the output shows no photo.
+    pub fn at(&self, x: usize, y: usize, ch: usize) -> Option<Point> {
+        let centre = Point::new(x as f64 + 0.5, y as f64 + 0.5);
+        let (sx, sy) = (self.plan.sx, self.plan.sy);
+        match (&self.plan.mode, self.warp.as_ref()) {
+            (SampleMode::Copy, _) => Some(centre),
+            (SampleMode::Warp(o2t), Some(wp)) => {
+                let (c, g) = wp.frame(o2t, x, y)?;
+                let q = if ch != 1 && wp.per_channel() { wp.corrected_to_source(c, ch) } else { g };
+                Some(Point::new(q.x * sx, q.y * sy))
+            }
+            (SampleMode::Warp(o2t), None) => Some((Affine::scale(sx, sy) * *o2t).apply(centre)),
+            (SampleMode::Affine(xf), _) => Some(xf.apply(centre)),
+        }
+    }
+
+    /// Whether every plane of every pixel is read from the same pixel of the source.
+    pub fn is_identity(&self) -> bool {
+        matches!(self.plan.mode, SampleMode::Copy)
+    }
+}
+
 /// How a render resamples its source (see [`Frame::sample_plan`]).
 #[derive(Clone, Debug)]
 pub struct SamplePlan {
     /// Oriented source size.
     pub ow: usize,
     pub oh: usize,
-    /// Size of the Mitchell prefilter (area downscale before the bilinear resample), if any.
+    /// Size of the prefilter ([`Frame::downscale`]: area downscale before the bilinear resample), if any.
     pub prefilter: Option<(usize, usize)>,
+    /// The prefilter's filter ([`Frame::downscale`]), which a [`SourceCut`] makes its taps with too.
+    pub filter: Filter,
     /// Oriented-source px → prefiltered px.
     pub sx: f64,
     pub sy: f64,
@@ -620,12 +675,7 @@ impl SourceCut {
     fn taps(&self, plan: &SamplePlan, from: [usize; 2]) -> Option<[Vec<(usize, Vec<f32>)>; 2]> {
         let (pw, ph) = plan.prefilter?;
         let part = |n: usize, m: usize, a: usize, b: usize, from: usize| {
-            weights(n, m, Filter::Mitchell)
-                .into_iter()
-                .skip(a)
-                .take(b.saturating_sub(a))
-                .map(|(lo, w)| (lo.saturating_sub(from), w))
-                .collect::<Vec<_>>()
+            weights(n, m, plan.filter).into_iter().skip(a).take(b.saturating_sub(a)).map(|(lo, w)| (lo.saturating_sub(from), w)).collect::<Vec<_>>()
         };
         Some([part(plan.ow, pw, self.base[0], self.base[2], from[0]), part(plan.oh, ph, self.base[1], self.base[3], from[1])])
     }
@@ -727,6 +777,24 @@ mod tests {
         let p = m.apply(Point::new(150.0, 100.0));
         assert!((p.x - 0.5).abs() < 1e-9 && (p.y - 0.5).abs() < 1e-9);
         assert!((f.px_per_long(300) - 300.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sharp_downscale_filters_mild_reductions_and_native_size_stays_identical() {
+        let src = Rgb32f::from_fn(100, 100, |x, y| [((x + y) % 2) as f32; 3]);
+        for filter in [Filter::Mitchell, Filter::Lanczos3] {
+            let mut f = Frame::new(100, 100, &DevelopSettings::default(), true);
+            f.downscale = filter;
+            let edge = if filter == Filter::Lanczos3 { 90 } else { 70 };
+            assert_eq!(f.sample_plan(100, 100, edge, edge).prefilter, Some((edge, edge)));
+            assert_eq!(f.sample(&src, edge, edge).data, resize(&src, edge, edge, filter).data);
+            if filter == Filter::Mitchell {
+                assert_eq!(f.sample_plan(100, 100, 90, 90).prefilter, None);
+            }
+            assert_eq!(f.sample_plan(100, 100, 100, 100).prefilter, None);
+            assert_eq!(f.sample(&src, 100, 100).data, src.data);
+            assert_eq!(f.sample_plan(100, 100, 110, 110).prefilter, None);
+        }
     }
 
     #[test]

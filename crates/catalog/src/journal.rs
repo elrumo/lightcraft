@@ -48,7 +48,9 @@
 //! # Format versions
 //!
 //! The snapshot's `version` is the catalog format, and it covers the log beside it: the log has
-//! no header of its own, and is only ever appended to under a snapshot of this build's format.
+//! no header of its own, and is appended to under a snapshot of this build's format. (Except
+//! for a library left in an older format because its files could not be kept or its upgrade
+//! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -74,6 +76,7 @@
 //! | 19 | layer styles (this fork): a layer's border, shadow, rounded corners and effect | `ExposureLayer.style` (an older build would drop it and sync the layer back plain) |
 //! | 20 | layer subjects and names (this fork): what covers a layer behind the subject (the people, or objects chosen with taps) and a layer's own name | `ExposureLayer.subject`, `ExposureLayer.name` (an older build would drop them and sync the layer back behind the whole subject, unnamed) |
 //! | 21 | layer groups (this fork): a group's header and the layers in it | `ExposureLayer.group`, `ExposureLayer.parent` (an older build would draw a header as a photo that is gone and sync the layers back in no group) |
+//! | 22 | upstream's formats 14 and 15, merged into this fork: bursts arranged by hand in Assisted Culling; the denoiser chosen per photo | `Analysis.rank`, `DevelopSettings.enhance.denoise_model` (an older build would drop them and sync the photo back without them; a library of an older format gets its denoise edits pinned to the model it used when it is upgraded). Upstream's own files of formats 14 and 15 open too: every field they add is `#[serde(default)]` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -85,7 +88,29 @@
 //! - **Opening an older format upgrades it**: right after loading, [`Journal::open`] writes a
 //!   snapshot in this build's format (also for a new library), before anything is appended — so a
 //!   library is never a mix, and older builds refuse it from then on instead of reading part of it.
-//!   [`LoadReport::upgraded_from`] says when that happened.
+//!   (Except where the upgrade can't be written or its files can't be kept: see the next rule.)
+//!   [`LoadReport::upgraded_from`] says when the upgrade happened at open.
+//! - **An upgrade keeps what it replaces**: older builds can't read the upgraded library, so the
+//!   files it was are first kept beside it as `catalog.snap.v<format>-<seq>` and
+//!   `catalog.log.v<format>-<seq>` (`seq`: the last change they hold), byte for byte
+//!   ([`LoadReport::kept`]; a damaged log is kept under its own name instead, as it always was).
+//!   A file already there under one of the names above is never replaced or removed (a library
+//!   restored from an older backup can reach the same format and change as a set kept before):
+//!   other bytes make both names end `-2` (then `-3`, … up to 100 sets, then the upgrade is
+//!   refused), the same bytes are the copy already. Put back under
+//!   their own names, they are the library as the older build left it (what a later snapshot
+//!   keeps is the library as it was at open: a torn tail already cut, and what a session of this
+//!   build appended while it stayed in its old format, which an older build may refuse). They stay unless the
+//!   library on disk is known to be in its old format still: an upgrade at open that did not
+//!   happen leaves none of the copies it wrote (one that was there before stays), and one that was written keeps its copy whatever fails after it.
+//!   Nothing removes them afterwards: they are the user's to delete. (Not where the store says
+//!   there is no going back, [`Store::keeps_replaced_formats`].) A library left in its old format
+//!   at open (its files couldn't be kept, or the upgrade couldn't be written) is upgraded by a
+//!   later snapshot (compaction, or closing), which first keeps the files as they were at open
+//!   (the snapshot, and the log up to where it ended then) and is not written when it can't. Those
+//!   files stay even if that snapshot then fails and the library is still in its old format.
+//!   Until the new snapshot is written, ops carrying a denoiser pin use a journal tag older
+//!   builds refuse. Otherwise they would accept the op and silently drop the new field.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -103,15 +128,15 @@ pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 22;
 
 /// The newest catalog format a sync peer must understand: what a server says it keeps (`format` of
 /// [`crate::sync::proto::Ops`]), which a device compares with its own before it sends changes. It moves with [`VERSION`]
 /// for a new op or field, which go over the sync protocol, and not for a change to how a file is written: v13 only
 /// changed `catalog.snap`, so it stayed 12 (a server saying 13 would have made every device of v12 stop sending);
 /// v14's `Photo.origin` goes over the protocol, so it is 14; v15's mask, lens and Lens Blur fields do too, so it is
-/// 15 (its shared grid table is only in `catalog.snap`); v16's text and behind-the-subject layers do too, v17's shape and drawing layers, v18's type options, v19's layer styles, v20's layer subjects and names and v21's layer groups, so it is 21.
-pub const SYNC_VERSION: u32 = 21;
+/// 15 (its shared grid table is only in `catalog.snap`); v16's text and behind-the-subject layers do too, v17's shape and drawing layers, v18's type options, v19's layer styles, v20's layer subjects and names, v21's layer groups and v22's burst ranks and denoiser pins, so it is 22.
+pub const SYNC_VERSION: u32 = 22;
 
 /// How far into `catalog.snap` its header may reach: `"catalog":` comes after the develop defaults (a few KB).
 pub(crate) const HEADER_BYTES: usize = 64 << 10;
@@ -136,6 +161,29 @@ impl Default for SnapshotPolicy {
         SnapshotPolicy { max_records: 2000, max_bytes: 16 << 20 }
     }
 }
+
+/// How much an upgrade to this build's format is needed (see [`Journal::upgrade`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Upgrade {
+    /// The library may go on as it is if it can't be upgraded now.
+    May,
+    /// The library can't be used as it is: its damaged log would be appended to after the damage,
+    /// so the snapshot must also have replaced that log.
+    Repair,
+}
+
+/// The files kept for one upgrade (see [`Journal::keep_replaced`]).
+#[derive(Default)]
+struct Kept {
+    /// All of them: the snapshot, then the log.
+    names: Vec<String>,
+    /// Those this attempt wrote. The others were there already, byte for byte the same.
+    created: Vec<String>,
+}
+
+/// How many sets of kept files with the same format and change can stand side by side before a
+/// further one is refused (an upgrade that can't keep its files is not done).
+const MAX_KEPT_COPIES: u32 = 100;
 
 /// What happened while loading.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -162,6 +210,13 @@ pub struct LoadReport {
     pub upgraded_from: Option<u32>,
     /// What [`Catalog::repair`] changed in a damaged snapshot (empty for a sound one).
     pub repaired: Vec<String>,
+    /// The files that upgrade replaced, kept beside the library under these names (the snapshot,
+    /// then the log; a file there was none of has no copy).
+    pub kept: Vec<String>,
+    /// The store keeps the files an upgrade replaces ([`Store::keeps_replaced_formats`]): a
+    /// store that doesn't (the browser's) has no copy of the library as it was, whatever else it
+    /// set aside (a damaged log).
+    pub kept_files: bool,
 }
 
 /// Where persistence time goes (reported by `library.info` → `persistence`; printed to stderr
@@ -228,6 +283,21 @@ pub struct Journal {
     /// `seq` of the last durable op.
     seq: u64,
     snapshot_seq: u64,
+    /// The snapshot in the store is still in an older format (`Some(format)`): the library was
+    /// not upgraded at open, because its files could not be kept or the upgrade could not be
+    /// written. A later snapshot (a compaction, or closing) writes the upgrade then,
+    /// and keeps the files first ([`Journal::keep_before_upgrade`]).
+    behind: Option<u32>,
+    /// What the library was at open while `behind` is set: the `seq` its files held and the
+    /// length of its log. Appends only add to the log after that, so the first `log_len` bytes
+    /// and the snapshot are the library as this session opened it, whatever is appended
+    /// meanwhile (an earlier session of this build may have appended already, while the library
+    /// stayed in its old format: that is in them, and an older build may refuse it).
+    behind_at: (u64, u64),
+    /// The files [`Journal::keep_before_upgrade`] kept for a snapshot that is not written yet,
+    /// and, once that snapshot is, the names for [`Journal::take_kept`].
+    kept_pending: Option<Vec<String>>,
+    kept_written: Vec<String>,
     log_records: u64,
     log_bytes: u64,
     pub policy: SnapshotPolicy,
@@ -281,9 +351,31 @@ fn io(e: std::io::Error) -> CatalogError {
 
 /// One log line (without the newline) for op number `seq`.
 pub fn encode_record(seq: u64, op: &Op) -> String {
-    let body = serde_json::to_string(op).unwrap_or_default();
+    record(seq, serde_json::to_string(op).unwrap_or_default())
+}
+
+fn record(seq: u64, body: String) -> String {
     let crc = crc32fast::hash(body.as_bytes());
     format!("{{\"seq\":{seq},\"crc\":{crc},\"op\":{body}}}")
+}
+
+/// A log-only tag for an edit whose snapshot does not yet protect its denoiser pin.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+enum ProtectedOp<T> {
+    PinnedDenoise { change: T },
+}
+
+fn has_denoiser_pin(op: &Op) -> bool {
+    match op {
+        Op::AddPhoto { photo } => photo.settings_holders().any(|s| s.enhance.denoise_model.is_some()),
+        Op::SetDevelop { settings, .. } => settings.enhance.denoise_model.is_some(),
+        Op::SetVersions { versions, .. } => versions.iter().any(|v| v.settings.enhance.denoise_model.is_some()),
+        Op::SetHistory { history, .. } => history.iter().any(|h| h.settings.enhance.denoise_model.is_some()),
+        Op::PushHistory { step, .. } => step.settings.enhance.denoise_model.is_some(),
+        Op::Batch { ops } => ops.iter().any(has_denoiser_pin),
+        _ => false,
+    }
 }
 
 /// Parse one log line (without the newline). `None` if it's malformed, the CRC doesn't match, or
@@ -317,7 +409,7 @@ fn decode_line(line: &str) -> Line {
     if crc32fast::hash(body.as_bytes()) != crc {
         return Line::Bad;
     }
-    match serde_json::from_str(body) {
+    match serde_json::from_str(body).or_else(|_| serde_json::from_str(body).map(|ProtectedOp::PinnedDenoise { change }| change)) {
         Ok(op) => Line::Record(seq, op),
         Err(_) => Line::Newer(seq),
     }
@@ -592,19 +684,49 @@ impl Journal {
     }
 
     /// Open (or create) the catalog in `store`: load the snapshot, replay the log, repair a torn
-    /// tail. Fails only if the snapshot itself is unreadable (then nothing is modified).
+    /// tail. Fails if the snapshot is unreadable or a newer LightCraft's (then nothing is
+    /// modified), or if the library is in an older format and its damaged log can't be replaced,
+    /// its snapshot can't be kept, or it can't be told whether its upgrade was written (see the
+    /// module docs → *Format versions*).
+    /// When unassigned denoise edits in an old library need their previous global model,
+    /// use [`Self::open_with_legacy_denoise`] to supply it.
+    pub fn open(store: Box<dyn Store>) -> Result<(Journal, Catalog, LoadReport)> {
+        Self::open_with_legacy_denoise(store, || Err(CatalogError::Invalid("opening this older library requires its previous denoise model".into())))
+    }
+
+    /// Open a library with access to the previous globally selected denoiser. The resolver
+    /// runs only if an older catalog holds denoise settings that need that model's identity.
+    /// The pins are written in the same snapshot as the format upgrade and add no history.
+    pub fn open_with_legacy_denoise(
+        store: Box<dyn Store>,
+        resolve: impl FnOnce() -> Result<lightcraft_develop::DenoiseModelPin>,
+    ) -> Result<(Journal, Catalog, LoadReport)> {
+        Self::open_resolving(store, || resolve().map(Some))
+    }
+
+    /// Open a library leaving an older library's denoise edits without a model: what a sync server does, which has
+    /// no denoise models to name (the devices pin their own copies when they upgrade theirs).
+    pub fn open_unpinned(store: Box<dyn Store>) -> Result<(Journal, Catalog, LoadReport)> {
+        Self::open_resolving(store, || Ok(None))
+    }
+
+    /// [`Self::open_with_legacy_denoise`], with a resolver that may give no model (then nothing is pinned).
     #[allow(clippy::cognitive_complexity)] // Fork code that predates the lint; split it when it is next reworked.
-    pub fn open(mut store: Box<dyn Store>) -> Result<(Journal, Catalog, LoadReport)> {
+    fn open_resolving(
+        mut store: Box<dyn Store>,
+        resolve: impl FnOnce() -> Result<Option<lightcraft_develop::DenoiseModelPin>>,
+    ) -> Result<(Journal, Catalog, LoadReport)> {
         let mut report = LoadReport::default();
         // a big snapshot is read in pieces by the threads that parse them; anything unusual about it, and it is read whole
         let pieces = Self::read_in_pieces(store.as_ref());
-        let snap = if pieces.is_some() { None } else { store.read(SNAPSHOT).map_err(io)? };
+        let mut snap = if pieces.is_some() { None } else { store.read(SNAPSHOT).map_err(io)? };
         let log = store.read(LOG).map_err(io)?;
         report.created = snap.is_none() && pieces.is_none() && log.is_none();
-        let loaded = match (pieces, snap) {
+        report.kept_files = store.keeps_replaced_formats();
+        let loaded = match (pieces, snap.as_deref()) {
             (Some((s, version)), _) => Some((s, version, false)),
             (None, Some(bytes)) => {
-                let (s, version) = read_whole(&bytes)?;
+                let (s, version) = read_whole(bytes)?;
                 Some((s, version, true))
             }
             (None, None) => None,
@@ -629,6 +751,10 @@ impl Journal {
             store,
             seq: snapshot_seq,
             snapshot_seq,
+            behind: None,
+            behind_at: (0, 0),
+            kept_pending: None,
+            kept_written: Vec::new(),
             log_records: 0,
             log_bytes: 0,
             policy: SnapshotPolicy::default(),
@@ -682,7 +808,9 @@ impl Journal {
                     report.stale += 1;
                 }
                 Some((seq, op)) if j.seq.checked_add(1) == Some(seq) => {
-                    if catalog.apply(op).is_err() {
+                    // (a batch that was only partly taken back when it was applied is logged as it was: replaying it is
+                    // not damage, see `Catalog::replay_op`)
+                    if catalog.replay_op(op).is_err() {
                         report.failed += 1;
                     } else {
                         report.replayed += 1;
@@ -717,12 +845,30 @@ impl Journal {
         j.index = index;
         j.floor = first.map_or(j.snapshot_seq, |f| f.saturating_sub(1).min(j.snapshot_seq));
 
+        // An older (or snapshot-less) library is brought to this build's format before anything
+        // is appended: a snapshot in this format makes older builds refuse the library instead
+        // of misreading ops or dropping fields they don't know.
+        let older = (!report.created && snapshot_version != Some(VERSION)).then(|| snapshot_version.unwrap_or(0));
+        if older.is_some() {
+            catalog.pin_legacy_denoise(resolve)?;
+            // (a snapshot read in pieces is read whole once more, to be kept byte for byte before the upgrade)
+            if snap.is_none() && snapshot_version.is_some() {
+                snap = j.store.read(SNAPSHOT).map_err(io)?;
+            }
+        }
         if let Some(at) = damaged_at {
             let name = format!("{LOG}.damaged-{}", j.seq);
             j.store.write_atomic(&name, &log).map_err(io)?;
             log::warn!("catalog log damaged at byte {at}; kept as {name}; state recovered up to op {}", j.seq);
             report.damaged = Some(name);
-            j.snapshot(&catalog)?;
+            match older {
+                // (its log goes either way: the snapshot it was is kept like any other upgrade's)
+                Some(from) => {
+                    report.kept = j.upgrade(&catalog, from, snap.as_deref(), &[], Upgrade::Repair)?.unwrap_or_default();
+                    report.upgraded_from = Some(from);
+                }
+                None => j.snapshot(&catalog)?,
+            }
         } else {
             if good_end < log.len() {
                 report.torn_bytes = (log.len() - good_end) as u64;
@@ -736,9 +882,6 @@ impl Journal {
                 j.log_bytes = good_end as u64;
             }
         }
-        // Bring an older (or new, or snapshot-less) library to this version's format before
-        // anything is appended: a snapshot in this format makes older builds refuse the library
-        // instead of misreading ops or dropping fields they don't know.
         // (`saved`: catalog.snap now holds the catalog loaded, repairs included, in this format; a damaged log's
         // snapshot above failed the open if it wasn't written)
         let saved = if report.created {
@@ -748,24 +891,26 @@ impl Journal {
                 Ok(()) => true,
                 Err(e) => {
                     log::warn!("catalog: can't write the new library's snapshot: {e}");
+                    // Until its first snapshot is durable, even a new library is log-only.
+                    j.behind = Some(0);
                     false
                 }
             }
-        } else if report.damaged.is_none() && snapshot_version != Some(VERSION) {
-            report.upgraded_from = Some(snapshot_version.unwrap_or(0));
-            match j.snapshot(&catalog) {
-                Ok(()) => {
-                    if let Some(v) = report.upgraded_from {
-                        log::info!("catalog: upgraded from format v{v} to v{VERSION}");
-                    }
-                    true
-                }
-                // nothing lost: the old files are intact and still load; retried on next open (and by the next
-                // snapshot, closing included: `saved_revision` stays unknown)
-                Err(e) => {
-                    log::warn!("catalog: can't write the format v{VERSION} snapshot: {e}");
-                    false
-                }
+        } else if let (Some(from), None) = (older, &report.damaged) {
+            // The library may go on as it is when it can't be upgraded now (the next open tries
+            // again). Appends are not refused meanwhile: refusing them would leave a library
+            // whose files can't be copied (little room left) unable to save anything. What is
+            // appended is this build's ops; the files kept when a later snapshot upgrades it are
+            // the library as it is here (`behind_at`), which an older build reads.
+            if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, Upgrade::May)? {
+                report.upgraded_from = Some(from);
+                report.kept = kept;
+                // (a snapshot that reported a failure but landed all the same leaves this unknown)
+                j.saved_revision.is_some()
+            } else {
+                j.behind = Some(from);
+                j.behind_at = (j.seq, j.log_bytes);
+                false
             }
         } else {
             report.damaged.is_some() || report.repaired.is_empty()
@@ -773,6 +918,186 @@ impl Journal {
         catalog.set_revision(0);
         j.saved_revision = saved.then_some(0);
         Ok((j, catalog, report))
+    }
+
+    /// Bring a library in format `from` to this build's: keep the files it was (`snap` and `log`,
+    /// see [`Journal::keep_replaced`]), then write the snapshot. `Some`: upgraded, with the names
+    /// of the files kept. `None` (only with [`Upgrade::May`]): not upgraded, and as it was, with
+    /// nothing kept. Otherwise that is an error: the library can't be used as it is.
+    ///
+    /// The kept files stay unless the library on disk is known to be in its old format still:
+    /// also when the snapshot was committed and something after it failed (emptying the log),
+    /// and when what is on disk can't be read to say.
+    fn upgrade(&mut self, catalog: &Catalog, from: u32, snap: Option<&[u8]>, log: &[u8], how: Upgrade) -> Result<Option<Vec<String>>> {
+        let refused = |what: &str, e: String| CatalogError::Io(format!("the library is in an older format (v{from}) and {what}: {e}"));
+        let kept = match self.keep_replaced(from, snap, log) {
+            Ok(kept) => kept,
+            Err(e) if how == Upgrade::May => {
+                // not upgraded without its way back: it opens as it is; retried on next open
+                log::warn!("catalog: can't keep the format v{from} files, so the library is not upgraded: {e}");
+                return Ok(None);
+            }
+            Err(e) => return Err(refused("its files can't be kept before it is upgraded", e.to_string())),
+        };
+        if let Err(e) = self.snapshot(catalog) {
+            match self.on_disk_version() {
+                // Committed all the same (the log could not be emptied): the library is upgraded,
+                // and its way back stays. Its log's records are in the snapshot and are passed
+                // over when it is read. Not so a damaged log, which would be appended to after
+                // its damage: the next open has to deal with it first.
+                Some(Some(VERSION)) if how != Upgrade::Repair => log::warn!("catalog: upgraded to format v{VERSION}, but: {e}"),
+                Some(Some(VERSION)) => return Err(refused("was upgraded, but its damaged log is still in place", e.to_string())),
+                // what is on disk can't be read to say: the way back stays
+                None => return Err(refused("it can't be told whether its upgrade was written", e.to_string())),
+                // Nothing lost: the old files are intact and still load. No copy of them from this
+                // attempt stays: there is nothing to go back from.
+                Some(_) => {
+                    self.forget_kept(&kept.created);
+                    if how != Upgrade::May {
+                        return Err(refused("can't be upgraded", e.to_string()));
+                    }
+                    log::warn!("catalog: can't write the format v{VERSION} snapshot: {e}");
+                    return Ok(None);
+                }
+            }
+        }
+        log::info!("catalog: upgraded from format v{from} to v{VERSION}; the files it was are kept as {:?}", kept.names);
+        Ok(Some(kept.names))
+    }
+
+    /// The format of the snapshot in the store: `Some(None)` where there is none, `None` where
+    /// it can't be read to say.
+    fn on_disk_version(&mut self) -> Option<Option<u32>> {
+        match self.store.read(SNAPSHOT) {
+            Ok(None) => Some(None),
+            Ok(Some(bytes)) => snap_header(&bytes).ok().map(|h| Some(h.version)),
+            Err(_) => None,
+        }
+    }
+
+    /// Keep the files of a library in format `from` before an upgrade replaces them: `snap` and
+    /// `log` as they were read, under names that say their format and the last change they hold.
+    /// Returns the names (none where the store keeps none). All or nothing: on an error, what
+    /// this call wrote is removed again.
+    ///
+    /// A file that is in the way is never replaced or removed: a library restored from an older
+    /// backup can reach the same format and change as a set kept before, with other bytes. The
+    /// names then end `-2`, `-3`, … (for both files alike), the first that holds nothing, or
+    /// these very bytes (that file is reused, and is not this call's to remove).
+    fn keep_replaced(&mut self, from: u32, snap: Option<&[u8]>, log: &[u8]) -> std::io::Result<Kept> {
+        let mut kept = Kept::default();
+        if !self.store.keeps_replaced_formats() {
+            return Ok(kept);
+        }
+        let seq = self.seq;
+        let files: Vec<(&str, &[u8])> =
+            [(SNAPSHOT, snap), (LOG, (!log.is_empty()).then_some(log))].into_iter().filter_map(|(name, bytes)| Some((name, bytes?))).collect();
+        // (nothing is written until every name of the set is known to be free or ours)
+        let mut plan: Vec<(String, &[u8], bool)> = Vec::new();
+        'sets: for copy in 1..=MAX_KEPT_COPIES {
+            plan.clear();
+            for &(name, bytes) in &files {
+                let name = if copy == 1 { format!("{name}.v{from}-{seq}") } else { format!("{name}.v{from}-{seq}-{copy}") };
+                match self.store.read(&name)? {
+                    None => plan.push((name, bytes, true)),
+                    Some(there) if there == bytes => plan.push((name, bytes, false)),
+                    Some(_) => continue 'sets,
+                }
+            }
+            break;
+        }
+        if plan.len() != files.len() {
+            return Err(std::io::Error::other(format!("{MAX_KEPT_COPIES} sets of files kept as format v{from} at change {seq} are in the way")));
+        }
+        for (name, bytes, write) in plan {
+            if write {
+                if let Err(e) = self.store.write_atomic(&name, bytes) {
+                    // (a write that says it failed may have landed all the same, a network share that
+                    // dropped its answer: the name was free, so what is there now is this call's)
+                    kept.created.push(name);
+                    self.forget_kept(&kept.created);
+                    return Err(e);
+                }
+                kept.created.push(name.clone());
+            }
+            kept.names.push(name);
+        }
+        Ok(kept)
+    }
+
+    /// Remove kept files that keep nothing (the upgrade they were for did not happen): only
+    /// those a call of [`Journal::keep_replaced`] wrote, never one that was there before.
+    fn forget_kept(&mut self, created: &[String]) {
+        for name in created {
+            if let Err(e) = self.store.remove(name) {
+                log::warn!("catalog: can't remove {name}: {e}");
+            }
+        }
+    }
+
+    /// A library that was left in an older format at open (see `behind`) keeps its files, as
+    /// they were then, before a snapshot upgrades it: the snapshot as it is (nothing writes it
+    /// until the upgrade) and the log up to its length at open (what was appended since is this
+    /// build's, which an older build may refuse). The names are those the open would have kept
+    /// them under (a name taken since ends `-2`, … as there), so files kept for an upgrade that
+    /// did not land are not left behind under other names. Kept once: when a snapshot failed and is tried again, they stay as they are
+    /// (the failed one may have landed all the same, and the snapshot is then no longer what
+    /// could be kept). A snapshot that is already in this build's format (that landed after its
+    /// files were kept, or before them, reporting a failure) is the upgrade done, with nothing
+    /// to keep. An error means they could not be kept (or read): the snapshot is not written, so
+    /// the library stays as it was, with its way back.
+    fn keep_before_upgrade(&mut self) -> Result<()> {
+        let Some(from) = self.behind else { return Ok(()) };
+        if self.kept_pending.is_some() {
+            return Ok(());
+        }
+        let snap = self.store.read(SNAPSHOT).map_err(io)?;
+        if let Some(bytes) = snap.as_deref() {
+            match snap_header(bytes).ok().map(|h| h.version) {
+                Some(v) if v == from => {}
+                // the upgrade is written already: the snapshot after it is a plain one
+                Some(VERSION) => {
+                    self.upgraded_later();
+                    return Ok(());
+                }
+                _ => return Err(CatalogError::Io(format!("the snapshot is no longer in format v{from}, and can't be kept as it was"))),
+            }
+        }
+        let mut log = self.store.read(LOG).map_err(io)?.unwrap_or_default();
+        let (seq, log_len) = self.behind_at;
+        log.truncate(usize::try_from(log_len).unwrap_or(usize::MAX));
+        let at = std::mem::replace(&mut self.seq, seq);
+        let kept = self.keep_replaced(from, snap.as_deref(), &log);
+        self.seq = at;
+        let kept = kept.map_err(io)?;
+        log::info!("catalog: the files of format v{from} are kept as {:?} before the upgrade", kept.names);
+        self.kept_pending = Some(kept.names);
+        Ok(())
+    }
+
+    /// The snapshot that upgrades a library left behind is durable: the files kept for it are
+    /// now the library's way back, for [`Journal::take_kept`] to tell.
+    fn upgraded_later(&mut self) {
+        self.behind = None;
+        if let Some(kept) = self.kept_pending.take() {
+            self.kept_written.extend(kept);
+        }
+    }
+
+    /// A snapshot reported a failure: one that landed all the same (a share that dropped its answer) and is in this
+    /// build's format did the upgrade, so the files kept for it are the way back now, to be told without waiting for
+    /// a later snapshot that succeeds.
+    fn upgraded_despite_error(&mut self) {
+        if self.behind.is_some() && self.on_disk_version() == Some(Some(VERSION)) {
+            self.upgraded_later();
+        }
+    }
+
+    /// The files a snapshot kept when it upgraded a library that was left in an older format at
+    /// open (see `behind`), once, after it was written: [`LoadReport::kept`] has only what the
+    /// open kept. Empty when there are none.
+    pub fn take_kept(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.kept_written)
     }
 
     /// Append ops (already applied to the live catalog) durably, in order.
@@ -789,7 +1114,12 @@ impl Journal {
             if (self.log_records + i as u64).is_multiple_of(INDEX_STEP) {
                 indexed.push((seq, self.log_bytes + buf.len() as u64));
             }
-            buf.push_str(&encode_record(seq, op));
+            let line = if self.behind.is_some() && has_denoiser_pin(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::PinnedDenoise { change: op }).unwrap_or_default())
+            } else {
+                encode_record(seq, op)
+            };
+            buf.push_str(&line);
             buf.push('\n');
         }
         if self.tail_dirty {
@@ -854,10 +1184,17 @@ impl Journal {
         }
         let t0 = web_time::Instant::now();
         let seq = self.seq.checked_add(unlogged).ok_or_else(|| CatalogError::Corrupt(format!("{SNAPSHOT}: op counter overflow")))?;
+        if let Err(e) = self.keep_before_upgrade() {
+            // not upgraded without its way back; try again later like any failed snapshot
+            self.stats.failed_snapshots += 1;
+            self.retry_at_records = self.log_records + self.policy.max_records;
+            return Err(e);
+        }
         let mut timing = match write_snapshot(self.store.as_mut(), seq, catalog) {
             Ok(t) => t,
             Err(e) => {
                 // nothing lost (the log is whole); don't retry on every append
+                self.upgraded_despite_error();
                 self.stats.failed_snapshots += 1;
                 self.retry_at_records = self.log_records + self.policy.max_records;
                 return Err(io(e));
@@ -867,6 +1204,7 @@ impl Journal {
         self.seq = seq;
         self.snapshot_seq = seq;
         self.saved_revision = Some(catalog.revision);
+        self.upgraded_later();
         let t2 = web_time::Instant::now();
         let kept = if keep_bytes == 0 { Vec::new() } else { self.log_tail(keep_bytes) };
         // A crash here leaves old records in the log; they are skipped by seq on load.
@@ -912,6 +1250,11 @@ impl Journal {
             return Ok(());
         }
         let t0 = web_time::Instant::now();
+        if let Err(e) = self.keep_before_upgrade() {
+            self.stats.failed_snapshots += 1;
+            self.retry_at_records = self.log_records + self.policy.max_records;
+            return Err(e);
+        }
         let Some(mut writer) = self.store.background_writer() else { return self.snapshot(catalog) };
         let copy = catalog.clone();
         let (seq, revision) = (self.seq, catalog.revision);
@@ -973,6 +1316,7 @@ impl Journal {
             Ok(t) => t,
             Err(e) => {
                 // the log still holds every record: nothing lost, retry later
+                self.upgraded_despite_error();
                 self.stats.failed_snapshots += 1;
                 self.retry_at_records = self.log_records + self.policy.max_records;
                 log::error!("catalog: background snapshot failed: {e}");
@@ -984,6 +1328,7 @@ impl Journal {
         let t1 = web_time::Instant::now();
         self.snapshot_seq = p.seq;
         self.saved_revision = Some(p.revision);
+        self.upgraded_later();
         if let Err(e) = self.store.write_atomic(LOG, &p.tail) {
             // the log stays whole (stale records are skipped on load); compact again later
             self.retry_at_records = self.log_records + self.policy.max_records;

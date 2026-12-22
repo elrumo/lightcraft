@@ -22,9 +22,20 @@ pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
 /// The window at the size it was last used at, zoomed if it was (`window`), or at the usual size
 /// when nothing is remembered. A zoomed window is given the size it goes back to. Where it
 /// opens is the system's to say.
-pub(crate) fn as_remembered(builder: egui::ViewportBuilder, window: Option<lightcraft_ui_egui::window_place::WindowPlace>) -> egui::ViewportBuilder {
+///
+/// Windows: a window built maximized could open covering half the screen while
+/// the system took it for maximized, so there (`maximize_later`) it is built at its size and
+/// maximized once it shows ([`lightcraft_ui_egui::window_place::StartPlace`]).
+pub(crate) fn as_remembered(
+    builder: egui::ViewportBuilder,
+    window: Option<lightcraft_ui_egui::window_place::WindowPlace>,
+    maximize_later: bool,
+) -> egui::ViewportBuilder {
     let builder = builder.with_inner_size(window.map_or(lightcraft_ui_egui::window_place::DEFAULT_SIZE, |w| w.size));
     // (only ever asked to zoom: asked not to, macOS un-zooms a window whose size fills the screen
     // to a size of its own choosing)
-    if window.is_some_and(|w| w.zoomed) { builder.with_maximized(true) } else { builder }
+    if window.is_some_and(|w| w.zoomed) && !maximize_later { builder.with_maximized(true) } else { builder }
 }
+
+/// Windows maximizes a remembered maximized window once it shows (see [`as_remembered`]).
+pub(crate) const MAXIMIZE_LATER: bool = cfg!(target_os = "windows");

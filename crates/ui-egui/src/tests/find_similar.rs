@@ -174,6 +174,9 @@ fn stopping_leaves_the_view_alone_and_the_next_search_reads_only_the_rest() {
     assert!(h.app.ui.toast.is_none(), "{:?}", h.app.ui.toast);
     assert!((1..PHOTOS as usize).contains(&reads), "the first photo was read before cancellation: {reads}");
 
+    // Frames may decode detail/thumbnail sources independently of search signatures.
+    // Isolate the signature-cache/read-count check from those decoded pixels.
+    h.app.session.media.clear_sources();
     let r = h.app.run("library.findSimilar", json!({"id": 1})).unwrap();
     assert_eq!(r["count"], PHOTOS - reads as u64, "what was read isn't read again");
     until_done(&mut h);

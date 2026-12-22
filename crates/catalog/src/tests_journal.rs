@@ -565,7 +565,8 @@ fn a_repaired_or_not_upgraded_snapshot_is_not_held() {
     let old = MemStore::new();
     old.set(SNAPSHOT, format!("{{\"format\":\"lightcraft-catalog\",\"version\":1,\"seq\":0,\"catalog\":{}}}\n", c.to_snapshot()).into_bytes());
     let (j, c, r) = Journal::open(Box::new(NoSnapshot(old.clone()))).unwrap();
-    assert_eq!(r.upgraded_from, Some(1));
+    // (`upgraded_from` says an upgrade happened, upstream's keep-before-upgrade: this one could not be written)
+    assert_eq!(r.upgraded_from, None);
     assert!(!j.holds(&c));
     drop(j);
     let (j, c, r) = open(&old);

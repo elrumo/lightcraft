@@ -117,13 +117,41 @@ pub enum Process {
     /// Contrast and Blacks) are not in this fork: its V3 capture sharpening and its Lightroom-fitted
     /// Light sliders stay.
     V9,
+    /// V9, with the checked Bradford white-balance fallback (`Mat3::IDENTITY` when a source
+    /// illuminant's Bradford blue cone response is `<= 0.0`, `craft-libs#587`; upstream's V10).
+    /// `ProcessVersion(10)` names no process: a saved 10 renders as V9.
+    V11,
+    /// V11, with a negative global Texture smoothing less, calibrated against Lightroom exports of real
+    /// edits (`lightcraft_pipeline::finish::texture_slider`; upstream's V13). Upstream's V13 also eases
+    /// global Shadows and tints less with the Global grading wheel: this fork's Shadows and colour
+    /// grading are fitted to Lightroom's exports already, so V14 keeps them as V11 renders them.
+    /// `ProcessVersion(12)` and `ProcessVersion(13)` name no process here: a saved 12 or 13 renders as V11.
+    V14,
+    /// V14, with Heal and Remove spots pinned to the photo on the spot's edge: the correction is a
+    /// membrane fill of the log ratio of photo to source, the source's fine detail is matched to its
+    /// surroundings, and every spot reads its source at whole pixels
+    /// (`lightcraft_pipeline::spots::HealMethod`; upstream's V14).
+    V15,
 }
 
 impl Process {
-    /// Every process, oldest first.
-    pub const ALL: [Process; 9] =
-        [Process::V1, Process::V2, Process::V3, Process::V4, Process::V5, Process::V6, Process::V7, Process::V8, Process::V9];
-    pub const LATEST: Process = Process::V9;
+    /// Every process, oldest first (`ProcessVersion(10)` names none and renders as V9; 12 and 13 name
+    /// none and render as V11).
+    pub const ALL: [Process; 12] = [
+        Process::V1,
+        Process::V2,
+        Process::V3,
+        Process::V4,
+        Process::V5,
+        Process::V6,
+        Process::V7,
+        Process::V8,
+        Process::V9,
+        Process::V11,
+        Process::V14,
+        Process::V15,
+    ];
+    pub const LATEST: Process = Process::V15;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -136,6 +164,9 @@ impl Process {
             Process::V7 => ProcessVersion(7),
             Process::V8 => ProcessVersion(8),
             Process::V9 => ProcessVersion(9),
+            Process::V11 => ProcessVersion(11),
+            Process::V14 => ProcessVersion(14),
+            Process::V15 => ProcessVersion(15),
         }
     }
 }
@@ -1811,6 +1842,18 @@ pub struct Optics {
     /// automatic estimate when `remove_ca` is on.
     pub ca_red: f64,
     pub ca_blue: f64,
+    /// AI Defringe's Amount, 0..100 (docs/ai-defringe.md).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ai_defringe: f64,
+    /// Whether AI Defringe is on (`None`: on when its Amount is above 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_defringe_on: Option<bool>,
+}
+
+impl Optics {
+    pub fn ai_defringe_enabled(&self) -> bool {
+        self.ai_defringe_on.unwrap_or(self.ai_defringe > 0.0)
+    }
 }
 
 impl Default for Optics {
@@ -1831,6 +1874,8 @@ impl Default for Optics {
             vignetting_midpoint: 50.0,
             ca_red: 0.0,
             ca_blue: 0.0,
+            ai_defringe: 0.0,
+            ai_defringe_on: None,
         }
     }
 }
@@ -3239,12 +3284,23 @@ impl DepthLook {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// The model identity saved with a photo's denoise settings.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DenoiseModelPin {
+    pub id: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Enhance {
     pub denoise: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub denoise_on: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denoise_model: Option<DenoiseModelPin>,
     pub raw_details: bool,
     pub super_resolution: bool,
 }
@@ -3256,6 +3312,11 @@ impl Enhance {
 
     pub fn denoise_enabled(&self) -> bool {
         self.denoise_on.unwrap_or(self.denoise >= Self::DENOISE_SHOWN)
+    }
+
+    /// Remember the model when denoise is enabled, or when a disabled switch retains a positive amount.
+    pub fn needs_denoise_model(&self) -> bool {
+        self.denoise_model.is_none() && (self.denoise_enabled() || self.denoise > 0.0)
     }
 }
 

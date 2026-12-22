@@ -932,8 +932,10 @@ const PINS_MAX: usize = 4;
 const PAGE_BYTES: usize = 8 << 20;
 
 impl ServerCore {
+    /// Open a user's library on the server. An older library's denoise edits are left without a model
+    /// ([`Journal::open_unpinned`]): the server has no denoise models to name, and refusing would lock the user out.
     pub fn open(store: Box<dyn Store>) -> Result<ServerCore> {
-        let (journal, catalog, _) = Journal::open(store)?;
+        let (journal, catalog, _) = Journal::open_unpinned(store)?;
         Ok(ServerCore { journal, catalog, compact_bytes: COMPACT_BYTES, pins: Vec::new() })
     }
 

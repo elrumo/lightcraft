@@ -202,7 +202,8 @@ fn a_preview_and_an_export_of_the_same_size_agree_for_every_control() {
     s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
     let mut failures: Vec<String> = Vec::new();
     for c in CONTROLS {
-        if c.id == "enhance.denoise" || c.id.starts_with("lensBlur.") {
+        // (AI Defringe and Denoise need a model download; Lens Blur its depth)
+        if c.id == "enhance.denoise" || c.id == "optics.aiDefringe" || c.id.starts_with("lensBlur.") {
             continue;
         }
         let mut base = dev(&s, a);
@@ -213,7 +214,11 @@ fn a_preview_and_an_export_of_the_same_size_agree_for_every_control() {
         // (small enough that the export's source, at least twice the size the bounded crop needs, is still the
         // preview's: Straighten's crop at its end needs about twice the pixels, and a bigger source is another picture)
         let preview = s.render_now(a, 120, 120).unwrap().image;
-        let export = s.render_export(a, 120, 120, OutputSpace::Srgb, OutputDepth::U8).unwrap().image;
+        // (an export shrinks with the sharp filter, upstream's #2970, and a preview with the soft one: everything else
+        // has to agree, so the export is rendered here with the preview's filter)
+        let mut job = s.export_job(a, 120, 120, OutputSpace::Srgb, OutputDepth::U8).unwrap();
+        job.request.downscale = lightcraft_pipeline::Downscale::Smooth;
+        let export = job.run().rendered.unwrap().image;
         if preview != export {
             failures.push(format!("{}: the preview and the export differ", c.id));
         }

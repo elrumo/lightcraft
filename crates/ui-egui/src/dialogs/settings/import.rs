@@ -5,12 +5,12 @@ use super::{IOS, LightcraftApp, RichText, Tokens, json, option, path_label_besid
 pub(crate) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let d = app.session.import_defaults.clone();
     if !cfg!(target_arch = "wasm32") && !IOS {
-        heading(ui, t, crate::i18n::tr("Dropped Files"));
+        heading(ui, t, "Dropped Files");
         row(ui, t, "", |ui| {
             check(ui, "settings.importDropped", &mut app.ui.settings.import_dropped_directly, "Import dropped files without review");
         });
     }
-    heading(ui, t, crate::i18n::tr("Cameras and cards"));
+    heading(ui, t, "Cameras and cards");
     row(ui, t, "", |ui| {
         check(ui, "settings.importOnConnect", &mut app.ui.settings.import_on_connect, "Show the import when a camera or memory card is connected");
     });
@@ -23,7 +23,7 @@ pub(crate) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
             }
         });
     }
-    heading(ui, t, crate::i18n::tr("Raw defaults"));
+    heading(ui, t, "Raw defaults");
     hint(ui, t, crate::i18n::tr("Settings new raw photos start from. Changing them doesn't touch photos already in the library."));
     if let Some(v) = preset_combo(app, ui, t, "settingsRawPreset", crate::i18n::tr("Raw photos"), d.raw_preset.as_deref(), "LightCraft Default") {
         let _ = app.run("library.preferences", json!({"import": {"rawPreset": v}}));
@@ -96,11 +96,11 @@ pub(crate) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
             egui::ScrollArea::vertical().max_height(150.0).id_salt("settingsCameras").show(ui, cameras);
         }
     }
-    heading(ui, t, crate::i18n::tr("Other images (JPEG, PNG, TIFF, HEIC…)"));
+    heading(ui, t, "Other images (JPEG, PNG, TIFF, HEIC…)");
     if let Some(v) = preset_combo(app, ui, t, "settingsOtherPreset", crate::i18n::tr("Non-raw photos"), d.other_preset.as_deref(), "None") {
         let _ = app.run("library.preferences", json!({"import": {"otherPreset": v}}));
     }
-    heading(ui, t, crate::i18n::tr("Metadata"));
+    heading(ui, t, "Metadata");
     hint(ui, t, crate::i18n::tr("Added to photos you import that don't already have it."));
     for (key, label, hint_text, value) in
         [("copyright", "Copyright", "© 2026 Your Name", d.copyright.clone()), ("creator", "Creator", "Your Name", d.creator.clone())]
@@ -137,7 +137,7 @@ pub(crate) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         }
     }
     if !cfg!(target_arch = "wasm32") && !IOS {
-        heading(ui, t, crate::i18n::tr("Ignored folders and files"));
+        heading(ui, t, "Ignored folders and files");
         hint(
             ui,
             t,
@@ -166,7 +166,7 @@ pub(crate) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         }
     }
     if !IOS {
-        heading(ui, t, crate::i18n::tr("XMP sidecars"));
+        heading(ui, t, "XMP sidecars");
         let mut xmp = app.session.xmp;
         if check(ui, "settings.autoWriteXmp", &mut xmp.auto_write, "Automatically write changes into XMP sidecars") {
             let _ = app.run("library.xmpPreferences", json!({"autoWrite": xmp.auto_write}));
@@ -179,7 +179,7 @@ pub(crate) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         }
     }
     if !cfg!(target_arch = "wasm32") && !IOS {
-        heading(ui, t, crate::i18n::tr("Auto Import"));
+        heading(ui, t, "Auto Import");
         hint(ui, t, crate::i18n::tr("Photos that arrive in this folder (tethering, a scanner, a sync app) are added as soon as they're complete."));
         row(ui, t, crate::i18n::tr("Watched folder"), |ui| {
             match &d.auto_folder {

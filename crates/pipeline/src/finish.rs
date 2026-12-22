@@ -49,7 +49,7 @@ pub fn sharpen_mask_weight(masking: f32, det: f32) -> f32 {
 }
 
 /// Parametric region curve (encoded domain) composed with the master point curve.
-fn curve_luts(c: &ToneCurve) -> Option<[Lut1; 3]> {
+pub(crate) fn curve_luts(c: &ToneCurve) -> Option<[Lut1; 3]> {
     let parametric = c.highlights != 0.0 || c.lights != 0.0 || c.darks != 0.0 || c.shadows != 0.0;
     let master = !ToneCurve::point_curve_is_identity(&c.master);
     let chans = [&c.red, &c.green, &c.blue].map(|p| !ToneCurve::point_curve_is_identity(p));
@@ -66,13 +66,13 @@ fn curve_luts(c: &ToneCurve) -> Option<[Lut1; 3]> {
         l
     };
     if master {
-        base = spline(&to_pts(&c.master)).compose(&base);
+        base = spline(&to_pts(&c.master)).compose_len(&base, N);
     }
     let per = [&c.red, &c.green, &c.blue];
     Some(std::array::from_fn(|i| {
         if chans.get(i).copied().unwrap_or(false) {
             let pts = per.get(i).map(|&p| to_pts(p)).unwrap_or_default();
-            spline(&pts).compose(&base)
+            spline(&pts).compose_len(&base, N)
         } else {
             base.clone()
         }
@@ -509,7 +509,7 @@ impl FinishParams {
     ) -> FinishParams {
         let effects = s.section_enabled("effects");
         let (clar, tex, dehaze) = if effects {
-            ((s.effects.clarity / 100.0) as f32, (s.effects.texture / 100.0) as f32, (s.effects.dehaze / 100.0) as f32)
+            ((s.effects.clarity / 100.0) as f32, texture_slider(s.effects.texture, s.process.process()), (s.effects.dehaze / 100.0) as f32)
         } else {
             (0.0, 0.0, 0.0)
         };
@@ -592,6 +592,21 @@ impl FinishParams {
     }
 }
 
+/// How much of its strength a global negative Texture keeps from process V14 (upstream's V13).
+pub const NEGATIVE_TEXTURE_V14: f64 = 0.67;
+
+/// The global Texture slider (−100..100) as the strength of the texture band (−1..1).
+///
+/// From V14 a negative amount smooths at [`NEGATIVE_TEXTURE_V14`] of its earlier strength: at Texture −27, the earlier
+/// processes left the 1–8 px detail of four full-size Lightroom exports of real Canon EOS R6 edits at 0.87–0.94 of the
+/// exports' and 0.67 of the amount brings it to 0.94–1.02 (upstream's V13). Positive amounts, masks and V1 to V11 are
+/// unchanged. (Upstream's V13 also eases global Shadows and the Global grading wheel; this fork's Shadows and grading
+/// are fitted to Lightroom's exports already, so they stay as they are.)
+pub fn texture_slider(value: f64, process: Process) -> f32 {
+    let t = value / 100.0;
+    if process >= Process::V14 && t < 0.0 { (t * NEGATIVE_TEXTURE_V14) as f32 } else { t as f32 }
+}
+
 /// The base tone map (scene → display luminance, with Contrast, Whites and Blacks) of `s`'s
 /// rendering process. This is where a new tone model branches: a retuned default tone curve (issue
 /// #146) is a new [`Process`] with its own arm here, and V1's arm stays as it is, so photos edited
@@ -609,13 +624,15 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
             None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
         },
         // V6 on: a raw's tone curve rolls off into white in stops, a camera curve past its last knot, the
-        // generic curve from half a stop below its white point instead of clipping (issue #1632); V7 to V9
-        // change noise reduction, grain and the Highlights/Shadows base, not the tone map
-        Process::V6 | Process::V7 | Process::V8 | Process::V9 => match info.camera_tone.as_ref().filter(|_| info.raw) {
-            Some(curve) => ToneMap::camera_rolloff_hdr(curve, l.contrast, l.whites, l.blacks, peak),
-            None if info.raw => ToneMap::rolloff_hdr(l.contrast, l.whites, l.blacks, peak),
-            None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
-        },
+        // generic curve from half a stop below its white point instead of clipping (issue #1632); V7 to V15
+        // change noise reduction, grain, the Highlights/Shadows base, white balance, Texture and spots, not the tone map
+        Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V11 | Process::V14 | Process::V15 => {
+            match info.camera_tone.as_ref().filter(|_| info.raw) {
+                Some(curve) => ToneMap::camera_rolloff_hdr(curve, l.contrast, l.whites, l.blacks, peak),
+                None if info.raw => ToneMap::rolloff_hdr(l.contrast, l.whites, l.blacks, peak),
+                None => ToneMap::display_hdr(l.contrast, l.whites, l.blacks, peak),
+            }
+        }
     }
 }
 
@@ -637,7 +654,7 @@ pub(crate) fn finish(
         fp.for_display(d, proof);
     }
     let trc = fp.out_trc;
-    let data = finish_with(p, &fp, false, |x, y, e| {
+    let data = finish_with(p, &fp, false, false, |x, y, e| {
         let d = bayer_dither_offset(x, y);
         match trc {
             OutputTrc::Srgb => [enc(e[0], d), enc(e[1], d), enc(e[2], d), 255],
@@ -669,18 +686,18 @@ pub(crate) fn finish_deep(
     let trc = fp.out_trc;
     let samples = match depth {
         OutputDepth::F32Linear => {
-            let v = finish_with(p, &fp, true, |_x, _y, e| e.map3(|v| srgb_to_linear(v.clamp(0.0, 1.0))));
+            let v = finish_with(p, &fp, true, false, |_x, _y, e| e.map3(|v| srgb_to_linear(v.clamp(0.0, 1.0))));
             DeepSamples::F32(v.into_flattened())
         }
         OutputDepth::F32Hdr => {
             // the sRGB curve extended past 1 (it is unbounded), so values up to `peak` survive
             let peak = fp.peak;
-            let v = finish_with(p, &fp, true, |_x, _y, e| e.map3(|v| srgb_to_linear(v.max(0.0)).clamp(0.0, peak)));
+            let v = finish_with(p, &fp, true, false, |_x, _y, e| e.map3(|v| srgb_to_linear(v.max(0.0)).clamp(0.0, peak)));
             DeepSamples::F32(v.into_flattened())
         }
         _ => {
             let q = |v: f32| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-            let v = finish_with(p, &fp, true, |_x, _y, e| match trc {
+            let v = finish_with(p, &fp, true, false, |_x, _y, e| match trc {
                 OutputTrc::Srgb => e.map(q),
                 t => e.map(|v| q(t.encode(srgb_to_linear(v.clamp(0.0, 1.0))))),
             });
@@ -699,6 +716,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     p: &Prepared,
     fp: &FinishParams,
     exact: bool,
+    stop_after_curves: bool,
     store: impl Fn(usize, usize, [f32; 3]) -> T + Sync + Send,
 ) -> Vec<T> {
     let (w, h) = (p.img.width, p.img.height);
@@ -1016,6 +1034,12 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                     e = refine_saturation(e0, e, fp.refine_sat);
                 }
             }
+            if stop_after_curves {
+                // A diagnostic (`crate::curve_input`) supplies only the selected curve's predecessors. Do not include
+                // grain, a LUT profile, proof warning colours or final output re-encoding.
+                *px = store(vx_u + x, vy_u + y, e);
+                continue;
+            }
             if let Some((amt, cell, coarse, seed, style)) = *grain {
                 let n = out_to_norm.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
                 let (gx, gy) = ((n.x * fp.ow) as f32 / long as f32, (n.y * fp.oh) as f32 / long as f32);
@@ -1155,14 +1179,14 @@ const BAYER_8X8: [u8; 64] = [
 
 /// Returns the ordered Bayer 8×8 dither threshold offset in `0..1` for pixel `(x, y)`.
 #[inline]
-fn bayer_dither_offset(x: usize, y: usize) -> f32 {
+pub(crate) fn bayer_dither_offset(x: usize, y: usize) -> f32 {
     let idx = (y & 7) * 8 + (x & 7);
     (BAYER_8X8[idx] as f32 + 0.5) / 64.0
 }
 
 /// Quantizes display-curve-encoded value `v` (0..1) to 8-bit integer with 8×8 ordered Bayer dithering.
 #[inline]
-fn enc(v: f32, dither: f32) -> u8 {
+pub(crate) fn enc(v: f32, dither: f32) -> u8 {
     let y = v.clamp(0.0, 1.0) * 255.0;
     // Guard against floating point rounding error (e.g. sRGB <-> Rec.2020 matrix conversion)
     // where numerical white (1.0) evaluates to ~254.95.
@@ -1175,6 +1199,57 @@ fn enc(v: f32, dither: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every process before V14, which renders negative Texture as before.
+    fn before_v14() -> impl Iterator<Item = Process> {
+        Process::ALL.into_iter().filter(|p| *p < Process::V14)
+    }
+
+    #[test]
+    fn v14_eases_negative_texture_only() {
+        for v in [-100.0, -27.0, 0.0, 35.0] {
+            for p in before_v14() {
+                assert_eq!(texture_slider(v, p), (v / 100.0) as f32, "{p:?} keeps the linear amount");
+            }
+        }
+        let (eased, linear) = (texture_slider(-27.0, Process::V14), -0.27f32);
+        assert!(eased < 0.0 && eased > linear, "a negative Texture still smooths, less: {eased}");
+        assert_eq!(texture_slider(35.0, Process::V14), 0.35, "positive amounts unchanged");
+        assert_eq!(texture_slider(0.0, Process::V14), 0.0);
+    }
+
+    #[test]
+    fn curve_luts_keep_1024_entries_when_composing_master_and_channel_curves() {
+        let c = ToneCurve {
+            highlights: -25.0,
+            shadows: 20.0,
+            master: vec![Point::new(0.0, 0.04), Point::new(0.5, 0.56), Point::new(1.0, 0.96)],
+            red: vec![Point::new(0.0, 0.0), Point::new(0.4, 0.46), Point::new(1.0, 1.0)],
+            blue: vec![Point::new(0.0, 0.0), Point::new(0.6, 0.54), Point::new(1.0, 1.0)],
+            ..ToneCurve::default()
+        };
+        let luts = curve_luts(&c).expect("active curves");
+        for lut in &luts {
+            assert_eq!(lut.v.len(), 1024);
+        }
+        // (this fork's point curves are natural splines clipped to the graph)
+        let spline = |pts: &[(f64, f64)]| {
+            let mut l = MonotoneCurve::natural(pts).to_lut(1024);
+            l.v.iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0));
+            l
+        };
+        let param = crate::curve::ParametricCurve::new(&c).to_lut();
+        let master = spline(&[(0.0, 0.04), (0.5, 0.56), (1.0, 0.96)]);
+        let red = spline(&[(0.0, 0.0), (0.4, 0.46), (1.0, 1.0)]);
+        let blue = spline(&[(0.0, 0.0), (0.6, 0.54), (1.0, 1.0)]);
+        let x = 512.0 / 1023.0;
+        let base_mid = master.eval(param.eval(x));
+        assert!((luts[1].v[512] - base_mid).abs() < 1e-4, "green/master-only mismatch");
+        assert!((luts[0].v[512] - red.eval(base_mid)).abs() < 1e-3, "red composition mismatch");
+        assert!((luts[2].v[512] - blue.eval(base_mid)).abs() < 1e-3, "blue composition mismatch");
+        assert!((luts[0].v[512] - luts[1].v[512]).abs() > 0.01, "red must differ from master");
+        assert!((luts[2].v[512] - luts[1].v[512]).abs() > 0.01, "blue must differ from master");
+    }
 
     /// Verifies 8x8 Bayer dithering preserves endpoints, exact 8-bit quantization steps, and fractional levels.
     #[test]

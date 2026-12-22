@@ -1,4 +1,4 @@
-//! Metal random numbers (candle-core's seed buffer, third_party/candle-core/LIGHTCRAFT.md): run with `MTL_DEBUG_LAYER=1`.
+//! Metal random numbers (candle-core's seed buffer, 8 bytes since candle-core 0.11.1; the fork's 0.9.2 patch was dropped in the 2026-12-02 upstream sync): run with `MTL_DEBUG_LAYER=1`.
 #![allow(clippy::unwrap_used)]
 #![cfg(target_os = "macos")]
 use candle_core::{DType, Device, Tensor};

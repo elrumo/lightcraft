@@ -287,7 +287,7 @@ fn paint(src: &Rgb32f, pts: &[(f64, f64)], size: f64, mode: Mode, painter: Optio
     let frame = frame_for(src, &info, &s, true);
     let mut img = src.clone();
     let ppl = frame.px_per_long(img.width);
-    spots::apply(&mut img, &s.spots, &frame, ppl);
+    spots::apply(&mut img, &s.spots, &frame, ppl, spots::HealMethod::of(&s));
     Some(img)
 }
 

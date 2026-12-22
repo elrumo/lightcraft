@@ -124,6 +124,7 @@ fn micro(points: usize, pending: bool) {
                     request_id: 0,
                     draft: false,
                     view: TexView { tex: texture.clone(), pixels: None, hdr: None, native: None },
+                    slide_photo: None,
                 },
             );
         }

@@ -116,6 +116,7 @@ pub(crate) fn read_image_in(
         crate::Mode::Full => read_image(data, info, order, packing, limits),
         crate::Mode::Header => {
             check_image(data, info, limits)?;
+            check_uncompressed_chunks(data, info, &info.chunks(data.len() as u64), packing)?;
             // a lossless-JPEG layout the decoder rejects (subsampled components, e.g. Sony's
             // lossless M/S sizes) must fail here too, as the full decode will; likewise a JPEG XL
             // chunk whose headers don't match the IFD
@@ -195,6 +196,7 @@ fn visit_chunks(
     // within a few times the image (edge tiles pad it) before any is decoded (a hostile tile table's padding could
     // stretch the work far past the image: storytold/lightcraft#1517).
     let chunks = info.chunks(data.len() as u64);
+    check_uncompressed_chunks(data, info, &chunks, packing)?;
     let total = (info.width as usize).saturating_mul(info.height as usize).saturating_mul(cpp);
     let nominal = chunks.iter().fold(0usize, |sum, c| sum.saturating_add(chunk_samples(c, ccpp)));
     if nominal > total.saturating_mul(4).saturating_add(1 << 24) {
@@ -369,6 +371,26 @@ fn packed_row_bytes(n: u64, bits: u32, packing: Packing, float: bool) -> u64 {
     }
 }
 
+/// Framing precedes allocation even in header-only probes: missing source rows may not
+/// be reported as a decodable image and later silently filled with zero samples.
+fn check_uncompressed_chunks(data: &[u8], info: &ImageInfo, chunks: &[Chunk], packing: Packing) -> Result<()> {
+    if info.compression != comp::NONE {
+        return Ok(());
+    }
+    let cpp = if info.planar == 2 { 1 } else { info.samples_per_pixel as usize };
+    for chunk in chunks {
+        let src = chunk_bytes(data, chunk).ok_or_else(|| RawError::Corrupt("uncompressed chunk is outside the file".into()))?;
+        let (cw, _, vw, vh) = chunk_dims(info, chunk);
+        let row = packed_row_bytes(cw as u64 * cpp as u64, info.bits() as u32, packing, info.sample_format == 3);
+        let last = packed_row_bytes(vw as u64 * cpp as u64, info.bits() as u32, packing, info.sample_format == 3);
+        let need = row.saturating_mul(vh.saturating_sub(1) as u64).saturating_add(last);
+        if (src.len() as u64) < need {
+            return Err(RawError::Corrupt(format!("an uncompressed chunk has {} bytes, expected at least {need}", src.len())));
+        }
+    }
+    Ok(())
+}
+
 /// A chunk's nominal decoded size in samples (per plane, as the decoder builds it).
 fn chunk_samples(c: &Chunk, ccpp: usize) -> usize {
     (c.width as usize).saturating_mul(c.height as usize).saturating_mul(ccpp)
@@ -426,8 +448,10 @@ fn decode_chunk(
             unpack_chunk(src, order, packing, cw, ch, cpp, bits, float, 1)
         }
         comp::JPEG => {
-            // Blackmagic's lossy CinemaDNG DCT-codes (SOF0/SOF1, 12-bit) its tiles under this compression code too
-            let limit = n.saturating_mul(2).max(1 << 16);
+            // Blackmagic's lossy CinemaDNG DCT-codes (SOF0/SOF1, 12-bit) its tiles under this compression code too.
+            // A frame may hold at most twice the tile's samples, with no floor: a 65,536-sample floor let each of
+            // many tiny tiles decode (and keep) a frame far larger than the tile budget counts (storytold/lightcraft#4024)
+            let limit = n.saturating_mul(2);
             let f = if dctjpeg::is_dct(src) {
                 let f = dctjpeg::decode(src, limit)?;
                 // the DCT frame must have the tile's shape before its samples are copied into the tile
@@ -449,6 +473,8 @@ fn decode_chunk(
             }
             let mut v = f.data;
             v.resize(n, 0);
+            // a larger frame's surplus is not kept: the tile holds what the decode budget counts for it
+            v.shrink_to_fit();
             Ok(ChunkPx::U16(v))
         }
         #[cfg(feature = "dng")]
@@ -460,13 +486,10 @@ fn decode_chunk(
             let mcu = |v: usize| v.div_ceil(32).saturating_mul(32);
             let tile_budget =
                 mcu(cw).saturating_mul(mcu(ch)).saturating_mul(if cpp == 1 { 1 } else { 3 }).clamp(1, limits.max_lossy_tile_samples.max(1));
-            let (px, jw, jh, jc) = lossy_jpeg(src, cpp, tile_budget)?;
             // An edge tile's JPEG may be smaller than the nominal tile, but it has to cover the part of the tile
             // inside the image: one that doesn't would leave a black region in a picture reported as decoded
             // (PhotoCraft's and FilmCraft's readers refuse a JPEG smaller than its tile; this keeps the edge case).
-            if jw < vw || jh < vh {
-                return Err(RawError::Corrupt(format!("a lossy JPEG of {jw} × {jh} does not cover the {vw} × {vh} of its tile inside the image")));
-            }
+            let (px, jw, jh, jc) = lossy_jpeg_with_tile(src, cpp, tile_budget, Some((cw, ch, vw, vh)))?;
             // the buffer holds the rows the decoded JPEG covers (the caller zero-fills the tile's
             // remainder and reads only rows it fills): a tile-many-larger decoded JPEG does not
             // get the nominal tile's full buffer (storytold/lightcraft#1517)
@@ -554,9 +577,21 @@ const MAX_PADDING_FACTOR: usize = 32;
 #[cfg(feature = "dng")]
 const MAX_WRITER_TILE_SAMPLES: usize = 2048 * 2048;
 
-#[cfg(feature = "dng")]
+#[cfg(all(test, feature = "dng"))]
 /// Decode one baseline JPEG chunk to 8-bit samples: (samples, width, height, channels).
 pub(crate) fn lossy_jpeg(src: &[u8], cpp: usize, max_samples: usize) -> Result<(Vec<u8>, usize, usize, usize)> {
+    lossy_jpeg_with_tile(src, cpp, max_samples, None)
+}
+
+/// Validate the actual frame before decode allocates its output. Edge tiles may store
+/// a smaller frame covering all visible samples or bounded whole-MCU padding.
+#[cfg(feature = "dng")]
+pub(crate) fn lossy_jpeg_with_tile(
+    src: &[u8],
+    cpp: usize,
+    max_samples: usize,
+    tile: Option<(usize, usize, usize, usize)>,
+) -> Result<(Vec<u8>, usize, usize, usize)> {
     use zune_core::bytestream::ZCursor;
     use zune_core::colorspace::ColorSpace;
     use zune_core::options::DecoderOptions;
@@ -568,7 +603,27 @@ pub(crate) fn lossy_jpeg(src: &[u8], cpp: usize, max_samples: usize) -> Result<(
     d.decode_headers().map_err(|e| RawError::Corrupt(format!("lossy JPEG tile: {e}")))?;
     let info = d.info().ok_or_else(|| RawError::Corrupt("lossy JPEG tile without a header".into()))?;
     let (w, h) = (info.width as usize, info.height as usize);
-    let c = if cpp == 1 { 1 } else { 3 };
+    if !matches!(cpp, 1 | 3) {
+        return Err(RawError::Unsupported(format!("lossy JPEG with {cpp} samples per pixel")));
+    }
+    if usize::from(info.components) != cpp {
+        return Err(RawError::Corrupt(format!("lossy JPEG has {} components, expected {cpp}", info.components)));
+    }
+    if let Some((cw, ch, vw, vh)) = tile {
+        if w < vw || h < vh {
+            return Err(RawError::Corrupt(format!("a lossy JPEG of {w} x {h} does not cover the {vw} x {vh} of its tile inside the image")));
+        }
+        // Writers can store a whole MCU around an edge tile. Keep the documented
+        // 32-pixel padding allowance without letting one tiny tile decode an arbitrary frame.
+        let mcu_extent = |value: usize| value.checked_add(31).map(|rounded| rounded / 32).and_then(|blocks| blocks.checked_mul(32));
+        let (Some(max_w), Some(max_h)) = (mcu_extent(cw), mcu_extent(ch)) else {
+            return Err(RawError::Corrupt("lossy JPEG tile dimensions overflow MCU padding".into()));
+        };
+        if w > max_w || h > max_h {
+            return Err(RawError::Corrupt(format!("a lossy JPEG of {w} x {h} exceeds its {max_w} x {max_h} MCU-padded tile dimensions")));
+        }
+    }
+    let c = cpp;
     let out = w as u64 * h as u64 * c as u64;
     if w == 0 || h == 0 || out > max_samples as u64 {
         return Err(RawError::Corrupt(format!("a lossy JPEG of {w} × {h} × {c} would exceed the {max_samples} output samples allowed")));
@@ -678,6 +733,12 @@ fn unpack_chunk(
                 }
             } else {
                 undo_diff_u16(row, cpp * factor);
+                // Horizontal differences wrap in the declared sample precision, not in
+                // the u16 container used by the unpacker (TIFF 6.0 Predictor 2).
+                if bits < 16 {
+                    let mask = ((1u32 << bits) - 1) as u16;
+                    row.iter_mut().for_each(|sample| *sample &= mask);
+                }
             }
         }
     }
@@ -1121,6 +1182,21 @@ mod budget_tests {
         }
     }
 
+    /// storytold/lightcraft#4024: 1,024 tiles of 2×2 all pointing at one 8 KB lossless JPEG of 128×128×4 samples. Each
+    /// reference brings enough bytes for both `check_image` bounds, but a tile may not decode a frame of 65,536
+    /// samples: with a 65,536-sample floor on the decode limit each tile held about 128 KB that the grouping
+    /// counted as 8 bytes (134 MB for a 4,096-sample image; 34 GB for the same grid at 1024×1024).
+    #[test]
+    fn tiny_tiles_with_a_large_frame_are_refused() {
+        let tile = ljpeg::encode(&vec![300u16; 128 * 128 * 4], 128, 128, 4, 12, 1, 0);
+        let info = ImageInfo { bits_per_sample: vec![12], byte_counts: vec![tile.len() as u64; 1024], ..aliased(64, 64, 2, 0) };
+        assert!(read_image(&tile, &info, ByteOrder::Little, Packing::Msb, &Limits::default()).is_err());
+        // a frame of the tile's own size still decodes
+        let fits = ljpeg::encode(&[300u16; 4], 2, 2, 1, 12, 1, 0);
+        let info = ImageInfo { bits_per_sample: vec![12], byte_counts: vec![fits.len() as u64; 4], ..aliased(4, 4, 2, 0) };
+        assert_eq!(read_image(&fits, &info, ByteOrder::Little, Packing::Msb, &Limits::default()), Ok(RawData::U16(vec![300; 4 * 4])));
+    }
+
     /// storytold/lightcraft#2554: tiled decoders decode the grid in groups of at most a quarter of the image (1 Mi samples at
     /// least), each group at least one chunk, covering every chunk once and in order.
     #[cfg(feature = "arw")]
@@ -1141,3 +1217,6 @@ mod budget_tests {
         assert_eq!(decode_groups(&big.chunks(64), 1, 1 << 20), vec![0..1]);
     }
 }
+
+#[cfg(all(test, feature = "dng"))]
+mod compat_review_tests;

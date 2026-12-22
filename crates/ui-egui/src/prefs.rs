@@ -133,6 +133,9 @@ pub struct PrefsWriter {
     /// When the window was first looked at: its watch goes by the clock from then on, not by
     /// the interface's time, which stands still while the window is hidden.
     pub window_since: Option<web_time::Instant>,
+    /// The window as it first shows: maximized then on Windows, fitted to a smaller screen.
+    /// `None` once done, and in tests.
+    pub start: Option<crate::window_place::StartPlace>,
 }
 
 impl PrefsWriter {
@@ -188,12 +191,37 @@ impl PrefsWriter {
     pub fn tick(&mut self, app: &mut LightcraftApp, ctx: &egui::Context) {
         // (asked for before the input is read: the context is not asked from inside its own lock)
         let zoom = ctx.zoom_factor();
-        let (now, seen) = ctx.input(|i| (i.time, crate::window_place::Seen::of(i.viewport(), i.content_rect(), zoom)));
+        // The monotonic app clock: `i.time` stands still while the window is hidden.
+        let now = app.tick_now();
+        let (hidden, seen) = ctx.input(|i| {
+            let hidden = i.viewport().visible() == Some(false);
+            (hidden, crate::window_place::Seen::of(i.viewport(), i.content_rect(), zoom))
+        });
         // how the window is, to open like that next time (written with the settings below). What
-        // the settings hold is checked first: a script may have set it (`ui.set`)
+        // the settings hold is checked first: a script may have set it (`ui.set`). A hidden
+        // `run_logic` pass has no fresh content rect: keep the last known placement.
         let remembered = app.ui.window.and_then(crate::window_place::WindowPlace::checked);
         let at = self.window_since.get_or_insert_with(web_time::Instant::now).elapsed().as_secs_f64();
-        app.ui.window = self.window.note(remembered, &seen, at);
+        // (while the window is being placed it is not remembered: it may not be as it will be; a
+        // hidden pass's stale size places nothing)
+        let placing = self.start.is_some();
+        if let Some(start) = &mut self.start {
+            if !hidden {
+                for command in start.step(&seen, at, zoom) {
+                    ctx.send_viewport_cmd(command);
+                }
+            } else {
+                // (hidden: nothing to place by, but the time limit still runs)
+                start.idle(at);
+            }
+            match start.waits() {
+                Some(wait) => ctx.request_repaint_after(wait),
+                None => self.start = None,
+            }
+        }
+        if !hidden && !placing {
+            app.ui.window = self.window.note(remembered, &seen, at);
+        }
         if let Some(wait) = self.window.waits(at) {
             // (a size is only remembered once the window has rested at it: look again then, though
             // nothing else asks for a frame)

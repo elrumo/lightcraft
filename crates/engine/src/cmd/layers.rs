@@ -449,7 +449,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ..cmd!(
                 "photo.doubleExposure",
                 "Create Double Exposure",
-                ["Photo"],
+                ["Photo", "Photo Merge"],
                 None,
                 "{ids?, base?: photoId (default: the active photo among them, else the first), name?: the copy's name (default \"Double Exposure\")} → {id, base, layers} — a virtual copy of the base with the other photos (at most 4) screened over it as layers; one undo step, the copy selected",
                 two_selected,

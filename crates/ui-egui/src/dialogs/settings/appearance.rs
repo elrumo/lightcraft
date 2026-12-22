@@ -9,7 +9,7 @@ use super::{
 /// use is outlined. Applied on the next frame ([`LightcraftApp::sync_theme`]).
 pub(crate) fn appearance(ui: &mut egui::Ui, t: &Tokens, s: &mut crate::state::AppSettings, system: Option<egui::Theme>) {
     use crate::state::{AppearanceMode as M, DarkTheme, LightTheme};
-    heading(ui, t, crate::i18n::tr("Appearance"));
+    heading(ui, t, "Appearance");
     row(ui, t, crate::i18n::tr("Appearance Mode"), |ui| {
         choices(ui, "settingsAppearance", &[(M::Auto, "Sync with System"), (M::Dark, "Dark Mode"), (M::Light, "Light Mode")], &mut s.appearance_mode);
     });
@@ -278,7 +278,7 @@ pub(crate) fn sync_cmd(app: &mut LightcraftApp, ui: &egui::Ui, id: &str, p: Valu
 pub(crate) fn sync_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     // (the desktop section's title says it)
     if crate::is_compact(ui.ctx()) {
-        heading(ui, t, crate::i18n::tr("Sync"));
+        heading(ui, t, "Sync");
     }
     hint(
         ui,
@@ -299,7 +299,7 @@ pub(crate) fn sync_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     match status {
         Some((s, true, c)) => {
             if crate::is_compact(ui.ctx()) {
-                heading(ui, t, crate::i18n::tr("Account"));
+                heading(ui, t, "Account");
             }
             info(ui, t, crate::i18n::tr("Server"), &c.server, t.text);
             info(ui, t, crate::i18n::tr("User"), &c.user, t.text);
@@ -374,7 +374,7 @@ pub(crate) fn sync_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 return;
             }
             storage_section(app, ui, t, &c.server);
-            heading(ui, t, crate::i18n::tr("On This Device"));
+            heading(ui, t, "On This Device");
             let mut keep = c.store_originals;
             if check(ui, "sync.storeOriginals", &mut keep, "Store the originals of all photos on this device") {
                 sync_cmd(app, ui, "sync.storeOriginalsLocally", json!({"on": keep}));
@@ -454,7 +454,7 @@ pub(crate) fn sync_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 }
             }
             if crate::is_compact(ui.ctx()) {
-                heading(ui, t, crate::i18n::tr("Account"));
+                heading(ui, t, "Account");
             }
             let mut form = std::mem::take(&mut app.cloud_sync.form);
             text_row(ui, t, "syncServer", crate::i18n::tr("Server"), &mut form.server, "https://photos.example.com", false, 260.0);
@@ -529,7 +529,7 @@ pub(crate) fn sync_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
 
 /// Syncing through a folder of iCloud Drive, Dropbox or Google Drive instead of a server (`docs/sync.md`).
 pub(crate) fn cloud_folder_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
-    heading(ui, t, crate::i18n::tr("Without a Server"));
+    heading(ui, t, "Without a Server");
     hint(
         ui,
         t,
@@ -645,7 +645,7 @@ pub(crate) fn sign_out_question(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &
 
 /// The album links this user has made: copy one, or take it back.
 pub(crate) fn shared_links(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
-    heading(ui, t, crate::i18n::tr("Shared Links"));
+    heading(ui, t, "Shared Links");
     app.session.sync_refresh_shares(false);
     let (links, error) = app.session.sync_shares();
     let error = error.map(str::to_string);
@@ -740,7 +740,7 @@ pub(crate) fn storage_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
         let n = count_label(f.files);
         format!("{} · {n} {}", bytes_label(f.bytes), if f.files == 1 { "file" } else { "files" })
     };
-    heading(ui, t, crate::i18n::tr("Storage"));
+    heading(ui, t, "Storage");
     let mut refresh = false;
     let age = app.session.sync_state().and_then(|st| st.usage_age());
     row(ui, t, "", |ui| {
@@ -811,7 +811,7 @@ pub(crate) fn storage_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
 
     let Some(l) = app.session.local_dirs().and(app.cloud_sync.storage.local.clone()) else { return };
     let (photos, remote) = app.cloud_sync.storage.counts;
-    heading(ui, t, crate::i18n::tr("On this computer"));
+    heading(ui, t, "On this computer");
     let text = if remote == 0 {
         format!("{} · all with their original here", count_label(photos as u64))
     } else {

@@ -6,7 +6,7 @@ use super::{
     Rgba8, Samples, encode, icc,
 };
 
-/// Unsharp mask on an 8-bit image (separable box-blur approximation of a small Gaussian).
+/// Output sharpening of an 8-bit image: an unsharp mask on its luma ([`unsharp`]).
 pub fn output_sharpen(img: &mut Rgba8, target: SharpenFor, amount: SharpenAmount) {
     if let Some(out) = sharpened(img, target, amount) {
         *img = out;
@@ -18,47 +18,29 @@ const SHARPEN_ROWS: usize = 32;
 
 /// [`output_sharpen`]'s picture (`None`: nothing to do), made in bands of [`SHARPEN_ROWS`] rows, each from its rows and
 /// the few around it as floats: never the whole picture's floats (a 267 MP export held 3 GB of them, and as much again
-/// for each blur pass). The same values as [`unsharp`] on the whole picture, in the same order of operations.
+/// for each blur pass). Each band is [`unsharp`] on its rows and the reach of its blur on each side, so the values are
+/// the same as [`unsharp`] on the whole picture.
 fn sharpened(img: &Rgba8, target: SharpenFor, amount: SharpenAmount) -> Option<Rgba8> {
     use rayon::prelude::*;
-    let (r, k) = sharpen_kernel(target, amount)?;
+    let (sigma, _) = sharpen_kernel(target, amount)?;
     let (w, h) = (img.width, img.height);
     if w < 3 || h < 3 || img.data.len() < w * h {
         return None;
     }
-    let n = (2 * r + 1) as f32;
-    let float = |p: &[u8; 4]| [p[0] as f32, p[1] as f32, p[2] as f32];
-    let at = |x: isize, y: usize| float(&img.data[y * w + x.clamp(0, w as isize - 1) as usize]);
+    // the rows a band's blur (and its 3×3 local range) reaches past its own
+    let reach = ((3.0 * sigma).ceil() as usize).max(1);
     let mut out = img.clone();
     let band = |(b, rows): (usize, &mut [[u8; 4]])| {
         let y0 = b * SHARPEN_ROWS;
         let y1 = (y0 + rows.len() / w).min(h);
-        // the horizontal pass over the band's rows and `r` more on each side (clamped at the picture's edges)
-        let (top, bottom) = (y0.saturating_sub(r), (y1 + r).min(h));
-        let mut across = vec![[0f32; 3]; (bottom - top) * w];
-        for y in top..bottom {
-            for x in 0..w {
-                let mut acc = [0f32; 3];
-                for d in -(r as isize)..=r as isize {
-                    let p = at(x as isize + d, y);
-                    acc = [acc[0] + p[0], acc[1] + p[1], acc[2] + p[2]];
-                }
-                across[(y - top) * w + x] = acc.map(|v| v / n);
-            }
-        }
-        for y in y0..y1 {
-            for x in 0..w {
-                let mut acc = [0f32; 3];
-                for d in -(r as isize)..=r as isize {
-                    let sy = (y as isize + d).clamp(0, h as isize - 1) as usize;
-                    let p = across[(sy - top) * w + x];
-                    acc = [acc[0] + p[0], acc[1] + p[1], acc[2] + p[2]];
-                }
-                let (s, b) = (float(&img.data[y * w + x]), acc.map(|v| v / n));
-                let o = &mut rows[(y - y0) * w + x];
-                for c in 0..3 {
-                    o[c] = (s[c] + (s[c] - b[c]) * k).round().clamp(0.0, 255.0) as u8;
-                }
+        let (top, bottom) = (y0.saturating_sub(reach), (y1 + reach).min(h));
+        let Some(src) = img.data.get(top * w..bottom * w) else { return };
+        let src: Vec<[f32; 3]> = src.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
+        let Some(sharp) = unsharp(w, bottom - top, &src, target, amount) else { return };
+        let Some(sharp) = sharp.get((y0 - top) * w..(y1 - top) * w) else { return };
+        for (o, v) in rows.iter_mut().zip(sharp) {
+            for c in 0..3 {
+                o[c] = v[c].round().clamp(0.0, 255.0) as u8;
             }
         }
     };
@@ -66,21 +48,22 @@ fn sharpened(img: &Rgba8, target: SharpenFor, amount: SharpenAmount) -> Option<R
     Some(out)
 }
 
-/// The blur radius and the strength of output sharpening for `target` (`None`: none).
-fn sharpen_kernel(target: SharpenFor, amount: SharpenAmount) -> Option<(usize, f32)> {
-    let (radius, base) = match target {
+/// The blur (a Gaussian's sigma, in output pixels) and the strength of output sharpening for `target` (`None`: none).
+/// Print media blur more than a screen and get a wider, stronger mask.
+fn sharpen_kernel(target: SharpenFor, amount: SharpenAmount) -> Option<(f32, f32)> {
+    let (sigma, base) = match target {
         SharpenFor::None => return None,
-        SharpenFor::Screen => (1usize, 0.35f32),
-        SharpenFor::Matte => (2, 0.6),
-        SharpenFor::Glossy => (1, 0.5),
+        SharpenFor::Screen => (0.7f32, 0.65f32),
+        SharpenFor::Glossy => (0.8, 0.85),
+        SharpenFor::Matte => (1.0, 1.05),
     };
     let k = base
         * match amount {
-            SharpenAmount::Low => 0.6,
+            SharpenAmount::Low => 0.5,
             SharpenAmount::Standard => 1.0,
-            SharpenAmount::High => 1.5,
+            SharpenAmount::High => 1.6,
         };
-    Some((radius, k))
+    Some((sigma, k))
 }
 
 /// [`output_sharpen`] on a high-bit-depth image (float images are sharpened in linear light).
@@ -99,7 +82,8 @@ pub fn output_sharpen_deep(img: &mut DeepImage, target: SharpenFor, amount: Shar
             }
         }
         DeepSamples::F32(v) => {
-            let src: Vec<[f32; 3]> = v.as_chunks::<3>().0.iter().map(|c| [c[0], c[1], c[2]]).collect();
+            // A NaN or infinite sample would poison its neighbours' blur and local range; treat it as black.
+            let src: Vec<[f32; 3]> = v.as_chunks::<3>().0.iter().map(|c| [c[0], c[1], c[2]].map(|x| if x.is_finite() { x } else { 0.0 })).collect();
             if let Some(out) = unsharp(w, h, &src, target, amount) {
                 for (d, s) in v.iter_mut().zip(out.as_flattened()) {
                     *d = s.max(0.0);
@@ -114,36 +98,61 @@ fn sharpens(w: usize, h: usize, target: SharpenFor) -> bool {
     target != SharpenFor::None && w >= 3 && h >= 3
 }
 
-/// The sharpened values of `src` (`w × h`), or `None` when nothing is to be done.
+/// How far a sharpened pixel may pass the darkest and lightest of its 3×3 neighbours, as a share
+/// of their difference: enough for crisp edges, too little for the light and dark rims (halos)
+/// a plain unsharp mask draws along strong edges.
+const SHARPEN_OVERSHOOT: f32 = 0.1;
+
+/// The sharpened values of `src` (`w × h`), or `None` when nothing is to be done: an unsharp mask
+/// at the output's own pixel scale (a Gaussian of radius `sigma` output pixels), on luma only (no
+/// colour fringes), with its overshoot past the local range limited ([`SHARPEN_OVERSHOOT`]). Print
+/// media blur more than a screen and get a wider, stronger mask. The values may be on any scale.
 fn unsharp(w: usize, h: usize, src: &[[f32; 3]], target: SharpenFor, amount: SharpenAmount) -> Option<Vec<[f32; 3]>> {
-    let (radius, k) = sharpen_kernel(target, amount)?;
+    let (sigma, k) = sharpen_kernel(target, amount)?;
     if w < 3 || h < 3 {
         return None;
     }
-    let r = radius as isize;
-    let box_pass = |inp: &[[f32; 3]], horizontal: bool| -> Vec<[f32; 3]> {
-        let mut out = vec![[0.0; 3]; inp.len()];
-        // rows in parallel: each output pixel is computed on its own, so the bits don't depend on the split
-        lightcraft_raster::par_rows(&mut out, w, |y, row| {
-            for (x, o) in row.iter_mut().enumerate() {
-                let mut acc = [0.0f32; 3];
-                for d in -r..=r {
-                    let (sx, sy) = if horizontal {
-                        ((x as isize + d).clamp(0, w as isize - 1) as usize, y)
-                    } else {
-                        (x, (y as isize + d).clamp(0, h as isize - 1) as usize)
-                    };
-                    let p = inp[sy * w + sx];
-                    acc = [acc[0] + p[0], acc[1] + p[1], acc[2] + p[2]];
-                }
-                let n = (2 * r + 1) as f32;
-                *o = acc.map(|v| v / n);
-            }
-        });
-        out
-    };
-    let blur = box_pass(&box_pass(src, true), false);
-    Some(src.iter().zip(&blur).map(|(s, b)| std::array::from_fn(|c| s[c] + (s[c] - b[c]) * k)).collect())
+    let luma: Vec<f32> = src.iter().map(|p| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]).collect();
+    let r = (3.0 * sigma).ceil() as isize;
+    let taps: Vec<f32> = (-r..=r).map(|d| (-((d * d) as f32) / (2.0 * sigma * sigma)).exp()).collect();
+    let norm: f32 = taps.iter().sum();
+    let taps: Vec<f32> = taps.iter().map(|t| t / norm).collect();
+    let gauss = |acc: f32, d: isize, v: f32| acc + v * taps[(d + r) as usize];
+    let blur = separable(&separable(&luma, w, h, r, true, 0.0, gauss), w, h, r, false, 0.0, gauss);
+    let lo = |acc: f32, _: isize, v: f32| acc.min(v);
+    let hi = |acc: f32, _: isize, v: f32| acc.max(v);
+    let lo = separable(&separable(&luma, w, h, 1, true, f32::INFINITY, lo), w, h, 1, false, f32::INFINITY, lo);
+    let hi = separable(&separable(&luma, w, h, 1, true, f32::NEG_INFINITY, hi), w, h, 1, false, f32::NEG_INFINITY, hi);
+    Some(
+        src.iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let (y, margin) = (luma[i], (hi[i] - lo[i]) * SHARPEN_OVERSHOOT);
+                // max/min rather than clamp: never panics, even on bounds a non-finite input left inverted or NaN.
+                let sharp = (y + (y - blur[i]) * k).max(lo[i] - margin).min(hi[i] + margin);
+                p.map(|v| v + sharp - y)
+            })
+            .collect(),
+    )
+}
+
+/// One pass of a separable filter over a `w × h` plane: each value folds (`f(acc, offset, value)`,
+/// from `init`) its neighbours up to `reach` away along a row (`horizontal`) or a column, edges repeated.
+fn separable(inp: &[f32], w: usize, h: usize, reach: isize, horizontal: bool, init: f32, f: impl Fn(f32, isize, f32) -> f32 + Sync) -> Vec<f32> {
+    let mut out = vec![0.0; inp.len()];
+    lightcraft_raster::par_rows(&mut out, w, |y, row| {
+        for (x, o) in row.iter_mut().enumerate() {
+            *o = (-reach..=reach).fold(init, |acc, d| {
+                let i = if horizontal {
+                    y * w + (x as isize + d).clamp(0, w as isize - 1) as usize
+                } else {
+                    (y as isize + d).clamp(0, h as isize - 1) as usize * w + x
+                };
+                f(acc, d, inp[i])
+            });
+        }
+    });
+    out
 }
 
 /// Encode a rendered display-referred image according to `o` (its pixels must already be in

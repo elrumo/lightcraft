@@ -209,7 +209,15 @@ fn camera_import_at(size: [f32; 2], tag: &str) {
     assert_eq!(d.selected_paths().len(), 4, "new files arrive checked");
     assert!(crate::import::is_raw(&d.candidates[3]));
     assert!(!has(&h, "label:importCameraStatus"), "done reading");
-    assert!(has(&h, "importDay:2026-10-03") && has(&h, "importDay:2026-08-03"), "a heading per day");
+    assert!(has(&h, "importDay:2026-10-03"), "a heading per day");
+    // (upstream's Backup to row, #4840, takes room above the grid: the older day is scrolled to)
+    if !has(&h, "importDay:2026-08-03") {
+        let first = h.app.widgets.iter().find(|(w, _)| w == "importDay:2026-10-03").map(|(_, r)| *r).expect("the first day's heading");
+        h.request("ui.move", json!({"x": first.center().x, "y": first.bottom() + 40.0}), T);
+        h.request("ui.scroll", json!({"dy": -600.0}), T);
+        h.settle(SETTLE);
+    }
+    assert!(has(&h, "importDay:2026-08-03"), "a heading per day");
     // thumbnails come from the camera
     assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.keys().filter(|s| matches!(s, crate::render::Slot::Camera(_))).count() >= 4));
     assert!(cam.borrow().thumbnails >= 4);

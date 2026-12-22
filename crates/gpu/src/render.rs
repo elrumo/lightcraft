@@ -582,7 +582,7 @@ fn whole_base(cx: &mut Cx<'_>, (sw, sh): (usize, usize), src_buf: Arc<Buf>, plan
         Arc::new(out)
     };
     match sp.prefilter {
-        Some(d) => (Arc::new(resize(cx, &oriented, (sp.ow, sp.oh), d, 3, Filter::Mitchell)), d),
+        Some(d) => (Arc::new(resize(cx, &oriented, (sp.ow, sp.oh), d, 3, fr.downscale)), d),
         None => (oriented, (sp.ow, sp.oh)),
     }
 }

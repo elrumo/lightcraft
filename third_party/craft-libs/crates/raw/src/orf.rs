@@ -723,6 +723,38 @@ mod tests {
         assert_eq!(decode_noted(&e).black.values, vec![0.0]);
     }
 
+    /// LONG8 crop values must not become valid small coordinates on 32-bit targets.
+    #[test]
+    fn maker_note_crop_does_not_narrow_on_32_bit_targets() {
+        let file = |crop: [u64; 4]| {
+            let mut note = b"OLYMPUS\0II\x03\0".to_vec();
+            note.extend_from_slice(&1u16.to_le_bytes());
+            note.extend_from_slice(&IMAGE_PROCESSING.to_le_bytes());
+            note.extend_from_slice(&4u16.to_le_bytes());
+            note.extend_from_slice(&1u32.to_le_bytes());
+            note.extend_from_slice(&30u32.to_le_bytes());
+            note.extend_from_slice(&0u32.to_le_bytes());
+            note.extend_from_slice(&4u16.to_le_bytes());
+            for (i, tag) in CROP.iter().enumerate() {
+                note.extend_from_slice(&tag.to_le_bytes());
+                note.extend_from_slice(&16u16.to_le_bytes()); // LONG8
+                note.extend_from_slice(&1u32.to_le_bytes());
+                note.extend_from_slice(&(84u32 + i as u32 * 8).to_le_bytes());
+            }
+            note.extend_from_slice(&0u32.to_le_bytes());
+            note.extend(crop.into_iter().flat_map(u64::to_le_bytes));
+            // A stated CFA and block layout let header probing inspect the crop without decoding pixels.
+            orf_with_note(20, 4, 12, vec![0; 128], Some(RGGB), Some(note))
+        };
+        let crop = [1, 1, 18, 2];
+        assert_eq!(crate::probe_info(&file(crop)).unwrap().active_area, Rect::new(1, 1, 18, 2));
+        for i in 0..4 {
+            let mut hostile = crop;
+            hostile[i] += 1u64 << 32;
+            assert_eq!(crate::probe_info(&file(hostile)).unwrap().active_area, Rect::new(0, 0, 20, 4), "crop field {i} narrowed");
+        }
+    }
+
     /// A 12-bit mosaic stored as 16-bit words: `site(cx, cy)` gives the four values of the 2×2 cell at (cx, cy).
     fn mosaic(w: usize, h: usize, site: impl Fn(usize, usize) -> [u16; 4]) -> Vec<u8> {
         (0..w * h).flat_map(|i| site(i % w / 2, i / w / 2)[((i / w) & 1) * 2 + ((i % w) & 1)].to_le_bytes()).collect()

@@ -24,7 +24,7 @@ pub use frame::{ConfirmStyle, confirm_style, list_height, prompt};
 use frame::{
     DIALOG_CHROME_GUESS, DIALOG_MIN_BODY, DIALOG_SCREEN_MARGIN, clicked_backdrop, dialog_body, dialog_field, just_opened, only_shows, return_confirms,
 };
-pub(crate) use frame::{choices, field, num, trailing_button_row};
+pub(crate) use frame::{choice_combo, choice_grid, choice_menu, choices, field, num, trailing_button_row};
 pub(crate) use rename::rename_preview;
 use rename::{RENAME_PREVIEW_ROWS, person_rename_plan};
 pub(crate) use sam_model::show_model_folder;
@@ -48,6 +48,14 @@ pub const ABOUT_TABS: &[(&str, &str)] = &[("about", "About"), ("contributors", "
 
 /// Help ▸ What's New (docs/whats-new.md).
 pub use lightcraft_engine::about::WHATS_NEW;
+
+/// A line of What's New as the dialog shows it, in the UI language. The notes are written like the
+/// docs, with symbols Inter lacks (issue #1950): ▸ between menu items shows as → (as in the
+/// translations), the activity stack's ✕ as ×, and the sidebar's full-width ＋, which only the CJK
+/// faces have, as +.
+pub(crate) fn whats_new_line(source: &str) -> String {
+    crate::i18n::tr(source).replace('`', "").replace('▸', "→").replace('✕', "×").replace('＋', "+")
+}
 
 /// The tour's window title and the labels of its next and last-page buttons: translated in every
 /// catalog, with the pages' text (the test that pins it reads these).
@@ -445,6 +453,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
         Dialog::SlideshowExport { .. } => "Export Slideshow",
         Dialog::Print => "Print",
         Dialog::Merge { opts } => crate::merge::title(opts),
+        Dialog::MergeResult { .. } => "Photo Merge Result",
         Dialog::Settings { .. } => "Settings",
         Dialog::ConfirmDelete { .. } => "Delete Photos",
         Dialog::MovePhotos { .. } => "Move Photos",
@@ -491,7 +500,8 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
             || !matches!(&dlg, Dialog::DenoiseModel { accepted: false, .. } | Dialog::FaceModel { accepted: false, .. })
             // (Synchronize, just after its button stopped being Continue in Background)
             && !(matches!(&dlg, Dialog::SynchronizeFolder { counts: Some(_), .. }) && !crate::sync::settled(app, ctx))
-            && !matches!(&dlg, Dialog::SmartRules { id, rules, .. } if !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty())
+            && !matches!(&dlg, Dialog::SmartRules { id, rules, .. }
+                if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty())
             // (a link's password, if there is one, is long enough)
             && !matches!(&dlg, Dialog::ShareLink { password, .. } if !password.is_empty() && password.chars().count() < lightcraft_engine::cloud_sync::SHARE_PASSWORD_MIN)
             && !matches!(&dlg, Dialog::HiddenPassword { mode, password, confirm, .. } if !hidden_password_ok(*mode, password, confirm)));
@@ -581,7 +591,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                     .color(t.text_dim),
                 );
             }
-            Dialog::Cull { reject_below, pick_best, burst_gap, similarity } => {
+            Dialog::Cull { reject_below, pick_best, stack_groups, burst_gap, similarity, reset_bursts } => {
                 let n = app.session.selection.ids.len();
                 let scope = if n > 1 {
                     crate::i18n::tr_format!("the {n} selected photos", n = n)
@@ -608,6 +618,8 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                 );
                 let r = crate::widgets::check(ui, pick_best, crate::i18n::tr("Pick the sharpest photo of each burst"));
                 crate::widgets::register(ui, "check:cullPick", r.rect);
+                let r = crate::widgets::check(ui, stack_groups, crate::i18n::tr("Stack each burst, best photo on top"));
+                crate::widgets::register(ui, "check:cullStack", r.rect);
                 ui.add_space(6.0);
                 // the sliders drag over the usual range; their value fields take whatever
                 // `photo.analyze` accepts (a gap of 0 s to a day, a similarity of 0 to 1)
@@ -635,6 +647,14 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                 ui.label(
                     egui::RichText::new(crate::i18n::tr("Lower it when a panning or moving burst splits into several groups.")).color(t.text_dim),
                 );
+                let r = crate::widgets::check(ui, reset_bursts, crate::i18n::tr("Regroup bursts I arranged by hand"));
+                crate::widgets::register(ui, "check:cullResetBursts", r.rect);
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr(
+                        "Put bursts right by dragging in Window → Bursts: the first photo of a burst is its pick, and culling again keeps what you arranged.",
+                    ))
+                    .color(t.text_dim),
+                );
                 ui.label(
                     egui::RichText::new(crate::i18n::tr(
                         "Scores stay on the photos: filter or make smart albums with Focus and Best of Similar Shots.",
@@ -648,15 +668,15 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                         let l = line.trim_end();
                         if let Some(h) = l.strip_prefix("### ") {
                             ui.add_space(6.0);
-                            ui.label(egui::RichText::new(crate::i18n::tr(h)).font(t.semibold(12.5)).color(t.text));
+                            ui.label(egui::RichText::new(whats_new_line(h)).font(t.semibold(12.5)).color(t.text));
                         } else if let Some(h) = l.strip_prefix("## ") {
                             ui.add_space(8.0);
-                            ui.label(egui::RichText::new(crate::i18n::tr(h)).font(t.semibold(14.0)).color(t.text));
+                            ui.label(egui::RichText::new(whats_new_line(h)).font(t.semibold(14.0)).color(t.text));
                         } else if l.starts_with("# ") || l.is_empty() {
                         } else if let Some(b) = l.strip_prefix("- ") {
-                            ui.label(egui::RichText::new(format!("•  {}", crate::i18n::tr(b).replace('`', ""))).color(t.text_label));
+                            ui.label(egui::RichText::new(format!("•  {}", whats_new_line(b))).color(t.text_label));
                         } else {
-                            ui.label(egui::RichText::new(crate::i18n::tr(l.trim()).replace('`', "")).color(t.text_label));
+                            ui.label(egui::RichText::new(whats_new_line(l.trim())).color(t.text_label));
                         }
                     }
                 });
@@ -735,14 +755,15 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                         egui::Grid::new(format!("meta-{g}")).num_columns(2).spacing([16.0, 3.0]).striped(true).show(ui, |ui| {
                             for (n, v) in list {
                                 ui.label(egui::RichText::new(n).color(t.text_dim));
-                                ui.add(egui::Label::new(egui::RichText::new(v).color(t.text_label)).wrap());
+                                // values (serial numbers, lens names) are copied out of here; the field names are not
+                                ui.add(egui::Label::new(egui::RichText::new(v).color(t.text_label)).wrap().selectable(true));
                                 ui.end_row();
                             }
                         });
                     }
                 });
             }
-            Dialog::SmartRules { id, name, rules, .. } => {
+            Dialog::SmartRules { id, name, rules, instance, allow_matching, .. } => {
                 let r = crate::widgets::named(
                     ui.add(crate::widgets::text_box(
                         ui,
@@ -752,30 +773,28 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                 );
                 crate::widgets::register(ui, "field:smartName", r.rect);
                 ui.add_space(6.0);
-                // the folder an album made from a folder view carries is not in the editor, but it counts
-                let folder = id
-                    .and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)))
-                    .and_then(|a| a.smart.as_deref().and_then(|f| f.library_folder.clone()));
-                // problems, count and albums: cached until the catalog or the rules change (not per frame)
-                let now = (app.session.clock)();
-                let view = app.caches.rules_view(&app.session.catalog, rules, *id, folder, &now);
-                let env = crate::panels::rules_editor::Env { problems: view.problems.clone(), today: now, albums: view.albums.clone() };
-                egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {
-                    crate::panels::rules_editor::edit(ui, rules, "rules", 0, &[], &env);
-                });
-                let n = view.count;
-                ui.add_space(4.0);
-                if view.problems.is_empty() {
-                    ui.label(
-                        egui::RichText::new(crate::i18n::tr_format!(
-                            "{n} photo{} match · updates automatically as photos change",
-                            if n == 1 { "" } else { "s" },
-                            n = n
-                        ))
-                        .color(t.text_dim),
-                    );
+                if let Some(saved) = no_match_album(app, *id).cloned() {
+                    smart_rules_no_match_body(app, ui, allow_matching, saved);
                 } else {
-                    ui.label(egui::RichText::new(crate::i18n::tr("Fix the marked rules to save this album.")).color(t.caution));
+                    // the folder an album made from a folder view carries is not in the editor, but it counts
+                    let folder = id
+                        .and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)))
+                        .and_then(|a| a.smart.as_deref().and_then(|f| f.library_folder.clone()));
+                    // problems, count and albums: cached until the catalog or the rules change (not per frame)
+                    let now = (app.session.clock)();
+                    let view = app.caches.rules_view(&app.session.catalog, rules, *id, folder, &now);
+                    let env = crate::panels::rules_editor::Env { problems: view.problems.clone(), today: now, albums: view.albums.clone() };
+                    // a drag that began in another dialog is not this one's, whatever its rules say
+                    crate::panels::rules_reorder::bind(ui.ctx(), *instance);
+                    egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {
+                        crate::panels::rules_editor::edit(ui, rules, "rules", 0, &[], &env);
+                    });
+                    ui.add_space(4.0);
+                    if view.problems.is_empty() {
+                        ui.label(egui::RichText::new(smart_rules_match_text(view.count)).color(t.text_dim));
+                    } else {
+                        ui.label(egui::RichText::new(crate::i18n::tr("Fix the marked rules to save this album.")).color(t.caution));
+                    }
                 }
             }
             Dialog::NewSmartAlbum { name, .. } => {
@@ -783,13 +802,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                     confirm = true;
                 }
                 let rules = app.session.view_rules();
-                // counted when the library or the rules change (or, for "in the last…" rules, the minute), not every frame
-                let now = (app.session.clock)();
-                let minute = if rules.depends_on_now() { now.get(..16).unwrap_or(&now) } else { "" };
-                let n = app.caches.dialog_count(&app.session.catalog, ("smartAlbum", format!("{rules:?}"), minute), || {
-                    lightcraft_catalog::rules::set_now(Some(now.clone()));
-                    app.session.catalog.query(&rules, &Default::default()).len()
-                });
+                let n = smart_filter_preview_count(app, &rules);
                 ui.label(
                     egui::RichText::new(crate::i18n::tr_format!("Matches: {}", crate::i18n::filter_label(&rules, &app.session.catalog)))
                         .color(t.text_label),
@@ -803,7 +816,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                     .color(t.text_dim),
                 );
             }
-            Dialog::CaptureTime { mode, time, days, hours, minutes, zone } => {
+            Dialog::CaptureTime { mode, time, days, hours, minutes, zone, each } => {
                 let n = app.session.selected().len();
                 field(ui, "Change", |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -822,7 +835,12 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                             ));
                             crate::widgets::register(ui, "field:captureTime", r.rect);
                         });
-                        json!({"time": time})
+                        // several photos: give them all this time, rather than move them by the active photo's change
+                        if n > 1 {
+                            let r = crate::widgets::check(ui, each, crate::i18n::tr("Give every selected photo this time"));
+                            crate::widgets::register(ui, "captureTimeEach", r.rect);
+                        }
+                        json!({"time": time, "each": *each})
                     }
                     "shift" => {
                         field(ui, "Shift", |ui| {
@@ -866,9 +884,12 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                     );
                 }
                 if n > 1 {
-                    ui.label(
-                        egui::RichText::new(crate::i18n::tr_format!("All {n} selected photos move by the same amount.", n = n)).color(t.text_dim),
-                    );
+                    let note = if mode == "set" && *each {
+                        crate::i18n::tr_format!("All {n} selected photos get this time.", n = n)
+                    } else {
+                        crate::i18n::tr_format!("All {n} selected photos move by the same amount.", n = n)
+                    };
+                    ui.label(egui::RichText::new(note).color(t.text_dim));
                 }
             }
             Dialog::LabelNames { names, save_as } => {
@@ -1167,6 +1188,9 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                 ui.label(crate::i18n::tr("Choose a PDF destination after confirming. Print the PDF from your viewer."));
             }
             Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, .. } => {
+                // as wide as when Format was a row of buttons: its dropdowns would leave the sliders, the
+                // watermark preview and the folder path narrow (upstream's 581)
+                ui.set_min_width(EXPORT_BODY_W);
                 crate::panels::export::form(
                     app,
                     ui,
@@ -1175,6 +1199,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                 );
             }
             Dialog::Merge { opts } => crate::merge::body(app, ui, opts),
+            Dialog::MergeResult { summary, omitted } => crate::merge::result_body(ui, summary, omitted),
             Dialog::PresetImport { review } => crate::preset_import::body(app, ui, review),
             Dialog::Import { opts } if app.compact => crate::import::mobile_body(app, ui, opts),
             Dialog::Import { opts } => crate::import::body(app, ui, opts),
@@ -1221,7 +1246,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                 ui.add_space(6.0);
                 if editing.is_none() {
                     if let Some(p) = parent {
-                        let r = ui.checkbox(inside, crate::i18n::tr_format!("Put inside “{parent}”", parent = p.replace('|', " › ")));
+                        let r = ui.checkbox(inside, crate::panels::keyword_list::put_inside_label(p));
                         crate::widgets::register(ui, "check:keywordInside", r.rect);
                     }
                     let n = app.session.selection.ids.len();
@@ -1318,9 +1343,9 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                 ui.label(crate::i18n::tr_format!("Move {what} to Recently Deleted?", what = what));
                 ui.label(egui::RichText::new(crate::i18n::tr("They can be restored from Recently Deleted until it is emptied.")).color(t.text_dim));
             }
-            Dialog::MovePhotos { ids, name, dont_ask, .. } => {
-                let n = ids.len();
-                ui.label(crate::i18n::tr_format!("Move {n} photo{} to “{}”?", if n == 1 { "" } else { "s" }, name, n = n));
+            Dialog::MovePhotos { name, files, dont_ask, .. } => {
+                let n = *files;
+                ui.label(crate::i18n::tr_format!("Move {n} file{} to “{}”?", if n == 1 { "" } else { "s" }, name, n = n));
                 ui.label(
                     egui::RichText::new(crate::i18n::tr("Their files and XMP sidecars move on disk. Edit → Undo moves them back.")).color(t.text_dim),
                 );
@@ -1401,11 +1426,16 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                     1 => crate::credits::contributors_ui(app, ui),
                     2 => crate::credits::models_ui(ui),
                     _ => {
-                        ui.label(egui::RichText::new("LightCraft").font(t.semibold(20.0)).color(t.text));
+                        ui.label(egui::RichText::new(crate::channel::name()).font(t.semibold(20.0)).color(t.text));
                         ui.label(crate::i18n::tr_format!(
                             "Version {} — a clean-room, pure-Rust photo library and raw developer.",
-                            env!("CARGO_PKG_VERSION")
+                            crate::channel::display_version()
                         ));
+                        // Nightly only: the exact source commit, so a report can name the build (plain text, as the
+                        // catalogs carry no translated sentence for a build identity).
+                        if let Some(commit) = crate::channel::commit() {
+                            ui.label(format!("Nightly build {}", commit.get(..12).unwrap_or(commit)));
+                        }
                         ui.label(crate::i18n::tr_format!(
                             "MIT OR Apache-2.0. Fonts: {} (OFL). Icons: original.",
                             crate::theme::font_credits(app.chinese_font.is_some())
@@ -1736,8 +1766,10 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
         let frame = ctx.cumulative_frame_nr();
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique(BACKDROP_SHOWN), frame));
     }
+    // a review closed without importing (Cancel, Esc) leaves no listing behind (OK took it already)
     if close && matches!(dlg, Dialog::Import { .. }) {
         app.renderer.forget_imports();
+        app.review_listed = None;
     }
     if close {
         // (the keyboard goes with it)
@@ -1791,6 +1823,45 @@ fn title_bar_handle(ctx: &egui::Context, band: egui::Rect, dialog: egui::Rect) {
             craft_window::title_bar::empty_area(ui, part);
         });
     }
+}
+
+/// A saved view that matches nothing regardless of its stored criteria.
+fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_catalog::Filter> {
+    id.and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)))
+        .and_then(|album| album.smart.as_deref())
+        .filter(|filter| filter.only_none)
+}
+
+/// The existing rules are read-only while editing a no-match album's matching behavior.
+fn smart_rules_no_match_body(app: &mut LightcraftApp, ui: &mut egui::Ui, allow_matching: &mut bool, mut saved: lightcraft_catalog::Filter) {
+    let allow = crate::widgets::check(ui, allow_matching, crate::i18n::tr("Allow saved rules to match photos"));
+    crate::widgets::register(ui, "field:smartAllowMatching", allow.rect);
+    let preview = if *allow_matching {
+        saved.only_none = false;
+        smart_rules_match_text(smart_filter_preview_count(app, &saved))
+    } else {
+        crate::i18n::tr("Only 0 photos").to_string()
+    };
+    // Keep one live node across both states: the screen reader gets changed text without moving focus.
+    let status = ui.push_id("smartRulesMatchStatus", |ui| ui.label(preview)).inner;
+    ui.ctx().accesskit_node_builder(status.id, |node| node.set_live(egui::accesskit::Live::Polite));
+}
+
+fn smart_rules_match_text(n: usize) -> String {
+    crate::i18n::tr_format!("{n} photo{} match · updates automatically as photos change", if n == 1 { "" } else { "s" }, n = n)
+}
+
+fn smart_filter_preview_count(app: &mut LightcraftApp, rules: &lightcraft_catalog::Filter) -> usize {
+    if rules.only_none {
+        return 0;
+    }
+    // counted when the library or the rules change (or, for "in the last…" rules, the minute), not every frame
+    let now = (app.session.clock)();
+    let minute = if rules.depends_on_now() { now.get(..16).unwrap_or(&now) } else { "" };
+    app.caches.dialog_count(&app.session.catalog, ("smartAlbum", format!("{rules:?}"), minute), || {
+        lightcraft_catalog::rules::set_now(Some(now.clone()));
+        app.session.catalog.query(rules, &Default::default()).len()
+    })
 }
 
 /// Say where a folder made on disk is: the new folder holds no photos yet, so the Folders list may not show it.
@@ -1955,3 +2026,6 @@ fn share_link_body(
     ui.label(egui::RichText::new(crate::i18n::tr(note)).color(if short { t.caution } else { t.text_dim }));
     r.ending == Some(crate::text_field::Ending::Return) && !short
 }
+
+/// The width of the Export dialog's options.
+const EXPORT_BODY_W: f32 = 581.0;

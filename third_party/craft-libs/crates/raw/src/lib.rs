@@ -58,8 +58,6 @@
 //! and from observation of files. No other raw decoder's source was consulted; see `README.md`.
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "nef")]
-mod coolpix;
 #[cfg(feature = "cr2")]
 mod cr2;
 #[cfg(feature = "cr3")]
@@ -70,10 +68,10 @@ mod crw;
 mod crx;
 #[cfg(feature = "cr3")]
 mod crx_wavelet;
-pub mod dctjpeg;
 /// DNG camera-profile file parsing and writing.
 #[cfg(feature = "dng")]
 pub mod dcp;
+pub mod dctjpeg;
 #[cfg(feature = "dng")]
 mod dng;
 #[cfg(feature = "dng")]
@@ -96,6 +94,9 @@ mod arw6_testenc;
 mod arw_lens;
 #[cfg(feature = "arw")]
 mod arw_lens_rm6;
+/// Two-field Coolpix NEFs: field order and the CYGM mosaic.
+#[cfg(feature = "nef")]
+mod coolpix;
 /// Bounded DNG strip and tile sample reader.
 #[cfg(feature = "line-dng")]
 pub mod dng_lines;

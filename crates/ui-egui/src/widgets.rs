@@ -406,8 +406,14 @@ const THUMB_RING: f32 = 7.0;
 /// Scroll sideways over it to nudge it. Click the value to type one: Return or clicking away applies it,
 /// Esc keeps the old one. Drag the value sideways to scrub it, as if dragging the thumb (Shift: a tenth
 /// as far).
-#[allow(clippy::cognitive_complexity)] // fork code that predates the lint; split it when it is next reworked
 pub fn slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_override: Option<&str>) -> SliderOut {
+    slider_named(ui, spec, value, enabled, label_override, None)
+}
+
+/// [`slider`] that a screen reader calls `spoken` (already translated) rather than by its short drawn label: the
+/// Color Mixer's All view draws "Red" three times, once per group, and says "Red (Hue)", "Red (Saturation)"…
+#[allow(clippy::cognitive_complexity)] // fork code that predates the lint; split it when it is next reworked
+pub fn slider_named(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_override: Option<&str>, spoken: Option<&str>) -> SliderOut {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
     // touch: the whole row is the grab zone (a finger's width is more than the track's), the
@@ -465,7 +471,7 @@ pub fn slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_
         wheel_armed = false;
     }
     // screen readers: a slider named after its control, with its value
-    let label_text = crate::i18n::tr(label_override.unwrap_or(spec.label)).to_string();
+    let label_text = spoken.map_or_else(|| crate::i18n::tr(label_override.unwrap_or(spec.label)).to_string(), str::to_string);
     resp.widget_info(|| egui::WidgetInfo::slider(enabled, value, label_text.clone()));
     // and its range, step and the value as shown ("+0.50", "5600")
     let shown = shown_value(spec, value);
@@ -1437,6 +1443,60 @@ pub fn dropdown_within(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, co
     if elided { resp.on_hover_text(text) } else { resp }
 }
 
+/// A row of `label` and a [`dropdown`] beside it, as White Balance has: the panel way to pick one
+/// of several modes, where a row of buttons for each would take more room than the choice is
+/// worth. `items` are (value, menu label, key); the closed dropdown names the item whose value is
+/// `current`, or the first when none is, so put first what happens with nothing chosen. It is as
+/// wide as that item, `hint` (when not empty) shows on hover, and screen readers hear `label` as
+/// its name and the item as its value. The dropdown registers as `dropdown:{id}` and each menu item
+/// as `{id}:{key}`. Returns the value chosen this frame.
+pub fn labeled_dropdown<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &str, hint: &str, items: &[(T, &str, &str)], current: T) -> Option<T> {
+    let t = Tokens::get(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(crate::i18n::tr(label)).color(t.text_dim));
+        menu_dropdown(ui, id, label, hint, items, current)
+    })
+    .inner
+}
+
+/// The dropdown of [`labeled_dropdown`] without its label, for a row that draws the label itself
+/// (a dialog's label column): screen readers still hear `label` as its name.
+pub fn menu_dropdown<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &str, hint: &str, items: &[(T, &str, &str)], current: T) -> Option<T> {
+    let t = Tokens::get(ui.ctx());
+    let active = items.iter().position(|(v, _, _)| *v == current).unwrap_or(0);
+    let shown = items.get(active).map_or("", |(_, l, _)| crate::i18n::tr(l));
+    let mut r = dropdown(ui, id, shown, t.font(12.5), t.text_label);
+    if !hint.is_empty() {
+        r = r.on_hover_text(crate::i18n::tr(hint));
+    }
+    let mut chosen = None;
+    egui::Popup::menu(&r).show(|ui| {
+        for (i, (v, l, key)) in items.iter().enumerate() {
+            let item = ui.selectable_label(i == active, crate::i18n::tr(l));
+            register(ui, format!("{id}:{key}"), item.rect);
+            if item.clicked() {
+                chosen = Some(*v);
+                picked(ui, r.id);
+            }
+        }
+    });
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&r));
+    ui.ctx().accesskit_node_builder(r.id, |node| {
+        node.set_label(crate::i18n::tr(label).to_string());
+        node.set_value(shown.to_string());
+        node.set_expanded(open);
+    });
+    chosen
+}
+
+/// After an item of a dropdown's menu is chosen: close the menu and give the focus back to the
+/// dropdown `trigger`. egui closes a menu by itself only on a pointer click, so a choice made with
+/// Enter or Space would otherwise leave it open, with the focus on an item that is going away.
+pub fn picked(ui: &Ui, trigger: egui::Id) {
+    ui.close();
+    ui.memory_mut(|m| m.request_focus(trigger));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1691,6 +1751,14 @@ pub(crate) fn describe_dialog(ctx: &egui::Context, response: &Response, text: &s
 pub(crate) fn announce_selected(resp: &egui::Response, name: impl Into<String>, selected: bool) {
     let name = name.into();
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), selected, name.clone()));
+}
+
+/// Makes the text `resp` shows a polite live region, for a status that changes away from focus (a
+/// background job's state): screen readers read the new text when it changes, and the focus stays
+/// where it is. The platform adapters compare each frame's tree with the one before, so text that
+/// stays the same is not read again.
+pub(crate) fn announce_live(resp: &egui::Response) {
+    resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Polite));
 }
 
 /// `r`, named `name` for screen readers: a plain egui field or slider whose caption is drawn

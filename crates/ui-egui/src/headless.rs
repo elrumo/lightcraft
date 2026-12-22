@@ -93,6 +93,9 @@ pub struct HeadlessView {
     owed: Vec<egui::Event>,
     /// The text the last frame asked the host to put on the clipboard (a browser allows that only during a tap).
     pub copied: Option<String>,
+    /// The last frame's AccessKit tree, once a test has turned AccessKit on (`ctx.enable_accesskit()`).
+    #[cfg(test)]
+    pub(crate) accesskit: Option<egui::accesskit::TreeUpdate>,
 }
 
 impl Default for HeadlessView {
@@ -117,6 +120,8 @@ impl HeadlessView {
             clipboard: String::new(),
             owed: vec![],
             copied: None,
+            #[cfg(test)]
+            accesskit: None,
         }
     }
 
@@ -168,6 +173,10 @@ impl HeadlessView {
             egui::OutputCommand::CopyText(t) => Some(t.clone()),
             _ => None,
         });
+        #[cfg(test)]
+        {
+            self.accesskit = out.platform_output.accesskit_update.take();
+        }
         for c in &out.platform_output.commands {
             if let egui::OutputCommand::CopyText(text) = c {
                 self.clipboard.clone_from(text);
@@ -458,11 +467,12 @@ impl Headless {
         }
     }
 
-    /// Is anything still in progress (renders, file-system checks the sidebar waits for, queued
-    /// input)?
+    /// Is anything still in progress (renders, file-system checks the sidebar waits for, the albums' counts,
+    /// queued input)?
     pub fn busy(&self) -> bool {
         self.app.renderer.in_flight() > 0
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
+            || self.app.caches.album_recount_running()
             || self.app.merge.busy()
             || self.app.scan.is_some()
             || self.app.sync.is_some()

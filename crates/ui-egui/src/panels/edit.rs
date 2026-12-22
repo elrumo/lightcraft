@@ -1,4 +1,4 @@
-//! The Edit panel: histogram, Auto/B&W, profile, and the Light / Color / Effects / Detail / Optics
+//! The Edit panel: histogram, the camera, Auto/B&W, profile, and the Light / Color / Effects / Detail / Optics
 //! / Lens Blur ([`crate::lensblur`]) / Calibration sections, built from the engine's control specs.
 
 use egui::epaint::{Mesh, Vertex};
@@ -30,10 +30,27 @@ pub(crate) use grading::wheel_pointer_frame_end;
 pub(crate) use grading::{WheelGrab, WheelLock, WheelMods, wheel_pick};
 pub(crate) use histogram::histogram;
 use histogram::soft_proofing;
-use mixer::{mixer, point_color};
+use mixer::mixer;
+pub(crate) use mixer::{MIXER_ADJUST, MIXER_GROUPS, MIXER_TABS, drop_hidden_mixer_tool};
 use sliders::{REL_TEMP, REL_TINT, flyout_id, hdr_row, header_buttons, k_to_rel, profile_menu, quick_develop, rel_to_k, reset_tip, section};
 pub use sliders::{apply_slider_out, sub_title};
 pub(crate) use sliders::{control, reload_preview_only};
+
+/// The camera photo `id` was taken with, maker and model ([`lightcraft_catalog::Meta::camera_name`]), on its own line
+/// above the Edit header (widget `edit:camera`). A label, so screen readers read it; a long name is cut short with …
+/// and shown whole on hover. The line keeps its height for a photo that names no camera, so the controls below stay
+/// in place from one photo to the next.
+fn camera_line(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, t: &Tokens) {
+    let font = t.font(12.5);
+    let height = ui.ctx().fonts_mut(|f| f.row_height(&font));
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 12, bottom: 0 }).show(ui, |ui| {
+        ui.set_min_size(vec2(ui.available_width(), height));
+        if let Some(name) = app.session.catalog.photo(id).and_then(|p| p.meta.camera_name()) {
+            let r = ui.add(egui::Label::new(RichText::new(name).font(font).color(t.text_label)).truncate());
+            register(ui, "edit:camera", r.rect);
+        }
+    });
+}
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
@@ -63,10 +80,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // a phone shows one group at a time, picked in the bar under the sheet (`compact::group_bar`),
     // which also has Auto; B&W is in Color and Reset in the photo's menu
     let compact = app.compact;
+    if !compact {
+        camera_line(app, ui, id, &t);
+    }
     // header: Edit + Auto / B&W / HDR
     let mut reset_clicked = false;
     if !compact {
-        let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+        let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
         ui.painter().text(pos2(hr.left() + 24.0, hr.bottom() - 10.0), Align2::LEFT_CENTER, crate::i18n::tr("Edit"), t.semibold(15.0), t.text);
         egui::Frame::NONE.inner_margin(crate::widgets::margin(ui.ctx(), 8, 14)).show(ui, |ui| {
             let tip = reset_tip(&app.ui.settings.keymap, ui.ctx().os() == egui::os::OperatingSystem::Mac);
@@ -253,14 +273,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         if flyout_row(ui, "mixer", if crate::is_bw(d) { "B&W Mixer" } else { "Color Mixer" }, Icon::Radial, open).clicked() {
             app.ui.toggle_flyout("mixer");
         }
+        // (Point Color is the Color Mixer's second tab, as in Lightroom Classic)
         crate::motion::fold(ui, flyout_id("mixer"), open, |ui| mixer(app, ui, d));
-        if !crate::is_bw(d) {
-            let open = app.ui.flyout_open("pointColor");
-            if flyout_row(ui, "pointColor", crate::i18n::tr("Point Color"), Icon::Picker, open).clicked() {
-                app.ui.toggle_flyout("pointColor");
-            }
-            crate::motion::fold(ui, flyout_id("pointColor"), open, |ui| point_color(app, ui, d));
-        }
         let open = app.ui.flyout_open("grading");
         if flyout_row(ui, "grading", crate::i18n::tr("Color Grading"), Icon::Presets, open).clicked() {
             app.ui.toggle_flyout("grading");
@@ -339,8 +353,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         let applicable = !matches!(app.session.denoise_photo_state(id), lightcraft_engine::denoise::PhotoState::NotApplicable);
         let on = d.enhance.denoise_enabled();
         super::denoise::detail_toggle(app, ui, id, on, applicable);
+        let method_available = applicable && super::denoise::detail_model(app, ui, id);
         control(app, ui, d, "enhance.denoise", applicable && on);
-        super::denoise::detail_status(app, ui, id, if on { d.enhance.denoise } else { 0.0 });
+        if method_available {
+            super::denoise::detail_status(app, ui, id, if on { d.enhance.denoise } else { 0.0 });
+        }
         sub_title(ui, crate::i18n::tr("Noise Reduction"));
         for c in ["detail.nrLuminance", "detail.nrDetail", "detail.nrContrast", "detail.nrColor", "detail.nrColorDetail", "detail.nrColorSmoothness"]
         {
@@ -398,6 +415,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             app.ui.toggle_flyout("defringe");
         }
         crate::motion::fold(ui, flyout_id("defringe"), open, |ui| {
+            crate::panels::aidefringe::section(app, ui, id, d);
+            sub_title(ui, crate::i18n::tr("Manual"));
             control(app, ui, d, "optics.defringePurple", true);
             let on = d.optics.defringe_purple_amount > 0.0;
             control(app, ui, d, "optics.defringePurpleHueLo", on);

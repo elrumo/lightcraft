@@ -80,6 +80,7 @@ fn a_pending_crop_or_rotation_does_not_reuse_the_old_textures_aspect() {
             quick: None,
             request_id: 0,
             draft: false,
+            slide_photo: None,
             view: crate::render::TexView { tex, pixels: None, hdr: None, native: None },
         },
     );

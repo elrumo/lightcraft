@@ -1,7 +1,7 @@
 use super::defaults::{apply_default_crop, apply_import_defaults, keeps_whole_sensor};
 use super::files::copy_into;
 use super::job::{Prepared, PreparedItem, ReadyFile};
-use super::types::{Duplicate, ImportMode, ImportOptions, ImportReport, Kept, Moved, OnDeleted};
+use super::types::{BackupCopy, Duplicate, FileFacts, ImportMode, ImportOptions, ImportReport, Kept, Moved, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
 /// A batch's items in file order while its transfers are pending ([`ImportJob::run_plan`]).
@@ -30,6 +30,8 @@ pub(super) struct Transfer {
     pub(super) how: How,
     /// Copy as DNG.
     pub(super) dng: bool,
+    /// [`ImportOptions::backup`]: (the destination root `dir` is inside, the backup folder).
+    pub(super) backup: Option<(PathBuf, PathBuf)>,
 }
 
 pub(super) enum How {
@@ -139,8 +141,9 @@ pub(super) fn run_transfers(
 
 /// Copy or move one planned file (and Copy as DNG); its item.
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
-    let Transfer { path, mut info, sidecar, dir, how, dng, .. } = t;
+    let Transfer { path, mut info, sidecar, dir, how, dng, backup } = t;
     let mut placed = None;
+    let mut converted = false;
     let mut stored = match how {
         How::Place { name } => match crate::import_move::place(Path::new(&path), &dir, &name) {
             Ok(pl) => {
@@ -163,12 +166,50 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Ok(dng) => {
                 let _ = std::fs::remove_file(&stored);
                 stored = dng;
+                converted = true;
                 info.format = "DNG".into();
             }
             Err(e) => log::warn!("import {path}: copy as DNG: {e}"),
         }
     }
-    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, sidecar_file: None, placed }))
+    let backup =
+        backup.map(|(root, to)| back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }));
+    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, sidecar_file: None, placed, backup }))
+}
+
+/// The backup copy of a file an import put at `stored` inside `root` (with a Move's sidecars beside
+/// it, so the backup holds what the destination does: [`crate::import_move::backup_copy`]); its path,
+/// or why it has none. `probe_hash` is the content hash of `stored` as the import read it (`None`:
+/// compared byte for byte). A backup place that is the file imported from (`source`), the main copy
+/// (`stored`) or one of their sidecars is no backup: the identical file found there is that file
+/// itself, and a Move removes the original.
+fn back_up(
+    source: &str,
+    stored: &str,
+    placed: Option<&crate::import_move::Placed>,
+    root: &Path,
+    to: &Path,
+    probe_hash: Option<&str>,
+) -> Result<String, String> {
+    let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
+    let same = |a: &Path, b: &Path| crate::import_move::compare_key(a) == crate::import_move::compare_key(b);
+    let is_source = |p: &Path| {
+        same(p, Path::new(source))
+            || same(p, Path::new(stored))
+            || placed.is_some_and(|pl| pl.sidecars.iter().any(|sc| same(p, &sc.src) || same(p, &sc.dst)))
+    };
+    let refuse = |p: &Path| format!("the backup's place {} is the file being imported or its copy: no backup copy was made", p.display());
+    let copy = crate::import_move::backup_copy(Path::new(stored), root, to, expect)?;
+    if is_source(&copy) {
+        return Err(refuse(&copy));
+    }
+    for sc in placed.map(|p| p.sidecars.as_slice()).unwrap_or_default() {
+        let c = crate::import_move::backup_copy(&sc.dst, root, to, None)?;
+        if is_source(&c) {
+            return Err(refuse(&c));
+        }
+    }
+    Ok(copy.to_string_lossy().to_string())
 }
 
 /// A trashed photo's file is not where the library had it (never on the web, where paths are
@@ -181,16 +222,67 @@ fn trashed_file_is_gone(cat: &lightcraft_catalog::Catalog, id: PhotoId) -> bool 
         }
 }
 
+/// What a new record takes from its file, as a file import gives it: the file's metadata and
+/// capture time, the import defaults, then its XMP sidecar. Returns the sidecar when it said
+/// anything (labels read through the library's label names).
+pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str) -> Option<crate::sidecar::SidecarData> {
+    start_from_file_with(s, p, file, now, |_| {})
+}
+
+/// [`start_from_file`], with `after_defaults` run on the photo between the import defaults and the sidecar (a file
+/// import's default crop and a camera's in-camera crop go there).
+fn start_from_file_with(
+    s: &Session,
+    p: &mut Photo,
+    file: FileFacts,
+    now: &str,
+    after_defaults: impl FnOnce(&mut Photo),
+) -> Option<crate::sidecar::SidecarData> {
+    let FileFacts { meta, captured, orientation, sidecar } = file;
+    p.meta = meta;
+    p.captured = captured;
+    apply_import_defaults(s, p);
+    after_defaults(p);
+    // (the stored frame the import notes on every sidecar is the file's, not something the sidecar said)
+    let said = |sc: &crate::sidecar::SidecarData| {
+        crate::sidecar::SidecarData { frame: None, placed_upright: None, ..sc.clone() } != crate::sidecar::SidecarData::default()
+    };
+    let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(said)?;
+    // the photo is upright as the file's own orientation turns it, when the file states one
+    // (after the check above: an orientation alone isn't a sidecar that said something)
+    let sc = crate::sidecar::SidecarData { orientation: orientation.or(sc.orientation), ..sc };
+    crate::sidecar::merge_into(p, &sc, now);
+    Some(sc)
+}
+
+impl Session {
+    /// An older sidecar or preset can enable denoise without naming a model. Remember
+    /// the effective default for those settings, including the intermediate import looks.
+    pub(crate) fn pin_import_denoisers(&self, photo: &mut Photo, default: &mut Option<lightcraft_develop::DenoiseModelPin>) {
+        if !crate::denoise::eligible(photo) {
+            return;
+        }
+        for settings in photo.settings_holders_mut() {
+            if settings.enhance.needs_denoise_model() {
+                let pin = default.get_or_insert_with(|| self.denoise_assignment_pin());
+                std::sync::Arc::make_mut(settings).enhance.denoise_model = Some(pin.clone());
+            }
+        }
+    }
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
 #[allow(clippy::cognitive_complexity)] // fork code that predates the lint; split it when it is next reworked
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
     let now = now.to_string();
-    let mut report = ImportReport { scanned: prepared.scanned, ..Default::default() };
+    let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
+    let mut default_denoiser = None;
     let mut ops = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
-    let mut placed: Vec<crate::import_move::Placed> = Vec::new();
+    // (with its backup: where it was made, or why it wasn't, so the source stays)
+    let mut placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)> = Vec::new();
     // photos added by this batch, by content (a duplicate of a file earlier in the import names it)
     let mut new_hash: HashMap<String, PhotoId> = HashMap::new();
     // Fresh: trashed photos a new import replaces (by content or by file), each removed once
@@ -214,16 +306,32 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut motions: Vec<(PhotoId, String)> = Vec::new();
     for it in prepared.items {
         match it {
-            PreparedItem::Promote(id) => {
+            PreparedItem::Promote(id, fresh) => {
+                // the file was replaced since it was browsed: the record takes what it is now before it joins the library
+                if let Some(info) = &fresh {
+                    crate::cmd::convert::reload_ops(&s.catalog, id, info, &mut ops, &mut Vec::new());
+                }
                 if s.catalog.photo(id).is_some_and(|p| p.local) {
                     ops.push(Op::SetLocal { id, local: false });
+                }
+                note_no_backup_in_place(s, opts, id, &mut report);
+                // "Import as new": a trashed photo with the same content is replaced, as for a new file
+                let content =
+                    fresh.as_ref().and_then(|i| i.content_hash.clone()).or_else(|| s.catalog.photo(id).and_then(|p| p.content_hash.clone()));
+                if let Some(old) = content.as_ref().and_then(|h| trash_hash.get(h))
+                    && purged.insert(*old)
+                {
+                    purge.push(*old);
                 }
                 report.imported.push(id.0);
             }
             PreparedItem::Duplicate { path, existing, reason, hash, file } => {
                 let existing = existing.or_else(|| {
                     let h = hash?;
-                    new_hash.get(&h).copied().or_else(|| s.catalog.photos().find(|p| p.content_hash.as_deref() == Some(h.as_str())).map(|p| p.id))
+                    new_hash
+                        .get(&h)
+                        .copied()
+                        .or_else(|| s.catalog.photos().find(|p| !p.local && p.content_hash.as_deref() == Some(h.as_str())).map(|p| p.id))
                 });
                 // a Live Photo whose still the library has as a still: it gains its motion
                 if let (Some(id), Some(clip)) = (existing, opts.motions.get(&path))
@@ -239,7 +347,11 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                             ops.push(Op::SetDeleted { id, deleted: false });
                             // matched by content from another path, and the file the record
                             // points at is gone (moved, renamed): the photo follows the file
-                            if reason == "content" && trashed_file_is_gone(&s.catalog, id) {
+                            // (not onto a path another record holds, a file only browsed in Local)
+                            if reason == "content"
+                                && trashed_file_is_gone(&s.catalog, id)
+                                && !s.catalog.photos().any(|p| matches!(&p.source, Source::File { path: held } if *held == path))
+                            {
                                 ops.push(crate::cmd::missing::relink_op(id, &path));
                             }
                             report.restored.push(id.0);
@@ -261,13 +373,14 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Failed(path, e) => report.failed.push((path, e)),
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, sidecar_file, placed: pl } = *r;
+                let ReadyFile { path, stored, info, sidecar, sidecar_file, placed: pl, backup } = *r;
                 let motion = opts.motions.get(&path).cloned();
                 // added in place: a later change to its sidecar is read when its folder is browsed
                 if let Some((f, t)) = sidecar_file.filter(|_| stored == path) {
                     s.sidecar_times.set(&f, t);
                 }
-                placed.extend(pl);
+                let backed_up = note_backup(&mut report, &path, &stored, backup);
+                placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
                 if let Some(h) = &info.content_hash {
                     new_hash.insert(h.clone(), id);
@@ -277,9 +390,6 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                         purge.push(*old);
                     }
                 }
-                let sidecar = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default());
-                // the photo is upright as the file's own orientation turns it, when the file states one
-                let sidecar = sidecar.map(|sc| crate::sidecar::SidecarData { orientation: info.orientation.or(sc.orientation), ..sc });
                 // a copy is catalogued under its new name
                 let name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
                 let origin = opts.origin.clone().or_else(|| {
@@ -292,10 +402,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 p.duration = info.duration;
                 p.file_size = info.file_size;
                 p.locked = info.locked;
-                // no date in the file or its sidecar: the file's own date, as Lightroom does
                 let dated = info.captured.is_some();
-                p.captured = info.captured.or(info.file_modified);
-                p.meta = info.meta;
                 p.as_shot_wb = info.as_shot_wb;
                 p.content_hash = info.content_hash;
                 p.embedded_lens = info.embedded_lens.map(Box::new);
@@ -306,15 +413,17 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 if let Some(c) = camera_crop {
                     ((p.width, p.height), p.embedded_lens) = (c.whole, c.lens.map(Box::new));
                 }
-                apply_import_defaults(s, &mut p);
-                apply_default_crop(&mut p, info.default_crop);
-                if let Some(c) = camera_crop {
-                    apply_default_crop(&mut p, Some(c.frame));
-                }
-                if let Some(sc) = &sidecar {
-                    crate::sidecar::merge_into(&mut p, sc, &now);
+                let default_crop = info.default_crop;
+                // no date in the file or its sidecar: the file's own date, as Lightroom does
+                let file = FileFacts { meta: info.meta, captured: info.captured.or(info.file_modified), orientation: info.orientation, sidecar };
+                if let Some(sc) = start_from_file_with(s, &mut p, file, &now, |p| {
+                    apply_default_crop(p, default_crop);
+                    if let Some(c) = camera_crop {
+                        apply_default_crop(p, Some(c.frame));
+                    }
+                }) {
                     report.sidecars += 1;
-                    report.warnings.extend(sc.warnings.iter().cloned().map(|mut warning| {
+                    report.warnings.extend(sc.warnings.into_iter().map(|mut warning| {
                         warning.path = path.clone();
                         warning
                     }));
@@ -333,8 +442,11 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     }
                 }
                 if let Some(preset) = &opts.preset {
-                    // after the sidecar: the photo keeps the Upright correction it was given
-                    let d = std::sync::Arc::new(crate::upright_transfer::apply_preset(&p, &p.develop, preset, 1.0));
+                    // after the sidecar: the photo keeps the Upright correction it was given, and the preset's white
+                    // balance is prepared for this photo ([`crate::presets::apply_preset_to_photo`])
+                    let mut after = crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p));
+                    crate::upright_transfer::settle(&p, &p.develop, &mut after, &preset.settings, None);
+                    let d = std::sync::Arc::new(after);
                     let label = format!("Preset: {}", preset.name);
                     p.develop = d.clone();
                     p.edited = Some(now.clone());
@@ -357,6 +469,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 if let Some(clip) = motion {
                     motions.push((id, clip));
                 }
+                s.pin_import_denoisers(&mut p, &mut default_denoiser);
                 p.local = opts.local;
                 if opts.local {
                     // the state as browsed: a later change keeps the record from being forgotten
@@ -380,7 +493,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
         && let Err(e) = s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops })
     {
         // nothing was catalogued: take the moves back (their sources were never touched)
-        placed.iter().for_each(crate::import_move::rollback);
+        placed.iter().for_each(|(p, _)| crate::import_move::rollback(p));
         return Err(e);
     }
     if !placed.is_empty() {
@@ -394,23 +507,62 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     Ok(report)
 }
 
+/// A file's backup outcome into the report; the outcome again, for a Move to check before it removes
+/// the original (`None`: no backup was asked for).
+fn note_backup(report: &mut ImportReport, path: &str, stored: &str, backup: Option<Result<String, String>>) -> Option<Result<PathBuf, String>> {
+    Some(match backup? {
+        Ok(to) => {
+            report.backups.push(BackupCopy { path: stored.to_string(), to: to.clone() });
+            Ok(PathBuf::from(to))
+        }
+        Err(reason) => {
+            report.backup_failed.push(Kept { path: path.to_string(), reason: reason.clone() });
+            Err(reason)
+        }
+    })
+}
+
+/// A photo browsed in Local joins the library where it is, even in a Copy or Move import: with a
+/// backup folder, the report says it has no backup copy.
+fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, report: &mut ImportReport) {
+    if opts.backup.as_deref().is_some_and(|b| !b.trim().is_empty())
+        && matches!(opts.mode, super::ImportMode::Copy | super::ImportMode::Move)
+        && let Some(Source::File { path }) = s.catalog.photo(id).map(|p| &p.source)
+    {
+        let reason = "a photo browsed in Local is added where it is, so no backup copy was made".to_string();
+        report.backup_failed.push(Kept { path: path.clone(), reason });
+    }
+}
+
 /// Move, after the commit: save the library, then remove each source whose destination is
 /// still intact. Nothing is removed when the library can't be saved: saved is on disk, not just
 /// handed to the catalog log's thread, which looks at the folder only when it writes (issue #3240),
 /// so the log is flushed first.
-fn finish_moves(s: &mut Session, placed: Vec<crate::import_move::Placed>, log0: usize, report: &mut ImportReport) {
+fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>, log0: usize, report: &mut ImportReport) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
     let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
     let before = s.pending_log.len();
     if let Err(e) = s.persist().and_then(|()| s.flush_log()) {
-        for p in placed {
+        for (p, _) in placed {
             let reason = format!("the library could not be saved ({e}): the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: p.src.to_string_lossy().to_string(), reason });
         }
         return;
     }
-    for p in placed {
+    for (p, backup) in placed {
         let from = p.src.to_string_lossy().to_string();
+        // a card is never wiped while the photo has one copy only: the backup is looked at again now,
+        // as the destination is (a backup drive can be unplugged while the library is saved)
+        let no_backup = match &backup {
+            Some(Err(why)) => Some(why.clone()),
+            Some(Ok(to)) => crate::import_move::backup_intact(&p, to).err(),
+            None => None,
+        };
+        if let Some(why) = no_backup {
+            let reason = format!("it has no backup copy ({why}): the original stays; the photo uses the copy at {}", p.dst.display());
+            report.kept.push(Kept { path: from, reason });
+            continue;
+        }
         match crate::import_move::finish(&p) {
             Ok(kept) => {
                 let sidecars = p.sidecars.iter().map(|sc| sc.dst.to_string_lossy().to_string()).collect();
@@ -428,8 +580,8 @@ fn finish_moves(s: &mut Session, placed: Vec<crate::import_move::Placed>, log0: 
     }
 }
 
-/// The current local time as ISO 8601 (`YYYY-MM-DDTHH:MM:SS`, UTC on targets without a clock
-/// offset); for [`Session::clock`] on native hosts.
+/// The current time as ISO 8601 (`YYYY-MM-DDTHH:MM:SS`, UTC: the times it stamps travel between
+/// devices in other zones); for [`Session::clock`] on native hosts.
 pub fn system_clock() -> String {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -445,4 +597,180 @@ pub fn system_clock() -> String {
 /// Unix seconds → `YYYY-MM-DDTHH:MM:SS` (UTC), proleptic Gregorian.
 pub fn civil(secs: i64) -> String {
     lightcraft_catalog::dates::civil(secs)
+}
+
+/// Unix seconds → `YYYY-MM-DDTHH:MM:SS` in the host's time zone: the local civil time a file's own date is read
+/// in (an undated file's modification time, as a camera writes its capture time) and an export folder's `{date}`.
+/// (The session clock, [`system_clock`], stays UTC in this fork: the times it stamps travel between devices.)
+///
+/// The offset is the one in force *at that instant*, not today's, so a photo from July keeps
+/// summer time when it is read in January. A host whose zone cannot be read falls back to UTC, as
+/// the web build does (issue #2284: a file with no capture date was dated by its modification time
+/// in UTC, which put an evening photo on the next day).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn local_civil(secs: i64) -> String {
+    civil_in(secs, &chrono::Local)
+}
+
+/// [`local_civil`] in a given zone. chrono reads the host's zone each time (`/etc/localtime`, `TZ`), so a host
+/// whose zone is changed while LightCraft runs dates its files in the new zone from then on. An instant outside the
+/// range chrono can represent (far outside the range of a file date) keeps its UTC reading rather than failing an
+/// import.
+#[cfg(not(target_arch = "wasm32"))]
+fn civil_in<Tz: chrono::TimeZone>(secs: i64, zone: &Tz) -> String {
+    use chrono::Offset;
+    let offset = chrono::DateTime::from_timestamp(secs, 0)
+        .map(|t| i64::from(zone.offset_from_utc_datetime(&t.naive_utc()).fix().local_minus_utc()))
+        .unwrap_or(0);
+    civil(secs.saturating_add(offset))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn local_civil(secs: i64) -> String {
+    civil(secs)
+}
+
+/// The instant at which the host's zone reads `civil` (`YYYY-MM-DDTHH:MM:SS`): the inverse of
+/// [`local_civil`]. Tests pin a file's modification time with it, so that an undated file takes
+/// the local date they mean whatever zone the machine is in.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn local_instant(civil: &str) -> Option<i64> {
+    instant_in(civil, &chrono::Local)
+}
+
+/// [`local_instant`] in a given zone. `None` when the text is not a civil date-time, or when the
+/// zone has no such moment: an hour a spring-forward removes is not a time anything happened at,
+/// and answering with the instant an hour later would read back as a different time, so not an
+/// inverse at all. An hour a fall-back repeats takes the first of the two.
+#[cfg(not(target_arch = "wasm32"))]
+fn instant_in<Tz: chrono::TimeZone>(civil: &str, zone: &Tz) -> Option<i64> {
+    let when = chrono::NaiveDateTime::parse_from_str(civil.trim(), "%Y-%m-%dT%H:%M:%S").ok()?;
+    zone.from_local_datetime(&when).earliest().map(|z| z.timestamp())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn local_instant(civil: &str) -> Option<i64> {
+    lightcraft_catalog::dates::iso_seconds(civil)
+}
+
+// (the clock is the host's only natively: the web build's is UTC)
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod clock_tests {
+    use super::*;
+    use chrono::{FixedOffset, TimeZone};
+
+    /// Issue #2284: an instant becomes the civil time the host's own zone shows for it, with the
+    /// offset in force *then*. The reported case is a JPEG with no capture date whose modification
+    /// time is 2026-10-18 20:15:11 in UTC-5: dated by `civil` it read 01:15 the next day.
+    #[test]
+    fn local_civil_reads_the_hosts_zone_at_that_instant() {
+        // the report, then one in each half of the year (so a zone with DST uses both offsets),
+        // one on a year boundary, and one before the epoch
+        for iso in ["2026-10-19T01:15:11Z", "2026-07-04T12:00:00Z", "2026-01-15T23:30:00Z", "2027-01-01T00:00:00Z", "1969-12-31T23:59:59Z"] {
+            let secs = lightcraft_meta::DateTime::parse_iso(iso).expect("a test timestamp").unix_seconds();
+            let zoned = chrono::Local.timestamp_opt(secs, 0).single().expect("in range");
+            assert_eq!(local_civil(secs), zoned.format("%Y-%m-%dT%H:%M:%S").to_string(), "{iso}");
+        }
+    }
+
+    /// The reported numbers, against a fixed UTC-5 zone, so they are checked on any host: a CI
+    /// runner set to UTC would make the test above agree with itself and prove nothing.
+    #[test]
+    fn an_evening_in_utc_minus_5_stays_that_evening() {
+        let secs = lightcraft_meta::DateTime::parse_iso("2026-10-19T01:15:11Z").expect("a test timestamp").unix_seconds();
+        assert_eq!(civil(secs), "2026-10-19T01:15:11", "the UTC reading the file used to be dated by");
+        let zone = FixedOffset::west_opt(5 * 3600).expect("a real offset");
+        assert_eq!(civil_in(secs, &zone), "2026-10-18T20:15:11");
+        // and the other way, so the sign cannot be read backwards
+        assert_eq!(civil_in(secs, &FixedOffset::east_opt(2 * 3600).expect("a real offset")), "2026-10-19T03:15:11");
+    }
+
+    /// `local_instant` undoes `local_civil`, so a fixture can pin a file to a local date.
+    #[test]
+    fn local_instant_is_the_inverse_of_local_civil() {
+        for iso in ["2026-01-14T05:58:48", "2026-07-04T12:00:00", "2026-10-18T20:15:11"] {
+            let secs = local_instant(iso).expect("a local instant");
+            assert_eq!(local_civil(secs), iso);
+        }
+        assert_eq!(local_instant("not a date"), None);
+    }
+
+    /// America/New_York in 2026 (UTC-5, summer time UTC-4 from 2026-03-08 07:00 UTC to 2026-11-01 06:00 UTC), as a
+    /// zone of its own: chrono bundles no zone database to read it from.
+    #[derive(Clone, Copy, Debug)]
+    struct NewYork2026;
+
+    impl NewYork2026 {
+        const SPRING: i64 = 1_772_953_200; // 2026-03-08T07:00:00Z
+        const FALL: i64 = 1_793_512_800; // 2026-11-01T06:00:00Z
+
+        #[allow(clippy::expect_used)] // four or five hours west is a real offset
+        fn at(utc: i64) -> FixedOffset {
+            let summer = (Self::SPRING..Self::FALL).contains(&utc);
+            FixedOffset::west_opt(if summer { 4 * 3600 } else { 5 * 3600 }).expect("a real offset")
+        }
+    }
+
+    impl TimeZone for NewYork2026 {
+        type Offset = FixedOffset;
+        fn from_offset(_: &FixedOffset) -> Self {
+            NewYork2026
+        }
+        fn offset_from_local_date(&self, _: &chrono::NaiveDate) -> chrono::LocalResult<FixedOffset> {
+            chrono::LocalResult::None
+        }
+        fn offset_from_local_datetime(&self, local: &chrono::NaiveDateTime) -> chrono::LocalResult<FixedOffset> {
+            // each offset that reads `local` at an instant where that offset is the one in force
+            let fits: Vec<FixedOffset> = [4, 5]
+                .into_iter()
+                .filter_map(|h| FixedOffset::west_opt(h * 3600))
+                .filter(|o| Self::at((*local - *o).and_utc().timestamp()) == *o)
+                .collect();
+            match fits.as_slice() {
+                [one] => chrono::LocalResult::Single(*one),
+                // UTC-4 (summer) reads the repeated hour first
+                [a, b] => chrono::LocalResult::Ambiguous(*a, *b),
+                _ => chrono::LocalResult::None,
+            }
+        }
+        fn offset_from_utc_date(&self, _: &chrono::NaiveDate) -> FixedOffset {
+            Self::at(0)
+        }
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> FixedOffset {
+            Self::at(utc.and_utc().timestamp())
+        }
+    }
+
+    /// The hour a spring-forward removes is no instant at all, so there is nothing to answer with:
+    /// the hour after the gap would pin a file to a time it does not read back as. The hour a
+    /// fall-back repeats takes the first of the two.
+    #[test]
+    fn a_local_time_a_spring_forward_removed_has_no_instant() {
+        let zone = NewYork2026;
+        // 2026-03-08: 02:00 becomes 03:00, so nothing happened at 02:30
+        assert_eq!(instant_in("2026-03-08T02:30:00", &zone), None);
+        // the hours either side of the gap are ordinary, and round-trip
+        for iso in ["2026-03-08T01:30:00", "2026-03-08T03:30:00"] {
+            let secs = instant_in(iso, &zone).expect("either side of the gap");
+            assert_eq!(civil_in(secs, &zone), iso);
+        }
+        // 2026-11-01: 02:00 becomes 01:00, so 01:30 happens twice; the first is the one in summer
+        // time, 05:30 UTC, and it reads back as what was asked for
+        let fold = instant_in("2026-11-01T01:30:00", &zone).expect("the repeated hour");
+        assert_eq!(fold, lightcraft_meta::DateTime::parse_iso("2026-11-01T05:30:00Z").expect("a test timestamp").unix_seconds());
+        assert_eq!(civil_in(fold, &zone), "2026-11-01T01:30:00");
+    }
+
+    /// Whatever the host's zone, what it produces is a date the rest of the catalog can read back,
+    /// and it differs from UTC only by a whole number of minutes no larger than a real offset.
+    #[test]
+    fn local_civil_is_a_catalog_date_within_a_real_offset_of_utc() {
+        let secs = lightcraft_meta::DateTime::parse_iso("2026-10-19T01:15:11Z").expect("a test timestamp").unix_seconds();
+        let local = local_civil(secs);
+        let read = lightcraft_catalog::dates::iso_seconds(&local).expect("a date the catalog can read");
+        let shift = read - secs;
+        assert_eq!(shift % 60, 0, "{local}");
+        assert!(shift.abs() <= 18 * 3600, "{local}");
+        assert_eq!(lightcraft_catalog::dates::normalize_iso(&local).as_deref(), Some(local.as_str()));
+    }
 }

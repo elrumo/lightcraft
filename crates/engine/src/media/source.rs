@@ -3,7 +3,13 @@ use lightcraft_develop::Hdr;
 use lightcraft_raster::SourcePixels;
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
-pub const RENDER_CACHE_VERSION: u64 = 85;
+/// 90: upstream's cache versions 84 to 89 merged into this fork, past both sides' numbers (this fork was at 85, upstream
+/// at 89): full-size raw demosaic on the white-balanced mosaic with a clip mask (#1328); raw decoding keeps negative
+/// channels (#2278); pushed shadows keep the camera profile's colour and tone (#2092); a lens database's vignetting
+/// correction reaches the look fit only in the share the camera JPEG shows (#3943); eligible external lens profiles
+/// for camera-preview colour alignment (#2675); a fitted matrix whose rows aren't led by their own channel is refused
+/// (#3973).
+pub const RENDER_CACHE_VERSION: u64 = 90;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -164,6 +170,8 @@ pub type PairLoader = Arc<dyn Fn(&str, usize, &DenoiseSpec, RawDecode<'_>) -> Re
 
 /// A photo's denoised picture next to its plain one, and the last mix of the two that was asked for.
 pub struct Twin {
+    /// Which product a render actually decoded, so a delayed render cannot replace a different model's source.
+    pub(super) product_key: String,
     pub image: SourcePixels,
     /// The Amount (in thousandths) and the picture mixed for it, so dragging other sliders keeps one source picture.
     mix: std::sync::Mutex<Option<(u32, SourcePixels)>>,
@@ -171,7 +179,7 @@ pub struct Twin {
 
 impl Twin {
     pub fn new(image: impl Into<SourcePixels>) -> Twin {
-        Twin { image: image.into(), mix: std::sync::Mutex::new(None) }
+        Twin { image: image.into(), product_key: String::new(), mix: std::sync::Mutex::new(None) }
     }
 
     /// Bytes reserved for the twin and its lazy mix, before either cache cost can grow.
@@ -560,7 +568,7 @@ impl SourceRef {
                                     if compact.is_some() && *max_edge == usize::MAX { SourcePixels::from(img).compact() } else { img.into() }
                                 };
                                 Ok(DecodedSource {
-                                    denoised: twin.map(|t| Arc::new(Twin::new(keep(t)))),
+                                    denoised: twin.map(|t| Arc::new(Twin { product_key: spec.key.clone(), ..Twin::new(keep(t)) })),
                                     camera_profile: made_with.clone(),
                                     outliers: *outliers,
                                     ..DecodedSource::new(keep(image), Some(info))

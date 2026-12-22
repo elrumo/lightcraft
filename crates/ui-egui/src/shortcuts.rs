@@ -372,6 +372,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     let popup_open = egui::Popup::is_any_open(ctx);
     // Esc that just took a text field's focus away (it gives back the field's text) does nothing else
     let popup_open = popup_open || app.text_focus;
+    // a drag in progress: Esc gives it up (`LightcraftApp::end_drags`) and does nothing else, even when no
+    // button is down any more (a hidden pass can take the release before `end_drags` sees it)
+    let popup_open = popup_open || app.ui.drag_active();
     ctx.input(|i| {
         // Enter opens the active grid photo; widgets, popups and custom bindings keep the key.
         if grid
@@ -433,7 +436,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // Shift+Tab is also egui's "focus the previous widget", decided when the pass began and without
     // consuming the key: with nothing focused it would put the keyboard in the last text field
     // that took part in focus traversal. Hiding the panels must not do that.
-    if fire.iter().any(|f| f == "view.allPanels") {
+    // (from the fixed key, or from a saved binding of the command)
+    if aliased.iter().any(|(id, _)| *id == "view.allPanels") || fire.iter().any(|f| f == "view.allPanels") {
         ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab));
         ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
     }
@@ -454,6 +458,18 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
             if let Ok(v) = app.run("slideshow.togglePause", json!({})) {
                 app.toast(ctx, crate::i18n::tr(if v["paused"] == true { "Slideshow paused" } else { "Slideshow resumed" }));
             }
+            continue;
+        }
+        // in the library grid, Space opens the active photo in Detail, as in Lightroom Classic (issue
+        // #4417); there it toggles the zoom again. Z, Toggle Zoom's own key, keeps toggling.
+        if id == "view.zoomToggle" && library_grid(app) && !app.ui.fullscreen && app.session.active().is_some() {
+            // fitted to the window, whatever the zoom was left at (it is shared with Detail)
+            app.ui.zoom = crate::state::Zoom::Fit;
+            let _ = app.run("view.detail", json!({}));
+            continue;
+        }
+        // with no photo to open, Space does nothing in the grid: the zoom (shared with Detail) stays as it is
+        if id == "view.zoomToggle" && library_grid(app) && !app.ui.fullscreen {
             continue;
         }
         // over a tool on the photo, held Space is the view's hand; a tap toggles on its release
@@ -543,8 +559,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
             if let Some(id) = neighbour {
                 let _ = app.run("library.select", json!({"ids": [id.0], "mode": "add"}));
             }
-        } else if compare::culling(app) && (f == "library.next" || f == "library.previous") {
-            let d = if f == "library.next" { 1 } else { -1 };
+        } else if compare::culling(app)
+            && (matches!(f.as_str(), "library.next" | "library.previous")
+                || (matches!(f.as_str(), "library.down" | "library.up") && !over_slider(app, ctx)))
+        {
+            // ↑ / ↓ step like → / ←: run as the grid's Photo Below / Above, they would leave one photo
+            // of the survey (or the pair) selected (issue #3640)
+            let d = if matches!(f.as_str(), "library.next" | "library.down") { 1 } else { -1 };
             let _ = if app.ui.view == crate::state::ViewMode::Compare { compare::compare_step(app, d) } else { compare::survey_step(app, d) };
         } else if matches!(f.as_str(), "photo.cycleFlag" | "photo.increaseFlag" | "photo.decreaseFlag") {
             // `, ⌘↑, ⌘↓: step the flag; the toast names the active photo's new state (read before Auto Advance moves on)
@@ -577,7 +598,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
                 match app.ui.right {
                     R::Masking => {
                         if app.session.active_mask.is_some() {
-                            let _ = app.run("mask.delete", json!({}));
+                            crate::panels::masking::delete_mask(app, None);
                         }
                         continue;
                     }
@@ -672,10 +693,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
             }
             // Up / Down in the grids go to the cell above / below (the filmstrip steps one photo)
             if matches!(f.as_str(), "library.up" | "library.down") {
-                // over a slider the arrows nudge it (widgets::slider takes the key)
-                let over_slider =
-                    ctx.pointer_hover_pos().is_some_and(|p| app.widgets.iter().any(|(id, r)| id.starts_with("slider:") && r.contains(p)));
-                if over_slider {
+                if over_slider(app, ctx) {
                     continue;
                 }
                 match crate::panels::grid::row_distance(app, f == "library.down") {
@@ -705,6 +723,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
             }
         }
     }
+}
+
+/// Whether the pointer is over a slider: there the arrows nudge it (`widgets::slider` takes the key), in
+/// the grids and in Survey and Compare alike.
+fn over_slider(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    ctx.pointer_hover_pos().is_some_and(|p| app.widgets.iter().any(|(id, r)| id.starts_with("slider:") && r.contains(p)))
 }
 
 pub(crate) fn library_grid(app: &LightcraftApp) -> bool {

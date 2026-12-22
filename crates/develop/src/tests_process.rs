@@ -96,6 +96,15 @@ fn unknown_process_numbers_load_and_render_with_the_newest_known() {
     assert_eq!(max.process(), Process::LATEST);
     // a whole number written as a float is that number
     assert_eq!(DevelopSettings::from_json(&json!({"process": 2.0})).unwrap().process, ProcessVersion(2));
+    // 10 names no process here (upstream's 9 is reserved, so its V10 is this fork's V11): it renders as V9 and
+    // Update to Current Process applies
+    let reserved_v10 = DevelopSettings::from_json(&json!({"process": 10})).unwrap().process;
+    assert_eq!((reserved_v10.process(), reserved_v10.is_known(), reserved_v10.is_outdated()), (Process::V9, false, true));
+    // 12 and 13 name no process (upstream's 11 and 12): they fall back to V11, and Update applies
+    for claimed in [12, 13] {
+        let v = DevelopSettings::from_json(&json!({"process": claimed})).unwrap().process;
+        assert_eq!((v.process(), v.is_known(), v.is_outdated()), (Process::V11, false, true), "{claimed}");
+    }
 }
 
 #[test]

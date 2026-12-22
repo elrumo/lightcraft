@@ -41,6 +41,8 @@ const FIELDS_WITHOUT_DEVELOP: &[&str] = &[
     "kind",
     "format",
     "duration",
+    // content hashes: an edit changes none
+    "sameContent",
     "captureDate",
     "importDate",
     "keywords",

@@ -147,14 +147,15 @@ impl CameraMatch {
 }
 
 impl MatchLook<'_> {
-    /// The look on one linear Rec.2020 pixel: the starting look's table undone, the matrix, the camera look's table, a
-    /// floor at 0. The same bits as [`Self::apply_image`] gives the pixel.
+    /// The look on one linear Rec.2020 pixel: the starting look's table undone, the matrix, the camera look's table;
+    /// negative channels kept and non-finite ones zero, as a raw's decode leaves them (its noise stays zero-mean, upstream's
+    /// fix for magenta shadows). The same bits as [`Self::apply_image`] gives the pixel.
     #[inline]
     pub fn apply(&self, p: [f32; 3]) -> [f32; 3] {
         let p = self.start.as_ref().map_or(p, |s| s.undo(p));
         let m = &self.matrix;
         let rgb: [f32; 3] = std::array::from_fn(|i| m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2]);
-        self.hue_sat.as_ref().map_or(rgb, |h| h.apply(rgb)).map(|v| v.max(0.0))
+        self.hue_sat.as_ref().map_or(rgb, |h| h.apply(rgb)).map(finite)
     }
 
     /// [`Self::apply`] on every pixel of `img`, the camera table `LANES` pixels at a time so it vectorises (same bits).
@@ -164,7 +165,7 @@ impl MatchLook<'_> {
         }
         let m = self.matrix;
         let Some(hue_sat) = &self.hue_sat else {
-            img.map_in_place(|c| std::array::from_fn(|i| m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2]).map(|v: f32| v.max(0.0)));
+            img.map_in_place(|c| std::array::from_fn(|i| m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2]).map(finite));
             return;
         };
         const LANES: usize = 16;
@@ -178,9 +179,14 @@ impl MatchLook<'_> {
                 }
                 let out = hue_sat.apply_lanes(rgb);
                 for (l, p) in chunk.iter_mut().enumerate() {
-                    *p = [out[0][l], out[1][l], out[2][l]].map(|v| v.max(0.0));
+                    *p = [out[0][l], out[1][l], out[2][l]].map(finite);
                 }
             }
         });
     }
+}
+
+/// A channel as a decode leaves it: kept when finite, else 0.
+fn finite(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
 }

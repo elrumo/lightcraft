@@ -265,6 +265,10 @@ pub fn chosen(logs: &[LogInfo], opts: &ReportOptions) -> Vec<LogInfo> {
 pub fn system_rows(app: &LightcraftApp) -> Vec<(String, String)> {
     // the engine's facts, with this app's own rows among them
     let mut rows = lightcraft_engine::about::system_rows(&app.session);
+    // the channel's version (a Nightly build's feed version), not the crate's
+    if let Some((_, version)) = rows.iter_mut().find(|(k, _)| k == "Version") {
+        *version = crate::channel::display_version();
+    }
     let after = |rows: &Vec<(String, String)>, label: &str| rows.iter().position(|(k, _)| k == label).map_or(rows.len(), |i| i + 1);
     let i = after(&rows, "GPU");
     rows.insert(i, ("GPU rendering".to_string(), if app.ui.settings.gpu { "on".into() } else { "off".into() }));

@@ -12,6 +12,7 @@ workspace = true
 craft-plist = { workspace = true }
 craft-pdf-print.workspace = true
 craft-mime = { workspace = true }
+craft-sqlite = { workspace = true }
 # Paths stored in a Lightroom catalog are followed only to local files or the catalog's share.
 craft-docpath = { workspace = true }
 lightcraft-geom = { workspace = true }
@@ -32,8 +33,7 @@ lightcraft-meta = { workspace = true }
 lightcraft-lensdb = { workspace = true }
 lightcraft-faces = { workspace = true }
 miniz_oxide = { workspace = true }
-# CRC-32 of a catalog unpacked from a Lightroom backup zip (lightroom_backup.rs).
-crc32fast = { workspace = true }
+craft-zip = { workspace = true }
 lightcraft-merge = { workspace = true }
 lightcraft-geocode = { workspace = true }
 lightcraft-slideshow = { workspace = true }
@@ -48,6 +48,7 @@ harfrust = { version = "0.13", default-features = false, features = ["std"] }
 unicode-normalization = "0.1"
 unicode-segmentation = "1.13"
 lightcraft-segment = { workspace = true, optional = true }
+chrono = { workspace = true }
 
 # model downloads run natively only (the web build fetches no models)
 argon2 = { workspace = true }
@@ -67,8 +68,8 @@ lightcraft-fetch = { workspace = true }
 ureq = { workspace = true }
 rustls-rustcrypto = { workspace = true }
 libc = { workspace = true }
-# capture-time parsing for face recognition (native only)
-chrono = { workspace = true }
+# capture-time parsing for face recognition; the host's time zone for local file and export dates (native only)
+chrono = { workspace = true, features = ["clock"] }
 # free space of the drive holding the preview cache (the low-disk alert; pure Rust: rustix / windows-sys)
 fs4 = { workspace = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -77,7 +78,7 @@ getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 
 [features]
 # AI masks with SAM 3 (Object / Describe). Off for the web and CLI builds.
-sam = ["dep:lightcraft-segment"]
+sam = ["dep:lightcraft-segment", "lightcraft-gpu/sam"]
 denoise = ["dep:lightcraft-denoise", "lightcraft-denoise/runtime", "lightcraft-gpu/denoise"]
 rawnind-model = ["denoise", "lightcraft-denoise/rawnind-model", "lightcraft-denoise-core/rawnind-model"]
 # Keep the fork's app feature names as aliases over the current engine dependencies.
@@ -99,3 +100,4 @@ jxl-oxide = { workspace = true }
 lightcraft-raw = { workspace = true, features = ["testdata"] }
 lightcraft-sysmem = { workspace = true }
 lightcraft-video = { workspace = true, features = ["testdata"] }
+crc32fast = { workspace = true }

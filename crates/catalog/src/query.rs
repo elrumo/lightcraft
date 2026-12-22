@@ -229,9 +229,36 @@ pub(crate) struct Prepared {
     only: Option<std::collections::HashSet<PhotoId>>,
     /// The search text, compiled.
     text: TextQuery,
+    /// A pass over the library, which makes the text kept for each photo when it isn't ([`Catalog::search_text`]).
+    whole: bool,
     /// [`Filter::rule_set`] with its rules in the order to test them ([`crate::RuleSet::by_cost`]);
     /// `None` tests them as written.
     rules: Option<crate::RuleSet>,
+}
+
+/// A photo's lower-cased text for the free-text search: the one the catalog keeps when `p` is its
+/// own photo and a pass over the library made them ([`Prepared::whole`]), else made when first asked.
+struct Hay<'a> {
+    p: &'a Photo,
+    cat: &'a Catalog,
+    whole: bool,
+    kept: std::cell::OnceCell<Option<&'a crate::index::PhotoText>>,
+    own: std::cell::OnceCell<crate::index::PhotoText>,
+}
+
+impl Hay<'_> {
+    fn text(&self) -> &crate::index::PhotoText {
+        match self.kept.get_or_init(|| self.cat.search_text(self.p, self.whole)) {
+            Some(t) => t,
+            None => self.own.get_or_init(|| crate::index::PhotoText::of(self.p)),
+        }
+    }
+
+    /// Whether `t` (lower-cased) is in one field of the photo ([`crate::index::PhotoText::contains`]): a word with NUL
+    /// is read from the fields themselves, for the joined text separates them with NUL.
+    fn contains(&self, t: &str) -> bool {
+        if t.contains('\0') { crate::index::PhotoText::field_contains(self.p, t) } else { self.text().contains(t) }
+    }
 }
 
 impl Filter {
@@ -256,6 +283,12 @@ impl Filter {
         self.describe_in(Some(cat))
     }
 
+    /// Whether the rating rule narrows the view. Only "at least no stars" lets every photo through:
+    /// "exactly" or "at most" no stars shows the unrated photos, as in Lightroom's filter bar (#3417).
+    pub fn rating_filters(&self) -> bool {
+        self.rating > 0 || self.rating_op != RatingOp::AtLeast
+    }
+
     /// The flags that `flag` and `flags` let through together (they AND), in the filter bar's
     /// order; `None` when neither is set, empty when they exclude each other. The chip and the
     /// filter bar's buttons show this, so they match what is filtered.
@@ -269,7 +302,7 @@ impl Filter {
 
     fn describe_in(&self, cat: Option<&crate::Catalog>) -> String {
         let mut v: Vec<String> = Vec::new();
-        if self.rating > 0 {
+        if self.rating_filters() {
             let op = match self.rating_op {
                 RatingOp::AtLeast => "≥",
                 RatingOp::Exactly => "=",
@@ -346,13 +379,13 @@ impl Filter {
     /// [`Catalog::count`] read it once for all photos.
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
         // one photo: its rules are tested as written (ordering them would cost more than it saves)
-        self.matches_in(p, cat, &Prepared { root: self.library_root(), only: None, text: TextQuery::parse(&self.text), rules: None })
+        self.matches_in(p, cat, &Prepared { root: self.library_root(), only: None, text: TextQuery::parse(&self.text), whole: false, rules: None })
     }
 
     /// [`Filter::prepare`] for testing one photo at a time, with what each needs worked out once
     /// (the `only` ids are looked through, not hashed).
     pub(crate) fn prepare_one(&self, cat: &Catalog) -> Prepared {
-        Prepared { root: self.library_root(), only: None, text: TextQuery::parse(&self.text), rules: self.ordered_rules(cat) }
+        Prepared { root: self.library_root(), only: None, text: TextQuery::parse(&self.text), whole: false, rules: self.ordered_rules(cat) }
     }
 
     /// The rule set to test, cheapest rule first: once per prepared filter, not per photo. `None`
@@ -373,6 +406,7 @@ impl Filter {
             root: self.library_root(),
             only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()),
             text: TextQuery::parse(&self.text),
+            whole: true,
             rules: self.ordered_rules(cat),
         }
     }
@@ -416,7 +450,7 @@ impl Filter {
         {
             return false;
         }
-        if self.rating > 0 {
+        if self.rating_filters() {
             let ok = match self.rating_op {
                 RatingOp::AtLeast => p.rating >= self.rating,
                 RatingOp::Exactly => p.rating == self.rating,
@@ -523,7 +557,11 @@ impl Filter {
         {
             return false;
         }
-        prepared.text.matches(p)
+        if prepared.text.is_empty() {
+            return true;
+        }
+        let hay = Hay { p, cat, whole: prepared.whole, kept: std::cell::OnceCell::new(), own: std::cell::OnceCell::new() };
+        prepared.text.matches_with(p, &|t| hay.contains(t))
     }
 }
 

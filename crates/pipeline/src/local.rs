@@ -1,7 +1,7 @@
 //! Scene-linear preparation: white balance + exposure, and the spatial planes the per-pixel stage
 //! needs (edge-aware base layer for highlights/shadows, clarity/texture bands, dehaze veil).
 
-use lightcraft_color::cct::{temp_tint_to_xy, wb_matrix, xy_to_temp_tint};
+use lightcraft_color::cct::{temp_tint_to_xy, wb_matrix, wb_matrix_checked, xy_to_temp_tint};
 use lightcraft_color::{REC2020, luminance_2020};
 use lightcraft_develop::{DevelopSettings, Process};
 use lightcraft_raster::blur::gaussian;
@@ -83,8 +83,10 @@ pub fn balance_for(info: &SourceInfo, s: &DevelopSettings) -> Option<Balance> {
     {
         return Some(Balance { matrix: m.to_f32(), keeps_white: false });
     }
-    let set = wb_matrix(&REC2020, effective_white(info, s));
-    let shot = wb_matrix(&REC2020, temp_tint_to_xy(info.as_shot_temp, info.as_shot_tint));
+    // (from V11 the checked Bradford adaptation: no adaptation for a white with no blue cone response)
+    let adapt = if checked_wb(s) { wb_matrix_checked } else { wb_matrix };
+    let set = adapt(&REC2020, effective_white(info, s));
+    let shot = adapt(&REC2020, temp_tint_to_xy(info.as_shot_temp, info.as_shot_tint));
     let m = set.mul(&shot.inverse().unwrap_or(lightcraft_color::Mat3::IDENTITY));
     let in_kelvin = info.raw && !info.relative_wb && !legacy_wb(info, s);
     let scale = in_kelvin.then(|| camera_green(&m)).flatten().unwrap_or_else(|| {
@@ -93,6 +95,12 @@ pub fn balance_for(info: &SourceInfo, s: &DevelopSettings) -> Option<Balance> {
         1.0 / (g[0] * 0.2627 + g[1] * 0.6780 + g[2] * 0.0593)
     });
     Some(Balance { matrix: m.mul(&lightcraft_color::Mat3::diag(scale, scale, scale)).to_f32(), keeps_white: in_kelvin })
+}
+
+/// Whether `s` uses the checked Bradford white-balance adaptation (process V11 on, upstream's V10:
+/// [`lightcraft_color::cct::wb_matrix_checked`]) instead of the legacy matrix (V1 to V9, which stay frozen).
+pub fn checked_wb(s: &DevelopSettings) -> bool {
+    s.process.process() >= Process::V11
 }
 
 /// The green channel of the typical camera (`lightcraft_raw::spectral::generic`: the mean of the measured ones, its
@@ -454,7 +462,7 @@ pub const DEHAZE_PATCH_MAX: usize = 64;
 pub fn dehaze_patch_radius(s: &DevelopSettings, px_per_long: f64) -> usize {
     match s.process.process() {
         Process::V1 | Process::V2 | Process::V3 => 0,
-        Process::V4 | Process::V5 | Process::V6 | Process::V7 | Process::V8 | Process::V9 => {
+        Process::V4 | Process::V5 | Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V11 | Process::V14 | Process::V15 => {
             ((DEHAZE_PATCH * px_per_long).round().max(1.0) as usize).min(DEHAZE_PATCH_MAX)
         }
     }
@@ -513,9 +521,17 @@ pub fn base_detail_radius(px_per_long: f64) -> usize {
 pub fn tone_base_detail(s: &DevelopSettings, px_per_long: f64) -> usize {
     match s.process.process() {
         Process::V1 => 0,
-        Process::V2 | Process::V3 | Process::V4 | Process::V5 | Process::V6 | Process::V7 | Process::V8 | Process::V9 => {
-            base_detail_radius(px_per_long)
-        }
+        Process::V2
+        | Process::V3
+        | Process::V4
+        | Process::V5
+        | Process::V6
+        | Process::V7
+        | Process::V8
+        | Process::V9
+        | Process::V11
+        | Process::V14
+        | Process::V15 => base_detail_radius(px_per_long),
     }
 }
 
@@ -710,7 +726,16 @@ pub struct Capture {
 pub fn capture_process(s: &DevelopSettings) -> bool {
     match s.process.process() {
         Process::V1 | Process::V2 => false,
-        Process::V3 | Process::V4 | Process::V5 | Process::V6 | Process::V7 | Process::V8 | Process::V9 => true,
+        Process::V3
+        | Process::V4
+        | Process::V5
+        | Process::V6
+        | Process::V7
+        | Process::V8
+        | Process::V9
+        | Process::V11
+        | Process::V14
+        | Process::V15 => true,
     }
 }
 
@@ -1175,6 +1200,20 @@ pub fn airlight_of(mut v: Vec<f32>) -> f32 {
 #[cfg(test)]
 mod tests {
     use lightcraft_color::cct::xy_to_uv;
+
+    #[test]
+    fn process_v11_uses_checked_wb() {
+        let mut s = super::DevelopSettings::default();
+        for p in super::Process::ALL.into_iter().filter(|p| *p < super::Process::V11) {
+            s.process = p.version();
+            assert!(!super::checked_wb(&s), "{p:?}");
+        }
+        // (fork 10 names no process and renders as V9)
+        s.process = lightcraft_develop::ProcessVersion(10);
+        assert!(!super::checked_wb(&s));
+        s.process = super::Process::V11.version();
+        assert!(super::checked_wb(&s));
+    }
 
     #[test]
     fn kelvin_to_legacy_inverts_legacy_to_kelvin() {

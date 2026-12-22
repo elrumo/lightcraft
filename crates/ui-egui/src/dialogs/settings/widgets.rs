@@ -1,4 +1,4 @@
-use super::{LABEL_W, RichText, Tokens, register};
+use super::{GOTO, LABEL_W, RichText, Tokens, register};
 use crate::icons::Icon;
 use crate::panels::settings::Card;
 use crate::panels::settings::TABS;
@@ -69,14 +69,14 @@ pub(crate) const CARD_PAD: f32 = 12.0;
 /// The desktop sidebar's groups of sections, a line between them: the library and how LightCraft
 /// looks and works, then the AI features, then sync.
 pub(crate) const SIDEBAR: [&[&str]; 3] =
-    [&["general", "interface", "slideshow", "display", "import", "performance"], &["faces", "denoise", "models"], &["sync"]];
+    [&["general", "interface", "slideshow", "display", "import", "performance"], &["faces", "denoise", "aidefringe", "models"], &["sync"]];
 
 /// The iOS app's library lives in its container: no folder to choose or watch, no external editor,
 /// no other app to read XMP sidecars, no Local folders. Those settings aren't offered there.
 pub(crate) const IOS: bool = cfg!(target_os = "ios");
 
 /// The phone's list: each tab's icon and the colour of its tile (iOS's system colours).
-pub(crate) const TAB_TILES: [(Icon, Color32); 10] = [
+pub(crate) const TAB_TILES: [(Icon, Color32); 11] = [
     (Icon::Gear, Color32::from_rgb(0x8e, 0x8e, 0x93)),
     (Icon::Photos, Color32::from_rgb(0x30, 0xd1, 0x58)),
     (Icon::Wand, Color32::from_rgb(0xff, 0x9f, 0x0a)),
@@ -87,6 +87,7 @@ pub(crate) const TAB_TILES: [(Icon, Color32); 10] = [
     (Icon::Detail, Color32::from_rgb(0xac, 0x8e, 0x68)),
     (Icon::Cloud, Color32::from_rgb(0x0a, 0x84, 0xff)),
     (Icon::Subject, Color32::from_rgb(0xbf, 0x5a, 0xf2)),
+    (Icon::Lens, Color32::from_rgb(0x30, 0xb0, 0xc7)),
 ];
 
 /// A row's height on the phone (Apple's 44 pt).
@@ -117,29 +118,38 @@ pub(super) fn field(ui: &mut egui::Ui, field: crate::text_field::TextField<'_>) 
 }
 
 pub(crate) fn heading(ui: &mut egui::Ui, t: &Tokens, text: &str) {
-    if crate::is_compact(ui.ctx()) {
+    // `text` is the heading's English name (its message key). It is shown translated and
+    // registered as `heading:{text}` whatever the language, where a section starts: for the
+    // filter, scripts and tests that look for one.
+    let r = if crate::is_compact(ui.ctx()) {
         // iOS: small grey capitals over the card
         card_end(ui, t);
         ui.add_space(26.0);
         // (a heading with a long server address in it wraps like a note)
-        egui::Frame::NONE.inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
-            ui.label(RichText::new(crate::i18n::tr(text).to_uppercase()).size(13.0).color(t.text_dim));
-        });
+        let r = egui::Frame::NONE
+            .inner_margin(Margin::symmetric(16, 0))
+            .show(ui, |ui| ui.label(RichText::new(crate::i18n::tr(text).to_uppercase()).size(13.0).color(t.text_dim)))
+            .inner;
         ui.add_space(7.0);
-        return;
-    }
-    if let Some(col) = column(ui) {
+        r
+    } else if let Some(col) = column(ui) {
         card_end(ui, t);
         // (a heading under the section's title needs no gap of its own)
         if ui.cursor().top() > col.top + 1.0 {
             ui.add_space(14.0);
         }
-        ui.label(RichText::new(crate::i18n::tr(text)).font(t.semibold(13.5)).color(t.text));
+        let r = ui.label(RichText::new(crate::i18n::tr(text)).font(t.semibold(13.5)).color(t.text));
         ui.add_space(6.0);
-        return;
+        r
+    } else {
+        ui.add_space(4.0);
+        ui.label(RichText::new(crate::i18n::tr(text)).font(t.semibold(12.5)).color(t.text))
+    };
+    register(ui, format!("heading:{text}"), r.rect);
+    // (chosen from what the filter found: the section is brought to the top of the page)
+    if ui.data(|d| d.get_temp::<(&'static str, String)>(egui::Id::unique(GOTO))).is_some_and(|(_, section)| section == text) {
+        r.scroll_to_me(Some(egui::Align::TOP));
     }
-    ui.add_space(4.0);
-    ui.label(RichText::new(crate::i18n::tr(text)).font(t.semibold(12.5)).color(t.text));
 }
 
 /// A labelled row. On the phone: the label on the left and `add`'s widgets on the right, on the

@@ -11,7 +11,7 @@ use lightcraft_engine::export::{
 };
 use serde_json::json;
 
-use super::dialogs::{choices, field, num, trailing_button_row};
+use super::dialogs::{choice_combo, choice_grid, choice_menu, choices, field, num, trailing_button_row};
 use super::mobile::{self, Item, PageBar};
 use crate::LightcraftApp;
 use crate::icons::Icon;
@@ -127,22 +127,23 @@ pub fn form(app: &mut LightcraftApp, ui: &mut egui::Ui, f: Form<'_>, part: Part)
     // "Rendered DNG" is a DNG option (below), not a format of its own in this list
     let mut shown = if opts.format == F::RenderedDng { F::Dng } else { opts.format };
     if part == Part::All {
-        choices(
+        pick(
             ui,
             "Format",
             "exportFormat",
             &[
-                (F::Jpeg, "JPEG"),
-                (F::Png, "PNG"),
-                (F::Tiff, "TIFF"),
-                (F::Psd, "PSD"),
-                (F::Webp, "WebP"),
-                (F::Avif, "AVIF"),
-                (F::Jxl, "JPEG XL"),
-                (F::Dng, "DNG"),
-                (F::Original, "Original files"),
+                (F::Jpeg, "JPEG", "jpeg"),
+                (F::Png, "PNG", "png"),
+                (F::Tiff, "TIFF", "tiff"),
+                (F::Psd, "PSD", "psd"),
+                (F::Webp, "WebP", "webp"),
+                (F::Avif, "AVIF", "avif"),
+                (F::Jxl, "JPEG XL", "jxl"),
+                (F::Dng, "DNG", "dng"),
+                (F::Original, "Original files", "original"),
             ],
             &mut shown,
+            Dropdown::Menu,
         );
         if shown != opts.format && !(shown == F::Dng && opts.format == F::RenderedDng) {
             opts.format = shown;
@@ -201,12 +202,19 @@ pub fn form(app: &mut LightcraftApp, ui: &mut egui::Ui, f: Form<'_>, part: Part)
         ui.label(RichText::new(crate::i18n::tr("Color space: sRGB (AVIF)")).color(t.text_dim));
     } else {
         use lightcraft_engine::export::OutputSpace as C;
-        choices(
+        pick(
             ui,
             "Color space",
             "exportColorSpace",
-            &[(C::Srgb, "sRGB"), (C::DisplayP3, "P3"), (C::AdobeRgb, "Adobe RGB"), (C::ProPhoto, "ProPhoto"), (C::Rec2020, "Rec.2020")],
+            &[
+                (C::Srgb, "sRGB", "srgb"),
+                (C::DisplayP3, "P3", "p3"),
+                (C::AdobeRgb, "Adobe RGB", "adobeRgb"),
+                (C::ProPhoto, "ProPhoto", "proPhoto"),
+                (C::Rec2020, "Rec.2020", "rec2020"),
+            ],
             &mut opts.color_space,
+            Dropdown::Combo,
         );
         if opts.effective_space() != opts.color_space {
             let note = "Lossy JPEG XL writes Adobe RGB and ProPhoto as Rec. 2020; choose Lossless to keep them.";
@@ -237,22 +245,30 @@ pub fn form(app: &mut LightcraftApp, ui: &mut egui::Ui, f: Form<'_>, part: Part)
     }
     if rendered {
         export_size(ui, full_size, resize, &mut opts.ppi);
-        choices(
+        pick(
             ui,
             "Sharpen",
             "exportSharpen",
-            &[(S::None, "None"), (S::Screen, "Screen"), (S::Matte, "Matte"), (S::Glossy, "Glossy")],
+            &[(S::None, "None", "none"), (S::Screen, "Screen", "screen"), (S::Matte, "Matte", "matte"), (S::Glossy, "Glossy", "glossy")],
             &mut opts.sharpen,
+            Dropdown::Combo,
         );
         if opts.sharpen != S::None {
-            choices(ui, "Amount", "exportSharpenAmount", &[(A::Low, "Low"), (A::Standard, "Standard"), (A::High, "High")], &mut opts.sharpen_amount);
+            let amounts = [(A::Low, "Low", "low"), (A::Standard, "Standard", "standard"), (A::High, "High", "high")];
+            pick(ui, "Amount", "exportSharpenAmount", &amounts, &mut opts.sharpen_amount, Dropdown::Menu);
         }
-        choices(
+        pick(
             ui,
             "Metadata",
             "exportMetadata",
-            &[(M::All, "All"), (M::AllExceptCamera, "No camera"), (M::Copyright, "Copyright"), (M::None, "None")],
+            &[
+                (M::All, "All", "all"),
+                (M::AllExceptCamera, "No camera", "noCamera"),
+                (M::Copyright, "Copyright", "copyright"),
+                (M::None, "None", "none"),
+            ],
             &mut opts.metadata,
+            Dropdown::Menu,
         );
         if !matches!(opts.metadata, M::None | M::Copyright) {
             crate::widgets::check(ui, &mut opts.remove_location, crate::i18n::tr("Remove location info"));
@@ -360,14 +376,38 @@ pub fn form(app: &mut LightcraftApp, ui: &mut egui::Ui, f: Form<'_>, part: Part)
                 });
             });
         }
+        let subfolder_id = crate::text_field::id("field:exportSubfolder");
         field(ui, "Subfolder", |ui| {
-            crate::widgets::named(
-                ui.add(crate::widgets::text_box(
-                    ui,
-                    egui::TextEdit::singleline(&mut opts.subfolder).hint_text(crate::i18n::tr("none")).desired_width(f32::INFINITY),
-                )),
-                crate::i18n::tr("Subfolder"),
-            )
+            trailing_button_row(ui, |ui| {
+                // the variables the engine fills in (`export::place`), put in at the text cursor
+                let mut chosen = None;
+                let c = crate::widgets::combo_box("exportSubfolderTags").width(90.0).selected_text(crate::i18n::tr("Insert…")).show_ui(ui, |ui| {
+                    if ui.selectable_label(false, "{album}").on_hover_text(crate::i18n::tr("Album name (empty outside an album view)")).clicked() {
+                        chosen = Some("{album}");
+                    }
+                    if ui.selectable_label(false, "{date}").on_hover_text(crate::i18n::tr("Export date (YYYYMMDD)")).clicked() {
+                        chosen = Some("{date}");
+                    }
+                    if ui.selectable_label(false, "{hour}").on_hover_text(crate::i18n::tr("Export time (HHMM)")).clicked() {
+                        chosen = Some("{hour}");
+                    }
+                });
+                crate::widgets::name_combo(&c.response, crate::i18n::tr("Insert variable"));
+                register(ui, "combo:exportSubfolderTags", c.response.rect);
+                if let Some(tag) = chosen {
+                    crate::import::insert_at_cursor(ui.ctx(), subfolder_id, &mut opts.subfolder, tag);
+                }
+                crate::widgets::named(
+                    ui.add(crate::widgets::text_box(
+                        ui,
+                        egui::TextEdit::singleline(&mut opts.subfolder)
+                            .id(subfolder_id)
+                            .hint_text(crate::i18n::tr("none  ({album}, {date}, {hour})"))
+                            .desired_width(ui.available_width()),
+                    )),
+                    crate::i18n::tr("Subfolder"),
+                );
+            });
         });
     }
     use lightcraft_engine::export::Conflict as K;
@@ -592,7 +632,12 @@ fn watermark_form(app: &mut LightcraftApp, ui: &mut egui::Ui, wm: &mut Watermark
             )
         });
     }
-    choices(ui, "Position", "exportWmAnchor", &WM_POSITIONS, &mut wm.anchor);
+    if crate::is_compact(ui.ctx()) {
+        choices(ui, "Position", "exportWmAnchor", &WM_POSITIONS, &mut wm.anchor);
+    } else {
+        // the nine positions as they sit on the photo
+        choice_grid(ui, "Position", "exportWmAnchor", &WM_POSITIONS, 3, &mut wm.anchor);
+    }
     choices(ui, "Rotate", "exportWmRotation", &[(0u16, "0°"), (90, "90°"), (180, "180°"), (270, "270°")], &mut wm.rotation);
     let mut size = wm.size as f64 * 100.0;
     if !graphic && num(ui, &WM_SIZE, &mut size) {
@@ -617,17 +662,41 @@ fn watermark_form(app: &mut LightcraftApp, ui: &mut egui::Ui, wm: &mut Watermark
     }
 }
 
+/// Which dropdown a desktop row of [`pick`] is: borderless (Format, Amount, Metadata) or boxed (Color space,
+/// Sharpen, as Resize to).
+#[derive(Clone, Copy)]
+enum Dropdown {
+    Menu,
+    Combo,
+}
+
+/// One of `options` (value, label, key): a dropdown on the desktop (`dropdown:{id}` or `combo:{id}`, items
+/// `{id}:{key}`), the phone's segmented control in its sheet ([`choices`]).
+fn pick<V: PartialEq + Copy>(ui: &mut egui::Ui, label: &str, id: &str, options: &[(V, &str, &str)], value: &mut V, drop: Dropdown) {
+    if crate::is_compact(ui.ctx()) {
+        let pairs: Vec<(V, &str)> = options.iter().map(|(v, l, _)| (*v, *l)).collect();
+        choices(ui, label, id, &pairs, value);
+        return;
+    }
+    match drop {
+        Dropdown::Menu => choice_menu(ui, label, id, options, value),
+        Dropdown::Combo => {
+            choice_combo(ui, label, id, options, value);
+        }
+    }
+}
+
 /// Image Sizing: full size, or a resize mode and its value(s), don't enlarge, ppi.
 fn export_size(ui: &mut egui::Ui, full: &mut bool, r: &mut Resize, ppi: &mut u16) {
-    const MODES: [(R, &str); 8] = [
-        (R::LongEdge, "Long Edge"),
-        (R::ShortEdge, "Short Edge"),
-        (R::Width, "Width"),
-        (R::Height, "Height"),
-        (R::WidthHeight, "Width & Height"),
-        (R::Dimensions, "Dimensions"),
-        (R::Megapixels, "Megapixels"),
-        (R::Percent, "Percentage"),
+    const MODES: [(R, &str, &str); 8] = [
+        (R::LongEdge, "Long Edge", "longEdge"),
+        (R::ShortEdge, "Short Edge", "shortEdge"),
+        (R::Width, "Width", "width"),
+        (R::Height, "Height", "height"),
+        (R::WidthHeight, "Width & Height", "widthHeight"),
+        (R::Dimensions, "Dimensions", "dimensions"),
+        (R::Megapixels, "Megapixels", "megapixels"),
+        (R::Percent, "Percentage", "percent"),
     ];
     let r_full = crate::widgets::check(ui, full, crate::i18n::tr("Full size"));
     register(ui, "check:exportFullSize", r_full.rect);
@@ -636,22 +705,14 @@ fn export_size(ui: &mut egui::Ui, full: &mut bool, r: &mut Resize, ppi: &mut u16
         let before = r.mode;
         if crate::is_compact(ui.ctx()) {
             pulldown(ui, "exportResizeMode", "Resize to", crate::i18n::tr(cur), |ui| {
-                for (i, (m, l)) in MODES.iter().enumerate() {
+                for (i, (m, l, _)) in MODES.iter().enumerate() {
                     if mobile::row_checked(ui, &format!("exportResizeMode-{i}"), None, crate::i18n::tr(l), true, Some(r.mode == *m)) {
                         r.mode = *m;
                     }
                 }
             });
         } else {
-            field(ui, "Resize to", |ui| {
-                let c = crate::widgets::combo_box("exportResizeMode").width(150.0).selected_text(crate::i18n::tr(cur)).show_ui(ui, |ui| {
-                    for (m, l) in MODES {
-                        ui.selectable_value(&mut r.mode, m, crate::i18n::tr(l));
-                    }
-                });
-                crate::widgets::name_combo(&c.response, crate::i18n::tr("Resize"));
-                register(ui, "combo:exportResizeMode", c.response.rect);
-            });
+            choice_combo(ui, "Resize to", "exportResizeMode", &MODES, &mut r.mode);
         }
         if r.mode != before {
             // a sensible value for the new unit

@@ -61,6 +61,9 @@ pub struct PreparedExport {
     /// The folder of the photo's original on disk ([`DestinationMode::SameAsOriginal`]); `None`
     /// for a demo photo or one in the browser's storage.
     pub source_dir: Option<String>,
+    /// The already-expanded, cleaned subfolder path for this item. Resolved once per batch at
+    /// preparation time; no raw variable tokens are present.
+    pub subfolder: String,
     work: Work,
     /// The library's originals, which [`run_batch`] never writes over (shared by a batch).
     pub(super) guard: std::sync::Arc<crate::originals::OriginalGuard>,
@@ -244,7 +247,11 @@ pub fn prepare_export(
     seq: usize,
 ) -> Result<PreparedExport, String> {
     let guard = std::sync::Arc::new(session.original_guard());
-    prepare_guarded(session, id, o, seq, guard, false)
+    let album_name = match session.source {
+        crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
+        _ => None,
+    };
+    prepare_guarded(session, id, o, seq, guard, false, (None, album_name.as_deref()))
 }
 
 /// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
@@ -263,7 +270,16 @@ pub fn prepare_batch_hosted(
     hosted: &[lightcraft_catalog::PhotoId],
 ) -> Result<Vec<PreparedExport>, String> {
     let guard = std::sync::Arc::new(session.original_guard());
-    ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), hosted.contains(id))).collect()
+    // the whole batch goes to one dated folder: the time is read once
+    let now = super::place::local_now();
+    let album_name = match session.source {
+        crate::LibrarySource::Album(aid) => session.catalog.album(aid).map(|a| a.name.clone()),
+        _ => None,
+    };
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), hosted.contains(id), (now, album_name.as_deref())))
+        .collect()
 }
 
 fn prepare_guarded(
@@ -273,6 +289,8 @@ fn prepare_guarded(
     seq: usize,
     guard: std::sync::Arc<crate::originals::OriginalGuard>,
     hosted: bool,
+    // what the subfolder is named from: the batch's time (`None`: now) and the album exported from
+    (now, album): (Option<chrono::NaiveDateTime>, Option<&str>),
 ) -> Result<PreparedExport, String> {
     let p = session.catalog.photo(id).ok_or("no such photo")?;
     // (a rendered file of a photo whose look's table is not on this device would be written without the look)
@@ -281,6 +299,7 @@ fn prepare_guarded(
     }
     let file_name = o.file_name_for(p, seq);
     let source_dir = original_folder(&p.source);
+    let subfolder = super::place::expand_subfolder(&o.subfolder, album, now);
     // HDR output only for photos edited in HDR; the rest of the batch exports as usual
     let sdr_opts;
     let o = if o.hdr && !p.develop.hdr.enabled {
@@ -336,6 +355,7 @@ fn prepare_guarded(
                     size: (w, h),
                     wait: crate::cloud_sync::RenderWait::new(session.activity.clone()),
                 })),
+                subfolder,
                 guard,
                 weight,
             });
@@ -424,7 +444,7 @@ fn prepare_guarded(
         };
         (work, weight)
     };
-    Ok(PreparedExport { photo: id, file_name, source_dir, work, guard, weight })
+    Ok(PreparedExport { photo: id, file_name, source_dir, subfolder, work, guard, weight })
 }
 
 /// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
@@ -498,6 +518,7 @@ pub struct ItemHead {
     photo: lightcraft_catalog::PhotoId,
     name: String,
     source_dir: Option<String>,
+    subfolder: String,
     guard: std::sync::Arc<crate::originals::OriginalGuard>,
 }
 
@@ -554,7 +575,7 @@ impl<'a> BatchPlacer<'a> {
     /// Write `head`'s photo's result and record the outcome. `Err` only when it failed and
     /// `stop_on_error` is set.
     pub fn place(&mut self, head: &ItemHead, result: Result<Exported, String>) -> Result<(), String> {
-        self.0.place(head.photo, head.name.clone(), head.source_dir.as_deref(), &head.guard, result)
+        self.0.place(head.photo, head.name.clone(), head.source_dir.as_deref(), Some(&head.subfolder), &head.guard, result)
     }
 
     /// One JSON object per photo placed, as [`run_batch`] returns them.
@@ -595,7 +616,13 @@ impl PreparedExport {
 
     /// What [`BatchPlacer::place`] needs of this photo.
     pub fn head(&self) -> ItemHead {
-        ItemHead { photo: self.photo, name: self.file_name.clone(), source_dir: self.source_dir.clone(), guard: self.guard.clone() }
+        ItemHead {
+            photo: self.photo,
+            name: self.file_name.clone(),
+            source_dir: self.source_dir.clone(),
+            subfolder: self.subfolder.clone(),
+            guard: self.guard.clone(),
+        }
     }
 
     /// The pieces of a rendered export (not of a copied original or a DNG), cheap to take: the

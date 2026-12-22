@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             "photo.markSensitive",
             "Mark as Sensitive",
-            ["Photo"],
+            ["Photo", "Metadata"],
             None,
             "{ids?} — the photos count as possibly sensitive whatever the model scored (listed under Possibly Sensitive, blurred in the grid); saved and synced with the library → {changed}",
             always,
@@ -53,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(
             "photo.unmarkSensitive",
             "Mark as Not Sensitive",
-            ["Photo"],
+            ["Photo", "Metadata"],
             None,
             "{ids?} — the photos no longer count as possibly sensitive, whatever the model scored (not listed, not blurred); saved and synced with the library → {changed}",
             always,

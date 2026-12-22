@@ -127,6 +127,25 @@ pub fn embedded_lens(raw: &lightcraft_raw::RawInfo) -> Option<lightcraft_develop
     Some(lightcraft_pipeline::optics::reorient_lens(&lens, raw.orientation, cw, ch))
 }
 
+fn xmp_has_rating(x: &str) -> bool {
+    lightcraft_meta::parse_xmp(x).ok().and_then(|d| d.metadata.rating).is_some()
+}
+
+/// A file's XMP packet (`embedded`, as [`lightcraft_meta::extract_with_xmp`] read it), with the EXIF rating written into
+/// it when the packet has none (or a packet of its own when the file has none).
+fn embedded_or_exif_xmp(embedded: Option<String>, m: &lightcraft_meta::Metadata) -> Option<String> {
+    match embedded {
+        Some(x) if !xmp_has_rating(&x) && m.rating.is_some() => {
+            let fresh = lightcraft_meta::write_xmp(m, None);
+            lightcraft_meta::merge_xmp(&x, &fresh, lightcraft_meta::MergeRules { owned_if_present: &["xmp:Rating"], ..Default::default() })
+                .ok()
+                .or(Some(x))
+        }
+        Some(x) => Some(x),
+        None => m.rating.map(|_| lightcraft_meta::write_xmp(m, None)),
+    }
+}
+
 fn ext_upper(name: &str) -> String {
     std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default()
 }
@@ -201,6 +220,8 @@ pub fn probe_bytes_in(name: &str, bytes: &[u8], known: &lightcraft_preview::Know
     // (with the XMP packet from the same pass: asked for again, a TIFF-based raw was copied whole each time)
     let (m, xmp) = lightcraft_meta::extract_with_xmp(bytes);
     let (meta, captured) = meta_of(&m);
+    // (a file's embedded XMP, or one written from its EXIF rating when the packet has none)
+    let xmp = embedded_or_exif_xmp(xmp, &m);
     if let Some(found) = lightcraft_raw::probe(bytes) {
         let raw = match lightcraft_raw::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
             Ok(r) => r,
@@ -289,7 +310,7 @@ pub fn probe_bytes_in(name: &str, bytes: &[u8], known: &lightcraft_preview::Know
     let mut meta = meta;
     if o.swaps_axes()
         && !meta.regions.is_empty()
-        && let Some(xmp) = xmp.and_then(|x| lightcraft_meta::parse_xmp(&x).ok())
+        && let Some(xmp) = xmp.as_deref().and_then(|x| lightcraft_meta::parse_xmp(x).ok())
         && let Some(drawn_on) = xmp.regions_drawn_on()
         && !xmp.metadata.regions.is_empty()
     {
@@ -314,7 +335,7 @@ pub fn probe_bytes_in(name: &str, bytes: &[u8], known: &lightcraft_preview::Know
         as_shot_wb: None,
         content_hash,
         embedded_lens: None,
-        xmp: None,
+        xmp,
         preview_only: None,
         orientation: Some(o),
         duration: None,

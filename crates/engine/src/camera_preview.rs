@@ -22,6 +22,7 @@ mod hue_sat;
 mod look_fit;
 mod mono;
 mod pairs;
+pub(crate) use pairs::plausible_matrix;
 mod proxy;
 mod tone;
 
@@ -30,7 +31,8 @@ pub(crate) use colour::{PROFILE_PROXY, dng_colour, dng_tone_eligible};
 #[cfg(test)]
 use colour::{PROXY, starting_colour_with};
 pub(crate) use colour::{
-    camera_matched, dng_tone_curve, file_local_look, previewless_tone, starting_colour, starting_colour_tags, with_starting_colour,
+    camera_matched, correspondence_correction, dng_tone_curve, file_local_look, previewless_tone, starting_colour, starting_colour_tags,
+    with_starting_colour,
 };
 pub(crate) use hue_sat::HueSat;
 #[cfg(test)]
@@ -39,7 +41,8 @@ use hue_sat::{MIN_LUMINANCE_KEPT, NO_LUMINANCE_KEPT, fit_hue_sat, hue_saturation
 pub(crate) use look_fit::fit_preview;
 #[cfg(test)]
 use look_fit::{
-    FIT_PREVIEW_MAX_PIXELS, at_most, clips_more, correct_vignetting, fit_look, fit_look_with, sony_dro_off_tone, with_dro_off_tone, without_clipped,
+    FIT_PREVIEW_MAX_PIXELS, ProxyFrame, at_most, camera_vignetting_amount, clips_more, correct_vignetting, fit_dng_tone, fit_look, fit_look_with,
+    sony_dro_off_tone, vignetting_gains, with_dro_off_tone, with_pooled_tone, with_profile_colour, without_clipped,
 };
 pub(crate) use look_fit::{fit_neutral, neutral_pairs};
 #[cfg(test)]
@@ -53,9 +56,10 @@ use pairs::{
 pub(crate) use proxy::LensGeometry;
 #[cfg(test)]
 use proxy::{
-    Cr3Framing, MIN_PREVIEW_FRACTION, alignment, estimate_cr3_framing, into_lens_geometry, proxies, reference_at, sensor_proxy, structure_agrees,
+    Cr3Framing, MIN_PREVIEW_FRACTION, THIN_TOLERANCE, alignment, estimate_cr3_framing, extend_tone, into_lens_geometry, proxies, reference_at,
+    samples_from_proxies, sensor_proxy, structure_agrees,
 };
-pub(crate) use proxy::{colour_key, decode_fits, fit_profile, forget_fits, lens_geometry, profile_pairs};
+pub(crate) use proxy::{colour_key, decode_fits, fit_profile, fit_profile_tone, forget_fits, lens_geometry, profile_samples};
 #[cfg(test)]
 pub(crate) use proxy::{jpeg_vignetting, sharing_proxies};
 #[cfg(test)]
@@ -111,7 +115,15 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 26: the Olympus E-1's and Nikon D70's neutral look adds a hue/saturation table, exposure and contrast fitted to
 /// Lightroom's default export (`camera_profiles::NEUTRAL_BUNDLED`).
 /// 27: the EOS RP's neutral look gets its own table, exposure and contrast the same way.
-pub const LOOK_VERSION: u32 = 27;
+/// 28: not used, so that a proxy of upstream's look version 28 (below) is not taken for one of this fork's.
+/// 29: upstream's look versions 15 to 28: a photo no look fits keeps its camera profile's colour instead of the neutral
+/// fallback; a camera profile's pooled tone curve continues a photo's own past what its JPEG showed, only for a look
+/// with the profile's colour, and keeps it as it was where its JPEG taught it (`thinned_knots`); a lens database's
+/// vignetting correction reaches the sensor proxy only in the share the camera JPEG shows (`camera_vignetting_amount`,
+/// ranked within chromaticity classes), not whole, for a DNG's tone fit too, and a CR3 proxy gets the gain where its
+/// framed pixels come from; geometry-gated external lens and camera framing for JPEG calibration correspondences; a
+/// fitted matrix whose rows aren't led by their own channel is refused (#3973).
+pub const LOOK_VERSION: u32 = 29;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

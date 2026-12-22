@@ -1,6 +1,6 @@
 # third_party/craft-libs
 
-Four crates from [storytold/craft-libs](https://github.com/storytold/craft-libs) based on `c7a872e2f24b2c0d9aa78f25c83f342be26fcad3`, refreshed with upstream craft-libs through `f589ff485707007e814671229d0f4e77bc06968a` (MIT OR Apache-2.0; see
+Four crates from [storytold/craft-libs](https://github.com/storytold/craft-libs) based on `c7a872e2f24b2c0d9aa78f25c83f342be26fcad3`, refreshed with upstream craft-libs through `b2d2a1e948c43d95aa769d4f0a06fe6b869edc39` (MIT OR Apache-2.0; see
 `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`), merged with LightCraft fork changes:
 `craft-raw`, `craft-tiff`, `craft-heif`, `craft-metadata`.
 

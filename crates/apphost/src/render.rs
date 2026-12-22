@@ -85,6 +85,8 @@ pub enum Slot {
     /// A slider drag's live HDR histogram: a small full-quality render of an HDR edit, beside the
     /// drafts (which have no HDR histogram), with no picture ([`Scheduler::live_hdr_histogram`]).
     HdrHistogram,
+    /// Input of the selected Tone Curve. Strict request identity, no picture ([`Scheduler::curve_histogram`]).
+    CurveHistogram,
 }
 
 /// What a slot shows: the render's facts, and `view`, the frontend's form of its pixels (an egui
@@ -103,6 +105,9 @@ pub struct Shown<V> {
     pub request_id: u64,
     /// Rendered at draft quality (a slider drag in progress).
     pub draft: bool,
+    /// A composed slide's photo: the size of the render the slide was laid out with
+    /// ([`RenderResult::slide_photo`]).
+    pub slide_photo: Option<[usize; 2]>,
     pub view: V,
 }
 
@@ -544,6 +549,10 @@ pub struct Scheduler<V> {
     pub textures: HashMap<Slot, Shown<V>>,
     /// The last [`Slot::HdrHistogram`] result: (photo, job key, histogram).
     pub live_hdr_histogram: Option<(PhotoId, u64, Histogram)>,
+    /// Current curve diagnostic ([`Slot::CurveHistogram`]): photo, request key and unquantized input histogram.
+    pub curve_histogram: Option<(PhotoId, u64, Histogram)>,
+    /// Last diagnostic job, so idle frames do not clone and hash the full edit again ([`Self::curve_input_job`]).
+    pub curve_input_request: Option<(u64, lightcraft_engine::pipeline::curve_input::CurveInput, RenderJob)>,
     pub last_main_ms: f64,
     /// How big the loupe's drafts may be on this host (see [`DraftBudget`]).
     draft: DraftBudget,
@@ -647,6 +656,7 @@ impl Slot {
             Slot::Slide(Item::Title(t)) => format!("slide:title:{}", t.id()),
             Slot::SlidePreview => "slidePreview".into(),
             Slot::HdrHistogram => "hdrHistogram".into(),
+            Slot::CurveHistogram => "curveHistogram".into(),
         }
     }
 
@@ -680,6 +690,7 @@ impl Slot {
             },
             "slidePreview" => Slot::SlidePreview,
             "hdrHistogram" => Slot::HdrHistogram,
+            "curveHistogram" => Slot::CurveHistogram,
             _ => return None,
         })
     }
@@ -719,6 +730,8 @@ impl<V> Scheduler<V> {
             pending: HashMap::new(),
             textures: HashMap::new(),
             live_hdr_histogram: None,
+            curve_histogram: None,
+            curve_input_request: None,
             last_main_ms: 0.0,
             draft: DraftBudget::default(),
             draft_ids: Vec::new(),
@@ -982,6 +995,7 @@ impl<V> Scheduler<V> {
                 | Slot::CompareRegion(_)
                 | Slot::Second
                 | Slot::Slide(_)
+                | Slot::CurveHistogram
         )
     }
 
@@ -995,6 +1009,22 @@ impl<V> Scheduler<V> {
     /// `job` as [`Self::request`] would run it for `slot` (its key included): views render for
     /// the display profile in use, and the loupe's HDR edits for an HDR display. Applying it again
     /// changes nothing.
+    /// `job` as the Tone Curve's input diagnostic ([`Slot::CurveHistogram`]) for `input`: the job made for the same key,
+    /// channel and source last time when there is one (idle frames don't clone and hash the whole edit again).
+    pub fn curve_input_job(&mut self, job: RenderJob, input: lightcraft_engine::pipeline::curve_input::CurveInput) -> RenderJob {
+        if let Some((key, channel, prepared)) = &self.curve_input_request
+            && *key == job.key
+            && *channel == input
+            && prepared.origin == job.origin
+        {
+            return prepared.clone();
+        }
+        let key = job.key;
+        let prepared = job.with_curve_input(input);
+        self.curve_input_request = Some((key, input, prepared.clone()));
+        prepared
+    }
+
     pub fn job_for(&self, slot: Slot, job: RenderJob) -> RenderJob {
         let job = if Self::renders_for_display(slot) { job.with_display(self.display.clone()) } else { job };
         let job = if self.hdr_display && Self::renders_hdr(slot) { job.with_hdr_display() } else { job };
@@ -1054,7 +1084,10 @@ impl<V> Scheduler<V> {
         if let Some(&(k, p)) = self.pending.get(&slot) {
             return k != key || (p != priority && self.is_queued(slot));
         }
-        if self.textures.get(&slot).is_some_and(|t| t.key == key) || self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev) {
+        if (slot == Slot::CurveHistogram && self.curve_histogram.as_ref().is_some_and(|h| h.1 == key))
+            || self.textures.get(&slot).is_some_and(|t| t.key == key)
+            || self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev)
+        {
             return false;
         }
         true
@@ -1152,7 +1185,7 @@ impl<V> Scheduler<V> {
             }
         }
         // (an offload keeps its own per-view stage caches; the flag tells it to)
-        let job = if slot.is_view() { job.with_stages(self.stages.entry(slot).or_default().clone()) } else { job };
+        let job = if slot.is_view() || slot == Slot::CurveHistogram { job.with_stages(self.stages.entry(slot).or_default().clone()) } else { job };
         if self.offload.is_some() {
             self.seq += 1;
             self.queue.retain(|q| q.slot != slot);
@@ -1448,6 +1481,8 @@ impl<V> Scheduler<V> {
         self.pool.reprioritize(|_, _| None);
         self.thumb_inputs.clear();
         self.textures.clear();
+        self.curve_histogram = None;
+        self.curve_input_request = None;
         self.stages.clear();
         self.quick_tried.clear();
         self.failed.clear();
@@ -1849,6 +1884,11 @@ impl<V> Scheduler<V> {
             if matches!(slot, Slot::Prefetch(_)) && !self.keep_neighbours {
                 continue;
             }
+            if slot == Slot::CurveHistogram {
+                self.curve_histogram = Some((r.photo, r.key, rendered.histogram));
+                polled.shown.push(slot);
+                continue;
+            }
             if slot == Slot::HdrHistogram {
                 if rendered.histogram.hdr.is_some() {
                     self.live_hdr_histogram = Some((r.photo, r.key, rendered.histogram));
@@ -1891,6 +1931,7 @@ impl<V> Scheduler<V> {
                     t.quick = r.quick;
                     t.request_id = r.request_id;
                     t.draft = draft;
+                    t.slide_photo = r.slide_photo;
                 }
                 None => {
                     let mut view = present.make(slot, rendered.image);
@@ -1907,6 +1948,7 @@ impl<V> Scheduler<V> {
                         quick: r.quick,
                         request_id: r.request_id,
                         draft,
+                        slide_photo: r.slide_photo,
                         view,
                     };
                     self.textures.insert(slot, shown);
@@ -1979,6 +2021,7 @@ impl<V> Scheduler<V> {
                     t.quick = None;
                     t.request_id = r.request_id;
                     t.draft = draft;
+                    t.slide_photo = r.slide_photo;
                 }
             }
             FrameShown::Made(view) => {
@@ -1992,6 +2035,7 @@ impl<V> Scheduler<V> {
                     quick: None,
                     request_id: r.request_id,
                     draft,
+                    slide_photo: r.slide_photo,
                     view,
                 };
                 self.textures.insert(slot, shown);
@@ -2242,6 +2286,7 @@ impl Failed {
             display: None,
             hdr: None,
             frame: None,
+            slide_photo: None,
         }
     }
 }
@@ -2452,8 +2497,19 @@ mod thumbnail_tests {
     fn larger_texture_for_another_key_does_not_count_as_current() {
         let p = photo();
         let slot = Slot::Thumb(p.id);
-        let tex =
-            |key| Shown { look: None, key, photo: p.id, size: [1, 1], histogram: None, ms: 0.0, quick: None, request_id: 0, draft: false, view: () };
+        let tex = |key| Shown {
+            look: None,
+            key,
+            photo: p.id,
+            size: [1, 1],
+            histogram: None,
+            ms: 0.0,
+            quick: None,
+            request_id: 0,
+            draft: false,
+            slide_photo: None,
+            view: (),
+        };
         let mut r = Sched::default();
         // A completed larger bucket: the remembered request is bucket 512, key 77.
         r.remember_thumb(&p, 512, 77, false, 10);
@@ -2518,6 +2574,7 @@ mod stage_budget_tests {
             quick: None,
             request_id: 0,
             draft: false,
+            slide_photo: None,
             view: (),
         };
         r.textures.insert(Slot::Region, shown);
@@ -2819,6 +2876,7 @@ mod scheduler_tests {
             quick: None,
             request_id: 1,
             draft: false,
+            slide_photo: None,
             view: (),
         };
         let mut r = Scheduler::<()>::with_worker_threads(1);

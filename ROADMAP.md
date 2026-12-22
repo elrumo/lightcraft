@@ -168,6 +168,9 @@ it); then sharing between people with accounts (comments, likes, shared librarie
   六切 (203 × 254), 四切 (254 × 305) and 名刺 (55 × 91) — at their exact metric sizes. The Print dialog
   and `print.set` take their customary names, and names are matched case-, space- and
   punctuation-insensitively (`L判`, `l`, `L-size` are one paper).
+- 2026-10-21: Panorama diagnostics identify omitted source photos, including all exposures in HDR
+  brackets. Synthetic regressions reproduce rejected genuine transforms and show why a lower
+  inlier fraction alone is unsafe. Registration of the full waterfall sequence remains open (#1765).
 - 2026-10-15: Upstream merged again (up to 0da998f2, v0.8.0; 699 commits). From upstream: 545 verified raw
   models (~85% of photographers on a verified body), CR3 on 26 verified Canon bodies, full-resolution zoom closed,
   the Slideshow settings / playback / PDF, JPEG and AV1 export, the Print dialog, a user manual under `docs/user/`, Italian, Georgian, Czech and
@@ -273,7 +276,9 @@ it); then sharing between people with accounts (comments, likes, shared librarie
 | 2026-10-24 | minor | Priority 7 (lens profile database) links its tracking issue #329; headline numbers unchanged |
 | 2026-10-24 | patch | Alpha rationale: tests run in CI on Linux x64 (#2667) and FreeBSD nightly, not on macOS or Windows; ranked item 8 now reads "Tests in CI on macOS and Windows, and the GPU tests in CI"; percentages and hours unchanged |
 | 2026-10-22 | minor | Print: Japanese photo and postcard paper sizes (L判, 2L判, KG判, はがき, 往復はがき, 六切, 四切, 名刺) in the page setup, Print dialog and PDF output; headline numbers unchanged |
+| 2026-10-22 | minor | Tone Curve input histogram (#987); headline counts and readiness estimates unchanged. See [the stage contract](docs/tone-curve-input.md). |
 | 2026-10-19 | minor | Indonesian interface (`id`): every plain and formats message, plus 69 command labels, locale, menu command and tests; What's New left in English; Localization ~55% → ~64% (mean of the 12 key languages), 8 of 12 present |
+| 2026-10-21 | minor | Panorama and HDR panorama marked partial (#1765): omitted photos are reported; verification remains unresolved. Checklist recount 83.5% to 83.3% (543 rows); refreshed the stale headline from the checklist. Readiness estimates unchanged |
 | 2026-10-20 | minor | Checklist recount: 84.3% of 554 rows (P0 98.0%, P1 93.9%, P2 61.2%); Calibration ✅ → 🟡 (unlike Lightroom's), the colour mixer fitted to Lightroom single-slider exports |
 | 2026-10-19 | minor | Removed the mentions of a native app that moved to its own repository; headline numbers unchanged |
 | 2026-10-16 | minor | Browser build: Export no longer runs on the page's thread (each rendered photo is made on a Web Worker, ✕ stops it at once): new checklist row LR-BEHAV-WEB-EXPORT 🟡, 549 → 550 rows, P1 94.8% → 94.5%; other numbers unchanged |

@@ -320,6 +320,7 @@ impl Renderer {
             quick: None,
             request_id: 0,
             draft: false,
+            slide_photo: None,
             view,
         };
         self.textures.insert(slot, shown);
@@ -436,6 +437,7 @@ mod hdr_tests {
             quick: None,
             request_id: 0,
             draft: false,
+            slide_photo: None,
             view,
         };
         r.textures.insert(Slot::Main, shown);

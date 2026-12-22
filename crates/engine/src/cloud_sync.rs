@@ -1909,7 +1909,8 @@ impl Session {
     /// they do when the library opens ([`Session::update_outdated_processes`]). Not while the server's library is still
     /// being read or waits for a choice, nor during a slider drag.
     fn processes_after_sync(&mut self, revision: u64) {
-        let settled = self.sync.as_ref().is_some_and(|st| st.config.filling.is_none() && st.conflict.is_none() && !st.config.leaving && !st.config.wiping);
+        let settled =
+            self.sync.as_ref().is_some_and(|st| st.config.filling.is_none() && st.conflict.is_none() && !st.config.leaving && !st.config.wiping);
         if self.catalog.revision != revision && settled && self.interaction.is_none() {
             self.update_outdated_processes();
         }

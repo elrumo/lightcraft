@@ -1,9 +1,57 @@
-//! Transitions both layouts share: how long things take to move, and a body that folds open and
-//! shut under its header (an Edit section, a flyout, a sidebar section) rather than popping. Side
-//! panels slide in `docking::show`, the filmstrip in `detail::show`; a photo opened from the grid
-//! grows out of its thumbnail and flies back into it (`detail::view_changed`).
+//! Motion in both layouts: how long things take to move, a body that folds open and shut under its
+//! header (an Edit section, a flyout, a sidebar section) rather than popping, and the one place every
+//! animation asks whether motion is reduced (Settings ▸ Interface ▸ Reduce motion). Side panels slide
+//! in `docking::show`, the filmstrip in `detail::show`; a photo opened from the grid grows out of its
+//! thumbnail and flies back into it (`detail::view_changed`).
+//!
+//! The rule: with reduce motion on, things that move or turn stop moving (the click-zoom tween,
+//! egui's own widget easing, scrolling to a photo (it jumps instead of gliding), every spinner including a busy button's, every indeterminate progress bar's sweep, a section folding open or shut); opacity fades that tell a state
+//! change stay (toasts, the slideshow crossfade and its control bar).
+//!
+//! [`LightcraftApp::sync_theme`](crate::LightcraftApp::sync_theme) stores the setting in the egui
+//! context every frame ([`sync`]), so drawing code needs only the `Context`, not the app.
 
-use egui::{Id, Rect, Ui, UiBuilder, vec2};
+use egui::{Context, Id, Rect, Ui, UiBuilder, vec2};
+
+/// egui's widget easing time when motion is on.
+const ANIMATION_TIME: f32 = 0.08;
+/// How long the click-zoom tween runs when motion is on.
+pub const ZOOM_TWEEN_SECONDS: f32 = 0.22;
+
+fn id() -> Id {
+    Id::unique("lightcraft_reduce_motion")
+}
+
+/// Record the setting for this frame and set egui's easing time to match (0 when reduced).
+pub fn sync(ctx: &Context, reduced: bool) {
+    if ctx.data(|d| d.get_temp::<bool>(id())) == Some(reduced) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(id(), reduced));
+    let time = animation_time(reduced);
+    // `scroll_to_rect` / `scroll_to_me` (follow-the-active-photo in the grid and filmstrip, pickers)
+    // glide by `scroll_animation`, not `animation_time`: reduced, they jump.
+    let scroll = if reduced { egui::style::ScrollAnimation::none() } else { egui::style::ScrollAnimation::default() };
+    ctx.all_styles_mut(|s| {
+        s.animation_time = time;
+        s.scroll_animation = scroll;
+    });
+}
+
+/// Whether things that move or turn should stand still.
+pub fn reduced(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(id())).unwrap_or(false)
+}
+
+/// egui's `animation_time` for the setting.
+pub fn animation_time(reduced: bool) -> f32 {
+    if reduced { 0.0 } else { ANIMATION_TIME }
+}
+
+/// How long a click-zoom tween runs: none when reduced.
+pub fn zoom_tween_seconds(ctx: &Context) -> f32 {
+    if reduced(ctx) { 0.0 } else { ZOOM_TWEEN_SECONDS }
+}
 
 /// A section folding open or shut (s).
 pub const FOLD_S: f32 = 0.18;
@@ -12,16 +60,21 @@ pub const SLIDE_S: f32 = 0.2;
 /// A view or a tool's controls fading in for another (s).
 pub const FADE_S: f32 = 0.18;
 
+/// How long a section takes to fold open or shut: at once when motion is reduced.
+pub fn fold_seconds(ctx: &Context) -> f32 {
+    if reduced(ctx) { 0.0 } else { FOLD_S }
+}
+
 /// How open `id` is (0 shut … 1 open), eased, following `open` over `secs`. The first call goes
 /// straight to `open`: nothing moves at start-up.
-pub fn openness(ctx: &egui::Context, id: Id, open: bool, secs: f32) -> f32 {
+pub fn openness(ctx: &Context, id: Id, open: bool, secs: f32) -> f32 {
     ctx.animate_bool_with_time_and_easing(id, open, secs, egui::emath::easing::cubic_out)
 }
 
 /// The turn (radians) of a chevron that points right while `id` is shut and down while it is open,
 /// in step with [`fold`]ing the same `id`.
-pub fn chevron_turn(ctx: &egui::Context, id: Id, open: bool) -> f32 {
-    openness(ctx, id.with("fold"), open, FOLD_S) * std::f32::consts::FRAC_PI_2
+pub fn chevron_turn(ctx: &Context, id: Id, open: bool) -> f32 {
+    openness(ctx, id.with("fold"), open, fold_seconds(ctx)) * std::f32::consts::FRAC_PI_2
 }
 
 /// Draw `body` while `open` (in a vertical ui): opening, it grows from nothing to its height, and
@@ -29,7 +82,7 @@ pub fn chevron_turn(ctx: &egui::Context, id: Id, open: bool) -> f32 {
 /// of its own (salted with `id`) whether it moves or not, so its widgets keep their ids. Returns
 /// what `body` returned, if it was drawn.
 pub fn fold<R>(ui: &mut Ui, id: Id, open: bool, body: impl FnOnce(&mut Ui) -> R) -> Option<R> {
-    let k = openness(ui.ctx(), id.with("fold"), open, FOLD_S);
+    let k = openness(ui.ctx(), id.with("fold"), open, fold_seconds(ui.ctx()));
     if k <= 0.0 {
         return None;
     }

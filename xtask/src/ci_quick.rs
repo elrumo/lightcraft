@@ -48,6 +48,8 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("crates/ui-egui/src/menus.rs", &["xtask"]),
     ("crates/ui-egui/src/menus/", &["xtask"]),
     ("crates/ui-egui/src/state/dialog.rs", &["lightbites-tools"]),
+    ("crates/catalog/src/fixtures/v6-catalog.snap.json", &["lightcraft-engine"]),
+    ("crates/catalog/src/fixtures/v6-catalog.log.jsonl", &["lightcraft-engine"]),
 ];
 
 /// The packages that compile in `path` from outside their own directory.

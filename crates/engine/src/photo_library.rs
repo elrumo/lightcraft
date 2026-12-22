@@ -83,6 +83,11 @@ impl PhotoLibraryMap {
         self.assets.iter().find(|(_, e)| e.id == id.0)
     }
 
+    /// The photos opened from the photo library.
+    pub(crate) fn photos(&self) -> std::collections::HashSet<PhotoId> {
+        self.assets.values().map(|e| PhotoId(e.id)).collect()
+    }
+
     /// Whether `id` is a photo opened from the photo library.
     pub(crate) fn has(&self, id: PhotoId) -> bool {
         !self.assets.is_empty() && self.by_photo(id).is_some()

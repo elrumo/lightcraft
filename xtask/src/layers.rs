@@ -98,6 +98,7 @@ pub const TABLE: &[(&str, Class)] = &[
 /// L1: `raw` and `codecs` read metadata through `meta`; `develop` uses `meta` for XMP.
 /// L3: `erase` and `depth` load their ONNX models with `vision`'s fixes; `diffuse` paints through
 /// `erase`'s `Painter`; `enhance` downloads `erase`'s, `depth`'s and `diffuse`'s models.
+/// L3: `gpu` runs the SAM 3 backbone of `segment` (its `sam` feature).
 /// L4: `apphost` runs frontends on top of `engine`.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["geom", "color", "raster"],
@@ -110,6 +111,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["develop", "scenes"],
     &["codecs", "raw"],
     &["engine", "apphost"],
+    &["segment", "gpu"],
 ];
 
 fn intra_layer_allowed(from: &str, to: &str) -> bool {

@@ -31,7 +31,8 @@ const COLOR_BALANCE: u16 = 0x0097;
 /// `0100` (D100) `WB_RBGGLevels` at 72, `744 368 256 256` in raw.pixls.us's `DSC_2376.NEF`; `0102` (D2H)
 /// `WB_RGGBLevels` at 10, `466 256 256 463` in its `D2A_0005.NEF`; `0103` (D70, D70s) `WB_RGBGLevels` at 20,
 /// `555 256 388 256`. Later versions are encrypted and their bodies write `0x000c`.
-const COLOR_BALANCE_LEVELS: &[(&[u8; 4], usize, [usize; 4])] = &[(b"0100", 72, [0, 2, 1, 3]), (b"0102", 10, [0, 1, 3, 2]), (b"0103", 20, [0, 1, 2, 3])];
+const COLOR_BALANCE_LEVELS: &[(&[u8; 4], usize, [usize; 4])] =
+    &[(b"0100", 72, [0, 2, 1, 3]), (b"0102", 10, [0, 1, 3, 2]), (b"0103", 20, [0, 1, 2, 3])];
 
 /// The as-shot multipliers `[red, 1, blue]` of a plain ColorBalance record; `None` for another version, a short
 /// record, or levels outside what a white balance can be.
@@ -320,6 +321,10 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode, limits: &Limits) -> Result<RawIma
         (Some([2, 2]), Some(p)) if p == coolpix::CYGM_PATTERN
     ) && info.compression != t::compression::NIKON
         && info.samples_per_pixel == 1;
+    // Checked in every mode, so a CYGM NEF that `probe_info` accepts also decodes
+    if cygm && (w < 4 || h < 4 || !w.is_multiple_of(2) || !h.is_multiple_of(2)) {
+        return Err(RawError::Corrupt("Coolpix: bad CYGM mosaic".into()));
+    }
     if cygm && let (Mode::Full, RawData::U16(d)) = (mode, &data) {
         let rgb = coolpix::cygm_to_rgb(d, w, h, coolpix::CYGM_PATTERN).ok_or_else(|| RawError::Corrupt("Coolpix: bad CYGM mosaic".into()))?;
         data = RawData::U16(rgb);
@@ -480,7 +485,7 @@ fn packed_layout(w: usize, h: usize, bits: u32, strip: u64, stated: bool) -> Opt
     let tight = w.checked_mul(bits as usize)?.div_ceil(8);
     // Unmarked data must still match a measured complete-group layout: do not guess a packing for compressed
     // data. An explicit packed maker mode permits a final partial group, byte-aligned independently on each row.
-    if !stated && !(bits == 12 && w.is_multiple_of(2) || bits == 14 && w.is_multiple_of(4)) {
+    if !(stated || bits == 12 && w.is_multiple_of(2) || bits == 14 && w.is_multiple_of(4)) {
         return None;
     }
     let padded = tight.checked_next_multiple_of(16)?;

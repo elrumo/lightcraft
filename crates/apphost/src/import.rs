@@ -52,7 +52,14 @@ impl Scan {
             let out = match browse_scan(&mut input, &root, subfolders, &sort, &p) {
                 Ok(Some(out)) => Ok(out),
                 // (another folder was chosen: nothing to add, and the probes of earlier scans go back)
-                Ok(None) => Ok(ScanOutput { candidates: Vec::new(), probes: input.take_probes(), truncated: false, unreadable: 0, unsupported: 0 }),
+                Ok(None) => Ok(ScanOutput {
+                    candidates: Vec::new(),
+                    probes: input.take_probes(),
+                    truncated: false,
+                    unreadable: 0,
+                    unsupported: 0,
+                    listed: Default::default(),
+                }),
                 // ponytail: a folder that can't be listed drops the probes of earlier scans (an import after it reads
                 // those files again); send them back with the error if that ever costs
                 Err(e) => Err(format!("{root}: {e}")),
