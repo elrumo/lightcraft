@@ -24,6 +24,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "hdr.expand",
         "SDR to HDR lifts the source of an HDR render in the engine (`DecodedSource::hdr_input`, tested there); the pipeline never sees it",
     ),
+    ("border.width", "a native frontend draws the border; the core keeps its sliders and renders the photo plain (card #1008)"),
+    ("border.frame", "as border.width"),
+    ("border.corners", "as border.width"),
+    ("border.shadow", "as border.width"),
 ];
 
 /// Known dead stretches of a slider (`id`, end, fraction of the way to it), each with its reason. A stretch fixed
