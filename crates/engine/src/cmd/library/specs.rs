@@ -584,7 +584,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "library.devices", "Cameras and Cards", [], None, "{} → [{name, path (its DCIM folder), root}] — mounted volumes with a DCIM folder", always, |_, _| {
             Ok(serde_json::to_value(crate::devices::devices_now()).unwrap_or_default())
         }),
-        cmd!(query "library.smartImportPlan", "Smart Import Plan", [], None, "{files: [{id, captured?}], window: seconds (0 to a month), surround?: bool} → {files: [{id, album, delta: seconds to the album's nearest photo, count: its photos within the window}] (only the files with an album), albums: [{id, name, files}] (most files first), matched, unmatched}: where library.import's smart option would put each file: the regular album (not hidden, smart or the Quick Collection) whose photo is nearest it in capture time within the window, of two as near the one with more photos in the window; surround: only an album whose first and last photos are either side of it. Extra fields of a file (library.cameraFiles' own) are ignored", always, |s, p| {
+        cmd!(query "library.smartImportPlan", "Smart Import Plan", [], None, "{files: [{id, captured?}] or ids: [photoIds] (photos already in the library), window: seconds (0 to a month), surround?: bool} → {files: [{id, album, delta: seconds to the album's nearest photo, count: its photos within the window}] (only the files with an album), albums: [{id, name, files}] (most files first), matched, unmatched}: where library.import's smart option would put each file: the regular album (not hidden, smart or the Quick Collection) whose photo is nearest it in capture time within the window, of two as near the one with more photos in the window; surround: only an album whose first and last photos are either side of it. Extra fields of a file (library.cameraFiles' own) are ignored. With ids it is album.addByTime's plan: files (in the order taken) and unmatched leave out the photos the album nearest them holds already (already) and the Local or deleted ones (skipped), and undated says how many of the unmatched have no capture time", always, |s, p| {
             crate::smart_import::plan(s, p)
         }),
         cmd!(query "library.cameraFiles", "Camera Files", [], None, "{files: [{id, name, size, captured?, exifDated?, raw?, width?, height?}]} → {files: [the same, with day and existing (the library photo it already is, or null)]} — a camera's or card's files that a host reads itself (ImageCaptureCore), for its import review: the formats the library takes, newest day first", always, |s, p| {
@@ -1472,6 +1472,18 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.commit("Add to Album", Op::Batch { ops: vec![Op::SetAlbumPhotos { id, photos }, Op::SetAlbumCover { id, cover }] })?;
                     Ok(json!({"added": added, "skipped": skipped}))
                 }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "album.addByTime",
+                "Add to Albums by Capture Time",
+                [],
+                None,
+                "{ids?: [photoIds] (default: selection), window: seconds (0 to a month), surround?: bool} → {added, albums: [{id, name, files}] (most first), unmatched, undated, already, skipped}: each photo joins the album whose other photos are nearest it in capture time within the window, as library.import's smart option files new ones (library.smartImportPlan {ids} previews it, and says what the counts are); it stays in the albums it is in, and one the nearest album holds already is left alone, so doing it again adds nothing; one undo step, none when nothing is added",
+                has_library_selection,
+                crate::smart_import::add_by_time
             )
         },
         CommandSpec {

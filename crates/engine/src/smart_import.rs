@@ -5,11 +5,14 @@
 //! and each new photo looks up only the photos within the window of it. The import keeps the index it started with,
 //! so a photo filed by an earlier batch of the same import never pulls later photos after it: what the review showed
 //! is what happens.
+//!
+//! Photos already in the library go the same way ([`plan_photos`]): `library.smartImportPlan {ids}` previews it and
+//! `album.addByTime` does it. A photo is no neighbour of its own, so an album it is already in counts by its other photos.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use lightcraft_catalog::dates::iso_seconds;
-use lightcraft_catalog::{Album, AlbumId, Catalog};
+use lightcraft_catalog::{Album, AlbumId, Catalog, Op, PhotoId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -78,12 +81,25 @@ impl Index {
     /// The album for a photo taken at `t`: the one with the photo nearest it within the window; of two as near, the
     /// one with more photos in the window; then the older album.
     pub fn pick(&self, t: i64, rule: Rule) -> Option<Pick> {
+        self.pick_for(t, rule, &[])
+    }
+
+    /// [`Index::pick`] for a photo the albums `own` already hold: its own entry in each of them is left out (it would be
+    /// the nearest every time).
+    pub fn pick_for(&self, t: i64, rule: Rule, own: &[AlbumId]) -> Option<Pick> {
+        let mut own = own.to_vec();
         let (lo, hi) = (t.saturating_sub(rule.window), t.saturating_add(rule.window));
         let start = self.times.partition_point(|(x, _)| *x < lo);
         let end = self.times.partition_point(|(x, _)| *x <= hi);
         // ponytail: a linear list of the albums in the window (a handful); a map if a window ever holds hundreds
         let mut seen: Vec<Pick> = Vec::new();
         for &(x, album) in self.times.get(start..end).unwrap_or_default() {
+            if x == t
+                && let Some(i) = own.iter().position(|a| *a == album)
+            {
+                own.swap_remove(i);
+                continue;
+            }
             let delta = x.abs_diff(t).min(i64::MAX as u64) as i64;
             match seen.iter_mut().find(|p| p.album == album) {
                 Some(p) => {
@@ -169,10 +185,10 @@ struct PlanFile {
     captured: Option<String>,
 }
 
-/// One file's place in a plan (only those that have an album).
+/// One file's (or photo's) place in a plan (only those that have an album).
 #[derive(Debug, Serialize)]
-struct Planned<'a> {
-    id: &'a str,
+struct Planned<'a, I> {
+    id: &'a I,
     album: u64,
     /// Seconds to the album's nearest photo.
     delta: i64,
@@ -180,35 +196,137 @@ struct Planned<'a> {
     count: usize,
 }
 
-/// `library.smartImportPlan {files: [{id, captured?}], window, surround?}` → where each file would go.
+/// A plan's answer: each matched one's album, the albums with how many each gets (most first), how many matched and how
+/// many of the `asked` did not.
+fn answer<I: Serialize>(c: &Catalog, picks: &[(I, Pick)], asked: usize) -> Value {
+    let files: Vec<Planned<'_, I>> = picks.iter().map(|(id, p)| Planned { id, album: p.album.0, delta: p.delta, count: p.count }).collect();
+    let mut albums: HashMap<AlbumId, usize> = HashMap::new();
+    for (_, p) in picks {
+        *albums.entry(p.album).or_default() += 1;
+    }
+    let mut albums: Vec<(AlbumId, usize)> = albums.into_iter().collect();
+    albums.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let albums: Vec<Value> =
+        albums.iter().map(|(a, n)| json!({"id": a.0, "name": c.album(*a).map(|al| al.name.as_str()).unwrap_or(""), "files": n})).collect();
+    json!({"files": files, "albums": albums, "matched": picks.len(), "unmatched": asked.saturating_sub(picks.len())})
+}
+
+/// `library.smartImportPlan {files: [{id, captured?}] | ids: [photo ids], window, surround?}` → where each file, or each
+/// photo already in the library, would go.
 pub fn plan(s: &Session, p: &Value) -> Result<Value> {
     const C: &str = "library.smartImportPlan";
     let rule = rule(p, C)?;
+    if let Some(ids) = crate::cmd::photo_ids(p, C)? {
+        return Ok(plan_photos(&s.catalog, &ids, rule).answer(&s.catalog));
+    }
     let files = p.get("files").and_then(Value::as_array).ok_or_else(|| bad(C, "`files` must be [{id, captured?}]"))?;
     if files.len() > MAX_FILES {
         return Err(bad(C, format!("at most {MAX_FILES} files")));
     }
     let files: Vec<PlanFile> = files.iter().map(|f| PlanFile::deserialize(f).unwrap_or_default()).collect();
     let index = Index::new(&s.catalog);
-    let mut out = Vec::new();
-    let mut albums: HashMap<AlbumId, usize> = HashMap::new();
-    for f in &files {
-        if let Some(pick) = f.captured.as_deref().and_then(iso_seconds).and_then(|t| index.pick(t, rule)) {
-            *albums.entry(pick.album).or_default() += 1;
-            out.push(Planned { id: &f.id, album: pick.album.0, delta: pick.delta, count: pick.count });
+    let picks: Vec<(&str, Pick)> =
+        files.iter().filter_map(|f| Some((f.id.as_str(), index.pick(f.captured.as_deref().and_then(iso_seconds)?, rule)?))).collect();
+    Ok(answer(&s.catalog, &picks, files.len()))
+}
+
+/// Where photos already in the library would go: each to the album whose other photos are nearest it, unless it is in
+/// that album already.
+#[derive(Debug, Default)]
+pub struct PhotoPlan {
+    /// The photos with an album to join, in the order they were taken.
+    pub picks: Vec<(PhotoId, Pick)>,
+    /// Photos the album nearest them holds already: nothing to add.
+    pub already: usize,
+    /// Photos with no album's photo within the window.
+    pub far: usize,
+    /// Photos with no capture time.
+    pub undated: usize,
+    /// Photos no album takes: only browsed (Local) or in Recently Deleted.
+    pub skipped: usize,
+}
+
+impl PhotoPlan {
+    fn answer(&self, c: &Catalog) -> Value {
+        let mut r = answer(c, &self.picks, self.picks.len() + self.far + self.undated);
+        r["undated"] = json!(self.undated);
+        r["already"] = json!(self.already);
+        r["skipped"] = json!(self.skipped);
+        r
+    }
+}
+
+/// Plan `ids` against the library as it is: a photo named twice counts once, one the library doesn't have not at all.
+pub fn plan_photos(c: &Catalog, ids: &[PhotoId], rule: Rule) -> PhotoPlan {
+    let index = Index::new(c);
+    // the albums each photo is in, of those that take photos
+    let mut own: HashMap<PhotoId, Vec<AlbumId>> = ids.iter().map(|id| (*id, Vec::new())).collect();
+    for a in c.albums().filter(|a| takes_photos(c, a)) {
+        for id in &a.photos {
+            if let Some(albums) = own.get_mut(id) {
+                albums.push(a.id);
+            }
         }
     }
-    let mut albums: Vec<(AlbumId, usize)> = albums.into_iter().collect();
-    albums.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let albums: Vec<Value> =
-        albums.iter().map(|(a, n)| json!({"id": a.0, "name": s.catalog.album(*a).map(|al| al.name.as_str()).unwrap_or(""), "files": n})).collect();
-    Ok(json!({"files": out, "albums": albums, "matched": out.len(), "unmatched": files.len() - out.len()}))
+    let mut plan = PhotoPlan::default();
+    let mut dated = Vec::new();
+    for (id, albums) in own {
+        let Some(p) = c.photo(id) else { continue };
+        if !p.in_library() {
+            plan.skipped += 1;
+        } else if let Some(t) = p.captured.as_deref().and_then(iso_seconds) {
+            dated.push((t, id, albums));
+        } else {
+            plan.undated += 1;
+        }
+    }
+    dated.sort_unstable();
+    for (t, id, albums) in dated {
+        match index.pick_for(t, rule, &albums) {
+            Some(pick) if albums.contains(&pick.album) => plan.already += 1,
+            Some(pick) => plan.picks.push((id, pick)),
+            None => plan.far += 1,
+        }
+    }
+    plan
+}
+
+/// `album.addByTime {ids?, window, surround?}`: the photos join the albums [`plan_photos`] gives them, all of it one undo
+/// step (none when there is nothing to add); they stay in the albums they are in.
+pub fn add_by_time(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "album.addByTime";
+    crate::cmd::enabled_unless_ids(s, p, C, crate::cmd::has_library_selection)?;
+    let rule = rule(p, C)?;
+    let ids = crate::cmd::photo_ids(p, C)?.unwrap_or_else(|| s.selected());
+    let plan = plan_photos(&s.catalog, &ids, rule);
+    let mut to: BTreeMap<AlbumId, Vec<PhotoId>> = BTreeMap::new();
+    for (id, pick) in &plan.picks {
+        to.entry(pick.album).or_default().push(*id);
+    }
+    let mut ops = Vec::new();
+    for (id, new) in to {
+        let Some(al) = s.catalog.album(id) else { continue };
+        let mut photos = al.photos.clone();
+        photos.extend(new);
+        let cover = al.cover.or(photos.first().copied());
+        ops.extend([Op::SetAlbumPhotos { id, photos }, Op::SetAlbumCover { id, cover }]);
+    }
+    if !ops.is_empty() {
+        s.commit("Add to Albums by Capture Time", Op::Batch { ops })?;
+    }
+    let mut r = plan.answer(&s.catalog);
+    if let Some(r) = r.as_object_mut() {
+        r.remove("files");
+        r.remove("matched");
+        r.insert("added".into(), json!(plan.picks.len()));
+    }
+    Ok(r)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    use lightcraft_catalog::{Photo, Source};
 
     fn photo(c: &mut Catalog, id: u64, captured: Option<&str>) -> PhotoId {
         let mut p = Photo::new(PhotoId(id), Source::File { path: format!("/lib/{id}.jpg") }, &format!("{id}.jpg"), "JPG", 60, 40, "2026-01-01");
@@ -439,5 +557,89 @@ mod tests {
         assert!(s.execute("library.smartImportPlan", &json!({"files": [], "window": -1})).is_err());
         assert!(s.execute("library.smartImportPlan", &json!({"files": [], "window": MAX_WINDOW + 1})).is_err());
         assert!(s.execute("library.smartImportPlan", &json!({"files": "nope", "window": 60})).is_err());
+    }
+
+    /// Photos already in the library: each joins the album nearest it, one the nearest album holds already is only counted
+    /// (its own entry is no neighbour), and one outside the window, one with no capture time and one only browsed or
+    /// deleted are each reported as what they are.
+    #[test]
+    fn library_photos_join_the_nearest_album_they_are_not_in() {
+        let mut c = Catalog::new();
+        let hiked = photo(&mut c, 1, Some("2026-08-12T10:00:00"));
+        let dined = photo(&mut c, 2, Some("2026-08-12T10:50:00"));
+        let near_hike = photo(&mut c, 3, Some("2026-08-12T10:10:00"));
+        let near_dinner = photo(&mut c, 4, Some("2026-08-12T10:45:00"));
+        let in_hike = photo(&mut c, 5, Some("2026-08-12T10:20:00"));
+        let far = photo(&mut c, 6, Some("2026-08-14T10:00:00"));
+        let undated = photo(&mut c, 7, None);
+        let alone = photo(&mut c, 8, Some("2026-09-01T10:00:00"));
+        for (id, local) in [(9, true), (10, false)] {
+            let mut p = Photo::new(PhotoId(id), Source::File { path: format!("/lib/{id}.jpg") }, "x.jpg", "JPG", 60, 40, "2026-01-01");
+            p.captured = Some("2026-08-12T10:05:00".into());
+            p.local = local;
+            p.deleted = !local;
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        let hike = album(&mut c, "Hike", &[hiked, in_hike], |_| {});
+        let dinner = album(&mut c, "Dinner", &[dined], |_| {});
+        album(&mut c, "Only one", &[alone], |_| {});
+        // (out of order, one twice and one the library doesn't have)
+        let ids = [near_dinner, near_hike, in_hike, far, undated, alone, near_hike, PhotoId(9), PhotoId(10), PhotoId(999)];
+        let plan = plan_photos(&c, &ids, HOUR);
+        assert_eq!(
+            plan.picks,
+            [(near_hike, Pick { album: hike, delta: 600, count: 2 }), (near_dinner, Pick { album: dinner, delta: 300, count: 1 })],
+            "in the order they were taken"
+        );
+        assert_eq!(plan.already, 1, "in_hike: nearest Hike's other photo, 20 minutes away, not Dinner's at 30");
+        assert_eq!(plan.far, 2, "far, and the only photo of an album, which is not near itself");
+        assert_eq!((plan.undated, plan.skipped), (1, 2));
+        // an album a photo is in counts by its other photos, whose capture time may be the very same
+        let twin = photo(&mut c, 11, Some("2026-09-01T10:00:00"));
+        assert_eq!(plan_photos(&c, &[twin, alone], HOUR).picks.len(), 1, "the twin joins, the one already there has no other near it");
+        // only an album whose first and last photos are either side of it
+        let surround = Rule { window: 3600, surround: true };
+        assert_eq!(
+            plan_photos(&c, &[near_hike, near_dinner], surround).picks.iter().map(|(id, p)| (*id, p.album)).collect::<Vec<_>>(),
+            [(near_hike, hike)]
+        );
+    }
+
+    /// `album.addByTime` does what the plan says for every album in one undo step, a photo keeps the albums it is in, and
+    /// doing it again adds nothing and leaves no step.
+    #[test]
+    fn adding_by_time_is_one_undo_step_and_doing_it_again_adds_nothing() {
+        let mut s = Session::new();
+        let p = |s: &mut Session, id: u64, at: &str| photo(&mut s.catalog, id, Some(at));
+        let hiked = p(&mut s, 1, "2026-08-12T10:00:00");
+        let dined = p(&mut s, 2, "2026-08-12T20:00:00");
+        let (a, b, both) = (p(&mut s, 3, "2026-08-12T10:20:00"), p(&mut s, 4, "2026-08-12T10:10:00"), p(&mut s, 5, "2026-08-12T19:40:00"));
+        let hike = album(&mut s.catalog, "Hike", &[hiked], |a| a.cover = Some(hiked));
+        let dinner = album(&mut s.catalog, "Dinner", &[dined], |_| {});
+        let best = album(&mut s.catalog, "Best", &[both], |_| {});
+        let held = |s: &Session, a: AlbumId| s.catalog.album(a).unwrap().photos.clone();
+        let ask = json!({"ids": [a.0, b.0, both.0], "window": 3600});
+        let plan = s.execute("library.smartImportPlan", &ask).unwrap();
+        assert_eq!(plan["albums"], json!([{"id": hike.0, "name": "Hike", "files": 2}, {"id": dinner.0, "name": "Dinner", "files": 1}]));
+        assert_eq!(plan["files"][0], json!({"id": b.0, "album": hike.0, "delta": 600, "count": 1}));
+        assert_eq!(held(&s, hike), [hiked], "a plan changes nothing");
+        let undo0 = s.undo.len();
+        let r = s.execute("album.addByTime", &ask).unwrap();
+        assert_eq!((&r["added"], &r["albums"], &r["unmatched"], &r["already"]), (&json!(3), &plan["albums"], &json!(0), &json!(0)), "{r}");
+        assert_eq!((held(&s, hike), held(&s, dinner), held(&s, best)), (vec![hiked, b, a], vec![dined, both], vec![both]));
+        assert_eq!(s.catalog.album(hike).unwrap().cover, Some(hiked));
+        assert_eq!(s.undo.len(), undo0 + 1);
+        let again = s.execute("album.addByTime", &ask).unwrap();
+        assert_eq!((&again["added"], &again["already"]), (&json!(0), &json!(3)), "{again}");
+        assert_eq!(s.undo.len(), undo0 + 1, "nothing to add is no step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((held(&s, hike), held(&s, dinner), held(&s, best)), (vec![hiked], vec![dined], vec![both]), "one undo takes it all back");
+        // the selection without ids; nothing selected, bad ids and no window are refused
+        s.selection = crate::Selection::single(a);
+        assert_eq!(s.execute("album.addByTime", &json!({"window": 3600})).unwrap()["added"], 1);
+        s.selection = Default::default();
+        assert!(s.execute("album.addByTime", &json!({"window": 3600})).is_err());
+        assert!(s.execute("album.addByTime", &json!({"ids": ["3"], "window": 3600})).is_err());
+        assert!(s.execute("album.addByTime", &json!({"ids": [a.0]})).is_err());
     }
 }
