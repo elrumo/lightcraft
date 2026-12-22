@@ -114,8 +114,9 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
     }
     let clip = lightcraft_video::Clip::open_path(Path::new(source)).map_err(|e| e.to_string())?;
     let v = clip.info().clone();
-    if let Some(why) = &v.unsupported {
-        return Err(why.clone());
+    if v.unsupported.is_some() {
+        // (a clip this engine's decoders don't take is written with the frontend's, when that gives a picture of it)
+        clip.frame_at(0.0, 16).map_err(|e| e.to_string())?;
     }
     let quality = match p.get("quality").and_then(Value::as_str) {
         None => Quality::Balanced,

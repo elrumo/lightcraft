@@ -43,6 +43,10 @@ pub use probe::{at_time, embedded_lens, is_video_file, probe_bytes, probe_bytes_
 #[cfg(test)]
 use probe::{meta_of, preview_reason};
 
+/// Have a native frontend decode the clips this engine's decoders can't (4:2:2 HEVC, ProRes, AV1…) with the platform's own: their
+/// thumbnails, loupe, previews, `video.frame` and `video.export` then work as any clip's (docs/video.md, *A frontend's decoder*).
+pub use lightcraft_video::{HostDecoder as HostClipDecoder, set_host_decoder as set_host_clip_decoder};
+
 /// Sensor clip level (normalised) for highlight reconstruction.
 const HIGHLIGHT_CLIP: f32 = 0.99;
 

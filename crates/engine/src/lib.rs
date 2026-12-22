@@ -2106,6 +2106,8 @@ mod tests_trips;
 mod tests_upright;
 #[cfg(test)]
 mod tests_video;
+#[cfg(test)]
+mod tests_video_host;
 
 /// The turn or flip that takes orientation `from` to `to` (`None` when they are the same): what the
 /// masks, on the oriented photo, must follow ([`lightcraft_pipeline::mask_space::turn`]).

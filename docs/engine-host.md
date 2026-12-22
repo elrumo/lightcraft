@@ -19,7 +19,9 @@ frontend that is not Rust. The egui apps call `apphost` directly; a native app r
   `vision.setHelperConditions`, and so do the background preview builds; the host's thread looks at a held run no more
   often than at an idle one. Left alone, that thread looks around every 250 ms, then every second, then (after about
   20 s with nothing asked, said or running) every 4 s; a request wakes it at once. A frontend may read the text in
-  photos with the system's own models (`vision::set_host_text_reader`): that index is then the device's alone. A
+  photos with the system's own models (`vision::set_host_text_reader`): that index is then the device's alone. It may
+  also decode the video clips the core's decoders can't read (`files::set_host_clip_decoder`,
+  [video.md](video.md#a-frontends-decoder)). A
   phone's host keeps those models in `Library/Caches/LightCraft/models/siglip2` (`apphost::startup::vision_models_dir`),
   for a build with their code.
 - **Messages, not calls.** The frontend sends JSON requests and reads JSON events from a queue it polls on a thread of

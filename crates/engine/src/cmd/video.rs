@@ -41,6 +41,8 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
         "rotation": v.rotation,
         "fps": v.fps,
         "codec": v.codec,
+        // the format as people write it ("10-bit 4:2:2 HEVC")
+        "format": v.format,
         "bitDepth": v.bit_depth,
         "hdr": v.hdr,
         "hasAudio": v.has_audio,
@@ -49,7 +51,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
         "gps": v.gps,
         "make": v.make,
         "model": v.model,
-        // why this version can't show the clip's pictures (null: it can)
+        // why this version's own decoders can't read the clip's pictures (null: they can; a frontend's may)
         "unsupported": v.unsupported,
         "trimStart": edit.trim_start,
         "trimEnd": edit.trim_end,
@@ -499,7 +501,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Video Info",
             [],
             None,
-            "{id?} → {photo, duration, width, height, rotation, fps, codec, bitDepth, hdr, hasAudio, frames, created, gps, make, model, unsupported, trimStart, trimEnd, cover, muted, stabilize, denoise, notApplied} — what a video clip's file says about itself, read in place (the active photo when `id` is left out). `unsupported` says why this version can't show its pictures (a codec that isn't built in), else null; `notApplied` names the clip's edits this engine's `video.export` leaves out (`stabilize`, `denoise`: a frontend that measures the camera's motion applies them)",
+            "{id?} → {photo, duration, width, height, rotation, fps, codec, format, bitDepth, hdr, hasAudio, frames, created, gps, make, model, unsupported, trimStart, trimEnd, cover, muted, stabilize, denoise, notApplied} — what a video clip's file says about itself, read in place (the active photo when `id` is left out). `format` is the picture's format as people write it (`10-bit 4:2:2 HEVC`). `unsupported` says why this version's own decoders can't read its pictures (a codec that isn't built in), else null: a frontend that brings the system's decoder still shows, plays and exports the clip where that reads it; `notApplied` names the clip's edits this engine's `video.export` leaves out (`stabilize`, `denoise`: a frontend that measures the camera's motion applies them)",
             always,
             info
         ),
