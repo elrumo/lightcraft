@@ -50,6 +50,8 @@ pub struct Options {
     pub format: String,
     /// The first page alone, at screen resolution, as a JPEG (`format` aside).
     pub preview: bool,
+    /// The page a preview draws, from 0 (past the last: the last).
+    pub page: usize,
     /// Film strips run top to bottom, the photos down each strip (film style; else left to right, along the rows).
     pub vertical: bool,
     /// A graphic (PNG with transparency, JPEG, …) drawn small in each page's bottom corner, a frontend's mark
@@ -61,6 +63,14 @@ pub struct Options {
     /// The film style's wear (dust, hairs, scratches, grain, light leaks) comes from this number: another seed, other
     /// wear; the same seed, the same wear in a preview and the file.
     pub seed: u64,
+    /// Dust, hairs, scratches, grain and light leaks over the photos (a strip's picture area in the film style, each
+    /// photo in the others). `None`: the film style's alone.
+    pub wear: Option<bool>,
+    /// How much of each, 0–1: 0.5 is what a strip picks up in a sleeve and a scanner, 0 none, 1 twice that.
+    pub dust: f64,
+    pub scratches: f64,
+    pub grain: f64,
+    pub leaks: f64,
 }
 
 impl Default for Options {
@@ -74,11 +84,17 @@ impl Default for Options {
             style: "classic".into(),
             format: "pdf".into(),
             preview: false,
+            page: 0,
             vertical: false,
             logo: String::new(),
             logo_text: String::new(),
             page_numbers: true,
             seed: 0,
+            wear: None,
+            dust: 0.5,
+            scratches: 0.5,
+            grain: 0.5,
+            leaks: 0.5,
         }
     }
 }
@@ -109,6 +125,10 @@ impl Options {
         if !matches!(self.format.as_str(), "pdf" | "jpg") {
             return Err("format must be pdf or jpg".into());
         }
+        let amounts = [self.dust, self.scratches, self.grain, self.leaks];
+        if !amounts.iter().all(|v| (0.0..=1.0).contains(v)) {
+            return Err("dust, scratches, grain and leaks must be 0–1".into());
+        }
         let look =
             look(&self.style).ok_or_else(|| format!("style must be one of {}", STYLES.iter().map(|(id, _)| *id).collect::<Vec<_>>().join(", ")))?;
         let Some(&(_, _, mut w, mut h)) = PAPERS.iter().find(|(id, ..)| *id == self.paper) else {
@@ -126,6 +146,7 @@ impl Options {
         let grid = Rect { x: margin, y: margin, w: width as f64 - 2.0 * margin, h: height as f64 - 2.0 * margin - folio };
         let (cell_w, cell_h) = (grid.w / self.columns as f64, grid.h / self.rows as f64);
         let vertical = self.vertical && look.film;
+        let wear = self.wear.unwrap_or(look.film).then(|| amounts.map(|v| 2.0 * v));
         Ok(Layout {
             points: (w, h),
             width,
@@ -140,6 +161,7 @@ impl Options {
             vertical,
             numbered,
             seed: self.seed,
+            wear,
         })
     }
 }
@@ -271,6 +293,8 @@ struct Layout {
     numbered: bool,
     /// [`Options::seed`].
     seed: u64,
+    /// [`Options::wear`]: dust, scratches, grain and leaks as multiples of the usual amount, or none.
+    wear: Option<[f64; 4]>,
 }
 
 impl Layout {
@@ -420,7 +444,8 @@ impl Layout {
     }
 
     /// The photo in `slot` (the sheet's `number`th) with its mat and caption.
-    fn photo(&self, page: &mut Rgba8, slot: usize, number: usize, image: &Rgba8, name: &str, captions: bool) -> Result<(), String> {
+    /// Draws the photo in `slot`; where it went (its picture, without the mat).
+    fn photo(&self, page: &mut Rgba8, slot: usize, number: usize, image: &Rgba8, name: &str, captions: bool) -> Result<Rect, String> {
         let (b, side, bottom) = self.photo_box(slot, captions);
         // The renderer fits within the requested rectangle and applies crop/orientation.
         if image.width as f64 > b.w.floor().max(1.0) || image.height as f64 > b.h.floor().max(1.0) {
@@ -464,7 +489,7 @@ impl Layout {
             };
             self.text(page, band, name, self.look.caption_left);
         }
-        Ok(())
+        Ok(shown)
     }
 
     /// One line of caption type in `band`, shortened to fit.
@@ -489,9 +514,12 @@ impl Layout {
 
 pub struct Prepared {
     options: Options,
-    items: Vec<(String, RenderJob)>,
-    /// Every photo of the sheet (a preview renders only the first page's).
+    /// Each photo's id, file name and render.
+    items: Vec<(u64, String, RenderJob)>,
+    /// Every photo of the sheet (a preview renders only one page's).
     photos: usize,
+    /// The sheet's place of the first of `items` (a preview of a later page: that page's first).
+    first: usize,
 }
 
 pub struct Document {
@@ -500,6 +528,9 @@ pub struct Document {
     /// The sheet's pages and photos (a preview's whole sheet, not its one page).
     pub pages: usize,
     pub photos: usize,
+    /// Where each photo drawn went, in sheet order: its id, its page (from 0) and its picture's box as fractions of the
+    /// page (x, y, width, height from the top left), for a frontend that draws over the pages.
+    pub frames: Vec<(u64, usize, [f64; 4])>,
 }
 
 impl Document {
@@ -528,8 +559,11 @@ pub fn prepare(session: &mut Session, p: &Value) -> Result<Prepared, String> {
     if photos.div_ceil(options.per_page()) > 100 {
         return Err("contact sheets are limited to 100 pages; increase the grid size or select fewer photos".into());
     }
+    let mut first = 0;
     if options.preview {
-        ids.truncate(options.per_page());
+        let per_page = options.per_page();
+        first = options.page.min(photos.div_ceil(per_page).saturating_sub(1)) * per_page;
+        ids = ids.into_iter().skip(first).take(per_page).collect();
     }
     let (w, h) = l.render_size(options.captions);
     let mut items = Vec::with_capacity(ids.len());
@@ -544,9 +578,9 @@ pub fn prepare(session: &mut Session, p: &Value) -> Result<Prepared, String> {
         } else {
             session.render_job(id, w, h, false, true).ok_or("no such photo")?
         };
-        items.push((name, job));
+        items.push((id.0, name, job));
     }
-    Ok(Prepared { options, items, photos })
+    Ok(Prepared { options, items, photos, first })
 }
 
 impl Prepared {
@@ -583,6 +617,9 @@ impl Prepared {
         let mut pdf = if jpeg { None } else { Some(crate::pdf::Pdf::new(Vec::new())?) };
         let mut files = Vec::new();
         let mut size = 0usize;
+        let mut frames = Vec::with_capacity(count);
+        // (where this page's photos went: the wear goes over them)
+        let mut prints = Vec::new();
         let mut page = Rgba8::filled(l.width, l.height, [255; 4]);
         let (w, h) = l.render_size(self.options.captions);
         // A preview renders its photos side by side (thumbnails, small); a file's, which read whole raws, one at a time.
@@ -593,25 +630,33 @@ impl Prepared {
             if batch.is_empty() {
                 break;
             }
-            for (i, (name, _)) in &batch {
+            for (i, (_, name, _)) in &batch {
                 if !progress(*i, name) {
                     return Err("Contact sheet cancelled".into());
                 }
             }
             use rayon::prelude::*;
-            let ready: Vec<_> =
-                batch.into_par_iter().map(|(i, (name, job))| (i, name, job.run().rendered.map(|r| crate::media::shrink(&r.image, w, h)))).collect();
-            for (i, name, image) in ready {
+            let ready: Vec<_> = batch
+                .into_par_iter()
+                .map(|(i, (id, name, job))| (i, id, name, job.run().rendered.map(|r| crate::media::shrink(&r.image, w, h))))
+                .collect();
+            for (i, id, name, image) in ready {
                 let image = image?;
-                let slot = i % per_page;
+                // (its place in the whole sheet: a preview of a later page starts past the first)
+                let n = self.first + i;
+                let slot = n % per_page;
                 if slot == 0 {
-                    l.background(&mut page, i / per_page, pages, (count - i).min(per_page), &self.options);
+                    l.background(&mut page, n / per_page, pages, (self.first + count - n).min(per_page), &self.options);
                 }
-                l.photo(&mut page, slot, i, &image, &name, self.options.captions)?;
+                if slot == 0 {
+                    prints.clear();
+                }
+                let at = l.photo(&mut page, slot, n, &image, &name, self.options.captions)?;
+                prints.push(at);
+                let (pw, ph) = (l.width.max(1) as f64, l.height.max(1) as f64);
+                frames.push((id, n / per_page, [at.x / pw, at.y / ph, at.w / pw, at.h / ph]));
                 if slot + 1 == per_page || i + 1 == count {
-                    if l.look.film {
-                        l.wear(&mut page, i / per_page, slot + 1);
-                    }
+                    l.wear(&mut page, n / per_page, slot + 1, &prints);
                     let jpg = encode_image(&page, &ExportOptions { format: ExportFormat::Jpeg, quality: 92, ..Default::default() })?;
                     size = size.saturating_add(jpg.len());
                     if size > 256 * 1024 * 1024 {
@@ -630,12 +675,12 @@ impl Prepared {
         if let Some(pdf) = pdf {
             files.push(pdf.finish("")?);
         }
-        Ok(Document { files, pages, photos: self.photos })
+        Ok(Document { files, pages, photos: self.photos, frames })
     }
 }
 
 /// Write `doc`'s files to `paths` ([`Prepared::paths`]) with `write`: the command's answer
-/// `{path, paths, pages, photos, bytes}`.
+/// `{path, paths, pages, photos, bytes, frames}`.
 pub fn write(doc: &Document, paths: &[String], write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>) -> Result<Value, String> {
     if paths.len() != doc.files.len() {
         return Err("contact sheet pages and files differ".into());
@@ -643,7 +688,9 @@ pub fn write(doc: &Document, paths: &[String], write: &mut dyn FnMut(&str, &[u8]
     for (path, bytes) in paths.iter().zip(&doc.files) {
         write(path, bytes)?;
     }
-    Ok(json!({"path": paths.first(), "paths": paths, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes()}))
+    let round = |v: f64| (v * 1e5).round() / 1e5;
+    let frames: Vec<Value> = doc.frames.iter().map(|(id, page, r)| json!({"id": id, "page": page, "rect": r.map(round)})).collect();
+    Ok(json!({"path": paths.first(), "paths": paths, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes(), "frames": frames}))
 }
 
 /// `text` without control characters, shortened in the middle to about one `em`-wide cell per
@@ -719,28 +766,43 @@ impl Layout {
         [c(30.0 + lift + warm), c(27.0 + lift), c(24.0 + lift - warm)]
     }
 
-    /// Grain, dust, hairs, scratches along the strip and now and then a light leak at a strip's end, over the strips of
-    /// page `page` that hold its `photos`.
-    fn wear(&self, page: &mut Rgba8, index: usize, photos: usize) {
+    /// Grain, dust, hairs, scratches along the strip and now and then a light leak at a strip's end ([`Options::wear`]),
+    /// over the strips of page `index` that hold its `photos` (film), or over its photos at `prints` (the other styles).
+    fn wear(&self, page: &mut Rgba8, index: usize, photos: usize, prints: &[Rect]) {
+        let Some([dust, scratched, grainy, leaky]) = self.wear else { return };
         let pt = self.scale;
-        for i in 0..photos.div_ceil(if self.vertical { self.rows } else { self.columns }) {
-            let strip = self.strip(i);
-            let band = self.sprockets(strip);
-            // (between the sprocket bands: the picture area)
-            let area = if self.vertical {
-                Rect { x: strip.x + band, y: strip.y, w: (strip.w - 2.0 * band).max(1.0), h: strip.h }
-            } else {
-                Rect { x: strip.x, y: strip.y + band, w: strip.w, h: (strip.h - 2.0 * band).max(1.0) }
-            };
-            let mut r = Rng::new(&[self.seed, index as u64, i as u64, 2]);
+        // (each area with the way it runs: a strip's way, a print's long side)
+        let areas: Vec<(Rect, bool)> = if self.look.film {
+            (0..photos.div_ceil(if self.vertical { self.rows } else { self.columns }))
+                .map(|i| {
+                    let strip = self.strip(i);
+                    let band = self.sprockets(strip);
+                    // (between the sprocket bands: the picture area)
+                    let area = if self.vertical {
+                        Rect { x: strip.x + band, y: strip.y, w: (strip.w - 2.0 * band).max(1.0), h: strip.h }
+                    } else {
+                        Rect { x: strip.x, y: strip.y + band, w: strip.w, h: (strip.h - 2.0 * band).max(1.0) }
+                    };
+                    (area, self.vertical)
+                })
+                .collect()
+        } else {
+            prints.iter().map(|r| (*r, r.h > r.w)).collect()
+        };
+        for (i, (area, vertical)) in areas.into_iter().enumerate() {
+            // (a stream of its own for each kind: more dust leaves the scratches where they were)
+            let stream = |kind: u64| Rng::new(&[self.seed, index as u64, i as u64, kind]);
             // A point of the area, `along` and `across` it in 0..1.
             let at = |along: f64, across: f64| {
-                if self.vertical { (area.x + across * area.w, area.y + along * area.h) } else { (area.x + along * area.w, area.y + across * area.h) }
+                if vertical { (area.x + across * area.w, area.y + along * area.h) } else { (area.x + along * area.w, area.y + across * area.h) }
             };
-            let (length, width) = if self.vertical { (area.h, area.w) } else { (area.w, area.h) };
-            grain(page, area, mix(self.seed ^ ((index as u64) << 32) ^ i as u64), 7.0);
+            let (length, width) = if vertical { (area.h, area.w) } else { (area.w, area.h) };
+            if grainy > 0.0 {
+                grain(page, area, mix(self.seed ^ ((index as u64) << 32) ^ i as u64), 7.0 * grainy);
+            }
             // a light leak: warm light fogging one end of the strip
-            if r.next() < 0.3 {
+            let mut r = stream(2);
+            if r.next() < 0.3 * leaky {
                 let end = if r.next() < 0.5 { 0.0 } else { 1.0 };
                 let (cx, cy) = at(end, r.range(0.2, 0.8));
                 let reach = length * r.range(0.12, 0.3);
@@ -748,7 +810,8 @@ impl Layout {
             }
             // dust: about one speck to 900 square points, most of them small, most of them light (dust on the negative
             // prints light), some dark
-            let specks = (length * width / (pt * pt) / 900.0 * r.range(0.6, 1.5)) as usize;
+            let mut r = stream(3);
+            let specks = (length * width / (pt * pt) / 900.0 * r.range(0.6, 1.5) * dust) as usize;
             for _ in 0..specks.min(400) {
                 let (x, y) = at(r.next(), r.next());
                 let size = (0.25 + 0.7 * r.next().powi(3)) * pt;
@@ -760,7 +823,8 @@ impl Layout {
                 }
             }
             // hairs and fibres: thin curling lines
-            let hairs = usize::from(r.next() < 0.55) + usize::from(r.next() < 0.18);
+            let mut r = stream(4);
+            let hairs = usize::from(r.next() < 0.55 * scratched) + usize::from(r.next() < 0.18 * scratched);
             for _ in 0..hairs {
                 let (mut x, mut y) = at(r.next(), r.next());
                 let (mut angle, mut turn) = (r.range(0.0, std::f64::consts::TAU), r.range(-0.08, 0.08));
@@ -776,7 +840,8 @@ impl Layout {
                 }
             }
             // scratches along the strip (the way film runs through a camera and a scanner), broken now and then
-            let scratches = usize::from(r.next() < 0.45) + usize::from(r.next() < 0.12);
+            let mut r = stream(5);
+            let scratches = usize::from(r.next() < 0.45 * scratched) + usize::from(r.next() < 0.12 * scratched);
             for _ in 0..scratches {
                 let (from, span) = (r.next() * 0.6, r.range(0.2, 0.9));
                 let (mut across, drift) = (r.range(0.05, 0.95), r.range(-0.02, 0.02));

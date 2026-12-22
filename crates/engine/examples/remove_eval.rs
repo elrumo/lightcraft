@@ -13,7 +13,8 @@
 //!   ratio of a band just inside against one just outside, per channel, averaged round the edge).
 //! - **tone**: how far the fill's blurred colour (σ = r/2) is from the photo's, inside the dab.
 //! - **grain**: how far the fill's fine-detail strength is from the photo's right around it
-//!   (|ln(std inside / std around)| of the picture minus its σ 1.5 blur).
+//!   (|ln(std inside / std around)| of the picture minus its σ 1.5 blur; "grain ln" is its median with the sign,
+//!   below 0 where fills are smoother than the photo).
 //!
 //! Medians and means over all cases; lower is better. The AI rows run when `LIGHTCRAFT_MIGAN` /
 //! `LIGHTCRAFT_LAMA` name the model files (as the tests use them). Feather defaults to 0 here: a
@@ -77,6 +78,8 @@ struct Score {
     seam: f64,
     tone: f64,
     grain: f64,
+    /// `grain` with its sign: below 0 the fill is smoother than the photo around it.
+    grain_ln: f64,
     secs: f64,
 }
 
@@ -106,7 +109,7 @@ fn run() -> Result<(), String> {
                     return false;
                 }
                 if a.starts_with("--") {
-                    skip_next = a.as_str() != "--removal";
+                    skip_next = !matches!(a.as_str(), "--removal" | "--objects");
                     return false;
                 }
                 true
@@ -155,6 +158,12 @@ fn run() -> Result<(), String> {
         eprintln!("(no LIGHTCRAFT_SD15 model folder, or no `--features enhance`: the Ultra row is skipped)");
     }
 
+    if args.iter().any(|a| a == "--objects") {
+        // (the app's default feather, unless one is named: the edge a user sees is the one it leaves)
+        let feather = flag("--feather").and_then(|v| v.parse().ok()).unwrap_or(50.0);
+        return objects(&images, &modes, (migan.as_ref(), lama.as_ref(), ultra.as_deref()), feather, &out.replace(".png", "-objects.png"));
+    }
+
     let mut cases = Vec::new();
     for image in 0..images.len() {
         for &size in &SIZES {
@@ -199,8 +208,8 @@ fn run() -> Result<(), String> {
 
     println!("{} cases, {} pictures, feather {feather}", cases.len(), images.len());
     println!(
-        "{:<10} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>7}",
-        "mode", "n", "seam med", "seam avg", "tone med", "tone avg", "grain med", "grain avg", "s/case"
+        "{:<10} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>7}",
+        "mode", "n", "seam med", "seam avg", "tone med", "tone avg", "grain med", "grain avg", "grain ln", "s/case"
     );
     for (mode, v) in modes.iter().zip(&scores) {
         let col = |f: fn(&Score) -> f64| -> (f64, f64) {
@@ -209,8 +218,10 @@ fn run() -> Result<(), String> {
             let avg = x.iter().sum::<f64>() / x.len().max(1) as f64;
             (x.get(x.len() / 2).copied().unwrap_or(f64::NAN), avg)
         };
-        let (s, t, g, c) = (col(|s| s.seam), col(|s| s.tone), col(|s| s.grain), col(|s| s.secs));
-        println!("{:<10} {:>6} {:>8.4} {:>8.4} {:>8.4} {:>8.4} {:>8.4} {:>8.4} {:>7.2}", mode.name(), v.len(), s.0, s.1, t.0, t.1, g.0, g.1, c.1);
+        let (s, t, g, l, c) = (col(|s| s.seam), col(|s| s.tone), col(|s| s.grain), col(|s| s.grain_ln), col(|s| s.secs));
+        let row = [s.0, s.1, t.0, t.1, g.0, g.1, l.0];
+        let row: String = row.iter().map(|v| format!(" {v:>8.4}")).collect();
+        println!("{:<10} {:>6}{row} {:>7.2}", mode.name(), v.len(), c.1);
     }
     write_sheet(&out, &sheet_rows)?;
     if args.iter().any(|a| a == "--removal") {
@@ -268,6 +279,132 @@ fn removal(
         rows.push(row);
     }
     write_sheet(out, &rows)
+}
+
+/// Where [`objects`] puts its blobs: a place as fractions of the picture, moved by a number of dab radii (so a blob sits
+/// on the edge, past it or in a corner whatever the picture's size), and the case's name.
+const OBJECT_PLACES: [((f64, f64), (f64, f64), &str); 7] = [
+    ((0.3, 0.35), (0.0, 0.0), "inside"),
+    ((0.7, 0.65), (0.0, 0.0), "inside"),
+    ((0.0, 0.5), (1.2, 0.0), "near the edge"),
+    ((0.0, 0.4), (0.5, 0.0), "at the edge"),
+    ((1.0, 0.6), (-0.1, 0.0), "on the edge"),
+    ((0.5, 0.0), (0.0, -0.4), "past the edge"),
+    ((0.0, 0.0), (0.4, 0.4), "corner"),
+];
+
+/// Object removal against the truth: a dark blob (0.8 of the dab's radius) is put on each picture at [`OBJECT_PLACES`],
+/// a dab over it is painted in each mode, and the result is compared with the picture without the blob: **tone** (what is
+/// left of the blob and how far the fill's colour is, |ln| of the σ r/4 blurs inside the dab) and **seam** (the step across
+/// the dab's edge against the picture's own), on the part of the dab inside the picture. Writes a sheet: the picture, with
+/// the blob, then each mode.
+fn objects(
+    images: &[(String, Rgb32f)],
+    modes: &[Mode],
+    nets: (Option<&Eraser>, Option<&Lama>, Option<&dyn Painter>),
+    feather: f64,
+    out: &str,
+) -> Result<(), String> {
+    let (migan, lama, ultra) = nets;
+    let mut rows = Vec::new();
+    // [mode][place kind] → scores
+    let mut scores: Vec<Vec<Vec<Score>>> = vec![vec![Vec::new(); OBJECT_PLACES.len()]; modes.len()];
+    for (_, clean) in images {
+        let long = clean.width.max(clean.height) as f64;
+        for &size in &SIZES {
+            let r = size * long;
+            for (pi, &(at, by, _)) in OBJECT_PLACES.iter().enumerate() {
+                let (cx, cy) = (at.0 * clean.width as f64 + by.0 * r, at.1 * clean.height as f64 + by.1 * r);
+                let dirty = Rgb32f::from_fn(clean.width, clean.height, |x, y| {
+                    let d = ((x as f64 + 0.5 - cx).hypot(y as f64 + 0.5 - cy) - 0.8 * r) as f32;
+                    let a = (0.5 - d / 2.0).clamp(0.0, 1.0);
+                    let p = clean.get(x, y);
+                    let blob = [0.03, 0.022, 0.016];
+                    std::array::from_fn(|c| p[c] + (blob[c] - p[c]) * a)
+                });
+                let pts = [(cx / clean.width as f64, cy / clean.height as f64)];
+                let mut row = vec![crop(clean, cx, cy, 3.0 * r), crop(&dirty, cx, cy, 3.0 * r)];
+                for (mi, mode) in modes.iter().enumerate() {
+                    let painter: Option<&dyn Painter> = match mode {
+                        Mode::Migan => migan.map(|m| m as &dyn Painter),
+                        Mode::Lama => lama.map(|m| m as &dyn Painter),
+                        Mode::Ultra => ultra,
+                        _ => None,
+                    };
+                    match paint(&dirty, &pts, size, *mode, painter, feather) {
+                        Some(done) => {
+                            if let Some(v) = scores.get_mut(mi).and_then(|m| m.get_mut(pi)) {
+                                v.push(against_truth(clean, &done, cx, cy, r));
+                            }
+                            row.push(crop(&done, cx, cy, 3.0 * r));
+                        }
+                        None => row.push(Rgb32f::filled(tile(), tile(), [0.0; 3])),
+                    }
+                }
+                rows.push(row);
+            }
+        }
+    }
+    println!("{} pictures, {} places, feather {feather}: tone / seam (means)", images.len(), OBJECT_PLACES.len());
+    print!("{:<10}", "mode");
+    for (_, _, name) in OBJECT_PLACES {
+        print!(" {name:>15}");
+    }
+    println!();
+    for (mode, per) in modes.iter().zip(&scores) {
+        print!("{:<10}", mode.name());
+        for v in per {
+            let n = v.len().max(1) as f64;
+            let (t, s) = (v.iter().map(|s| s.tone).sum::<f64>() / n, v.iter().map(|s| s.seam).sum::<f64>() / n);
+            print!(" {:>7.3}/{:<7.3}", t, s);
+        }
+        println!();
+    }
+    write_sheet(out, &rows)
+}
+
+/// [`objects`]' scores of `done` against `truth` for a dab of radius `r` at (`cx`, `cy`): only what is inside the picture.
+fn against_truth(truth: &Rgb32f, done: &Rgb32f, cx: f64, cy: f64, r: f64) -> Score {
+    let inside = |x: f64, y: f64| x >= 0.0 && y >= 0.0 && x < truth.width as f64 && y < truth.height as f64;
+    let ring = |img: &Rgb32f, rad: f64, a: f64| -> [f32; 3] {
+        let mut sum = [0f32; 3];
+        for d in [-1.5f64, 0.0, 1.5] {
+            let (ux, uy) = (a.cos(), a.sin());
+            let p = img.sample_bilinear((cx + ux * rad - uy * d) as f32, (cy + uy * rad + ux * d) as f32);
+            for c in 0..3 {
+                sum[c] += p[c] / 3.0;
+            }
+        }
+        sum
+    };
+    let (mut seam, mut n) = (0f64, 0f64);
+    for k in 0..48 {
+        let a = f64::from(k) / 48.0 * std::f64::consts::TAU;
+        let (x0, y0, x1, y1) = (cx + (r - 3.0) * a.cos(), cy + (r - 3.0) * a.sin(), cx + (r + 3.0) * a.cos(), cy + (r + 3.0) * a.sin());
+        if !(inside(x0, y0) && inside(x1, y1)) {
+            continue;
+        }
+        let e = ln_ratio(ring(done, r - 2.0, a), ring(done, r + 2.0, a));
+        let o = ln_ratio(ring(truth, r - 2.0, a), ring(truth, r + 2.0, a));
+        seam += (0..3).map(|c| f64::from((e[c] - o[c]).abs())).sum::<f64>() / 3.0;
+        n += 1.0;
+    }
+    let (we, ox, oy) = window(done, cx, cy, 3.0 * r);
+    let (wt, _, _) = window(truth, cx, cy, 3.0 * r);
+    let sigma = (r / 4.0).max(1.0) as f32;
+    let (be, bt) = (gaussian(&we, sigma), gaussian(&wt, sigma));
+    let (mut tone, mut tn) = (0f64, 0f64);
+    for y in 0..we.height {
+        for x in 0..we.width {
+            let (px, py) = ((ox + x) as f64 + 0.5, (oy + y) as f64 + 0.5);
+            if (px - cx).hypot(py - cy) < r {
+                let l = ln_ratio(be.get(x, y), bt.get(x, y));
+                tone += (0..3).map(|c| f64::from(l[c].abs())).sum::<f64>() / 3.0;
+                tn += 1.0;
+            }
+        }
+    }
+    Score { seam: if n > 0.0 { seam / n } else { f64::NAN }, tone: tone / tn.max(1.0), ..Score::default() }
 }
 
 /// `src` with one dab painted in `mode`, in linear light; `None` when the model can't paint it.
@@ -383,7 +520,8 @@ fn measure(orig: &Rgb32f, edited: &Rgb32f, cx: f64, cy: f64, r: f64) -> Score {
     }
     let std_in = (s_in / n_in.max(1.0)).sqrt().max(1e-6);
     let std_ring = (s_ring / n_ring.max(1.0)).sqrt().max(1e-6);
-    Score { seam, tone: tone / tn.max(1.0), grain: (std_in / std_ring).ln().abs(), secs: 0.0 }
+    let grain_ln = (std_in / std_ring).ln();
+    Score { seam, tone: tone / tn.max(1.0), grain: grain_ln.abs(), grain_ln, secs: 0.0 }
 }
 
 /// The square of side `side` around (`cx`, `cy`), shown at `TILE` pixels, display encoded.

@@ -11,14 +11,23 @@ use lightcraft_develop::{DevelopSettings, ProcessVersion};
 use crate::Session;
 
 /// Photos moved per op written to the log.
-const CHUNK: usize = 1000;
+pub(crate) const CHUNK: usize = 1000;
+/// Photos a synced library moves per sync tick: small, as the tick runs on the thread that answers the app's commands
+/// (pieces of 1,000 held a tap on a photo, then the loupe and the info panel, on a phone, 0.8.5).
+pub(crate) const PIECE: usize = 100;
 
 impl Session {
     /// Moves every photo on an older rendering process than [`ProcessVersion::LATEST`] to it, as LightCraft's own
-    /// bookkeeping (saved and synced, not an undo step, no History entry, its edit time kept: the process is not an
-    /// edit). Photos pinned to the process they are on (`develop.setProcess`) stay; a pin whose photo is gone or has
+    /// bookkeeping (saved but not synced: each device moves its own copy, and the server's keeps its process until an edit
+    /// carries the latest; not an undo step, no History entry, its edit time kept: the process is not an edit). Photos pinned to the process they are on (`develop.setProcess`) stay; a pin whose photo is gone or has
     /// moved off it since (Reset, Update to Current Process, an undo) is dropped. Returns how many photos moved.
     pub(crate) fn update_outdated_processes(&mut self) -> usize {
+        self.update_outdated_processes_upto(usize::MAX)
+    }
+
+    /// [`Session::update_outdated_processes`] for at most `limit` photos: a synced library's piece
+    /// ([`Session::process_update_step`]).
+    pub(crate) fn update_outdated_processes_upto(&mut self, limit: usize) -> usize {
         let before = self.process_pins.len();
         let catalog = &self.catalog;
         self.process_pins.retain(|id, v| catalog.photo(*id).is_some_and(|p| p.develop.process == *v));
@@ -29,7 +38,7 @@ impl Session {
         }
         let pins = &self.process_pins;
         let ids: Vec<PhotoId> =
-            self.catalog.photos().filter(|p| p.develop.process.is_outdated() && !pins.contains_key(&p.id)).map(|p| p.id).collect();
+            self.catalog.photos().filter(|p| p.develop.process.is_outdated() && !pins.contains_key(&p.id)).map(|p| p.id).take(limit).collect();
         let mut moved = 0;
         // (in pieces, each written to the log before the next: a library of 200,000 photos on V1 is one op per photo, and
         // as one batch the copies of every photo's settings it holds until written cost hundreds of MB, too much on a phone)
@@ -45,10 +54,14 @@ impl Session {
                 })
                 .collect();
             let n = ops.len();
-            if let Err(e) = self.apply_system(Op::Batch { ops }) {
+            // (applied here only, not queued for the server: a move is bookkeeping every device does for itself, and
+            // queued it carried each photo's whole settings, 669 MB for 228,000 photos, written at every save, HB-627)
+            let op = Op::Batch { ops };
+            if let Err(e) = self.catalog.apply(op.clone()) {
                 log::warn!("process: can't move {n} photo(s) to the current process: {e}");
                 break;
             }
+            self.pending_log.push(op);
             moved += n;
             if ids.len() > CHUNK
                 && let Err(e) = self.persist()

@@ -20,8 +20,8 @@
 //!   device leaves out of the server's document (past the most it holds, or not readable as a preset)
 //!   goes back with what it sends, so leaving something out never deletes it on the other devices.
 //!
-//! Files in the library: `sync.json` ([`SyncConfig`]), `sync.queue` (changes the server hasn't
-//! acknowledged; written before the op log; [`OLD_OUTBOX`] before HB-279), `sync.uploaded`
+//! Files in the library: `sync.json` ([`SyncConfig`]), `sync.changes` (changes the server hasn't
+//! acknowledged; written before the op log; [`OUTBOX`] before HB-629, [`OLD_OUTBOX`] before HB-279), `sync.uploaded`
 //! (content hashes the server has) and `sync.presets` (the user presets as last synced).
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -45,6 +45,7 @@ mod leave;
 mod presence;
 #[cfg(not(target_arch = "wasm32"))]
 mod rebuild;
+mod release;
 mod shares;
 mod watch;
 
@@ -52,13 +53,21 @@ pub(crate) use docs::{shared_doc_key, shared_doc_names};
 pub use shares::{SHARE_PASSWORD_MAX, SHARE_PASSWORD_MIN, ShareOptions};
 
 pub const CONFIG: &str = "sync.json";
-/// The queue of changes waiting for the server. Builds from before HB-279 keep theirs in [`OLD_OUTBOX`];
-/// those from before HB-270 call its form (a photo as `[id, rev]`) damaged, which reloads the library and drops
-/// the photos waiting to go (HB-279): under its own name, no such build reads it.
+/// The queue of changes waiting for the server ([`Outbox::read_file`]): the queue whole as its first line, then a
+/// line for each save of what it changed, so a change costs a line, not the whole queue written again (HB-629: a big
+/// batch of changes in a big queue rewrote all of it for each one). Written whole again once the lines outweigh it
+/// (and 1 MiB), or after a save cut short. Builds from before HB-629 keep their queue whole in
+/// [`OUTBOX`], those from before HB-279 in [`OLD_OUTBOX`]: neither reads this file.
+pub const QUEUE: &str = "sync.changes";
+/// The lines appended to [`QUEUE`] grow to at least this before it is written whole again.
+const QUEUE_LINES_MIN: u64 = 1 << 20;
+/// Where builds from HB-279 to HB-629 keep the queue, whole. Read once, its changes going after [`QUEUE`]'s (a device
+/// back from such a build), then left empty, which such a build reads as nothing waiting: the changes waiting stay in
+/// its library, and go once a later build runs again. Builds from before HB-270 call its form (a photo as `[id, rev]`)
+/// damaged, which reloads the library and drops the photos waiting to go (HB-279): under its own name, no such build
+/// reads it.
 pub const OUTBOX: &str = "sync.queue";
-/// Where builds from before HB-279 keep the queue. Read once, its changes going after [`OUTBOX`]'s (a
-/// device back from such a build), then left empty, which such a build reads as nothing waiting: the photos
-/// waiting stay in its library, and go once a later build runs again.
+/// Where builds from before HB-279 keep the queue, read and left empty as [`OUTBOX`] is.
 pub const OLD_OUTBOX: &str = "sync.outbox";
 /// An empty queue in the form every build reads.
 const EMPTY_OUTBOX: &[u8] = br#"{"entries":[],"rev":0}"#;
@@ -87,6 +96,10 @@ pub const POLL: Duration = Duration::from_secs(5);
 const POLL_IDLE: Duration = Duration::from_secs(30);
 /// Longest wait between retries after a failure (network down, server away).
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// The least time between two switches of the server address (a batch of failed requests switches once).
+const SWITCH_PAUSE: Duration = Duration::from_secs(5);
+/// How long the second address is used before the first is tried again.
+const PRIMARY_RETRY: Duration = Duration::from_secs(300);
 /// A missing or failed photo file is tried again after this long.
 const BLOB_RETRY: Duration = Duration::from_secs(60);
 /// Ops per push / pull.
@@ -102,6 +115,9 @@ const EVICT_EVERY: Duration = Duration::from_secs(60);
 const USAGE_EVERY: Duration = Duration::from_secs(20);
 /// What the server is doing (scans, previews…) is asked for this often while someone looks.
 const ACTIVITY_EVERY: Duration = Duration::from_secs(2);
+/// The other devices' work (`GET /api/activity` → `devices`) is shown while the answer is this fresh: someone looking
+/// asks every [`ACTIVITY_EVERY`], so an answer older than this means the server stopped answering, and the rows go.
+const DEVICES_FRESH: Duration = Duration::from_secs(10);
 /// Long edge of the mini preview.
 pub const MINI_EDGE: usize = 512;
 /// A grid cell's mini preview is wanted while the cell asks for it again within this many sync
@@ -123,6 +139,10 @@ pub const MAX_SPACE: u32 = (1 << 21) - 1;
 pub struct SyncConfig {
     /// The server's URL (`https://photos.example.com`).
     pub server: String,
+    /// A second address of the same server (a local one at home, an external one away): used while `server` gets no
+    /// answer. Empty: none. (Written only when there is one: every other `sync.json` stays as it was.)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub fallback_server: String,
     pub user: String,
     /// This device's token; empty when signed out.
     pub token: String,
@@ -133,6 +153,10 @@ pub struct SyncConfig {
     pub library: String,
     /// The newest server op applied here.
     pub cursor: u64,
+    /// How long the catalog log was (its op count) when this file was last written: everything pulled up to
+    /// `cursor` was in it. A log found shorter at the next open lost changes the cursor counts as here, and the
+    /// server's library is read again (`Session::sync_opened`). 0: not known (an older build wrote the file).
+    pub logged: u64,
     /// Kept on this device even offline: smart previews (and originals with
     /// [`SyncConfig::store_originals`]).
     pub offline_albums: Vec<AlbumId>,
@@ -310,6 +334,20 @@ enum Control {
     PutDoc(String, Vec<Value>),
 }
 
+impl Control {
+    /// What the request is, for the slow-step line.
+    fn name(&self) -> &'static str {
+        match self {
+            Control::Login(_) => "sign-in",
+            Control::Snapshot => "library download",
+            Control::Pull => "pull",
+            Control::Push(_) => "push",
+            Control::GetPresets | Control::PutPresets(_) => "presets",
+            Control::GetDoc(_) | Control::PutDoc(..) => "shared document",
+        }
+    }
+}
+
 /// A photo file transfer step. Uploads go original → proxies → smart → mini, one step at a time.
 #[derive(Clone, Debug, PartialEq)]
 enum Job {
@@ -428,10 +466,12 @@ impl Resolution {
 /// Sync state of an open library (signed in, or signed out after syncing).
 pub struct SyncState {
     pub config: SyncConfig,
+    /// What [`QUEUE`] lacks of it, the outbox knows ([`Outbox::unsaved`]).
     pub outbox: Outbox,
-    /// The outbox changed since it was last written.
-    outbox_dirty: bool,
-    /// [`OLD_OUTBOX`] still holds changes (they are in `outbox` now): emptied once the outbox is written.
+    /// [`QUEUE`]'s first line (the queue whole) and the lines appended after it, in bytes. `None`: it is written
+    /// whole next (it wasn't written yet, ends in a save cut short, or an append failed part way).
+    queue_size: Option<(u64, u64)>,
+    /// [`OUTBOX`] or [`OLD_OUTBOX`] still hold changes (they are in `outbox` now): emptied once [`QUEUE`] is written.
     old_outbox_left: bool,
     /// Content hashes the server has (all three files).
     pub(crate) uploaded: HashSet<String>,
@@ -457,6 +497,10 @@ pub struct SyncState {
     /// After a failure: not before then.
     retry_at: Option<Instant>,
     backoff: Duration,
+    /// The server gets no answer at `config.server` and `config.fallback_server` is used instead (not saved: each
+    /// launch starts at the first address), and when the address last changed.
+    on_fallback: bool,
+    switched_at: Option<Instant>,
     /// Pulled during a slider drag: applied once it ends.
     held: Vec<(u64, Op)>,
     held_snapshot: Option<proto::Snapshot>,
@@ -568,6 +612,10 @@ const HIDDEN_FORMAT: u32 = 11;
 /// The catalog format that added [`lightcraft_catalog::Photo::origin`] (Keep Originals Where They Are).
 const ORIGIN_FORMAT: u32 = 14;
 
+/// The catalog format that added hidden albums and albums left out of All Photos (`Op::SetAlbumHidden`,
+/// `Op::SetAlbumLeftOut`).
+const ALBUM_VEIL_FORMAT: u32 = 22;
+
 impl Session {
     /// Photos added now keep their original where it is: Keep Originals Where They Are is on, and the sync server
     /// (when signed in) keeps origins. An older server would drop a photo's origin, and this device would upload the
@@ -619,7 +667,24 @@ pub(crate) fn check_server_keeps_hidden(s: &Session) -> crate::Result<()> {
     }
 }
 
+/// Why hiding an album, or leaving one out of All Photos, waits for the sync server.
+const SERVER_TOO_OLD_FOR_ALBUM_VEILS: &str = "Update LightCraft Server before hiding albums or leaving them out of All Photos: this server can't keep the setting, so their photos would show on your other devices";
+
+/// Refuse to hide an album or leave one out of All Photos while signed in to a server that can't keep that (an
+/// older catalog format).
+pub(crate) fn check_server_keeps_album_veils(s: &Session) -> crate::Result<()> {
+    match s.sync.as_ref() {
+        Some(st) if st.signed_in() && st.server_too_old_for_album_veils() => Err(crate::EngineError::Other(SERVER_TOO_OLD_FOR_ALBUM_VEILS.into())),
+        _ => Ok(()),
+    }
+}
+
 impl SyncState {
+    /// The server answered a pull and keeps a catalog format older than hidden albums'.
+    fn server_too_old_for_album_veils(&self) -> bool {
+        self.server_format.is_some_and(|f| f < ALBUM_VEIL_FORMAT)
+    }
+
     /// The server answered a pull and keeps a catalog format older than the Hidden album's.
     fn server_too_old_for_hidden(&self) -> bool {
         self.server_format.is_some_and(|f| f < HIDDEN_FORMAT)
@@ -629,7 +694,7 @@ impl SyncState {
         SyncState {
             config,
             outbox: Outbox::default(),
-            outbox_dirty: false,
+            queue_size: None,
             old_outbox_left: false,
             uploaded: HashSet::new(),
             login: None,
@@ -644,6 +709,8 @@ impl SyncState {
             lively: Instant::now(),
             retry_at: None,
             backoff: Duration::from_secs(1),
+            on_fallback: false,
+            switched_at: None,
             held: Vec::new(),
             held_snapshot: None,
             needs_snapshot: false,
@@ -747,24 +814,33 @@ impl SyncState {
         let mut st = SyncState::new(config);
         st.config.space = st.config.space.min(MAX_SPACE);
         st.written_config = serde_json::to_string_pretty(&st.config).unwrap_or_default();
-        // (a queue that can't be read is rebuilt from the server's library, see `requeue`; the old file's changes go
+        // (a queue that can't be read is rebuilt from the server's library, see `requeue`; the older files' changes go
         // after the queue's)
-        for name in [OUTBOX, OLD_OUTBOX] {
-            match files.read(name).ok().flatten().map(|b| serde_json::from_slice::<Outbox>(&b)) {
-                Some(Ok(o)) if o.is_empty() => {}
-                Some(Ok(o)) => {
-                    st.outbox.append(o);
-                    st.old_outbox_left |= name == OLD_OUTBOX;
+        for name in [QUEUE, OUTBOX, OLD_OUTBOX] {
+            let Some(bytes) = files.read(name).ok().flatten() else { continue };
+            match Outbox::read_file(&bytes) {
+                Ok((o, first)) if name == QUEUE => {
+                    st.outbox = o;
+                    st.queue_size = first.map(|w| (w, (bytes.len() as u64).saturating_sub(w)));
                 }
-                Some(Err(e)) => {
+                Ok((o, _)) if o.is_empty() => {}
+                Ok((o, _)) => {
+                    st.outbox.append(o);
+                    st.old_outbox_left = true;
+                }
+                Err(e) => {
                     log::error!("sync: {name} is damaged or from a later version ({e}); the photos the server lacks will be queued again");
                     st.config.requeue = true;
-                    st.old_outbox_left |= name == OLD_OUTBOX;
+                    st.old_outbox_left |= name != QUEUE;
                 }
-                None => {}
             }
         }
-        st.outbox_dirty = st.old_outbox_left;
+        // (moves to the current process queued by 0.8.5 builds: bookkeeping, not edits, and a phone's queue of them
+        // reached 669 MB, read at every launch and written at every save, HB-627)
+        let dropped = st.outbox.drop_process_moves(lightcraft_develop::ProcessVersion::LATEST);
+        if dropped > 0 {
+            log::info!("sync: {dropped} queued move(s) to the current process dropped, they stay on this device");
+        }
         if let Some(b) = files.read(PRESETS).ok().flatten() {
             st.presets_base = serde_json::from_slice(&b).unwrap_or_default();
         }
@@ -773,10 +849,8 @@ impl SyncState {
         if let Some(b) = files.read(UPLOADED).ok().flatten() {
             st.uploaded = String::from_utf8_lossy(&b).lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
         }
-        // pending changes made before the library closed: reload the server's state once and
-        // replay them on top (merged), in case other devices changed what they touch (a queue being rebuilt
-        // reloads once pulled up to the server's head, which does that too)
-        st.needs_snapshot |= !st.config.library.is_empty() && !st.outbox.is_empty() && !st.config.requeue;
+        // (pending changes made before the library closed don't read the server's library again: the first pull
+        // merges what other devices changed since with them, see `Session::sync_opened`, HB-630)
         // signed in but never joined to the server's library (closed while the choice at sign-in waited):
         // fetch it again, which asks again
         st.needs_snapshot |= st.config.library.is_empty() && !st.config.token.is_empty();
@@ -796,8 +870,32 @@ impl SyncState {
         !self.config.token.is_empty()
     }
 
+    /// The address requests go to now: the server's, or its second one while the first gets no answer.
+    fn address(&self) -> &str {
+        if self.on_fallback && !self.config.fallback_server.is_empty() { &self.config.fallback_server } else { &self.config.server }
+    }
+
     fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.config.server.trim_end_matches('/'))
+        format!("{}{path}", self.address().trim_end_matches('/'))
+    }
+
+    /// A request got no answer: when the server has a second address, use that one now (and the first again after
+    /// [`PRIMARY_RETRY`], see [`SyncState::prefer_first_address`]).
+    fn try_other_address(&mut self) {
+        if self.config.fallback_server.is_empty() || self.switched_at.is_some_and(|t| t.elapsed() < SWITCH_PAUSE) {
+            return;
+        }
+        self.on_fallback = !self.on_fallback;
+        self.switched_at = Some(Instant::now());
+    }
+
+    /// Back to the first address once the second has been used a while: it is the one the person gave first (a faster
+    /// local one, usually), and if it still doesn't answer the next failed request comes back here.
+    fn prefer_first_address(&mut self) {
+        if self.on_fallback && self.switched_at.is_some_and(|t| t.elapsed() >= PRIMARY_RETRY) {
+            self.on_fallback = false;
+            self.switched_at = Some(Instant::now());
+        }
     }
 
     pub(crate) fn http(&mut self, method: &'static str, path: &str, body: Body, save_to: Option<String>) -> Task {
@@ -875,21 +973,37 @@ impl SyncState {
         }
     }
 
-    fn outbox_changed(&mut self) {
-        self.outbox_dirty = true;
-    }
-
-    /// Write the outbox if it changed (before the op log, so a change is never logged without
-    /// being queued).
+    /// Write what changed in the outbox (before the op log, so a change is never logged without being queued): a line
+    /// appended to [`QUEUE`], or the whole queue once the lines would outweigh it.
     pub(crate) fn save_outbox(&mut self, files: &mut dyn Store) -> std::io::Result<()> {
-        if self.outbox_dirty {
-            let s = serde_json::to_vec(&self.outbox).map_err(std::io::Error::other)?;
-            files.write_atomic(OUTBOX, &s)?;
-            self.outbox_dirty = false;
+        if self.outbox.unsaved() || self.queue_size.is_none() {
+            let lines_max = |whole: u64| whole.max(QUEUE_LINES_MIN);
+            let line = self.queue_size.and_then(|(whole, lines)| {
+                let line = self.outbox.changed_line()?;
+                let lines = lines.saturating_add(line.len() as u64);
+                (lines <= lines_max(whole)).then_some((whole, lines, line))
+            });
+            match line {
+                Some((whole, lines, line)) => {
+                    if let Err(e) = files.append(QUEUE, &line) {
+                        // (part of the line may be there: the next save writes the queue whole over it)
+                        self.queue_size = None;
+                        return Err(e);
+                    }
+                    self.queue_size = Some((whole, lines));
+                }
+                None => {
+                    let whole = files.write_atomic_with(QUEUE, &mut |w| self.outbox.write_whole(w))?;
+                    self.queue_size = Some((whole, 0));
+                }
+            }
+            self.outbox.saved();
         }
-        // (after: a crash between the two reads both again, and the old file's changes are queued again over themselves)
+        // (after: a crash between the two reads both again, and the older files' changes are queued again over themselves)
         if self.old_outbox_left {
-            files.write_atomic(OLD_OUTBOX, EMPTY_OUTBOX)?;
+            for name in [OUTBOX, OLD_OUTBOX] {
+                files.write_atomic(name, EMPTY_OUTBOX)?;
+            }
             self.old_outbox_left = false;
         }
         Ok(())
@@ -915,10 +1029,15 @@ impl SyncState {
         Ok(())
     }
 
-    /// Write `sync.json` if it changed (after the op log: the cursor never runs ahead of it).
-    pub(crate) fn save_config(&mut self, files: &mut dyn Store) -> std::io::Result<()> {
-        let s = serde_json::to_string_pretty(&self.config).map_err(std::io::Error::other)?;
+    /// Write `sync.json` if it changed (after the op log: the cursor never runs ahead of it). `logged`: the log's
+    /// length now, every change applied here handed to it ([`SyncConfig::logged`]); written with the file, never alone.
+    pub(crate) fn save_config(&mut self, files: &mut dyn Store, logged: Option<u64>) -> std::io::Result<()> {
+        let mut s = serde_json::to_string_pretty(&self.config).map_err(std::io::Error::other)?;
         if s != self.written_config {
+            if let Some(n) = logged.filter(|n| *n != self.config.logged) {
+                self.config.logged = n;
+                s = serde_json::to_string_pretty(&self.config).map_err(std::io::Error::other)?;
+            }
             files.write_atomic(CONFIG, s.as_bytes())?;
             self.written_config = s;
         }
@@ -963,6 +1082,8 @@ impl SyncState {
             "state": self.state_with((uploads, downloads)),
             "signedIn": self.signed_in(),
             "server": self.config.server,
+            "fallbackServer": self.config.fallback_server,
+            "onFallback": self.on_fallback && !self.config.fallback_server.is_empty(),
             "user": self.config.user,
             "device": self.config.device,
             "library": self.config.library,
@@ -976,6 +1097,9 @@ impl SyncState {
             "conflict": self.conflict.as_ref().map(|c| &c.info),
             "error": self.error,
             "offlineAlbums": self.config.offline_albums,
+            // (the offline albums that keep their photos' originals here too, not only the smart previews: a native frontend's
+            // album menu ticks the choice the album has)
+            "offlineOriginals": self.config.offline_originals,
             "offlinePhotos": self.config.offline_photos,
             "storeOriginals": self.config.store_originals,
             "originalsBudgetMb": self.config.originals_budget_mb,
@@ -1049,6 +1173,15 @@ impl SyncState {
 
     pub fn activity_age(&self) -> Option<Duration> {
         self.activity_at.map(|t| t.elapsed())
+    }
+
+    /// What the account's other devices are working on, as the server last said, while that answer is fresh
+    /// ([`DEVICES_FRESH`]); empty from a server from before, or one that has stopped answering.
+    pub fn activity_devices(&self) -> &[proto::DeviceActivity] {
+        match (&self.activity, self.activity_at) {
+            (Some(a), Some(at)) if at.elapsed() <= DEVICES_FRESH => &a.devices,
+            _ => &[],
+        }
     }
 
     /// The answer to `GET /api/activity`.
@@ -1438,7 +1571,6 @@ impl Session {
     pub(crate) fn sync_record(&mut self, op: &Op, inverse: &Op) {
         if let Some(st) = self.sync.as_mut().filter(|st| !st.config.library.is_empty()) {
             st.outbox.record(op, inverse, &self.catalog);
-            st.outbox_changed();
         }
         // (the photos it touches may have an iCloud edit record to send)
         if let Some(ic) = self.icloud.as_mut() {
@@ -1473,14 +1605,22 @@ impl Session {
             })?;
         }
         let st = self.sync.get_or_insert_with(|| SyncState::new(SyncConfig::default()));
-        if !st.config.library.is_empty() && (!st.config.server.eq_ignore_ascii_case(server) || st.config.user != user) {
+        let is_second = !st.config.fallback_server.is_empty() && st.config.fallback_server.eq_ignore_ascii_case(server);
+        if !st.config.library.is_empty() && (!(st.config.server.eq_ignore_ascii_case(server) || is_second) || st.config.user != user) {
             return Err(EngineError::Other(format!(
                 "this library is a copy of {}'s library on {}: sign in there, or remove it from this device (Settings › Sync) to sign in \
                  as someone else, or use a new library for another server or user",
                 st.config.user, st.config.server
             )));
         }
-        st.config.server = server.to_string();
+        // (signing in at the library's second address keeps both addresses and uses that one)
+        if is_second {
+            st.on_fallback = true;
+            st.switched_at = Some(Instant::now());
+        } else {
+            st.config.server = server.to_string();
+            st.on_fallback = false;
+        }
         st.config.user = user.to_string();
         st.login = Some(proto::Login { user: user.to_string(), password: password.to_string(), device: device.to_string() });
         st.conflict = None;
@@ -1489,6 +1629,41 @@ impl Session {
         st.pull_at = None;
         // (the server keeps the albums now: the trips name them by id, before the documents go up)
         self.trips_follow_mode();
+        self.persist()
+    }
+
+    /// Change the address(es) of the server this library is signed in to (it moved, its URL changed, or it has a local and an
+    /// external one) without signing out: the user, this device's token, the library and what waits to be sent all stay.
+    /// `server`: the address used first; `fallback`: a second one used while the first gets no answer (empty: none).
+    /// `None` leaves each as it is. The next sync talks to the new address; a server that doesn't know this device's token
+    /// signs it out there, and signing in again as the same user goes on.
+    pub fn sync_set_server(&mut self, server: Option<&str>, fallback: Option<&str>) -> Result<()> {
+        let not_an_address = |typed: &str| EngineError::Other(format!("not a server address: `{}` (https://… or http://…)", typed.trim()));
+        let server = server.map(|t| server_address(t).ok_or_else(|| not_an_address(t))).transpose()?;
+        let fallback = match fallback.map(str::trim) {
+            Some("") => Some(String::new()),
+            Some(t) => Some(server_address(t).ok_or_else(|| not_an_address(t))?),
+            None => None,
+        };
+        let st = self.sync.as_mut().ok_or_else(|| EngineError::Other("this library isn't synced".into()))?;
+        if st.config.leaving {
+            return Err(EngineError::Other("this library is signing out: wait until it has, or cancel it in Settings › Sync".into()));
+        }
+        if let Some(server) = server {
+            st.config.server = server;
+        }
+        if let Some(fallback) = fallback {
+            st.config.fallback_server = fallback;
+        }
+        // (a second address that is the first one is none)
+        if st.config.fallback_server.eq_ignore_ascii_case(&st.config.server) {
+            st.config.fallback_server.clear();
+        }
+        st.on_fallback = false;
+        st.switched_at = None;
+        st.error = None;
+        // (what failed at the old address is tried at the new one now)
+        self.sync_soon();
         self.persist()
     }
 
@@ -1702,6 +1877,14 @@ impl Session {
         self.persist()
     }
 
+    /// The server address and this device's token while it is signed in (for a frontend's own server
+    /// routes, such as the AI relay, sent by the host so the token never leaves the core); `None` when
+    /// signed out.
+    pub fn sync_credentials(&self) -> Option<(String, String)> {
+        let st = self.sync.as_ref().filter(|st| !st.config.token.is_empty())?;
+        Some((st.address().trim_end_matches('/').to_string(), st.config.token.clone()))
+    }
+
     /// Have the server build the previews of what this device uploads (or build them here again).
     pub fn sync_server_previews(&mut self, on: bool) -> Result<()> {
         let st = self.sync.as_mut().ok_or_else(|| EngineError::Other("this library isn't synced".into()))?;
@@ -1772,13 +1955,23 @@ impl Session {
     /// reload, pull or push) plus photo file transfers. Cheap when there's nothing to do; call
     /// it once per frame (or after [`Session::sync_done`]).
     pub fn sync_tasks(&mut self) -> Vec<Task> {
+        let t0 = Instant::now();
+        let tasks = self.next_sync_tasks();
+        lightcraft_catalog::slow::note(t0.elapsed(), format_args!("sync tasks ({} photos, {} tasks)", self.catalog.len(), tasks.len()));
+        tasks
+    }
+
+    fn next_sync_tasks(&mut self) -> Vec<Task> {
         // (drawn again from previews built here even while syncing is paused: they are this device's own files)
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_rebuild_upkeep();
         if self.sync.as_ref().is_none_or(|st| st.config.paused) {
             return Vec::new();
         }
+        // (first: the piece moved goes out with this tick's push)
+        self.process_update_step();
         let Some(mut st) = self.sync.take() else { return Vec::new() };
+        st.prefer_first_address();
         let revision = self.catalog.revision;
         self.media.thumb_tick = self.media.thumb_tick.wrapping_add(1);
         if self.interaction.is_none() {
@@ -1836,6 +2029,9 @@ impl Session {
                 } else if !st.outbox.is_empty() && st.server_too_old_for_hidden() && st.outbox.carries_hidden() {
                     // (it would show the photos on every other device: nothing is sent until the server is updated)
                     st.fail(SERVER_TOO_OLD_FOR_HIDDEN.into());
+                } else if !st.outbox.is_empty() && st.server_too_old_for_album_veils() && st.outbox.carries_album_veils() {
+                    // (an older server can't read the op, or drops the album's setting)
+                    st.fail(SERVER_TOO_OLD_FOR_ALBUM_VEILS.into());
                 } else if !st.outbox.is_empty() {
                     let (ops, pushed) = st.outbox.take_push(PUSH_LIMIT, &self.catalog);
                     let body = serde_json::to_string(&proto::Push { base: st.config.cursor, ops }).unwrap_or_default();
@@ -1905,14 +2101,33 @@ impl Session {
         tasks
     }
 
-    /// Photos another device's changes brought in (or put back) on an older rendering process move to the latest, as
-    /// they do when the library opens ([`Session::update_outdated_processes`]). Not while the server's library is still
-    /// being read or waits for a choice, nor during a slider drag.
+    /// Photos another device's changes brought in (or put back) on an older rendering process are due to move to the
+    /// latest, as those the library opened with are ([`Session::process_update_step`]). Only noted here: this runs after
+    /// every request that ends, dozens a tick while previews download, and the move itself runs once a tick.
     fn processes_after_sync(&mut self, revision: u64) {
-        let settled =
-            self.sync.as_ref().is_some_and(|st| st.config.filling.is_none() && st.conflict.is_none() && !st.config.leaving && !st.config.wiping);
-        if self.catalog.revision != revision && settled && self.interaction.is_none() {
-            self.update_outdated_processes();
+        if self.catalog.revision != revision {
+            self.process_update_due = true;
+        }
+    }
+
+    /// Photos are still to move to the current process a piece a sync tick ([`Session::process_update_step`]): call
+    /// [`Session::sync_tasks`] again soon, as when syncing, though the moves send nothing.
+    pub fn sync_upkeep_due(&self) -> bool {
+        self.process_update_due
+    }
+
+    /// Move a piece of `process_update::PIECE` photos on an older rendering process to the latest
+    /// ([`Session::update_outdated_processes`]), once a sync tick, while some are due. The moves stay on this device
+    /// (not queued for the server, HB-627). A piece run after every request that ended kept the engine thread busy while
+    /// a phone's previews downloaded, and the loupe and the info panel waited (0.8.5, HB-626). Not while the server's
+    /// library is still being read or waits for a choice, nor during a slider drag.
+    fn process_update_step(&mut self) {
+        let Some(st) = self.sync.as_ref() else { return };
+        // (nor while its library is read again: the photos it replaces would move twice)
+        let settled = st.config.filling.is_none() && !st.needs_snapshot && st.conflict.is_none() && !st.config.leaving && !st.config.wiping;
+        if self.process_update_due && settled && self.interaction.is_none() && self.update_outdated_processes_upto(crate::process_update::PIECE) == 0
+        {
+            self.process_update_due = false;
         }
     }
 
@@ -2331,27 +2546,48 @@ impl Session {
 
     /// A finished task.
     pub fn sync_done(&mut self, done: Done) {
+        let t0 = Instant::now();
         let Some(mut st) = self.sync.take() else { return };
         let revision = self.catalog.revision;
+        // (what the step was, for the slow-step line)
+        let mut step = ("answer", "");
         if st.control.as_ref().is_some_and(|(id, _)| *id == done.id) {
             if let Some((_, c)) = st.control.take() {
+                step = (c.name(), "");
+                let was_second = st.on_fallback;
+                // (no answer from the server: its other address, if it has one, is tried next, without the wait of a failure)
+                if done.status == 0 {
+                    st.try_other_address();
+                }
                 self.control_done(&mut st, c, &done);
+                if st.on_fallback != was_second {
+                    st.retry_at = None;
+                    st.backoff = Duration::from_secs(1);
+                }
             }
         } else if let Some(aux) = st.aux.remove(&done.id) {
+            step.0 = "vision";
             self.vision_server_done(&mut st, aux, &done);
         } else if let Some(kind) = st.shares.take_kind(done.id) {
+            step.0 = "share";
             self.share_done(&mut st, kind, &done);
         } else if st.usage_task == Some(done.id) {
+            step.0 = "usage";
             st.usage_task = None;
             st.usage_done(&done);
         } else if st.activity_task == Some(done.id) {
+            step.0 = "activity";
             st.activity_task = None;
             st.activity_done(&done);
         } else if st.is_presence(done.id) {
+            step.0 = "presence";
             st.presence_done(&done);
         } else if st.is_watch(done.id) {
+            step.0 = "held pull";
             st.watch_done(&done);
         } else if let Some(job) = st.jobs.remove(&done.id) {
+            let (sends, what, _) = job.what();
+            step = (if sends { "upload: " } else { "download: " }, what);
             self.job_done(&mut st, job, &done);
         }
         self.sync = Some(st);
@@ -2359,6 +2595,7 @@ impl Session {
         if let Err(e) = self.persist() {
             log::error!("sync: {e}");
         }
+        lightcraft_catalog::slow::note(t0.elapsed(), format_args!("sync {}{} ({} photos)", step.0, step.1, self.catalog.len()));
     }
 
     #[allow(clippy::cognitive_complexity)]
@@ -2442,14 +2679,12 @@ impl Session {
                     log::warn!("sync: the server refused a change ({r:?}); reloading the library");
                     if let Ok(r) = r {
                         st.outbox.rejected(&pushed, r.index);
-                        st.outbox_changed();
                     }
                     st.needs_snapshot = true;
                 }
                 _ if d.ok() => match decode::<proto::Head>(d) {
                     Ok(h) => {
                         st.outbox.acked(&pushed);
-                        st.outbox_changed();
                         st.config.cursor = h.head;
                         // (someone is working here: the other devices' answers are asked for at the fast rhythm again, from now)
                         let now = Instant::now();
@@ -2628,7 +2863,6 @@ impl Session {
             // what was changed here while it was read, made again on what was read the second time
             let mut c = self.catalog.clone();
             let dropped = st.outbox.rebase(&self.catalog, &mut c);
-            st.outbox_changed();
             if dropped > 0 {
                 log::info!("sync: {dropped} change(s) made here no longer apply to the server's library");
             }
@@ -2665,7 +2899,6 @@ impl Session {
                 continue;
             }
             let merged = st.outbox.merge_remote(&op);
-            st.outbox_changed();
             if let Some(op) = merged {
                 removed |= is_removal(&op);
                 // (an edit of the photo shown here, made on a device that shows it too: the frontend may say so)
@@ -2718,7 +2951,6 @@ impl Session {
                 st.config.library = snap.library;
                 st.config.cursor = 0;
                 st.outbox.seed(&self.catalog);
-                st.outbox_changed();
                 return Ok(());
             }
             if has_photos {
@@ -2754,7 +2986,6 @@ impl Session {
             log::info!("sync: the queue that couldn't be read is rebuilt: {n} photo(s) the server lacks queued again");
         }
         let dropped = st.outbox.rebase(&self.catalog, &mut c);
-        st.outbox_changed();
         if dropped > 0 {
             log::info!("sync: {dropped} change(s) made here no longer apply to the server's library");
         }
@@ -2767,6 +2998,32 @@ impl Session {
         st.planned = None;
         self.replace_catalog(c);
         Ok(())
+    }
+
+    /// A synced library was just read (`logged`: its catalog log's length, [`SyncConfig::logged`]). Its pending
+    /// changes are made again on it: the queue is written before the log, so a crash in between leaves a change in
+    /// the queue the catalog lacks. The first pull then merges what other devices changed since the cursor with them,
+    /// as while the library is open (every open with a change waiting read the server's whole library again, HB-630).
+    /// Only a log shorter than when `sync.json` was written reads it again: it lost changes pulled before the cursor
+    /// (natively the log is written by a thread of its own, after `sync.json` may be).
+    pub(crate) fn sync_opened(&mut self, logged: u64) {
+        let Some(st) = self.sync.as_mut().filter(|st| !st.config.library.is_empty()) else { return };
+        if logged < st.config.logged {
+            log::warn!("sync: the catalog log holds {logged} changes, {} when last synced: reading the server's library again", st.config.logged);
+            st.needs_snapshot = true;
+        }
+        if st.outbox.is_empty() {
+            return;
+        }
+        let revision = self.catalog.revision;
+        let made = st.outbox.replay(&mut self.catalog);
+        if made.is_empty() {
+            // (nothing changed: the catalog is still the one its snapshot holds, and closing doesn't write it again)
+            self.catalog.revision = revision;
+        } else {
+            log::info!("sync: {} pending change(s) the catalog log lacked made again", made.len());
+            self.pending_log.extend(made);
+        }
     }
 
     /// This library has photos and the server already has a library: without the person's say-so say what a merge
@@ -2784,7 +3041,6 @@ impl Session {
         st.config.library = snap.library;
         st.config.cursor = snap.seq;
         st.outbox = merged.outbox;
-        st.outbox_changed();
         // what this device keeps offline is named by the new ids
         st.config.offline_photos = st.config.offline_photos.iter().filter_map(|id| merged.photos.get(id).copied()).collect();
         st.config.offline_excluded = st.config.offline_excluded.iter().filter_map(|id| merged.photos.get(id).copied()).collect();
@@ -2861,7 +3117,6 @@ impl Session {
         let joined = match how {
             Resolution::Upload => {
                 let joined = join::join_libraries(&same_files_joined(&self.catalog, &same), &mut c, st.config.space, &mut st.outbox);
-                st.outbox_changed();
                 Some(joined)
             }
             _ => {
@@ -3220,6 +3475,14 @@ impl Session {
         }
     }
 
+    /// (tests) As if the server's last answer about its activity came `ago` ago.
+    #[cfg(test)]
+    pub(crate) fn sync_activity_aged(&mut self, ago: Duration) {
+        if let Some(st) = self.sync.as_mut() {
+            st.activity_at = Instant::now().checked_sub(ago);
+        }
+    }
+
     /// (tests) As if the timed pull were long overdue (`sync_quiet_for` asks for a pull now instead).
     #[cfg(test)]
     pub(crate) fn sync_pull_overdue(&mut self) {
@@ -3263,8 +3526,13 @@ impl Session {
         // until nothing is left to do now (the next pull waits for the poll interval, a failure
         // for its retry time)
         while n < limit {
+            let revision = self.catalog.revision;
             let tasks = self.sync_tasks();
             if tasks.is_empty() {
+                // (photos moved to the current process send nothing: go on while pieces still move)
+                if self.process_update_due && self.catalog.revision != revision {
+                    continue;
+                }
                 break;
             }
             for t in tasks {

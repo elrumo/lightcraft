@@ -1,11 +1,11 @@
 //! A device going back to a build that keeps its queue in `sync.outbox`, in a form it reads, and coming forward
-//! again; and a queue that can't be read (HB-279).
+//! again; a library still on an older build's file; and a queue that can't be read (HB-279, HB-629).
 
 use lightcraft_catalog::sync::Outbox;
 use serde::Deserialize;
 
 use super::*;
-use crate::cloud_sync::{CONFIG, OLD_OUTBOX, OUTBOX};
+use crate::cloud_sync::{CONFIG, OLD_OUTBOX, OUTBOX, QUEUE};
 
 /// `sync.outbox` as builds from before 2026-11-08 read it: every entry whole. What they can't read they call damaged
 /// and reload the server's library, dropping the photos waiting to go.
@@ -57,8 +57,12 @@ fn an_older_build_sees_no_queue_and_a_newer_one_sends_both_queues() {
     let (root, ids) = two_photos_waiting("old-build", &mut f);
     let dir = root.join("a");
     // the queue holds the photos by id, which an older build can't read: it never looks there
-    let queue = read(&dir, OUTBOX).expect("the queue");
+    let queue = read(&dir, QUEUE).expect("the queue");
     assert!(serde_json::from_slice::<OldOutbox>(&queue).is_err(), "an older build would call it damaged");
+    // nor does a build from before HB-629, which reads `sync.queue` whole, find anything waiting there
+    if let Some(q) = read(&dir, OUTBOX) {
+        assert!(serde_json::from_slice::<Outbox>(&q).unwrap().is_empty());
+    }
     if let Some(old) = read(&dir, OLD_OUTBOX) {
         let o: OldOutbox = serde_json::from_slice(&old).expect("an older build reads its file");
         assert!(o.entries.is_empty(), "and finds nothing waiting");
@@ -90,19 +94,26 @@ fn an_older_build_sees_no_queue_and_a_newer_one_sends_both_queues() {
 }
 
 #[test]
-fn a_library_still_on_the_old_file_moves_to_the_new_one() {
-    let mut f = Fake::new();
-    let (root, _) = two_photos_waiting("old-file", &mut f);
-    let dir = root.join("a");
-    // the queue as the build of 2026-11-08 wrote it, under the old name
-    std::fs::rename(dir.join(OUTBOX), dir.join(OLD_OUTBOX)).unwrap();
-    let mut a = open(&dir);
-    assert_eq!(a.sync_state().unwrap().outbox.len(), 2, "both photos still wait");
-    f.down = false;
-    let st = sync(&mut a, &mut f);
-    assert_eq!(st["state"], "idle", "{st}");
-    assert_eq!(names_on_server(&f), ["a.png", "b.png", "c.png", "d.png"]);
-    let _ = std::fs::remove_dir_all(&root);
+fn a_library_still_on_an_older_file_moves_to_the_new_one() {
+    for (tag, old) in [("old-file", OLD_OUTBOX), ("whole-file", OUTBOX)] {
+        let mut f = Fake::new();
+        let (root, _) = two_photos_waiting(tag, &mut f);
+        let dir = root.join("a");
+        // the queue whole, under the older name, as the builds that kept it there wrote it
+        let (queue, _) = Outbox::read_file(&read(&dir, QUEUE).unwrap()).unwrap();
+        std::fs::write(dir.join(old), serde_json::to_vec(&queue).unwrap()).unwrap();
+        std::fs::remove_file(dir.join(QUEUE)).unwrap();
+        let mut a = open(&dir);
+        assert_eq!(a.sync_state().unwrap().outbox.len(), 2, "{old}: both photos still wait");
+        a.persist().unwrap();
+        assert_eq!(Outbox::read_file(&read(&dir, QUEUE).unwrap()).unwrap().0.len(), 2, "{old}: the queue in its new file");
+        assert!(serde_json::from_slice::<Outbox>(&read(&dir, old).unwrap()).unwrap().is_empty(), "{old} is left empty");
+        f.down = false;
+        let st = sync(&mut a, &mut f);
+        assert_eq!(st["state"], "idle", "{st}");
+        assert_eq!(names_on_server(&f), ["a.png", "b.png", "c.png", "d.png"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[test]
@@ -111,7 +122,7 @@ fn a_queue_that_cannot_be_read_is_rebuilt_from_the_servers_library() {
     let (root, ids) = two_photos_waiting("unreadable", &mut f);
     let dir = root.join("a");
     // a later build's format (or a damaged file)
-    std::fs::write(dir.join(OUTBOX), br#"{"format":9,"queue":"..."}"#).unwrap();
+    std::fs::write(dir.join(QUEUE), br#"{"format":9,"queue":"..."}"#).unwrap();
     // meanwhile another device removed b.png
     f.core.push(f.core.head(), &[Op::RemovePhoto { id: ids[1] }]).unwrap();
     let mut a = open(&dir);

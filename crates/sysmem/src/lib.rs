@@ -1,9 +1,10 @@
 //! Give memory the system allocator keeps after frees back to the operating system.
 //!
-//! macOS's allocator keeps freed large blocks mapped as "reusable": they no longer count in the
-//! process's memory footprint but stay in its resident size until the system runs short. After a
-//! raw decode (hundreds of MB of temporaries) that made the resident size climb towards the sum of
-//! everything ever decoded. `malloc_zone_pressure_relief` (libSystem) returns those pages now.
+//! macOS's older allocator (libmalloc's magazine zones) kept freed large blocks mapped as "reusable":
+//! they no longer counted in the process's memory footprint but stayed in its resident size until the
+//! system ran short. After a raw decode (hundreds of MB of temporaries) that made the resident size
+//! climb towards the sum of everything ever decoded. `malloc_zone_pressure_relief` (libSystem) returns
+//! those pages now.
 //! Elsewhere (glibc, Windows) blocks this large are unmapped when freed. On glibc the smaller blocks
 //! that fill its arenas are not: a long-running server's resident size stays at its peak, so
 //! [`release_free_memory`] calls `malloc_trim` there.
@@ -12,12 +13,20 @@
 //! is far below its RAM: [`available_memory`] says how much is left (`os_proc_available_memory`),
 //! so the caches can be sized to fit.
 //!
-//! macOS and iOS 27's allocator keep freed large blocks in a cache instead, dirty and counted in the
-//! footprint, and `malloc_zone_pressure_relief` releases none of it: memory freed after every decode
-//! and render piled up (a 12 MP ProRAW opened: 250 MB in use, 1 GB of footprint), and iOS ends an app
-//! by its footprint. [`ReturningAlloc`], the apps' global allocator, gives large blocks pages of their
-//! own that go back to the system when they are freed, except a few kept for the next allocation of
-//! the same size (a slider drag's pictures), which [`release_free_memory`] gives back.
+//! macOS 27's default allocator (xzone malloc) gives nothing back when a block is freed: blocks of
+//! every size go to a reclaim ring that the kernel empties only when it needs the memory (the system
+//! short of it, or the process at its footprint limit), and until then they count in the footprint. Its
+//! `malloc_zone_pressure_relief` is a stub that releases nothing: of 384 MB freed in blocks of 16 KB to
+//! 64 MB, two thirds to all stayed in the footprint after the call. Memory freed after every decode and
+//! render piled up (a 12 MP ProRAW opened: 250 MB in use, 1 GB of footprint). `MallocLargeCache=0` in
+//! the process's environment at launch turns the ring off, and every block then goes back when it is
+//! freed: the macOS app bundle sets it (`LSEnvironment` in `packaging/macos/Info.plist.in`); a binary
+//! started from a shell gets it only from that shell. iOS 27's allocator gives freed blocks back at
+//! once (measured in the Simulator; libmalloc's defaults leave the ring off on iOS devices too), and on
+//! either system the kernel empties the ring before it ends a process for its footprint.
+//! [`ReturningAlloc`], the apps' global allocator, gives large blocks pages of their own that go back
+//! to the system when they are freed, except a few kept for the next allocation of the same size (a
+//! slider drag's pictures), which [`release_free_memory`] gives back.
 //!
 //! [`fsync`] is the plain POSIX `fsync`, which std doesn't offer on macOS: there `File::sync_all`
 //! and `sync_data` are `F_FULLFSYNC`, which SMB shares refuse with ENOTSUP while `fsync` works
@@ -34,7 +43,9 @@
 
 /// Return free allocator pages to the system, the large blocks [`ReturningAlloc`] keeps for reuse
 /// among them. Returns the number of bytes released (0 where the platform doesn't say, or where freed
-/// large blocks are already unmapped). Safe to call at any time, from any thread.
+/// large blocks are already unmapped). On macOS 27 the system allocator's half releases nothing
+/// (`malloc_zone_pressure_relief` is a stub of xzone malloc there; see the crate docs).
+/// Safe to call at any time, from any thread.
 pub fn release_free_memory() -> usize {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {

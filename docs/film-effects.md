@@ -164,8 +164,8 @@ size. A windowed render with a frame works on the whole output and keeps its win
 ## Grain
 
 The photo's grain (`grain` in the settings, the Effects panel's Grain: `ctl:grain.amount`, `grain.size`,
-`grain.roughness`) is not a layer of the stack: it is added to the encoded picture before the LUT and the film effects
-(`finish::grain_apply`). A frontend may show it as the stack's first layer; it is the same setting. `grain.style`
+`grain.roughness`) is not a layer of the stack: it is added to the encoded picture after the LUT and before the film effects
+(`finish::grain_apply`), so a look neither colours the grain nor makes it stronger. A frontend may show it as the stack's first layer; it is the same setting. `grain.style`
 (`GrainStyle`, left out of the JSON while it is `film`, so older settings keep their hash; a copy writes it, and Auto
 Sync compares it) says what the grain is. All three use the same lattice noise (`grain_noise`: Size, Roughness and the
 attenuation at small sizes are shared), with `n_k` the noise of seed `seed ^ GRAIN_CHANNEL[k]` for channel `k`:
@@ -186,6 +186,41 @@ Dusty Negative (filed edge, dust, scratches), 35mm Slide, Negative Strip, Instan
 `film` (a frame and marks with fixed seeds; every photo still draws its own, `film.vary`) with film's grain and a
 little tone. `presets::tests::film_effects_presets_draw_film`.
 
+## On a clip
+
+A clip's pictures are drawn with `DevelopSettings::at_clip_time(seconds)`: film's grain and the dust are drawn anew for each
+picture (their seeds mixed with the picture's step of `CLIP_GRAIN_PERIOD`, 1/240 s, by `clip_seed`), scratches every
+`CLIP_SCRATCH_PERIOD` (half a second), and light leaks, streaks and burns pulse slowly (`clip_pulse`: 0.55..1 of their
+amount over a 2.5 to 5 s wave from their seed). The engine's clip export (`video_export`) does it for every picture; a native
+frontend does the same on its own renderer, so its playback, scrubbing and export agree. A photo keeps its settings as they are.
+
+A clip also takes film kinds of its own (`FilmKind::CLIP`, never in a photo's panel; `film.add` refuses one when the
+active photo is not a clip). They are not marks (`FilmKind::is_mark` is false): the core's film pass draws them only on a
+picture with a time in its clip (`SourceInfo::clip_time`, `film::Setup::new_at`), after the frame and marks, in the app's
+order: halation, then the picture's own pass (flicker, bleach, fade, breathe, letterbox), then the gauge round it, then the
+weave. Each kind once (the topmost layer of it wins), each by the layer's own seed; their wander is `clip_wander`, the same
+smooth noise as the app's `ClipTime.wander`. The engine's clip export and `video.frame {edits: true}` give each picture its
+time; a clip's loupe and thumbnails take its cover time (or its start). A photo has no clip time, so it renders exactly as
+before, whatever kinds its settings carry. Halation, a gauge and the weave need the whole picture
+(`Setup::needs_whole`), so a zoomed render of a clip with one of them renders the whole output first.
+
+| Kind | Fields | What it draws |
+|---|---|---|
+| `weave` | amount, size (speed), texture (jitter) | the picture wanders in the gate, more along the film than across |
+| `flicker` | amount, size (speed), color (each colour its own), texture (jitter) | the exposure flickers, up to ±½ stop |
+| `halation` | amount, size (reach), color (hue), tone (threshold) | a red glow round bright light |
+| `fade` | amount, color (magenta red .. cyan), tone (lifted blacks), texture (colour lost) | a faded print |
+| `bleach` | amount, texture (contrast) | bleach bypass: less colour, more contrast |
+| `breathe` | amount, size (how far in), texture (how much it moves) | a vignette that breathes |
+| `gauge8`, `gauge16`, `gauge35`, `gauge70` | size (film shown), tone (print black .. negative orange), fibres (edge markings), texture (soft gate) | Super 8, 16 mm, 35 mm or 65/70 mm film round the picture: perforations, frame lines with the next frames, edge markings; our own drawing |
+| `letterbox` | amount (bars' opacity), size (ratio, `FilmKind::letterbox_ratio`: 1 + size / 50) | black bars to 1.33, 1.66, 1.85 or 2.39:1 |
+
+The **Film for Clips** presets (`presets::clip_film`, `CLIP_FILM_GROUP`): Holiday Reel (Super 8 at 18 fps), Newsreel (16 mm
+black and white), Feature Print (2.39:1), Epic Wide (65/70 mm), Silver Retained (bleach bypass) and Faded Reel. Each sets a
+look, film's grain, a clip's film kinds and `video.fps`; `preset.apply` gives the frame rate to clips only, a photo takes the
+rest. `presets::tests::clip_film_presets_carry_a_clips_film_and_frame_rate`,
+`tests_video::a_clip_film_preset_gives_a_clip_its_frame_rate_and_a_photo_only_its_film`.
+
 ## Renderers
 
 - **CPU** (`render_impl`): after `finish` (8-bit, before the histogram) and `finish_deep` (16-bit and float, before the
@@ -196,7 +231,8 @@ little tone. `presets::tests::film_effects_presets_draw_film`.
   false}` (`RenderJob::with_film_frame`: a screen that maps taps onto the photo, as Masking, Remove and Red Eye do) leave the
   frame out, so a tap lands where it shows; the marks stay.
 - **A native (non-Rust) frontend** draws the same with its own kernel; the numbers above are its specification, and
-  `film::tests` its reference.
+  `film::tests` its reference. The LightBites app's clip kinds (`VideoFilmPlan`, `VideoFilmKernel`) are the reference for
+  the core's: same parameters, seeds and order.
 
 ## Caption: writing and drawing on the instant frame
 
@@ -234,20 +270,43 @@ one it does not render.
 `film::tests` (each kind marks where it should and leaves the rest; a negative inverts what is under it; dust and scratches follow their tone; hairs come with
 fibres; the same marks at any size; a window is cut from the whole; seeds, salts and Same on Every Photo; the strip's
 window and hole pitch, the negative's amber; filed and instant borders; hostile numbers and one-pixel pictures; 8-bit and
-deep alike), `lightcraft_develop` (`default_film_is_not_serialized_so_existing_hashes_stay`, `an_instant_frames_caption_is_bounded_and_leaves_no_trace_without_one`,
+deep alike; each clip kind drawn on a clip's picture and never on a photo, moving with its time, the same at any size), `lightcraft_develop` (`default_film_is_not_serialized_so_existing_hashes_stay`, `an_instant_frames_caption_is_bounded_and_leaves_no_trace_without_one`,
 `amount_scales_groups_the_photo_leaves_out`), and the engine's `tests/film.rs` (the commands as undo steps, Copy and
-Paste carrying or clearing the group).
+Paste carrying or clearing the group), and `tests_video::a_clips_own_film_kinds_are_drawn_on_its_pictures_and_go_on_clips_only`
+(the export and `video.frame` draw a letterbox on every picture; `film.add` refuses it on a photo).
+
+## Border
+
+A border round the photo (`border`, a group of `develop` settings of its own) sits beside the film frame: a plain border, a mat or a picture
+frame, with the photo shrunk inside it so the output keeps its size. A native (non-Rust) frontend draws it; this core keeps it (it syncs,
+copies, goes in presets and sidecars) and renders the photo plain, as it does a layer's style. It travels with the Film Effects group of Copy
+Settings and presets (no border is a choice too: the group clears the one it lands on), and is left out of the JSON and the hash while it is the
+default.
+
+| Setting | Values | Default | |
+|---|---|---|---|
+| `border.style` | `none`, or an id of 1 to 32 letters, digits, `-` and `_` | `none` | the frontend's own ids: the core keeps what it is given, so a newer frontend's style survives an older one; anything else reads as `none` |
+| `border.width` (`ctl:border.width`) | 0..100 | 30 | the margin round the photo, 0 to 30 % of the short edge |
+| `border.frame` (`ctl:border.frame`) | 0..100 | 50 | a framed style: the share of the width that is the moulding (the rest is mat) |
+| `border.corners` (`ctl:border.corners`) | 0..100 | 0 | the photo's corner radius |
+| `border.shadow` (`ctl:border.shadow`) | 0..100 | 0 | the shadow under the photo |
+| `border.color` | sRGB, 0..1 each, or `null` | none | the mat's (or a plain border's) colour; none: the style's own |
+
+Moving a border slider with no border on turns the `plain` style on. `reset_section(Border)` starts the group over. Test: `lightcraft_develop`
+`a_border_is_kept_copied_and_bounded_and_leaves_no_trace_when_off`.
 
 ## Open
 
 - No egui panel (the core renders the settings any frontend makes).
 - A zoomed engine render with a frame renders the whole output; a banded export with a frame is not banded.
-- The marks are static on a video clip.
 
 ## Revision history
 
 | Date | Change |
 |---|---|
+| 2026-12-21 | The Border group (`border.*`): a border, mat or frame round the photo, kept by the core and drawn by a native frontend. |
+| 2026-12-09 | The core draws a clip's own film kinds on its pictures (`SourceInfo::clip_time`), like the app; `film.add` keeps them off photos. |
+| 2026-12-08 | On a clip: grain and marks move by the picture's time (`at_clip_time`), a clip's own film kinds (weave, flicker, halation, fade, bleach, breathe, four film gauges, letterbox) and the Film for Clips presets. |
 | 2026-11-28 | Instant frame caption: `film.caption` (words and a vector sketch on the bottom strip), `film.captionStroke`, `film.captionErase`; per photo, left out of copies and presets. |
 | 2026-11-26 | Gallery effects: layer kind `shader` with a `shader` id, `film.setShader`, an `unknown` fallback for kinds from newer builds. |
 | 2026-11-19 | The Super 8 frame (`film.frame: super8`). |

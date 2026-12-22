@@ -14,6 +14,12 @@
 //! fill copied to full resolution from the image with the scaled-up offsets, which keeps memory and
 //! time bounded and the detail full-size.
 //!
+//! The fill is then rebuilt in the gradient domain (Pérez, Gangnet & Blake, "Poisson Image Editing",
+//! 2003, as Darabi et al.'s "Image Melding", 2012, use it for synthesis): its steps between neighbours
+//! are made the photo's where its patches were copied from, solved with the photo all round the hole.
+//! Parts copied from places in other light (along a vignette, a gradient, a shadow's soft edge) meet
+//! with no step between them or at the edge, and the copied grain stays.
+//!
 //! ponytail: matches are translations only, so structure that changes angle or scale across the
 //! hole (rows or tiles in strong perspective) can continue at the wrong angle; rotated and scaled
 //! candidates (generalized PatchMatch) would fix that. Heal or Clone with a chosen source is the
@@ -49,6 +55,40 @@ struct Level {
 /// (the caller falls back to healing from `hint`).
 #[allow(clippy::too_many_arguments)]
 pub fn fill(img: &Rgb32f, bx: usize, by: usize, bw: usize, bh: usize, mask: &[bool], r: f32, hint: (f32, f32), seed: u64) -> Option<Vec<[f32; 3]>> {
+    synthesis(img, bx, by, bw, bh, mask, r, hint, seed, true)
+}
+
+/// [`fill`] of a picture of detail about a level (Generative Expand's grain), with the patches as they were copied: the
+/// gradient-domain rebuild would carry the level of the detail along the photo's edge (a one-sided mean's, off by the
+/// light's slope) into the fill, a band 5 levels dark along the join (`the_classic_fill_has_no_rim_along_the_edge`).
+#[allow(clippy::too_many_arguments)]
+pub fn fill_detail(
+    img: &Rgb32f,
+    bx: usize,
+    by: usize,
+    bw: usize,
+    bh: usize,
+    mask: &[bool],
+    r: f32,
+    hint: (f32, f32),
+    seed: u64,
+) -> Option<Vec<[f32; 3]>> {
+    synthesis(img, bx, by, bw, bh, mask, r, hint, seed, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesis(
+    img: &Rgb32f,
+    bx: usize,
+    by: usize,
+    bw: usize,
+    bh: usize,
+    mask: &[bool],
+    r: f32,
+    hint: (f32, f32),
+    seed: u64,
+    rebuild: bool,
+) -> Option<Vec<[f32; 3]>> {
     let (iw, ih) = (img.width as i64, img.height as i64);
     if mask.len() != bw.checked_mul(bh)? || bw == 0 || bh == 0 || !r.is_finite() || r <= 0.0 {
         return None;
@@ -101,6 +141,22 @@ pub fn fill(img: &Rgb32f, bx: usize, by: usize, bw: usize, bh: usize, mask: &[bo
         prev = Some((nnf, lv.w, lv.h, lv.k));
     }
     let (fine, (nnf, ..)) = (levels.last()?, prev?);
+    let melded = if rebuild { meld(fine, &nnf) } else { None };
+    // the correction at image pixel (x, y), sampled from the level
+    let correction = |x: i64, y: i64| -> [f32; 3] {
+        let Some(c) = &melded else { return [0.0; 3] };
+        let at = |v: i64, o: i64, n: usize| (((v - o) as f32 + 0.5) / s0 - 0.5).clamp(0.0, (n - 1) as f32);
+        let (u, v) = (at(x, rx0, fine.w), at(y, ry0, fine.h));
+        let (x0, y0) = (u as usize, v as usize);
+        let (x1, y1) = ((x0 + 1).min(fine.w - 1), (y0 + 1).min(fine.h - 1));
+        let (tx, ty) = (u - x0 as f32, v - y0 as f32);
+        let g = |x: usize, y: usize| c.get(y * fine.w + x).copied().unwrap_or_default();
+        let (a, b, d, e) = (g(x0, y0), g(x1, y0), g(x0, y1), g(x1, y1));
+        std::array::from_fn(|k| {
+            let top = a[k] + (b[k] - a[k]) * tx;
+            top + (d[k] + (e[k] - d[k]) * tx - top) * ty
+        })
+    };
     for y in 0..bh {
         for x in 0..bw {
             let i = (y * bw + x) as usize;
@@ -112,10 +168,10 @@ pub fn fill(img: &Rgb32f, bx: usize, by: usize, bw: usize, bh: usize, mask: &[bo
                 let c = |v: i64, o: i64, n: usize| ((((v - o) as f32 + 0.5) / s0).max(0.0) as usize).min(n - 1);
                 (c(px, rx0, fine.w), c(py, ry0, fine.h))
             };
-            let v = if s0 <= 1.0 {
+            let root = if s0 <= 1.0 {
                 // synthesized at full size: the level is the result
                 let (cx, cy) = cell(ax, ay);
-                fine.px[cy * fine.w + cx].map(|c| c * c)
+                fine.px[cy * fine.w + cx]
             } else {
                 // copy at full size: each patch around the pixel brings the pixel its (scaled-up)
                 // offset points at, as the vote on the synthesized level did
@@ -137,14 +193,81 @@ pub fn fill(img: &Rgb32f, bx: usize, by: usize, bw: usize, bh: usize, mask: &[bo
                     }
                 }
                 let (cx, cy) = cell(ax, ay);
-                if n > 0.0 { s.map(|c| c / n) } else { fine.px[cy * fine.w + cx].map(|c| c * c) }
+                if n > 0.0 { s.map(|c| (c / n).max(0.0).sqrt()) } else { fine.px[cy * fine.w + cx] }
             };
+            let c = correction(ax, ay);
             if let Some(o) = out.get_mut(i) {
-                *o = v;
+                *o = std::array::from_fn(|k| (root[k] + c[k]).max(0.0).powi(2));
             }
         }
     }
     Some(out)
+}
+
+/// The correction (per level pixel, in its square-root encoding; 0 outside the hole) that rebuilds the synthesized level
+/// in the gradient domain (Poisson image editing), with the photo around the hole as the boundary. Every pair of
+/// neighbours with a pixel in the hole gets the step the photo has between the places that pixel's patches (or, both in
+/// the hole, the two pixels' patches, averaged) were copied from. Where one offset was copied the fill already has that
+/// step and nothing changes; where copies from places in other light meet, or the fill meets the photo, the difference
+/// is spread smoothly over the hole. The steps are given per pair, so what they ask of the hole's inside sums to nothing
+/// and the fill can't drift from the photo around it (a Laplacian given per pixel did, by a fifth of the photo's range
+/// over a big hole), and they are the pixels' own (the photo's grain they carry cancels out over the pairs; steps of the
+/// tones blurred by 3 pixels, cut at the hole's edge, bent the light: 0.024 off at worst in
+/// `a_fill_in_uneven_light_follows_the_light` against 0.017). `None` when nothing in the hole was copied.
+fn meld(lv: &Level, nnf: &[(i32, i32)]) -> Option<Vec<[f32; 3]>> {
+    let (w, h) = (lv.w, lv.h);
+    let n = w * h;
+    if nnf.len() != n || lv.px.len() != n || lv.hole.len() != n {
+        return None;
+    }
+    let (wi, hi) = (w as i64, h as i64);
+    // the offset the patch centred on hole pixel `i` was copied with
+    let offset = |i: usize| -> Option<(i64, i64)> {
+        let q = *nnf.get(i)?;
+        (*lv.hole.get(i)? && q.0 >= 0).then(|| (i64::from(q.0) - (i % w) as i64, i64::from(q.1) - (i / w) as i64))
+    };
+    // the photo's step from pixel `a` to pixel `b`, read where offset `o` copies them from (both off the hole)
+    let copied = |a: usize, b: usize, o: (i64, i64)| -> Option<[f32; 3]> {
+        let at = |i: usize| -> Option<&[f32; 3]> {
+            let (x, y) = ((i % w) as i64 + o.0, (i / w) as i64 + o.1);
+            let j = (x >= 0 && y >= 0 && x < wi && y < hi).then_some((y * wi + x) as usize)?;
+            (!*lv.hole.get(j)?).then(|| lv.px.get(j))?
+        };
+        let (pa, pb) = (at(a)?, at(b)?);
+        Some(std::array::from_fn(|k| pb[k] - pa[k]))
+    };
+    let mut rhs = vec![[0.0f32; 3]; n];
+    let mut any = false;
+    for i in 0..n {
+        let (x, y) = (i % w, i / w);
+        for j in [(x + 1 < w).then_some(i + 1), (y + 1 < h).then_some(i + w)].into_iter().flatten() {
+            let (Some(&in_i), Some(&in_j), Some(pi), Some(pj)) = (lv.hole.get(i), lv.hole.get(j), lv.px.get(i), lv.px.get(j)) else { continue };
+            if !in_i && !in_j {
+                continue;
+            }
+            let steps: Vec<[f32; 3]> = [offset(i), offset(j)].into_iter().flatten().filter_map(|o| copied(i, j, o)).collect();
+            if steps.is_empty() {
+                continue;
+            }
+            // what the step from `i` to `j` should be, less what the fill has
+            let m = steps.len() as f32;
+            let d: [f32; 3] = std::array::from_fn(|k| steps.iter().map(|s| s[k]).sum::<f32>() / m - (pj[k] - pi[k]));
+            for k in 0..3 {
+                if in_i {
+                    rhs[i][k] += d[k];
+                }
+                if in_j {
+                    rhs[j][k] -= d[k];
+                }
+            }
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    let c = lightcraft_inpaint::poisson_fill(w, h, 3, &vec![0.0; n * 3], &lv.hole, rhs.as_flattened());
+    Some(c.as_chunks::<3>().0.to_vec())
 }
 
 fn box_pixels(img: &Rgb32f, bx: usize, by: usize, bw: usize, bh: usize) -> Vec<[f32; 3]> {
@@ -515,6 +638,37 @@ mod tests {
         }
         // pixels outside the hole are untouched
         assert_eq!(at(60, 60), img.get(60, 60));
+    }
+
+    /// A hole in a wall lit unevenly (a soft falloff of light, as round a shadow or in a vignette) is filled in the
+    /// wall's light, with no step at its edge or between the places its patches came from: the copies, each from where
+    /// the light differs, are rebuilt in the gradient domain. Measured on the fill's tones (5 × 5 box means) against the
+    /// falloff without grain.
+    #[test]
+    fn a_fill_in_uneven_light_follows_the_light() {
+        let (w, h) = (160usize, 120usize);
+        let light = |x: f32, y: f32| 0.45 * (1.0 - 0.6 * ((x - 20.0).powi(2) + (y - 60.0).powi(2)) / (160.0f32 * 160.0));
+        let grain = |x: usize, y: usize| ((x.wrapping_mul(7919) ^ y.wrapping_mul(104_729)) % 97) as f32 / 97.0 * 0.02 - 0.01;
+        let img = Rgb32f::from_fn(w, h, |x, y| {
+            let v = light(x as f32 + 0.5, y as f32 + 0.5) + grain(x, y);
+            [v, v * 0.9, v * 0.8]
+        });
+        let r = 25.0;
+        let mask = disc(w, h, (130.0, 60.0), r);
+        let out = fill(&img, 0, 0, w, h, &mask, r, (-3.0 * r, 0.0), 11).unwrap();
+        let (mut worst, mut sum, mut n) = (0.0f32, 0.0f32, 0.0f32);
+        for y in 2..h - 2 {
+            for x in 2..w - 2 {
+                if !mask[y * w + x] {
+                    continue;
+                }
+                let mean = (0..25).map(|k| out[(y + k / 5 - 2) * w + x + k % 5 - 2][0]).sum::<f32>() / 25.0;
+                let e = (mean - light(x as f32 + 0.5, y as f32 + 0.5)).abs();
+                (worst, sum, n) = (worst.max(e), sum + e, n + 1.0);
+            }
+        }
+        // (0.042 at worst and 0.022 on average before the fill was rebuilt in the gradient domain)
+        assert!(worst < 0.025 && sum / n < 0.01, "the fill's tone is {worst} off the light at worst, {} on average", sum / n);
     }
 
     /// A work region over [`MAX_WORK`] is synthesized at a reduced scale and copied up to full size.

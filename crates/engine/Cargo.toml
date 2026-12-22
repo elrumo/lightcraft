@@ -63,6 +63,8 @@ lightcraft-sysmem = { workspace = true }
 lightcraft-video = { workspace = true }
 lightcraft-vision = { workspace = true }
 sha2 = { workspace = true }
+# capture times: face recognition, film rolls (roll.rs)
+chrono = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lightcraft-fetch = { workspace = true }
 ureq = { workspace = true }

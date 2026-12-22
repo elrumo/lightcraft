@@ -114,6 +114,69 @@ fn folder_paths(v: &Value, c: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// `photo.commonMeta`: the photo.setMeta fields the photos share, the ones they differ in, and their keywords counted.
+fn common_meta(s: &mut crate::Session, p: &Value) -> Result<Value> {
+    // (an `f32` as the decimal it was typed as: 2.8, not 2.799999952316284)
+    let dec = |v: Option<f32>| v.map(|v| v.to_string().parse::<f64>().unwrap_or(f64::from(v)));
+    let targets = s.targets(p)?;
+    let mut common = serde_json::Map::new();
+    let mut mixed: Vec<String> = Vec::new();
+    // keyword (lower case) → (as first written, photos)
+    let mut keywords: std::collections::HashMap<String, (String, usize)> = std::collections::HashMap::new();
+    let mut count = 0usize;
+    for ph in targets.iter().filter_map(|id| s.catalog.photo(*id)) {
+        let m = &ph.meta;
+        let fields = json!({
+            "title": m.title, "caption": m.caption, "altText": m.alt_text, "creator": m.creator, "copyright": m.copyright,
+            "copyrightStatus": m.copyright_status.id(), "usageTerms": m.usage_terms, "copyrightUrl": m.copyright_url,
+            "location": m.location, "city": m.city, "state": m.state, "country": m.country, "gps": m.gps.map(|(la, lo)| [la, lo]),
+            "camera": m.camera, "lens": m.lens, "focal": dec(m.focal_mm), "aperture": dec(m.aperture), "shutter": m.shutter_seconds(),
+            "iso": m.iso, "filmStock": m.film_stock(), "captured": ph.captured,
+        });
+        for (k, v) in fields.as_object().into_iter().flatten() {
+            if count == 0 {
+                common.insert(k.clone(), v.clone());
+            } else if common.get(k).is_some_and(|c| c != v) {
+                common.remove(k);
+                mixed.push(k.clone());
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for k in &m.keywords {
+            let key = k.to_lowercase();
+            if seen.insert(key.clone()) {
+                keywords.entry(key).or_insert_with(|| (k.clone(), 0)).1 += 1;
+            }
+        }
+        count += 1;
+    }
+    let mut keywords: Vec<(String, (String, usize))> = keywords.into_iter().collect();
+    keywords.sort_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.cmp(&b.0)));
+    let anchor = s.active().filter(|a| targets.contains(a)).or(targets.first().copied());
+    let anchor_captured = anchor.and_then(|a| s.catalog.photo(a)).map(|ph| ph.date().to_string());
+    Ok(json!({
+        "count": count,
+        "common": common,
+        "mixed": mixed,
+        "keywords": keywords.into_iter().map(|(_, (name, n))| json!({"name": name, "count": n})).collect::<Vec<_>>(),
+        "anchorCaptured": anchor_captured,
+    }))
+}
+
+/// The longest film stock name `photo.setMeta` takes, in characters: real ones are a few words.
+const MAX_FILM_STOCK: usize = 200;
+
+/// `filmStock`: `None` when absent, `Some("")` to clear (`""` or null), else the name; anything else is an error.
+fn film_stock_param(p: &Value, cmd: &str) -> Result<Option<String>> {
+    match p.get("filmStock") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(String::new())),
+        Some(Value::String(s)) if s.trim().chars().count() <= MAX_FILM_STOCK => Ok(Some(s.trim().to_string())),
+        Some(Value::String(_)) => Err(bad(cmd, format!("filmStock is longer than {MAX_FILM_STOCK} characters"))),
+        Some(_) => Err(bad(cmd, "filmStock must be a string (\"\" or null clears it)")),
+    }
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         // ---- view source / filter / sort
@@ -140,6 +203,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         if s.catalog.album(a).is_none_or(|a| a.folder) {
                             return Err(bad("library.source", "no such album"));
                         }
+                        if s.catalog.album_in_hidden(a) && !s.hidden.unlocked() {
+                            return Err(crate::EngineError::Locked("the album is hidden and Hidden is locked: unlock it first".into()));
+                        }
                         // one album at a time: `to_filter` makes the album shown replace the filter's, and the
                         // filter bar has no album chip, so a left-over one would narrow the next source unseen
                         s.filter.album = None;
@@ -149,6 +215,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         let a = album_param(p, "id", "library.source")?;
                         if !s.catalog.album(a).is_some_and(|a| a.folder) {
                             return Err(bad("library.source", "no such folder"));
+                        }
+                        if s.catalog.album_in_hidden(a) && !s.hidden.unlocked() {
+                            return Err(crate::EngineError::Locked("the folder is hidden and Hidden is locked: unlock it first".into()));
                         }
                         s.filter.album = None;
                         LibrarySource::AlbumFolder(a)
@@ -184,7 +253,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter",
             [],
             None,
-            "partial Filter: {text?, rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, kind?, merged?: hdr|panorama|hdrPanorama|any, edited?, locked?: protected in the camera (the file had the Read-Only attribute when imported), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, serverFolder?: a folder of the library folders on the sync server (`Photos/2024`; its subfolders too), only?: [photo ids] (an empty list clears it), semantic?: the description of a library.search (null clears it, together with `only: []`)}",
+            "partial Filter: {text?, rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, kind?, merged?: hdr|panorama|hdrPanorama|any, made?: screenshot (screenshots and screen recordings: naming no camera, and named so or a PNG/HEIC at a screen's size)|noCamera (the file names no camera: screenshots, saved images, graphics), edited?, locked?: protected in the camera (the file had the Read-Only attribute when imported), date?, libraryFolder?: a path from library.folders, keyword?, person?, people?: [names] (any case; the photos showing any of them, or as peopleMatch says; library.groups heads each combination of them), peopleMatch?: any|all|{atLeast: n}, camera?, filmStock?: a name from catalog.filmStocks, serverFolder?: a folder of the library folders on the sync server (`Photos/2024`; its subfolders too), only?: [photo ids] (an empty list clears it), semantic?: the description of a library.search (null clears it, together with `only: []`)}",
             always,
             |s, p| {
                 let mut v = serde_json::to_value(&s.filter).unwrap_or_default();
@@ -487,11 +556,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Date Groups",
             [],
             None,
-            "{by?: day|month|year (default: the sort's grouping; auto = day)} → [{key, label, start, count, photos}] date headers of the grid (`count` grid photos from `start`; `photos` with the ones in its collapsed stacks); a folder of albums (library.source albumFolder) has one per album instead, keyed `album:<id>`, whatever `by`",
+            "{by?: day|month|year (default: the sort's grouping; auto = day)} → [{key, label, start, count, photos}] date headers of the grid (`count` grid photos from `start`; `photos` with the ones in its collapsed stacks); a folder of albums (library.source albumFolder) has one per album instead, keyed `album:<id>`, whatever `by`; a filter of several people with peopleMatch any has one per combination of them (most of them first), keyed `people:<names in lower case, joined by +>` (`people:` for the photos showing none of them, labelled Others), whatever `by`",
             always,
             |s, p| {
                 if matches!(s.source, LibrarySource::AlbumFolder(_)) {
                     return Ok(serde_json::to_value(s.album_runs()).unwrap_or_default());
+                }
+                if let Some(runs) = s.people_runs() {
+                    return Ok(serde_json::to_value(runs).unwrap_or_default());
                 }
                 let by = match str_param(p, "by") {
                     Some(g) => GroupBy::parse(g).ok_or_else(|| bad("library.groups", "by must be auto|none|day|month|year"))?,
@@ -538,17 +610,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter Choices",
             [],
             None,
-            "{field: camera|format|person|place|keyword} → [{value, count, name?}] the values the filter can pick for `field` (`format`: the file formats, which no filter picks), each with how many of the library's photos have it (most first; keywords by name); a camera's `name` is the one to show (`Canon EOS R6` for the `value` `Canon Canon EOS R6`), `value` the one the filter takes",
+            "{field: camera|filmStock|format|person|place|keyword} → [{value, count, name?}] the values the filter can pick for `field` (`format`: the file formats, which no filter picks), each with how many of the library's photos have it (most first; keywords by name); a camera's `name` is the one to show (`Canon EOS R6` for the `value` `Canon Canon EOS R6`), `value` the one the filter takes",
             always,
             |s, p| {
                 let field = str_param(p, "field");
                 let values = match field {
                     Some("camera") => s.catalog.cameras(),
+                    Some("filmStock") => s.catalog.film_stocks(),
                     Some("format") => s.catalog.formats(),
                     Some("person") => s.catalog.people().into_iter().map(|p| (p.name, p.count)).collect(),
                     Some("place") => s.catalog.places(),
                     Some("keyword") => s.catalog.keywords(),
-                    _ => return Err(bad("library.facets", "field must be camera|format|person|place|keyword")),
+                    _ => return Err(bad("library.facets", "field must be camera|filmStock|format|person|place|keyword")),
                 };
                 let camera = field == Some("camera");
                 Ok(Value::Array(
@@ -563,6 +636,18 @@ pub fn specs() -> Vec<CommandSpec> {
                         })
                         .collect(),
                 ))
+            }
+        ),
+        cmd!(
+            query "catalog.filmStocks",
+            "Film Stocks",
+            [],
+            None,
+            "{} → {stocks: [{name, count}]} the film stocks the library's photos were shot on (photo.setMeta's filmStock), each with how many photos have it, most first; the filter's `filmStock` takes the name",
+            always,
+            |s, _| {
+                let stocks: Vec<Value> = s.catalog.film_stocks().into_iter().map(|(name, count)| json!({"name": name, "count": count})).collect();
+                Ok(json!({"stocks": stocks}))
             }
         ),
         // ---- selection
@@ -621,18 +706,21 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "library.devices", "Cameras and Cards", [], None, "{} → [{name, path (its DCIM folder), root}] — mounted volumes with a DCIM folder", always, |_, _| {
             Ok(serde_json::to_value(crate::devices::devices_now()).unwrap_or_default())
         }),
+        cmd!(query "library.smartImportPlan", "Smart Import Plan", [], None, "{files: [{id, captured?}], window: seconds (0 to a month), surround?: bool} → {files: [{id, album, delta: seconds to the album's nearest photo, count: its photos within the window}] (only the files with an album), albums: [{id, name, files}] (most files first), matched, unmatched}: where library.import's smart option would put each file: the regular album (not hidden, smart or the Quick Collection) whose photo is nearest it in capture time within the window, of two as near the one with more photos in the window; surround: only an album whose first and last photos are either side of it. Extra fields of a file (library.cameraFiles' own) are ignored", always, |s, p| {
+            crate::smart_import::plan(s, p)
+        }),
         cmd!(query "library.cameraFiles", "Camera Files", [], None, "{files: [{id, name, size, captured?, exifDated?, raw?, width?, height?}]} → {files: [the same, with day and existing (the library photo it already is, or null)]} — a camera's or card's files that a host reads itself (ImageCaptureCore), for its import review: the formats the library takes, newest day first", always, |s, p| {
             let files: Vec<crate::devices::CameraFile> =
                 serde_json::from_value(p.get("files").cloned().unwrap_or_else(|| json!([]))).map_err(|e| bad("library.cameraFiles", format!("files: {e}")))?;
             Ok(json!({"files": crate::devices::review(&s.catalog, files)}))
         }),
-        cmd!(query "photo.copyMetadata", "Copy Metadata", ["Photo", "Metadata"], Some("Cmd+Alt+Shift+C"), "{} — title, caption, copyright (notice, status, usage terms, info URL), creator, location and keywords of the active photo", has_active, |s, _| {
+        cmd!(query "photo.copyMetadata", "Copy Metadata", ["Photo", "Metadata"], Some("Cmd+Alt+Shift+C"), "{} — title, caption, copyright (notice, status, usage terms, info URL), creator, location, keywords and film stock of the active photo", has_active, |s, _| {
             let id = s.active().ok_or_else(|| bad("photo.copyMetadata", "no active photo"))?;
             let m = &s.catalog.photo(id).ok_or_else(|| bad("photo.copyMetadata", "no photo"))?.meta;
             let v = json!({"title": m.title, "caption": m.caption, "altText": m.alt_text, "extendedDescription": m.extended_description,
                 "copyright": m.copyright, "copyrightStatus": m.copyright_status.id(), "usageTerms": m.usage_terms, "copyrightUrl": m.copyright_url,
                 "creator": m.creator, "location": m.location, "city": m.city, "state": m.state, "country": m.country,
-                "keywords": m.keywords});
+                "keywords": m.keywords, "filmStock": m.film_stock()});
             s.meta_clipboard = Some(v.clone());
             Ok(v)
         }),
@@ -641,7 +729,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Metadata",
             ["Photo", "Metadata"],
             Some("Cmd+Alt+Shift+V"),
-            "{ids?, fields?: [title|caption|copyright|copyrightStatus|usageTerms|copyrightUrl|creator|location|keywords] (default: all copied)}",
+            "{ids?, fields?: [title|caption|copyright|copyrightStatus|usageTerms|copyrightUrl|creator|location|keywords|filmStock] (default: all copied)}",
             has_selection,
             |s, p| {
                 let c = "photo.pasteMetadata";
@@ -1031,7 +1119,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Info",
             [],
             None,
-            "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, location?, city?, state?, country?, gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..]}",
+            "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, location?, city?, state?, country?, gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..], camera?, lens? (text; a new camera replaces the file's camera details), focal?: mm, aperture?: f-number, shutter?: seconds, iso? (null clears), filmStock? (the film a scan was shot on, at most 200 characters; \"\" or null clears), captureTime?: {time, each?, shift?, hours?} (photo.setCaptureTime's change, in the same undo step)}",
             has_selection,
             |s, p| {
                 let strs =
@@ -1066,15 +1154,31 @@ pub fn specs() -> Vec<CommandSpec> {
                     .map(|k| lightcraft_catalog::keywords::clean(&k))
                     .filter_map(|k| s.catalog.check_keyword_name(&k).err().map(|e| (k, e.to_string())))
                     .collect();
+                let film = film_stock_param(p, "photo.setMeta")?;
+                let shot = crate::cmd::roll::shot_param(p, "photo.setMeta")?;
+                // (a capture-time change goes in the same undo step: a batch Edit Info is one)
+                let captured = match p.get("captureTime") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Object(ct)) => {
+                        let mut q = ct.clone();
+                        q.insert("ids".into(), json!(targets.iter().map(|id| id.0).collect::<Vec<_>>()));
+                        Some(crate::cmd::manage::capture_time_ops(s, &Value::Object(q), "photo.setMeta")?.0)
+                    }
+                    Some(_) => return Err(bad("photo.setMeta", "captureTime is {time, each?, shift?, hours?}, as photo.setCaptureTime takes")),
+                };
                 let mut ops = Vec::new();
                 for id in targets {
                     let Some(ph) = s.catalog.photo(id) else { continue };
                     let mut m = ph.meta.clone();
+                    crate::cmd::roll::set_shot(&mut m, &shot);
                     if let Some(g) = gps {
                         m.gps = g;
                     }
                     if let Some(st) = status {
                         m.copyright_status = st;
+                    }
+                    if let Some(f) = &film {
+                        m.set_film_stock(f);
                     }
                     for (k, field) in [
                         ("title", &mut m.title),
@@ -1126,6 +1230,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     ops.push(Op::SetMeta { id, meta: Box::new(m) });
                 }
                 let n = ops.len();
+                ops.extend(captured.unwrap_or_default());
                 s.commit("Edit Info", Op::Batch { ops })?;
                 // keywords just added become the Recent Keywords set
                 let added: Vec<String> = strs("addKeywords").unwrap_or_default().into_iter().chain(strs("keywords").unwrap_or_default()).collect();
@@ -1134,6 +1239,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 Ok(json!({"changed": n}))
             }
+        ),
+        cmd!(
+            query "photo.commonMeta",
+            "Shared Info",
+            [],
+            None,
+            "{ids?} → {count, common: {field: value}, mixed: [field], keywords: [{name, count}], anchorCaptured} what a batch Edit Info shows for the photos: each photo.setMeta field (title, caption, altText, creator, copyright, copyrightStatus, usageTerms, copyrightUrl, location, city, state, country, gps, camera, lens, focal, aperture, shutter: seconds, iso, filmStock) and `captured` in `common` when every photo has the same value (\"\" or null: none), in `mixed` when they differ; the keywords with how many of the photos have each, most first; anchorCaptured: the capture time photo.setCaptureTime's `time` moves (the active photo's, else the first's)",
+            always,
+            common_meta
         ),
         // ---- albums
         cmd!(
@@ -1155,7 +1269,21 @@ pub fn specs() -> Vec<CommandSpec> {
                 let cover = photos.first().copied();
                 s.commit(
                     if folder { "New Folder" } else { "New Album" },
-                    Op::AddAlbum { album: Album { id, name, parent, folder, photos, cover, smart: None, quick: false, order: None } },
+                    Op::AddAlbum {
+                        album: Album {
+                            id,
+                            name,
+                            parent,
+                            folder,
+                            photos,
+                            cover,
+                            smart: None,
+                            quick: false,
+                            order: None,
+                            hidden: false,
+                            left_out: false,
+                        },
+                    },
                 )?;
                 Ok(json!({"id": id.0, "skipped": skipped}))
             }
@@ -1297,6 +1425,24 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 Ok(json!({"count": s.catalog.album_count(id)}))
             }
+        ),
+        cmd!(
+            "album.setHidden",
+            "Hide Album",
+            [],
+            None,
+            "{id, hidden: bool} — hides an album or folder with everything in it (it shows under Hidden only, and the photos of its albums leave every other view, as hidden photos do), or puts it back where it was; one undo step. Not for a smart album (its photos follow its rules)",
+            always,
+            |s, p| set_album_veil(s, p, "album.setHidden", true)
+        ),
+        cmd!(
+            "album.setLeftOut",
+            "Leave Out of All Photos",
+            [],
+            None,
+            "{id, leftOut: bool} — leaves the photos of an album, or of every album in a folder, out of All Photos (the album stays in the sidebar and its photos in every other view), or shows them there again; one undo step. A photo in any album left out is out of All Photos, whatever other albums it is in. Not for a smart album",
+            always,
+            |s, p| set_album_veil(s, p, "album.setLeftOut", false)
         ),
         cmd!("album.rename", "Rename Album", [], None, "{id, name}", always, |s, p| {
             let id = album_param(p, "id", "album.rename")?;
@@ -1808,7 +1954,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Photos",
             ["File"],
             Some("Cmd+Shift+I"),
-            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source — only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`) — dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), backup?: folder (copy or move: each file the import copies or moves is also copied here, under the same folders and name as in the destination — a mirror of it — and verified like the main copy; a bad backup copy is removed and reported, a different file already at its place is left alone and reported; must be outside the destination and not contain it; a move keeps the original of a photo with no backup copy), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has — a duplicate, one restored from Recently Deleted, one joined from a browsed folder — is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], motions?: {still path: clip path} (Live Photos: each still's motion clip, kept with its photo in the library's Motion/ folder (moved with move, else copied; live.info), and with the library photo a duplicate still turns out to be when it has none), onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits — relinked to the file when its own is gone, skip = leave it there and say so, fresh = delete the trashed record and import the file as new)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), backups?: [{path, to}] (backup: the copy in the destination and its backup), backupFailed?: [{path, reason}] (backup: imported photos with no backup copy, and why), live?: photos that kept a motion clip, album?}",
+            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source — only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`) — dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), backup?: folder (copy or move: each file the import copies or moves is also copied here, under the same folders and name as in the destination — a mirror of it — and verified like the main copy; a bad backup copy is removed and reported, a different file already at its place is left alone and reported; must be outside the destination and not contain it; a move keeps the original of a photo with no backup copy), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, smart?: {window: seconds (0 to a month), surround?: bool, days?: {YYYY-MM-DD: albumId | null}} (each photo goes into the album whose photo is nearest it in capture time within the window (of two as near, the one with more photos in the window), among regular albums that aren't hidden, the Quick Collection or smart; surround: only an album whose first and last photos are either side of it; days: a day's photos go to that album instead, or with null to none; matched against the library as the import starts, see library.smartImportPlan; photos without a capture time or a match go to album / albumName), preset?: presetId, recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has — a duplicate, one restored from Recently Deleted, one joined from a browsed folder — is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], motions?: {still path: clip path} (Live Photos: each still's motion clip, kept with its photo in the library's Motion/ folder (moved with move, else copied; live.info), and with the library photo a duplicate still turns out to be when it has none), onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits — relinked to the file when its own is gone, skip = leave it there and say so, fresh = delete the trashed record and import the file as new)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), backups?: [{path, to}] (backup: the copy in the destination and its backup), backupFailed?: [{path, reason}] (backup: imported photos with no backup copy, and why), live?: photos that kept a motion clip, album?, smart?: {filed, albums: [albumId]}}",
             always,
             |s, p| {
                 let req = import_params(s, p)?;
@@ -1817,7 +1963,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let undo0 = s.undo.len();
                 let report = crate::import::import_with(s, &req.paths, &req.opts)?;
-                let report = import_batch_done(s, report, req.album, req.album_name.as_deref())?;
+                let report = import_batch_done(s, report, req.album, req.album_name.as_deref(), req.smart.as_ref())?;
                 // one undo step for the whole import
                 let ids_of = |k: &str| -> Vec<u64> { report[k].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default() };
                 let (imported, restored) = (ids_of("imported"), ids_of("restored"));
@@ -1914,4 +2060,31 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
     ]
+}
+
+/// `album.setHidden` (`hide`) and `album.setLeftOut`: one flag of an album or folder, as one undo step.
+fn set_album_veil(s: &mut crate::Session, p: &Value, c: &str, hide: bool) -> Result<Value> {
+    let id = album_param(p, "id", c)?;
+    let key = if hide { "hidden" } else { "leftOut" };
+    let on = p.get(key).and_then(Value::as_bool).ok_or_else(|| bad(c, format!("missing `{key}`: true or false")))?;
+    let a = s.catalog.album(id).ok_or_else(|| bad(c, "no such album"))?;
+    if a.is_smart() {
+        return Err(bad(c, "a smart album's photos follow its rules: hide or leave out a regular album or a folder"));
+    }
+    let (label, op) = match (hide, on, a.folder) {
+        (true, true, false) => ("Hide Album", Op::SetAlbumHidden { id, hidden: true }),
+        (true, true, true) => ("Hide Folder", Op::SetAlbumHidden { id, hidden: true }),
+        (true, false, false) => ("Unhide Album", Op::SetAlbumHidden { id, hidden: false }),
+        (true, false, true) => ("Unhide Folder", Op::SetAlbumHidden { id, hidden: false }),
+        (false, true, _) => ("Leave Out of All Photos", Op::SetAlbumLeftOut { id, left_out: true }),
+        (false, false, _) => ("Show in All Photos", Op::SetAlbumLeftOut { id, left_out: false }),
+    };
+    if (hide && a.hidden == on) || (!hide && a.left_out == on) {
+        return ok();
+    }
+    crate::cloud_sync::check_server_keeps_album_veils(s)?;
+    s.commit(label, op)?;
+    // an album hidden while it was shown, with Hidden locked, leaves the view
+    s.leave_hidden_views();
+    ok()
 }

@@ -3,14 +3,14 @@
 use std::collections::{HashMap, HashSet};
 
 use lightcraft_catalog::{Album, AlbumId, Photo, PhotoId};
-use lightcraft_develop::{CONTROLS, controls};
+use lightcraft_develop::controls;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, has_active};
 use crate::{LibrarySource, Session};
 
 pub fn photo_summary(p: &Photo) -> Value {
-    json!({
+    let mut v = json!({
         "id": p.id.0,
         "fileName": p.file_name,
         "format": p.format,
@@ -35,7 +35,12 @@ pub fn photo_summary(p: &Photo) -> Value {
         "copyName": p.copy_name,
         // an undecodable raw variant, shown and edited from its embedded JPEG: why
         "previewOnly": p.preview_only,
-    })
+    });
+    // the film a scan was shot on, only when set (few photos have one)
+    if !p.meta.film_stock().is_empty() {
+        v["filmStock"] = json!(p.meta.film_stock());
+    }
+    v
 }
 
 /// How deep [`album_json`] lists folders inside folders: a catalog that loops (an album inside
@@ -58,6 +63,16 @@ fn album_json(a: &Album, counts: &HashMap<AlbumId, usize>, cat: &lightcraft_cata
         "cover": a.cover.map(|c| c.0),
         "children": children,
     });
+    // (set on the album itself; `inHidden`: it or a folder above it is hidden, so it lists under Hidden only)
+    if a.hidden {
+        v["hidden"] = json!(true);
+    }
+    if a.left_out {
+        v["leftOut"] = json!(true);
+    }
+    if cat.album_in_hidden(a.id) {
+        v["inHidden"] = json!(true);
+    }
     if let Some(rules) = &a.smart {
         v["smart"] = json!(true);
         v["rules"] = serde_json::to_value(rules).unwrap_or_default();
@@ -166,9 +181,9 @@ fn describe_photo(s: &Session, p: &Photo, sensitive: &std::collections::HashSet<
     })
 }
 
-/// What a system index may show: library photos (not Local), not deleted, never hidden.
-fn describable(p: &Photo) -> bool {
-    p.visible()
+/// What a system index may show: library photos (not Local), not deleted, never hidden (itself or by an album).
+fn describable(cat: &lightcraft_catalog::Catalog, p: &Photo) -> bool {
+    cat.shows(p)
 }
 
 fn describe(s: &mut Session, p: &Value) -> crate::Result<Value> {
@@ -192,7 +207,7 @@ fn describe(s: &mut Session, p: &Value) -> crate::Result<Value> {
             .iter()
             .filter_map(Value::as_u64)
             .filter_map(|id| s.catalog.photo(PhotoId(id)))
-            .filter(|ph| describable(ph))
+            .filter(|ph| describable(&s.catalog, ph))
             .map(|ph| describe_photo(s, ph, &sensitive))
             .collect();
         return Ok(json!({"total": photos.len(), "revision": revision, "photos": photos}));
@@ -204,16 +219,16 @@ fn describe(s: &mut Session, p: &Value) -> crate::Result<Value> {
         if p.get("offset").is_some_and(|v| !v.is_null()) {
             return Err(bad(C, "`after` and `offset` are two ways to page: give one"));
         }
-        let page: Vec<_> = s.catalog.photos_after(PhotoId(after)).filter(|ph| describable(ph)).take(limit).collect();
+        let page: Vec<_> = s.catalog.photos_after(PhotoId(after)).filter(|ph| describable(&s.catalog, ph)).take(limit).collect();
         // a full page may have more after it; a short one is the end
         let next = if page.len() == limit { page.last().map(|ph| ph.id.0) } else { None };
         let photos: Vec<Value> = page.into_iter().map(|ph| describe_photo(s, ph, &sensitive)).collect();
         return Ok(json!({"revision": revision, "photos": photos, "next": next}));
     }
     let offset = pagination_usize(p.get("offset").and_then(Value::as_u64).unwrap_or(0));
-    let total = s.catalog.photos().filter(|ph| describable(ph)).count();
+    let total = s.catalog.photos().filter(|ph| describable(&s.catalog, ph)).count();
     let photos: Vec<Value> =
-        s.catalog.photos().filter(|ph| describable(ph)).skip(offset).take(limit).map(|ph| describe_photo(s, ph, &sensitive)).collect();
+        s.catalog.photos().filter(|ph| describable(&s.catalog, ph)).skip(offset).take(limit).map(|ph| describe_photo(s, ph, &sensitive)).collect();
     Ok(json!({"total": total, "revision": revision, "photos": photos}))
 }
 
@@ -276,7 +291,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         v["live"] = json!(true);
                     }
                     if let Some(st) = s.catalog.stack_of(p.id)
-                        && (stacks_on || s.catalog.stack_holds_copy(st))
+                        && (stacks_on || s.catalog.stack_of_copies(st))
                         && let Some(pos) = st.photos.iter().position(|x| *x == p.id)
                     {
                         v["stack"] = json!({"count": st.photos.len(), "position": pos, "collapsed": st.collapsed});
@@ -303,6 +318,20 @@ pub fn specs() -> Vec<CommandSpec> {
             }).collect::<crate::Result<Vec<_>>>()?;
             Ok(json!({"photos": photos}))
         }),
+        cmd!(query "catalog.aspects", "Photo Shapes", [], None,
+        "{} → {total, aspects}: the shape of every photo of the current view, in its order (`catalog.query`'s), for a grid that lays its rows out by them before their pages are read: `aspects` is base64 of one little-endian u16 a photo, its width over its height × 1000 (0 when not known)",
+        always, |s, _p| {
+            use base64::Engine as _;
+            let ids = s.visible_cloned();
+            let mut bytes = Vec::with_capacity(ids.len().saturating_mul(2));
+            for id in &ids {
+                let aspect = s.catalog.photo(*id).filter(|p| p.width > 0 && p.height > 0).map_or(0.0, |p| f64::from(p.width) / f64::from(p.height));
+                // (saturating: a panorama past 65:1 reads as 65)
+                let v = if aspect.is_finite() { (aspect * 1000.0).round().clamp(0.0, f64::from(u16::MAX)) as u16 } else { 0 };
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(json!({"total": ids.len(), "aspects": base64::engine::general_purpose::STANDARD.encode(bytes)}))
+        }),
         cmd!(query "catalog.position", "Photo Position", [], None,
         "{id: photoId} → {index: n | null}: where the photo is in the current view (its offset in `catalog.query`'s pages), null when the view does not show it; for a frontend that opens a photo before it has read the page that holds it",
         always, |s, p| {
@@ -327,16 +356,18 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |s, p| {
                 let sensitive = s.sensitive_photos().len();
-                let all: Vec<_> = s.catalog.photos().filter(|p| p.visible()).collect();
+                let all: Vec<_> = s.catalog.photos().filter(|p| s.catalog.shows(p)).collect();
                 let mut stats = json!({
                     "photos": all.len(),
+                    // (what All Photos shows: the photos of albums left out of it are not)
+                    "allPhotos": all.iter().filter(|p| !s.catalog.left_out(p)).count(),
                     "picks": all.iter().filter(|p| p.flag == lightcraft_catalog::Flag::Pick).count(),
                     "rejects": all.iter().filter(|p| p.flag == lightcraft_catalog::Flag::Reject).count(),
-                    "deleted": s.catalog.photos().filter(|p| p.deleted && (!p.hidden || s.hidden.showing())).count(),
+                    "deleted": s.catalog.photos().filter(|p| p.deleted && (!s.catalog.is_hidden(p) || s.hidden.showing())).count(),
                     // (how many photos the sensitive-content model flagged, here or on the server)
                     "sensitive": sensitive,
                     // (how many are hidden: only while Hidden is unlocked)
-                    "hidden": s.hidden.unlocked().then(|| s.catalog.photos().filter(|p| p.in_library() && p.hidden).count()),
+                    "hidden": s.hidden.unlocked().then(|| s.catalog.photos().filter(|p| p.in_library() && s.catalog.is_hidden(p)).count()),
                     "albums": s.catalog.albums().filter(|a| !a.folder).count(),
                 });
                 let flag = |name: &str| p.get(name).and_then(Value::as_bool) == Some(true);
@@ -593,10 +624,21 @@ pub fn specs() -> Vec<CommandSpec> {
                 }))
             }
         ),
-        cmd!(query "develop.controls", "List Develop Controls", [], None, "{section?, id?} — every slider with range, default and current value (of photo `id`, else the active photo); white balance as that photo shows it: Kelvin (the effective white for As Shot and presets) for a raw, `wb.tempRel` / `wb.tintRel` (−100…100, relative to the photo's own colour; `develop.set` takes them) for a rendered photo", always, |s, p| {
+        cmd!(query "develop.controls", "List Develop Controls", [], None, "{section?, id?, layer?: index} — every slider with range, default and current value (of photo `id`, else the active photo; with `layer`, that double exposure layer's: its own edits, else its photo's); white balance as that photo shows it: Kelvin (the effective white for As Shot and presets) for a raw, `wb.tempRel` / `wb.tintRel` (−100…100, relative to the photo's own colour; `develop.set` takes them) for a rendered photo", always, |s, p| {
             // a photo that is not the active one (a frontend drawing it without opening it); an id the library lacks is the active photo's
             let active = p.get("id").and_then(Value::as_u64).map(PhotoId).filter(|id| s.catalog.photo(*id).is_some()).or_else(|| s.active());
             let d = active.and_then(|id| s.develop_of(id)).unwrap_or_default();
+            // a double exposure's photo layer (card #452): its own edits for it, else its photo's in the library, white balance as its photo shows it
+            let (active, d) = match p.get("layer").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let l = v.as_u64().and_then(|i| usize::try_from(i).ok()).and_then(|i| d.exposure_layers.get(i)).filter(|l| l.is_photo());
+                    let l = l.ok_or_else(|| bad("develop.controls", "`layer` must be the index of a photo layer of the photo"))?;
+                    let lid = PhotoId(l.photo);
+                    let own = l.edits.as_ref().map(|e| std::sync::Arc::new((**e).clone()));
+                    (Some(lid).filter(|id| s.catalog.photo(*id).is_some()), own.or_else(|| s.develop_of(lid)).unwrap_or_default())
+                }
+                None => (active, d),
+            };
             let sec = p.get("section").and_then(|v| serde_json::from_value::<lightcraft_develop::Section>(v.clone()).ok());
             // white balance as this photo shows it (the egui app's Color group does the same)
             let photo = active.and_then(|id| s.catalog.photo(id));
@@ -608,40 +650,7 @@ pub fn specs() -> Vec<CommandSpec> {
             // (a raw's white balance sits back at the white the camera recorded, not at 6500 K / 0: the default a
             // reset, a detent and a double tap go to)
             let as_shot = (raw && photo.is_some()).then(|| active.map(|id| s.source_info(id))).flatten().map(|i| (i.as_shot_temp, i.as_shot_tint));
-            Ok(Value::Array(
-                CONTROLS
-                    .iter()
-                    .filter(|c| sec.is_none_or(|x| x == c.section))
-                    .map(|c| {
-                        let (spec, value) = match c.id {
-                            "wb.temp" if relative => (&controls::WB_TEMP_REL, if as_shot_rel { 0.0 } else { controls::kelvin_to_relative(d.wb.temp) }),
-                            "wb.tint" if relative => (&controls::WB_TINT_REL, if as_shot_rel { 0.0 } else { d.wb.tint.clamp(-100.0, 100.0) }),
-                            "wb.temp" => (c, effective.map_or(d.wb.temp, |e| e.0)),
-                            "wb.tint" => (c, effective.map_or(d.wb.tint, |e| e.1)),
-                            _ => (c, controls::get(&d, c.id).unwrap_or(c.default)),
-                        };
-                        let mut v = serde_json::to_value(spec).unwrap_or_default();
-                        v["value"] = json!(value);
-                        if let Some((temp, tint)) = as_shot {
-                            match c.id {
-                                "wb.temp" => v["default"] = json!(c.clamp(temp)),
-                                "wb.tint" => v["default"] = json!(c.clamp(tint)),
-                                _ => {}
-                            }
-                        }
-                        v
-                    })
-                    // indexed controls of the list elements that exist (`pointColor.0.hueShift`, …)
-                    .chain(controls::indexed_instances(&d).into_iter().filter(|(_, c)| sec.is_none_or(|x| x == c.section)).map(|(id, c)| {
-                        let mut v = serde_json::to_value(c).unwrap_or_default();
-                        v["value"] = json!(controls::get(&d, &id));
-                        // (what a reset puts back: a film effect's slider starts where its kind does)
-                        v["default"] = json!(controls::default_in(&d, &id).unwrap_or(c.default));
-                        v["id"] = json!(id);
-                        v
-                    }))
-                    .collect(),
-            ))
+            Ok(Value::Array(controls::listed(&d, sec, controls::WbShown { relative, as_shot_rel, effective, as_shot })))
         }),
         cmd!(query "presets.list", "List Presets", [], None, "{} → [{id, name, group, favorite, builtin (built-in or the sync server's: not editable), hidden (the preset itself, `preset.hide`), look?: the app pack profile it sets (`lut:pack-…`), absent?: true when that look's table is not on this device (`pack.set` `absent`)}]", always, |s, _| {
             // (an app pack's presets are never hidden: what a server or another device hides doesn't reach them)
@@ -711,11 +720,12 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(Value::Array(all))
         }),
         cmd!(query "profiles.menu", "Profile Menu", [], None, "{} — favourites, recent (newest first) and groups", always, |s, _| Ok(s.profile_menu())),
-        cmd!(query "history.list", "List History", [], None, "{id?} — returns {history: labels oldest first, cursor: index of the step the settings are at (later steps can be returned to), versions}", has_active, |s, p| {
+        cmd!(query "history.list", "List History", [], None, "{id?} — returns {history: labels oldest first, times: when each step was made (UTC, no zone; null for a step from before steps kept a time), cursor: index of the step the settings are at (later steps can be returned to), versions}", has_active, |s, p| {
             let id = photo_arg(s, p, "history.list")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("history.list", "no such photo"))?;
             Ok(json!({
                 "history": ph.history.iter().map(|h| h.label.clone()).collect::<Vec<_>>(),
+                "times": ph.history.iter().map(|h| h.at.clone()).collect::<Vec<_>>(),
                 "cursor": ph.history_index(),
                 "versions": ph.versions.iter().map(|v| json!({"name": v.name, "created": v.created})).collect::<Vec<_>>(),
             }))

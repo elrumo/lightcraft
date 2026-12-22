@@ -26,6 +26,14 @@ fn counts(p: &Photo) -> bool {
     p.in_library() && p.copy_of.is_none()
 }
 
+/// The file a photo's original is (on this device: not a synced photo's placeholder path), `null` for none.
+fn file_path(p: &Photo) -> Value {
+    match &p.source {
+        Source::File { path } if !path.starts_with(lightcraft_catalog::sync::PATH_PREFIX) => json!(path),
+        _ => Value::Null,
+    }
+}
+
 /// `{total: {count, bytes}, byKind: {image, raw, video: {count, bytes}}, largest: [summary + inPhotos]}`,
 /// the `limit` biggest first after the first `offset` (ties by id, so the list doesn't shuffle between calls).
 pub fn storage(cat: &Catalog, limit: usize, offset: usize, kind: Option<&str>) -> Value {
@@ -52,10 +60,7 @@ pub fn storage(cat: &Catalog, limit: usize, offset: usize, kind: Option<&str>) -
             // an original that stays in Apple Photos: this file is a copy, and replacing it is Apple Photos' business
             v["inPhotos"] = json!(p.origin.as_ref().is_some_and(|o| o.kind == OriginKind::Photos));
             // where the original is (a file on this device), for a frontend that replaces it with a smaller one
-            v["path"] = match &p.source {
-                Source::File { path } if !path.starts_with(lightcraft_catalog::sync::PATH_PREFIX) => json!(path),
-                _ => Value::Null,
-            };
+            v["path"] = file_path(p);
             v
         })
         .collect();
@@ -83,20 +88,37 @@ fn candidate(p: &Photo) -> Option<&str> {
     p.content_hash.as_deref().filter(|h| !h.is_empty() && !h.contains(':'))
 }
 
-/// Which of a group to keep: edited first, then the better rating, a pick, and the older photo.
+/// Which of a group to keep: an edited photo first (of several, the one edited last), then the better rating, a pick,
+/// and the older photo.
 fn keeper(group: &[&Photo]) -> PhotoId {
-    group.iter().max_by_key(|p| (p.is_edited(), p.rating, p.flag == Flag::Pick, std::cmp::Reverse(p.id.0))).map_or(PhotoId(0), |p| p.id)
+    group
+        .iter()
+        .max_by_key(|p| {
+            let edited = p.is_edited();
+            // ponytail: edit times compare as text, right while every writer stamps the clock's `YYYY-MM-DDTHH:MM:SS`
+            (edited, p.edited.clone().filter(|_| edited), p.rating, p.flag == Flag::Pick, std::cmp::Reverse(p.id.0))
+        })
+        .map_or(PhotoId(0), |p| p.id)
 }
 
 /// `{groups: [{hash, keep, bytes, reclaimable, photos}], groupCount, extraCopies, reclaimable}`: library photos whose
 /// files have the same content hash, the groups that would free the most first. `bytes` is what each copy takes and
-/// `reclaimable` counts every copy but the one to keep. Photos hashed by different algorithms (a library from before the
-/// content hash changed) are not matched: a file's hash is whatever the library stored for it.
+/// `reclaimable` counts every copy but the one to keep. Each photo is its summary with `path` (its file) and `albums`
+/// (the names of the regular albums it is in, which the kept photo joins when the group is merged). Photos hashed by
+/// different algorithms (a library from before the content hash changed) are not matched: a file's hash is whatever the
+/// library stored for it.
 pub fn duplicates(cat: &Catalog, limit: usize) -> Value {
     let mut by_hash: HashMap<&str, Vec<&Photo>> = HashMap::new();
     for p in cat.photos() {
         if let Some(h) = candidate(p) {
             by_hash.entry(h).or_default().push(p);
+        }
+    }
+    // the regular albums each photo is in (smart albums and folders list no photos of their own)
+    let mut albums: HashMap<PhotoId, Vec<&str>> = HashMap::new();
+    for a in cat.albums().filter(|a| !a.is_smart() && !a.folder) {
+        for id in &a.photos {
+            albums.entry(*id).or_default().push(&a.name);
         }
     }
     // (reclaimable bytes, copies, group)
@@ -108,7 +130,15 @@ pub fn duplicates(cat: &Catalog, limit: usize) -> Value {
             let keep = keeper(&g);
             let each = g.iter().map(|p| p.file_size).max().unwrap_or(0);
             let reclaim = g.iter().filter(|p| p.id != keep).fold(0u64, |a, p| a.saturating_add(p.file_size));
-            let photos: Vec<Value> = g.iter().map(|p| photo_summary(p)).collect();
+            let photos: Vec<Value> = g
+                .iter()
+                .map(|p| {
+                    let mut v = photo_summary(p);
+                    v["path"] = file_path(p);
+                    v["albums"] = json!(albums.get(&p.id).map_or(&[][..], Vec::as_slice));
+                    v
+                })
+                .collect();
             (reclaim, g.len() as u64 - 1, json!({"hash": hash, "keep": keep.0, "bytes": each, "reclaimable": reclaim, "photos": photos}))
         })
         .collect();
@@ -126,9 +156,9 @@ pub fn duplicates(cat: &Catalog, limit: usize) -> Value {
 }
 
 /// `library.mergeDuplicates`: the copies `ids` go to Recently Deleted and the photo `id` takes their place: it joins the
-/// albums they were in and keeps the best rating among them. One undo step. Every copy must have the same stored content
-/// hash as the kept photo (a call that names an unrelated photo is refused and nothing changes). The files stay where
-/// they are, as with any deletion from the library.
+/// albums they were in, becomes the cover where a copy was, and keeps the best rating among them. One undo step. Every
+/// copy must have the same stored content hash as the kept photo (a call that names an unrelated photo is refused and
+/// nothing changes). The files stay where they are, as with any deletion from the library.
 fn merge(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.mergeDuplicates";
     let keep = super::photo_id(p, C)?.ok_or_else(|| bad(C, "missing `id`, the photo to keep"))?;
@@ -156,19 +186,26 @@ fn merge(s: &mut Session, p: &Value) -> Result<Value> {
     if rating != kept_rating {
         ops.push(Op::SetRating { id: keep, rating });
     }
-    // the kept photo joins the regular albums its copies were in
+    // the kept photo joins the regular albums its copies were in, and is the cover where a copy was
     let mut joined = 0usize;
     let mut albums: Vec<_> = copies.iter().flat_map(|c| s.catalog.albums_of(*c)).collect();
     albums.sort_by_key(|a| a.0);
     albums.dedup();
     for id in albums {
         let Some(al) = s.catalog.album(id) else { continue };
-        if al.is_smart() || al.folder || al.photos.contains(&keep) {
+        if al.is_smart() || al.folder {
+            continue;
+        }
+        let was_copy = al.cover.is_some_and(|c| copies.contains(&c));
+        if al.photos.contains(&keep) {
+            if was_copy {
+                ops.push(Op::SetAlbumCover { id, cover: Some(keep) });
+            }
             continue;
         }
         let mut photos = al.photos.clone();
         photos.push(keep);
-        let cover = al.cover.or(photos.first().copied());
+        let cover = if was_copy { Some(keep) } else { al.cover.or(photos.first().copied()) };
         ops.push(Op::SetAlbumPhotos { id, photos });
         ops.push(Op::SetAlbumCover { id, cover });
         joined += 1;
@@ -189,7 +226,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(storage(&s.catalog, limit, offset, super::str_param(p, "kind")))
         }),
         cmd!(query "library.findDuplicates", "Find Duplicates", [], None,
-        "{limit?: 200 (at most 1000 groups)} → {groups: [{hash, keep, bytes, reclaimable, photos: [photo summary]}], groupCount, extraCopies, reclaimable} — library photos whose files have the same content hash (copies made with Duplicate, virtual copies, Recently Deleted and photos kept in Apple Photos are left out); `keep` is the photo to keep: edited first, then rating, pick, older",
+        "{limit?: 200 (at most 1000 groups)} → {groups: [{hash, keep, bytes, reclaimable, photos: [photo summary + path + albums]}], groupCount, extraCopies, reclaimable} — library photos whose files have the same content hash (copies made with Duplicate, virtual copies, Recently Deleted and photos kept in Apple Photos are left out); `keep` is the photo to keep: edited first (the one edited last), then rating, pick, older; `albums` names the regular albums a photo is in",
         always, |s: &mut Session, p: &Value| -> Result<Value> {
             let limit = p.get("limit").and_then(Value::as_u64).map_or(DEFAULT_GROUPS, |n| usize::try_from(n).unwrap_or(MOST_GROUPS));
             Ok(duplicates(&s.catalog, limit))
@@ -199,7 +236,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge Duplicates",
             [],
             None,
-            "{id: photoToKeep, ids: [exact copies]} → {removed, albumsJoined, rating} — moves the copies to Recently Deleted (the files stay), adds the kept photo to their albums and gives it their best rating; every copy must have the kept photo's content hash",
+            "{id: photoToKeep, ids: [exact copies]} → {removed, albumsJoined, rating} — moves the copies to Recently Deleted (the files stay), adds the kept photo to their albums (it becomes the cover where a copy was) and gives it their best rating; every copy must have the kept photo's content hash",
             always,
             merge
         ),
@@ -287,6 +324,32 @@ mod tests {
     }
 
     #[test]
+    fn the_copy_edited_last_is_kept_and_each_copy_says_where_it_is_and_its_albums() {
+        let mut s = Session::new();
+        hashed(&mut s, 1, "aa", 5);
+        hashed(&mut s, 2, "aa", 0);
+        hashed(&mut s, 3, "aa", 0);
+        hashed(&mut s, 4, "aa", 0);
+        // 1 has the best rating but no edit; 2, 3 and 4 are edited, 3 last (4 carries an edit time but its settings
+        // are back at the defaults, so it is not edited)
+        for (id, at, exposure) in [(2, "2026-12-01T10:00:00", 1.0), (3, "2026-12-05T10:00:00", 0.5), (4, "2026-12-09T10:00:00", 0.0)] {
+            let mut d = (*s.catalog.photo(PhotoId(id)).unwrap().develop).clone();
+            d.light.exposure = exposure;
+            let settings = std::sync::Arc::new(d);
+            s.catalog.apply(Op::SetDevelop { id: PhotoId(id), settings, label: "Exposure".into(), edited: Some(at.into()) }).unwrap();
+        }
+        let trip = s.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("album.addPhotos", &json!({"id": trip, "ids": [1, 2]})).unwrap();
+        let group = &duplicates(&s.catalog, 10)["groups"][0];
+        assert_eq!(group["keep"], json!(3), "edited beats a better rating, and of the edited the one edited last");
+        let photos = group["photos"].as_array().unwrap();
+        assert_eq!(photos[0]["path"], json!("/lc-storage/1"), "the file each copy is");
+        assert_eq!(photos[0]["albums"], json!(["Trip"]));
+        assert_eq!(photos[2]["albums"], json!([]), "in no album");
+        assert_eq!(photos.iter().map(|p| p["edited"].clone()).collect::<Vec<_>>(), [json!(false), json!(true), json!(true), json!(false)]);
+    }
+
+    #[test]
     fn a_copy_made_on_purpose_and_a_deleted_photo_are_not_duplicates() {
         let mut s = Session::new();
         hashed(&mut s, 1, "aa", 0);
@@ -312,6 +375,27 @@ mod tests {
         s.execute("edit.undo", &json!({})).unwrap();
         assert!(!s.catalog.photo(PhotoId(2)).unwrap().deleted);
         assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().rating, 0);
+    }
+
+    #[test]
+    fn the_kept_photo_becomes_the_cover_where_a_copy_was() {
+        let mut s = Session::new();
+        hashed(&mut s, 1, "aa", 0);
+        hashed(&mut s, 2, "aa", 0);
+        hashed(&mut s, 3, "bb", 0);
+        let album = |s: &mut Session, name: &str, ids: Value| {
+            let id = s.execute("album.create", &json!({ "name": name })).unwrap()["id"].as_u64().unwrap();
+            s.execute("album.addPhotos", &json!({"id": id, "ids": ids})).unwrap();
+            lightcraft_catalog::AlbumId(id)
+        };
+        // the copy is the cover: of an album the kept photo joins, of one it is in already, and of neither
+        let (trip, both, other) = (album(&mut s, "Trip", json!([2])), album(&mut s, "Both", json!([2, 1])), album(&mut s, "Other", json!([3, 2])));
+        let cover = |s: &Session, a| s.catalog.album(a).unwrap().cover;
+        assert_eq!((cover(&s, trip), cover(&s, both), cover(&s, other)), (Some(PhotoId(2)), Some(PhotoId(2)), Some(PhotoId(3))));
+        s.execute("library.mergeDuplicates", &json!({"id": 1, "ids": [2]})).unwrap();
+        assert_eq!((cover(&s, trip), cover(&s, both), cover(&s, other)), (Some(PhotoId(1)), Some(PhotoId(1)), Some(PhotoId(3))));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((cover(&s, trip), cover(&s, both)), (Some(PhotoId(2)), Some(PhotoId(2))));
     }
 
     #[test]

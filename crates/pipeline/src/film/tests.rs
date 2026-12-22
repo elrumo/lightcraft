@@ -382,3 +382,275 @@ fn a_photo_with_only_gallery_effects_has_nothing_for_the_film_pass_to_draw() {
     s.film.layers.push(FilmLayer::new(3, FilmKind::Dust, 3));
     assert!(Setup::new(&s, 0, OutputSpace::Srgb, true).is_some());
 }
+
+// ---------- a clip's own kinds (`FilmKind::CLIP`)
+
+/// `s` drawn over `px` (`w × h`) as a clip's picture `t` seconds in.
+fn on_clip(s: &DevelopSettings, mut px: Vec<[f32; 3]>, w: usize, h: usize, t: f64) -> Vec<[f32; 3]> {
+    if let Some(f) = Setup::new_at(s, 0, Some(t), OutputSpace::Srgb, true) {
+        f.apply_linear(&mut px, w, h, [0, 0], [w, h]);
+    }
+    px
+}
+
+/// Settings with one layer of `kind`, its starting values changed by `set`.
+fn clip_layer(kind: FilmKind, seed: u32, set: impl FnOnce(&mut FilmLayer)) -> DevelopSettings {
+    let mut s = DevelopSettings::default();
+    let mut l = FilmLayer::new(1, kind, seed);
+    set(&mut l);
+    s.film.layers.push(l);
+    s
+}
+
+#[test]
+fn a_clips_kinds_draw_on_a_clips_pictures_only() {
+    for kind in FilmKind::CLIP {
+        let s = clip_layer(kind, 5, |_| {});
+        let at = |s: &DevelopSettings, t| Setup::new_at(s, 0, t, OutputSpace::Srgb, true);
+        assert!(Setup::new(&s, 0, OutputSpace::Srgb, true).is_none() && at(&s, None).is_none(), "{kind:?}: a photo draws none");
+        assert!(at(&s, Some(1.0)).is_some(), "{kind:?}: a clip's picture does");
+        assert!(at(&s, Some(f64::NAN)).is_none() && at(&s, Some(f64::INFINITY)).is_none(), "{kind:?}: a time that is not one draws none");
+        let mut off = s.clone();
+        off.disabled_sections.push("film".into());
+        assert!(at(&off, Some(1.0)).is_none(), "{kind:?}: the Film eye switches it off");
+        let mut hidden = s.clone();
+        hidden.film.layers[0].visible = false;
+        assert!(at(&hidden, Some(1.0)).is_none(), "{kind:?}: a hidden layer draws nothing");
+        let mut none = s.clone();
+        none.film.layers[0].amount = 0.0;
+        assert!(at(&none, Some(1.0)).is_none(), "{kind:?}: at no amount, nothing");
+    }
+    // a photo with marks, a frame and a clip's kinds draws exactly what it drew without the clip's kinds
+    let mut s = with(&[(FilmKind::Dust, 3)], FilmFrame::Strip);
+    let before = draw(&s, 7, 96, 64);
+    for (i, kind) in FilmKind::CLIP.into_iter().take(7).enumerate() {
+        s.film.layers.push(FilmLayer::new(10 + i as u32, kind, 4));
+    }
+    assert_eq!(draw(&s, 7, 96, 64), before);
+}
+
+#[test]
+fn a_clips_wander_is_bounded_smooth_and_holds_hostile_times() {
+    for t in [0.0, 0.3, 1.0, 7.77, 1e9] {
+        for jitter in [0.0, 0.4, 1.0] {
+            assert!(clip_wander(3, t, 5.0, jitter).abs() <= 1.0, "{t} {jitter}");
+        }
+    }
+    assert_eq!(clip_wander(3, f64::INFINITY, 5.0, 2.0), clip_wander(3, 0.0, 5.0, 1.0));
+    assert!(clip_wander(3, 1.0, f64::NAN, f64::NAN).is_finite());
+    // smooth without jitter, a jump each picture with it
+    assert!((clip_wander(3, 1.0, 2.0, 0.0) - clip_wander(3, 1.001, 2.0, 0.0)).abs() < 0.01);
+    assert_ne!(clip_wander(3, 1.0, 2.0, 1.0), clip_wander(3, 1.0 + 1.0 / 30.0, 2.0, 1.0));
+}
+
+#[test]
+fn the_gate_weaves_the_picture_from_picture_to_picture_and_hides_its_edges() {
+    let (w, h) = (96, 64);
+    let ramp: Vec<[f32; 3]> = (0..w * h).map(|i| [0.1 + 0.6 * (i % w) as f32 / w as f32 + 0.2 * (i / w) as f32 / h as f32; 3]).collect();
+    let s = clip_layer(FilmKind::Weave, 3, |l| {
+        l.amount = 100.0;
+        l.texture = 0.0;
+    });
+    let (a, b) = (on_clip(&s, ramp.clone(), w, h, 1.0), on_clip(&s, ramp.clone(), w, h, 1.37));
+    assert_ne!(a, ramp, "the picture moves");
+    assert_ne!(a, b, "each picture has its own place");
+    assert_eq!(a, on_clip(&s, ramp.clone(), w, h, 1.0), "the same picture has the same one");
+    // (enlarged just enough that no edge shows: every pixel is the picture's)
+    assert!(a.iter().all(|c| (0.1 - 1e-4..=0.9 + 1e-4).contains(&c[0])));
+    // at most 0.4 % of the long edge across and 0.6 % along
+    for t in [0.0, 0.5, 3.3, 100.0] {
+        let [x, y, reach] = Clip::new(&s, t).unwrap().weave.unwrap();
+        assert!(x.abs() <= 0.004 && y.abs() <= 0.006 && (reach - 0.006).abs() < 1e-12, "{t}: {x} {y}");
+    }
+    assert!(Setup::new_at(&s, 0, Some(1.0), OutputSpace::Srgb, true).unwrap().needs_whole());
+}
+
+#[test]
+fn flicker_moves_the_exposure_by_the_pictures_time_within_half_a_stop() {
+    let s = clip_layer(FilmKind::Flicker, 9, |l| {
+        l.amount = 100.0;
+        l.color = 0.0;
+    });
+    let grey = vec![GREY; 16 * 8];
+    let at = |s: &DevelopSettings, t| on_clip(s, grey.clone(), 16, 8, t)[37];
+    let seen: Vec<f32> = [0.1, 0.45, 0.8, 1.15].map(|t| at(&s, t)[1]).to_vec();
+    assert!(seen.iter().all(|v| (GREY[1] * 0.70..=GREY[1] * 1.42).contains(v)), "{seen:?}");
+    assert!(seen.windows(2).all(|p| p[0] != p[1]), "{seen:?}");
+    let c = at(&s, 0.45);
+    assert!(c[0] == c[1] && c[1] == c[2], "the same light in every colour: {c:?}");
+    let mut colours = s.clone();
+    colours.film.layers[0].color = 100.0;
+    let c = at(&colours, 0.45);
+    assert!(c[0] != c[1] || c[1] != c[2], "each colour its own: {c:?}");
+    assert!(!Setup::new_at(&s, 0, Some(1.0), OutputSpace::Srgb, true).unwrap().needs_whole(), "drawn pixel by pixel");
+}
+
+#[test]
+fn halation_glows_red_round_bright_light_and_leaves_the_rest() {
+    let (w, h) = (96, 64);
+    let mut px = vec![[0.02f32; 3]; w * h];
+    for y in 28..36 {
+        for x in 44..52 {
+            px[y * w + x] = [4.0; 3];
+        }
+    }
+    let s = clip_layer(FilmKind::Halation, 1, |l| {
+        l.amount = 100.0;
+        l.size = 100.0;
+    });
+    let out = on_clip(&s, px.clone(), w, h, 1.0);
+    let near = out[32 * w + 53];
+    assert!(near[0] > 0.07 && near[0] > near[1] && near[1] > near[2], "{near:?}");
+    assert!((out[2 * w + 2][0] - 0.02).abs() < 1e-3, "far off, the dark is left: {:?}", out[2 * w + 2]);
+    // light under the threshold makes none
+    let dim = on_clip(&s, vec![[0.3; 3]; w * h], w, h, 1.0);
+    assert!(dim.iter().all(|c| (c[0] - 0.3).abs() < 1e-5), "{:?}", dim[0]);
+}
+
+#[test]
+fn a_faded_print_lifts_its_blacks_loses_colour_and_takes_a_cast() {
+    let s = clip_layer(FilmKind::Fade, 1, |l| {
+        l.amount = 100.0;
+        l.color = 0.0;
+        l.tone = 100.0;
+        l.texture = 100.0;
+    });
+    let px = vec![[0.0; 3], [0.3, 0.1, 0.05]];
+    let out = on_clip(&s, px.clone(), 2, 1, 1.0);
+    assert!(out[0][0] > 0.03 && out[0][0] == out[0][1], "blacks lifted: {:?}", out[0]);
+    let spread = |c: [f32; 3]| (c[0] - c[2]) / luma(c);
+    assert!(spread(out[1]) < spread(px[1]) * 0.7, "{:?}", out[1]);
+    let mut warm = s.clone();
+    warm.film.layers[0].color = -100.0;
+    let black = on_clip(&warm, px, 2, 1, 1.0)[0];
+    assert!(black[0] > black[2] && black[2] > black[1], "toward magenta red: {black:?}");
+}
+
+#[test]
+fn bleach_bypass_takes_colour_out_and_adds_contrast_round_a_middle_grey() {
+    let s = clip_layer(FilmKind::Bleach, 1, |l| {
+        l.amount = 100.0;
+        l.texture = 100.0;
+    });
+    let px = vec![[0.18; 3], [0.6; 3], [0.05; 3], [0.3, 0.1, 0.05]];
+    let out = on_clip(&s, px.clone(), 4, 1, 1.0);
+    assert!((out[0][0] - 0.18).abs() < 1e-5, "{:?}", out[0]);
+    assert!(out[1][0] > 0.6 && out[2][0] < 0.05, "{:?} {:?}", out[1], out[2]);
+    let spread = |c: [f32; 3]| (c[0] - c[2]) / luma(c);
+    assert!(spread(out[3]) < spread(px[3]) * 0.85, "{:?}", out[3]);
+}
+
+#[test]
+fn a_breathing_vignette_darkens_the_corners_and_moves_with_time() {
+    let (w, h) = (64, 48);
+    let s = clip_layer(FilmKind::Breathe, 2, |l| {
+        l.amount = 100.0;
+        l.size = 100.0;
+        l.texture = 100.0;
+    });
+    let a = on_clip(&s, vec![GREY; w * h], w, h, 0.3);
+    assert!((a[(h / 2) * w + w / 2][0] - GREY[0]).abs() < 1e-6 && a[0][0] < GREY[0] * 0.7, "{:?} {:?}", a[(h / 2) * w + w / 2], a[0]);
+    let b = on_clip(&s, vec![GREY; w * h], w, h, 1.6);
+    assert_ne!(a[12 * w + 16], b[12 * w + 16], "it breathes");
+}
+
+#[test]
+fn a_letterbox_puts_black_bars_to_its_ratio() {
+    let (w, h) = (192, 108);
+    let s = clip_layer(FilmKind::Letterbox, 0, |_| {});
+    let out = on_clip(&s, vec![GREY; w * h], w, h, 0.5);
+    // 2.39:1 keeps 192 / 2.39 = 80.3 of the 108 rows: bars of 13.8 rows top and bottom
+    for (y, bar) in [(2, true), (13, true), (14, false), (54, false), (93, false), (94, true), (105, true)] {
+        assert_eq!(out[y * w + 96] == [0.0; 3], bar, "row {y}: {:?}", out[y * w + 96]);
+    }
+    // 1.33:1 on a wide picture: bars at the sides; half the amount, half dark
+    let mut square = s.clone();
+    square.film.layers[0].size = 16.5;
+    square.film.layers[0].amount = 50.0;
+    let out = on_clip(&square, vec![GREY; w * h], w, h, 0.5);
+    assert_eq!((out[54 * w + 2], out[54 * w + 96]), ([GREY[0] * 0.5; 3], GREY));
+}
+
+#[test]
+fn each_film_gauge_frames_the_picture_with_its_perforations_and_base() {
+    let (w, h) = (384, 216);
+    for kind in [FilmKind::Gauge8, FilmKind::Gauge16, FilmKind::Gauge35, FilmKind::Gauge70] {
+        let s = clip_layer(kind, 5, |l| {
+            l.size = 50.0;
+            l.tone = -100.0;
+            l.texture = 0.0;
+            l.fibres = 0.0;
+        });
+        let out = on_clip(&s, vec![GREY; w * h], w, h, 0.5);
+        let g = Gauge::of(kind).unwrap();
+        // (at Size 50 the film is as wide as the picture)
+        let scale = w as f64 / g.film_w;
+        let at = |mm: f64, along: f64| {
+            let (x, y) = ((mm - g.film_w / 2.0) * scale + w as f64 / 2.0, along * scale + h as f64 / 2.0);
+            out[y as usize * w + x as usize]
+        };
+        assert!((at(g.image_x, 0.0)[1] - GREY[1]).abs() < 0.02 * GREY[1], "{kind:?}: the picture in its window {:?}", at(g.image_x, 0.0));
+        // the perforation nearest the frame's centre shows the light; the print's base beside it is dark
+        let along = g.perf_phase - g.perf_step * (g.perf_phase / g.perf_step).round();
+        assert!(at(g.perf_left + g.perf_w / 2.0, along)[1] > 0.8, "{kind:?}: {:?}", at(g.perf_left + g.perf_w / 2.0, along));
+        if let Some(right) = g.perf_right {
+            assert!(at(right + g.perf_w / 2.0, along)[1] > 0.8, "{kind:?}: the right row");
+        }
+        assert!(at(g.perf_left / 2.0, 0.0)[1] < 0.05, "{kind:?}: the base {:?}", at(g.perf_left / 2.0, 0.0));
+        // a negative's base is orange
+        let mut negative = s.clone();
+        negative.film.layers[0].tone = 100.0;
+        let base =
+            on_clip(&negative, vec![GREY; w * h], w, h, 0.5)[(h / 2) * w + ((g.perf_left / 2.0 - g.film_w / 2.0) * scale + w as f64 / 2.0) as usize];
+        assert!(base[0] > 0.5 && base[0] > base[1] && base[1] > base[2], "{kind:?}: {base:?}");
+        // at Size 100 the film is narrower than the picture: past it, the dark round it
+        let mut narrow = s.clone();
+        narrow.film.layers[0].size = 100.0;
+        assert!(on_clip(&narrow, vec![GREY; w * h], w, h, 0.5)[(h / 2) * w + 1][1] < 0.01, "{kind:?}");
+    }
+}
+
+#[test]
+fn a_gauges_edge_markings_come_with_fibres() {
+    let (w, h) = (384, 216);
+    let inked = |fibres: f64| {
+        let s = clip_layer(FilmKind::Gauge35, 5, |l| {
+            l.size = 50.0;
+            l.fibres = fibres;
+        });
+        let out = on_clip(&s, vec![GREY; w * h], w, h, 0.5);
+        // the margin past the right perforations (they end at 33 mm of the 35), clear of their light
+        let x0 = (33.3 / 35.0 * w as f64) as usize;
+        out.chunks(w).map(|row| row.iter().skip(x0).filter(|c| luma(**c) > 0.1).count()).sum::<usize>()
+    };
+    assert_eq!(inked(0.0), 0);
+    assert!(inked(100.0) > 20, "{}", inked(100.0));
+}
+
+#[test]
+fn a_clips_kinds_draw_the_same_at_any_size_and_in_a_window() {
+    let mut s = clip_layer(FilmKind::Gauge35, 5, |l| l.size = 30.0);
+    for (i, kind) in [FilmKind::Letterbox, FilmKind::Breathe, FilmKind::Halation].into_iter().enumerate() {
+        s.film.layers.push(FilmLayer::new(2 + i as u32, kind, 6));
+    }
+    let picture = |w: usize, h: usize| (0..w * h).map(|i| [0.1 + 0.8 * (i % w) as f32 / w as f32; 3]).collect::<Vec<_>>();
+    let small = on_clip(&s, picture(96, 54), 96, 54, 0.5);
+    let big = halve(&on_clip(&s, picture(192, 108), 192, 108, 0.5), 192, 108);
+    for (x0, y0) in [(0, 0), (48, 0), (0, 27), (48, 27)] {
+        let (a, b) = (mean_luma(&small, 96, x0, y0, x0 + 48, y0 + 27), mean_luma(&big, 96, x0, y0, x0 + 48, y0 + 27));
+        assert!((a - b).abs() < 0.03 * a.max(b), "{x0},{y0}: {a} {b}");
+    }
+    // the picture's pass alone draws a window as the whole does
+    let mut pass = clip_layer(FilmKind::Letterbox, 0, |_| {});
+    pass.film.layers.push(FilmLayer::new(2, FilmKind::Breathe, 7));
+    let (w, h) = (96, 54);
+    let whole = on_clip(&pass, picture(w, h), w, h, 0.5);
+    let f = Setup::new_at(&pass, 0, Some(0.5), OutputSpace::Srgb, true).unwrap();
+    assert!(!f.needs_whole());
+    let (x0, y0, ww, wh) = (30, 4, 40, 30);
+    let mut win: Vec<[f32; 3]> = (0..ww * wh).map(|i| picture(w, h)[(y0 + i / ww) * w + x0 + i % ww]).collect();
+    f.apply_linear(&mut win, ww, wh, [x0, y0], [w, h]);
+    for (i, c) in win.iter().enumerate() {
+        assert_eq!(*c, whole[(y0 + i / ww) * w + x0 + i % ww], "{i}");
+    }
+}

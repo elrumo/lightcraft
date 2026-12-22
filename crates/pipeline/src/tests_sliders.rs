@@ -192,9 +192,10 @@ const DIRECTION: &[(&str, Metric, i8)] = &[
     ("bw.magenta", Metric::Luma, 1),
 ];
 
-/// A hue that goes all the way round: its top end is its default again.
+/// A control that goes all the way round (a hue, the flash's angle: 0 to 360): its top end is its bottom end again, so
+/// the last stretch comes back towards the default.
 fn wraps(c: &controls::ControlSpec, end: f64) -> bool {
-    c.id.ends_with(".hue") && c.id.starts_with("grading.") && end == c.max
+    end == c.max && c.min == 0.0 && c.max == 360.0
 }
 
 fn base_for(c: &controls::ControlSpec) -> DevelopSettings {
@@ -290,8 +291,12 @@ fn with_local(id: &str, v: f64) -> LocalAdjustments {
     on_local(local_base(id), id, v)
 }
 
-/// What `id` acts on: nothing for most controls; a blurring mask for the blur's direction (Motion) and centre (Zoom).
+/// What `id` acts on: nothing for most controls; a blurring mask for the blur's direction (Motion) and centre (Zoom), a
+/// smoothing one for Detail Size.
 fn local_base(id: &str) -> LocalAdjustments {
+    if id == "smooth_size" {
+        return LocalAdjustments { smooth: 60.0, ..LocalAdjustments::default() };
+    }
     let style = match id {
         "blur_angle" => lightcraft_develop::BlurStyle::Motion,
         "blur_center_x" | "blur_center_y" => lightcraft_develop::BlurStyle::Zoom,
@@ -361,6 +366,7 @@ fn every_local_slider_changes_the_picture_and_zero_changes_nothing() {
     dir("tint", Metric::Green, -1.0);
     dir("sharpness", Metric::Detail, 1.0);
     dir("noise", Metric::Detail, -1.0);
+    dir("smooth_detail", Metric::Detail, 1.0);
     // Amount scales the adjustments: 0 none of it, 200 more than 100
     let adj = with_local("exposure", 1.0);
     let at = |amount: f64| shot(&src, &info, &masked(LocalAdjustments { amount, ..adj }));

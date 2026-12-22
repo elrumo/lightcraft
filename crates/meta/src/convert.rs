@@ -74,6 +74,7 @@ pub(crate) fn from_craft(m: craft_metadata::Metadata) -> Metadata {
         hierarchical_keywords: m.hierarchical_keywords,
         rating: m.rating,
         label: m.label,
+        film: m.film,
         regions: m.regions.into_iter().map(region_from_craft).collect(),
         focus: m.focus.map(focus_from_craft),
         // (LightCraft's own property, read from the packet's `lc:` properties: `xmp::parse_xmp`)
@@ -123,6 +124,7 @@ pub(crate) fn to_craft(m: &Metadata) -> craft_metadata::Metadata {
         hierarchical_keywords: m.hierarchical_keywords.clone(),
         rating: m.rating,
         label: m.label.clone(),
+        film: m.film.clone(),
         regions: m.regions.iter().map(region_to_craft).collect(),
         focus: m.focus.as_ref().map(focus_to_craft),
         fuji_recipe: None,

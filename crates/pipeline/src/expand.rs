@@ -33,7 +33,7 @@ use std::sync::{Arc, OnceLock};
 
 use lightcraft_develop::{DevelopSettings, ExpandFill, SpotFill};
 use lightcraft_geom::{Affine, CropGeometry, EXPAND_MAX, Point, Rect};
-use lightcraft_raster::{PixelView, Rgb32f, Rgba8, par_rows};
+use lightcraft_raster::{PixelView, Plane, Rgb32f, Rgba8, par_rows};
 
 use crate::geometry::{BLANK, Frame};
 
@@ -46,6 +46,15 @@ pub const VIEW_MARGIN: f64 = 0.25;
 const CONTEXT: f64 = 0.03;
 /// Pixels of the photo kept in a stored fill inside its edge (for the lookup and blend there).
 const RING: usize = 3;
+/// How far past the photo's edge a stored fill's level is moved to meet the photo's, as a fraction of the canvas's longest
+/// side ([`ExpandInput::joined`]): wide, so even a large difference makes a gradient too gentle to see.
+const JOIN: f32 = 0.2;
+/// How far along the photo's edge the difference between the photo and the fill is smoothed, as a fraction of the
+/// canvas's longest side ([`ExpandInput::joined`]): wider than grain and texture, finer than a change of colour along it.
+const ALONG: f32 = 1.0 / 96.0;
+/// Weights that read a straight line through four pixels 0.5, 1.5, 2.5 and 3.5 pixels from the photo's edge at the edge
+/// itself (least squares; they add up to 1).
+const EDGE_LINE: [f32; 4] = [0.85, 0.45, 0.05, -0.35];
 
 /// Generative Expand on a frame: the stored fill, if any (decoded once, on first use).
 #[derive(Clone)]
@@ -107,6 +116,11 @@ impl Expansion {
         // (the look is in the stage cache's key: a profile switch is a new resample)
         let key = self.inner.key ^ (Arc::as_ptr(&look) as usize as u64).rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15;
         Expansion { inner: Arc::new(Inner { fill: self.inner.fill.clone(), look: Some(look), key, decoded: OnceLock::new() }) }
+    }
+
+    /// Whether the stored fill is kept without the vignetting gain ([`ExpandFill::ungained`]).
+    fn ungained(&self) -> bool {
+        self.inner.fill.as_ref().is_some_and(|f| f.ungained)
     }
 
     /// Whether there is a stored fill.
@@ -203,11 +217,15 @@ pub(crate) fn composite(frame: &Frame, ex: &Expansion, out: &mut Rgb32f) {
     let o2t = frame.out_to_oriented(w, h);
     let fill = ex.decoded();
     let band = fill.map_or(1.0, |f| f.pixel(frame.ow, frame.oh)).max(1e-9);
+    // a fill stored without the vignetting gain takes the photo's nearest edge's, as the photo has it now
+    let gained = frame.warp.as_ref().filter(|wp| wp.has_gain() && ex.ungained());
     par_rows(&mut out.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
             let Px::Past { n, d } = classify(frame, &o2t, x, y) else { continue };
             *px = match fill.and_then(|f| f.at(n)) {
                 Some(f) => {
+                    let k = gained.map_or(1.0, |wp| wp.edge_gain(&o2t, x, y));
+                    let f = f.map(|c| c * k);
                     // the photo's edge pixels (edge-clamped by the resample) fade into the fill
                     let t = d.map_or(1.0, |d| (d / band).clamp(0.0, 1.0)) as f32;
                     let t = t * t * (3.0 - 2.0 * t);
@@ -298,6 +316,11 @@ pub struct ExpandInput {
     rect: [f64; 4],
     /// The canvas's longest side in pixels of the source it was rendered from.
     pub native: f64,
+    /// The variation of the texture synthesized from the photo (0: the one it always was; Regenerate gives another).
+    pub seed: u64,
+    /// The vignetting gain at each canvas pixel ([`Warp::edge_gain`](crate::optics::Warp::edge_gain)), which the stored
+    /// fill is kept without ([`ExpandFill::ungained`]); `None` without one.
+    gain: Option<Vec<f32>>,
 }
 
 /// The canvas a model needs to fill the area past the photo under `s`'s crop: the crop's bounding
@@ -344,7 +367,9 @@ pub fn expand_input<'a>(src: impl Into<PixelView<'a>>, info: &crate::SourceInfo,
             *o = [0.0; 3];
         }
     }
-    Some(ExpandInput { image, known, lin, scale, rect: [r.x0, r.y0, r.x1, r.y1], native })
+    let o2t = p.frame.out_to_oriented(p.w, p.h);
+    let gain = p.frame.warp.as_ref().filter(|wp| wp.has_gain()).map(|wp| (0..p.w * p.h).map(|i| wp.edge_gain(&o2t, i % p.w, i / p.w)).collect());
+    Some(ExpandInput { image, known, lin, scale, rect: [r.x0, r.y0, r.x1, r.y1], native, seed: 0, gain })
 }
 
 impl ExpandInput {
@@ -361,32 +386,131 @@ impl ExpandInput {
         if filled.width != w || filled.height != h || filled.data.len() != w * h {
             return None;
         }
+        let filled = &self.joined(filled);
         let near = near_new(&self.known, w, h, RING);
+        // (stored without the vignetting gain, which a render puts back as it has it then)
+        let gain = |i: usize| self.gain.as_ref().and_then(|g| g.get(i).copied()).filter(|g| g.is_finite() && *g > 1e-6).unwrap_or(1.0);
         let px: Vec<[f32; 3]> = (0..w * h)
             .map(|i| {
-                if !self.known.get(i).copied().unwrap_or(true) {
+                let v = if !self.known.get(i).copied().unwrap_or(true) {
                     filled.data.get(i).map_or([0.0; 3], |e| e.map(|c| self.scale * c.clamp(0.0, 1.0).powf(2.2)))
                 } else if near.get(i).copied().unwrap_or(false) {
                     self.lin.data.get(i).map_or([0.0; 3], |p| p.map(|v| v.max(0.0)))
                 } else {
                     [0.0; 3]
-                }
+                };
+                v.map(|c| c / gain(i))
             })
             .collect();
-        SpotFill::from_linear(w, h, self.rect, &px).map(|fill| ExpandFill { fill: SpotFill { plain: true, ..fill }, model: model.to_string() })
+        SpotFill::from_linear(w, h, self.rect, &px).map(|fill| ExpandFill {
+            fill: SpotFill { plain: true, ..fill },
+            model: model.to_string(),
+            ungained: true,
+        })
+    }
+
+    /// `filled` (the canvas, display-encoded) joined to the photo along its edge, in the gradient domain (Poisson image
+    /// editing, Pérez, Gangnet & Blake, 2003): at each pixel of the photo's edge, the photo's colour and the fill's are
+    /// each carried to the edge by a straight line through [`EDGE_LINE`]'s four pixels on their side (so a gradient that
+    /// runs across the edge, light falling off on a wall, counts as no difference), the difference is smoothed along the
+    /// edge ([`ALONG`]: colour and light, not texture or grain), carried into the new area by membrane interpolation and
+    /// faded out over [`JOIN`] of the canvas. The fill keeps its own gradients and detail, a model's shapes, and
+    /// structures that cross the edge; only its level moves, so it meets the photo with no step.
+    ///
+    /// Before 2026-12-13 the fill's local mean was drawn to the photo's edge colours carried outward flat: a gradient
+    /// across the edge stopped there (a band along it, darker or lighter than both sides), and a perfect answer (the
+    /// photo's own missing pixels) came back up to 28 levels off where a beard and a shadow crossed the edge
+    /// (`expand_eval`).
+    fn joined(&self, filled: &Rgb32f) -> Rgb32f {
+        let (w, h) = self.size();
+        if filled.width != w || filled.height != h || self.image.data.len() != w * h || self.known.len() != w * h {
+            return filled.clone();
+        }
+        let known = |x: i64, y: i64| -> Option<bool> {
+            (x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h).then(|| self.known.get(y as usize * w + x as usize).copied().unwrap_or(true))
+        };
+        // `img` carried to the edge from (x, y) on, a pixel at a time along `step` while the pixels are on the side asked
+        // for (the last one repeated past that), within the samples' range (a structure along the edge doesn't overshoot)
+        let carried = |img: &Rgb32f, (x, y): (i64, i64), step: (i64, i64), inside: bool| -> [f32; 3] {
+            let mut last = img.get(x as usize, y as usize);
+            let (mut lo, mut hi, mut sum) = (last, last, [0.0f32; 3]);
+            for (k, wk) in EDGE_LINE.iter().enumerate() {
+                let (px, py) = (x + step.0 * k as i64, y + step.1 * k as i64);
+                if known(px, py) == Some(inside) {
+                    last = img.get(px as usize, py as usize);
+                }
+                for c in 0..3 {
+                    (lo[c], hi[c]) = (lo[c].min(last[c]), hi[c].max(last[c]));
+                    sum[c] += wk * last[c];
+                }
+            }
+            std::array::from_fn(|c| sum[c].clamp(lo[c], hi[c]))
+        };
+        let mut diff = Rgb32f::new(w, h);
+        let mut weight = Plane { width: w, height: h, data: vec![0.0; w * h] };
+        for y in 0..h as i64 {
+            for x in 0..w as i64 {
+                if known(x, y) != Some(true) {
+                    continue;
+                }
+                let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    if known(x + dx, y + dy) != Some(false) {
+                        continue;
+                    }
+                    let photo = carried(&self.image, (x, y), (-dx, -dy), true);
+                    let fill = carried(filled, (x + dx, y + dy), (dx, dy), false);
+                    for c in 0..3 {
+                        sum[c] += photo[c] - fill[c];
+                    }
+                    n += 1.0;
+                }
+                if n > 0.0 {
+                    let i = y as usize * w + x as usize;
+                    diff.data[i] = sum.map(|v| v / n);
+                    weight.data[i] = 1.0;
+                }
+            }
+        }
+        if !weight.data.contains(&1.0) {
+            return filled.clone();
+        }
+        let sigma = (w.max(h) as f32 * ALONG).max(2.0);
+        let (bd, bw) = (lightcraft_raster::blur::gaussian(&diff, sigma), lightcraft_raster::blur::gaussian(&weight, sigma));
+        let hole: Vec<bool> = self.known.iter().map(|k| !k).collect();
+        let field: Vec<f32> = bd
+            .data
+            .iter()
+            .zip(&bw.data)
+            .zip(&hole)
+            .flat_map(|((d, wt), &new)| if !new && *wt > 1e-4 { d.map(|v| v / wt) } else { [0.0; 3] })
+            .collect();
+        let field = lightcraft_inpaint::membrane_fill(w, h, 3, &field, &hole);
+        let from_photo = crate::spots::distance_to_inside(w, h, &self.known);
+        let reach = (w.max(h) as f32 * JOIN).max(8.0);
+        let mut out = filled.clone();
+        for (i, o) in out.data.iter_mut().enumerate() {
+            if !hole.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let t = (from_photo.get(i).copied().unwrap_or(f32::MAX) / reach).clamp(0.0, 1.0);
+            let t = 1.0 - t * t * (3.0 - 2.0 * t);
+            *o = std::array::from_fn(|c| (o[c] + field.get(i * 3 + c).copied().unwrap_or(0.0) * t).clamp(0.0, 1.0));
+        }
+        out
     }
 
     /// A model's answer `ai` (the canvas, display-encoded, with the network's 512 pixels of
-    /// detail) with the photo's grain and fine texture added over the new area: `blur(ai) +
-    /// synth − blur(synth)`, the fill synthesized from the photo giving what is finer than about a
-    /// network pixel and a half, as AI Remove does for its spots (the blur also takes out the
-    /// networks' faint upsampling grid). The photo's pixels stay as they are.
+    /// detail) with the photo's grain and fine texture added over the new area: `ai` blurred by about
+    /// a network pixel and a half plus the photo's [`Self::grain`] finer than that, as AI Remove does
+    /// for its spots (the blur also takes out the networks' faint upsampling grid). The photo's
+    /// pixels stay as they are.
     pub fn with_texture(&self, ai: &Rgb32f) -> Rgb32f {
         let (w, h) = self.size();
         if ai.width != w || ai.height != h {
             return ai.clone();
         }
-        self.textured(ai, &self.synthesized(), 1.5 * self.network_px())
+        self.textured(ai, 1.5 * self.network_px())
     }
 
     /// The new area filled without a model: the photo's edge colours diffused outward for the
@@ -395,7 +519,7 @@ impl ExpandInput {
     /// few network pixels. Synthesis alone, coarse to fine, copies whole bands of the photo (a
     /// sunset's glow) into the new area. Display-encoded like [`Self::image`].
     pub fn classic(&self) -> Rgb32f {
-        self.textured(&self.diffused(), &self.synthesized(), 4.0 * self.network_px())
+        self.textured(&self.diffused(), 4.0 * self.network_px())
     }
 
     /// The photo's edge colours diffused outward over the new area, display-encoded: a sky or a sea
@@ -422,9 +546,8 @@ impl ExpandInput {
     /// A picture of the whole canvas made outside the engine, as a model's answer for
     /// [`Self::finish`]: resized to the canvas, its tones matched to the photo (a mean and spread per
     /// channel over the strip of photo along the new area, since such a painter may have
-    /// re-rendered the colours), faded in from the photo's own edge colours over a few percent of
-    /// the canvas so the join doesn't show, the photo's pixels kept, and the photo's grain added
-    /// ([`Self::with_texture`]). `None` when the picture is empty or isn't the canvas's shape (more
+    /// re-rendered the colours), the photo's pixels kept, and the photo's grain added
+    /// ([`Self::with_texture`]); [`Self::finish`] joins it to the photo as it joins any answer. `None` when the picture is empty or isn't the canvas's shape (more
     /// than 8 % off in its proportions).
     pub fn from_picture(&self, answer: &Rgb32f) -> Option<Rgb32f> {
         let (w, h) = self.size();
@@ -455,22 +578,43 @@ impl ExpandInput {
         let ((mp, sp), (mq, sq)) = (stats(&self.image)?, stats(&pic)?);
         let gain: [f32; 3] = std::array::from_fn(|c| if sq[c] > 1e-4 { (sp[c] / sq[c]).clamp(0.5, 2.0) } else { 1.0 });
         let matched = pic.map(|p| [0, 1, 2].map(|c| ((p[c] - mq[c]) * gain[c] + mp[c]).clamp(0.0, 1.0)));
-        // the join: from the photo's own edge colours, outward, into the picture
-        let edge = self.diffused();
-        let from_photo = crate::spots::distance_to_inside(w, h, &self.known);
-        let fade = (w.max(h) as f32 * 0.04).max(8.0);
+        // the join is `finish`'s, as for every painter: a fade to the photo's flat edge colours here flattened the
+        // shading along the edge (a wall's light, a sky's gradient) before 2026-12-13
         let mut out = self.image.clone();
-        for (i, o) in out.data.iter_mut().enumerate() {
-            if self.known.get(i).copied().unwrap_or(true) {
-                continue;
-            }
-            let t = (from_photo.get(i).copied().unwrap_or(f32::MAX) / fade).clamp(0.0, 1.0);
-            let t = t * t * (3.0 - 2.0 * t);
-            if let (Some(e), Some(m)) = (edge.data.get(i), matched.data.get(i)) {
-                *o = std::array::from_fn(|c| e[c] + (m[c] - e[c]) * t);
+        for ((o, m), known) in out.data.iter_mut().zip(&matched.data).zip(&self.known) {
+            if !known {
+                *o = *m;
             }
         }
         Some(self.with_texture(&out))
+    }
+
+    /// A model's answer for this canvas painted on another device (it was sent [`Self::image`] and [`Self::known`]), as
+    /// [`Self::finish`] takes it: the photo's pixels kept, the network's structure given the photo's grain
+    /// ([`Self::with_texture`]) unless `own_detail` (a diffusion model's answer), as a Generate here does. Resized when the
+    /// other device's canvas had another size of the same shape; `None` when it is empty or of another shape (more than 2 %
+    /// off in its proportions).
+    pub fn from_painted(&self, answer: &Rgb32f, own_detail: bool) -> Option<Rgb32f> {
+        let (w, h) = self.size();
+        if answer.width == 0 || answer.height == 0 || answer.data.len() != answer.width.checked_mul(answer.height)? {
+            return None;
+        }
+        let ratio = (w as f64 / h as f64) / (answer.width as f64 / answer.height as f64);
+        if !ratio.is_finite() || (ratio - 1.0).abs() > 0.02 {
+            return None;
+        }
+        let pic = if (answer.width, answer.height) == (w, h) {
+            answer.clone()
+        } else {
+            lightcraft_raster::resample::resize(answer, w, h, lightcraft_raster::resample::Filter::Mitchell)
+        };
+        let mut out = self.image.clone();
+        for ((o, p), known) in out.data.iter_mut().zip(&pic.data).zip(&self.known) {
+            if !known {
+                *o = p.map(|v| v.clamp(0.0, 1.0));
+            }
+        }
+        Some(if own_detail { out } else { self.with_texture(&out) })
     }
 
     /// One network pixel (the networks see the canvas at 512 pixels), in canvas pixels.
@@ -484,28 +628,62 @@ impl ExpandInput {
         lin.map(|p| p.map(|v| (v / self.scale).clamp(0.0, 1.0).powf(1.0 / 2.2)))
     }
 
-    /// Texture synthesized from the photo over the new area (display-encoded); the photo's edge
-    /// colours diffused outward where nothing can be copied (a texture that is black there would
-    /// pull the new area down along the join: [`Self::textured`] adds what it has, less its blur).
-    fn synthesized(&self) -> Rgb32f {
+    /// The photo's grain and texture finer than `sigma` pixels, carried over the new area by the Remove tool's
+    /// content-aware fill: display-encoded, about 0 (what the photo has above and below its local mean); 0 over the photo
+    /// and where nothing can be copied. Before 2026-12-13 the fill copied the photo's pixels and their detail was taken
+    /// after: the copy meets the photo's level at the edge and has another a few pixels out (the patches it brings from
+    /// elsewhere), and that step read as detail, a line up to 5 levels dark along the join on a wall.
+    fn grain(&self, sigma: f32) -> Rgb32f {
+        // (lifted: the fill reads pictures of light, which aren't negative)
+        const LIFT: f32 = 0.5;
         let (w, h) = self.size();
         let hole: Vec<bool> = self.known.iter().map(|k| !k).collect();
-        match crate::inpaint::fill(&self.lin, 0, 0, w, h, &hole, reach(&hole, w, h), (0.0, 0.0), 0) {
-            Some(data) => self.encode(&Rgb32f { width: w, height: h, data }),
-            None => self.diffused(),
+        let is_hole = |i: usize| hole.get(i).copied().unwrap_or(true);
+        let photo = Rgb32f::from_fn(w, h, |x, y| if is_hole(y * w + x) { [0.0; 3] } else { self.image.get(x, y) });
+        let mask = Plane { width: w, height: h, data: (0..w * h).map(|i| if is_hole(i) { 0.0 } else { 1.0 }).collect() };
+        let (mean, n) = (lightcraft_raster::blur::gaussian(&photo, sigma), lightcraft_raster::blur::gaussian(&mask, sigma));
+        let detail = Rgb32f::from_fn(w, h, |x, y| {
+            let i = y * w + x;
+            match (is_hole(i), mean.data.get(i), n.data.get(i)) {
+                (false, Some(m), Some(n)) => {
+                    let p = self.image.get(x, y);
+                    std::array::from_fn(|c| (p[c] - m[c] / n.max(1e-6) + LIFT).max(0.0))
+                }
+                _ => [LIFT; 3],
+            }
+        });
+        match crate::inpaint::fill_detail(&detail, 0, 0, w, h, &hole, reach(&hole, w, h), (0.0, 0.0), self.seed) {
+            Some(data) => Rgb32f::from_fn(w, h, |x, y| {
+                let i = y * w + x;
+                match (is_hole(i), data.get(i)) {
+                    (true, Some(d)) => d.map(|v| v - LIFT),
+                    _ => [0.0; 3],
+                }
+            }),
+            None => Rgb32f::new(w, h),
         }
     }
 
-    /// `base` over the new area with `texture`'s detail finer than `sigma` pixels.
-    fn textured(&self, base: &Rgb32f, texture: &Rgb32f, sigma: f32) -> Rgb32f {
-        let (bl, tl) = (lightcraft_raster::blur::gaussian(base, sigma), lightcraft_raster::blur::gaussian(texture, sigma));
+    /// `base` over the new area, blurred by `sigma` pixels over the new area alone, with the photo's [`Self::grain`] finer
+    /// than that. Blurred with the photo, the answer took some of the photo's level for a few pixels past its edge.
+    fn textured(&self, base: &Rgb32f, sigma: f32) -> Rgb32f {
+        let (w, h) = self.size();
+        let new = |i: usize| !self.known.get(i).copied().unwrap_or(true);
+        let only = Rgb32f::from_fn(w, h, |x, y| match (new(y * w + x), base.data.get(y * w + x)) {
+            (true, Some(b)) => *b,
+            _ => [0.0; 3],
+        });
+        let mask = Plane { width: w, height: h, data: (0..w * h).map(|i| if new(i) { 1.0 } else { 0.0 }).collect() };
+        let (low, n) = (lightcraft_raster::blur::gaussian(&only, sigma), lightcraft_raster::blur::gaussian(&mask, sigma));
+        let grain = self.grain(sigma);
         let mut out = self.image.clone();
         for (i, o) in out.data.iter_mut().enumerate() {
-            if self.known.get(i).copied().unwrap_or(true) {
+            if !new(i) {
                 continue;
             }
-            if let (Some(b), Some(t), Some(l)) = (bl.data.get(i), texture.data.get(i), tl.data.get(i)) {
-                *o = std::array::from_fn(|c| (b[c] + t[c] - l[c]).clamp(0.0, 1.0));
+            if let (Some(l), Some(n), Some(g)) = (low.data.get(i), n.data.get(i), grain.data.get(i)) {
+                let n = n.max(1e-6);
+                *o = std::array::from_fn(|c| (l[c] / n + g[c]).clamp(0.0, 1.0));
             }
         }
         out
@@ -627,8 +805,9 @@ mod tests {
             let p = frame.norm_to_out(w, h).apply(n);
             out.get(p.x as usize, p.y as usize)
         };
-        // the painted value is display-encoded: 0.8^2.2 × scale in linear light
-        let far = at(Point::new(-0.2, 0.5));
+        // the painted value is display-encoded: 0.8^2.2 × scale in linear light (out at the fill's
+        // far side, where the join has let go of the photo's colours)
+        let far = at(Point::new(-0.24, 0.5));
         assert!((far[0] - far[1]).abs() < 1e-3 && far[0] > 0.3, "{far:?}");
         // inside the photo: the photo
         let inside = at(Point::new(0.5, 0.5));
@@ -686,8 +865,9 @@ mod tests {
         // tones matched: the picture was bluer, the photo's blue is lower
         let mean_blue = (known_w + 1..w).map(|x| out.get(x, h / 2)[2]).sum::<f32>() / (w - known_w - 1) as f32;
         assert!(mean_blue < 0.7, "{mean_blue}");
-        // the join is smooth: right at the edge the new area is the photo's own colours
-        let (edge_in, edge_out) = (out.get(known_w, h / 2), out.get(known_w + 1, h / 2));
+        // the join (`finish`'s) is smooth: right at the edge the new area is the photo's own colours
+        let joined = input.joined(&out);
+        let (edge_in, edge_out) = (joined.get(known_w, h / 2), joined.get(known_w + 1, h / 2));
         for c in 0..3 {
             assert!((edge_in[c] - edge_out[c]).abs() < 0.08, "{edge_in:?} {edge_out:?}");
         }
@@ -719,6 +899,27 @@ mod tests {
         assert!(expand_input(&src, &SourceInfo::default(), &inside, 512).is_none());
         assert!(expand_input(&src, &SourceInfo::default(), &DevelopSettings::default(), 512).is_none());
         assert!(input.finish(&Rgb32f::new(3, 3), "x").is_none());
+    }
+
+    #[test]
+    fn the_fill_takes_the_photos_tone_along_its_edge() {
+        // a photo and a darker fill with a fine checker: along the edge the stored fill has the photo's tone, past
+        // the band its own, and the checker (finer than the blur) keeps its contrast
+        // (darker towards the new area, so its edge is not the top of the canvas's encoding)
+        let src = Rgb32f::from_fn(200, 100, |x, _| [0.6 - 0.4 * x as f32 / 200.0; 3]);
+        let input = expand_input(&src, &SourceInfo::default(), &expanded(Rect::new(0.0, 0.0, 1.5, 1.0)), 512).unwrap();
+        let (w, h) = input.size();
+        let checker = |x: usize, y: usize| [if (x + y).is_multiple_of(2) { 0.25 } else { 0.35 }; 3];
+        let painted = Rgb32f::from_fn(w, h, |x, y| if input.known[y * w + x] { input.image.get(x, y) } else { checker(x, y) });
+        let px = input.finish(&painted, "test").unwrap().fill.pixels().unwrap();
+        let encoded = |x: usize| (px[h / 2 * w + x][1] / input.scale).clamp(0.0, 1.0).powf(1.0 / 2.2);
+        let edge = (0..w).find(|&x| !input.known[h / 2 * w + x]).unwrap();
+        let photo = input.image.get(edge - 1, h / 2)[1];
+        let near = (encoded(edge) + encoded(edge + 1)) / 2.0;
+        assert!((near - photo).abs() < 0.03, "at the edge {near} against the photo's {photo}");
+        let far = (encoded(w - 3) + encoded(w - 2)) / 2.0;
+        assert!((far - 0.3).abs() < 0.01, "past the band the fill's own tone, {far}");
+        assert!((encoded(edge) - encoded(edge + 1)).abs() > 0.08, "the checker stays at the edge");
     }
 
     #[test]
@@ -811,6 +1012,56 @@ mod tests {
     /// How far, per pixel and summed over the channels, `a` is from `b`.
     fn distance(a: &[[u8; 4]], b: &[[u8; 4]]) -> f64 {
         a.iter().zip(b).map(|(p, q)| (0..3).map(|c| f64::from(p[c].abs_diff(q[c]))).sum::<f64>()).sum::<f64>() / a.len() as f64
+    }
+
+    /// HB-904: a fill meets the photo in the vignetting correction the photo has when it is drawn, not the one it had when
+    /// the fill was painted. A CR3's vignetting is measured from its pixels and came out otherwise in another session
+    /// (on the reported photo the wall's green at the edge went from 217 to 234 while the fill stayed at 216), and the
+    /// Vignetting slider can move after Generate: the fill, stored in the corrected light it was painted in, stepped
+    /// against the photo, more toward the corners. It is stored without the gain and takes the photo's edge's.
+    #[test]
+    fn a_fill_takes_the_vignetting_correction_the_photo_has_when_drawn() {
+        let src = Rgb32f::filled(120, 80, [0.3; 3]);
+        // the model continues the photo: each new pixel the colour of the photo's nearest canvas pixel
+        let fill_at = |vignetting: f64| {
+            let mut s = expanded(Rect::new(-0.25, -0.2, 1.0, 1.0));
+            s.optics.vignetting = vignetting;
+            let input = expand_input(&src, &SourceInfo::default(), &s, 256).unwrap();
+            let (w, h) = input.size();
+            let nearest = |x: usize, y: usize| {
+                let (mut best, mut d) = ([0.0; 3], usize::MAX);
+                for (i, k) in input.known.iter().enumerate() {
+                    let (kx, ky) = (i % w, i / w);
+                    let e = kx.abs_diff(x).max(ky.abs_diff(y));
+                    if *k && e < d {
+                        (best, d) = (input.image.get(kx, ky), e);
+                    }
+                }
+                best
+            };
+            let painted = Rgb32f::from_fn(w, h, |x, y| if input.known[y * w + x] { input.image.get(x, y) } else { nearest(x, y) });
+            let fill = input.finish(&painted, "test").unwrap();
+            assert!(fill.ungained);
+            fill
+        };
+        let req = RenderRequest::fit(300, 300);
+        for (painted, drawn) in [(0.0, 80.0), (80.0, 0.0), (80.0, 40.0)] {
+            let mut s = expanded(Rect::new(-0.25, -0.2, 1.0, 1.0));
+            s.expand_fill = Some(fill_at(painted));
+            s.optics.vignetting = drawn;
+            let img = render(&src, &SourceInfo::default(), &s, &req).image;
+            let frame = Frame::new(120, 80, &s, true);
+            let at = |n: Point| {
+                let p = frame.norm_to_out(img.width, img.height).apply(n);
+                img.get(p.x as usize, p.y as usize)
+            };
+            // a pixel either side of the left edge and of the top edge
+            for (outside, inside) in [(Point::new(-0.006, 0.5), Point::new(0.006, 0.5)), (Point::new(0.5, -0.009), Point::new(0.5, 0.009))] {
+                let (a, b) = (at(outside), at(inside));
+                let step = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+                assert!(step <= 3, "painted at {painted}, drawn at {drawn}: {a:?} past the edge, {b:?} on the photo");
+            }
+        }
     }
 
     /// Every edit that works on a pixel's own colour and place reaches the new area as it reaches the photo: the fill
@@ -1000,5 +1251,70 @@ mod tests {
         let _ = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(90, 40));
         assert!(near_new(&[], 0, 0, 3).is_empty());
         assert_eq!(reach(&[], 0, 0), 1.0);
+    }
+
+    /// A wall lit from below with `grain`, `w` × `h`, the new area `up` of its height above it.
+    fn lit_wall(w: usize, h: usize, up: f64, grain: f32) -> ExpandInput {
+        let src = Rgb32f::from_fn(w, h, |x, y| {
+            let noise = ((x * 7919 + y * 104_729) % 97) as f32 / 97.0 - 0.5;
+            let v = 0.08 + 0.5 * y as f32 / h as f32 + grain * noise;
+            // a dark post crossing the edge
+            let v = if (w * 9 / 20..w * 11 / 20).contains(&x) { v * 0.25 } else { v };
+            [v, v * 0.8, v * 0.6]
+        });
+        expand_input(&src, &SourceInfo::default(), &expanded(Rect::new(0.0, -up, 1.0, 1.0)), 256).unwrap()
+    }
+
+    /// First row of the photo on the canvas (the new area is above it).
+    fn top_row(input: &ExpandInput) -> usize {
+        let (w, h) = input.size();
+        (0..h).find(|&y| input.known.get(y * w + w / 4).copied().unwrap_or(false)).unwrap()
+    }
+
+    /// An answer that goes on as the photo does (the wall's light, a post crossing the edge) is kept
+    /// as it was painted: the join takes out a difference at the edge and there is none. Before
+    /// 2026-12-13 it faded the answer in from the photo's edge colours spread flat, which bent the
+    /// light and smeared the post along the edge: the line seen above an expanded photo.
+    #[test]
+    fn an_answer_that_continues_the_photo_meets_it_with_no_line() {
+        // (no grain: the answer couldn't know it)
+        let input = lit_wall(240, 160, 0.3, 0.0);
+        let (w, h) = input.size();
+        let top = top_row(&input);
+        // the truth: each column's light carried on upwards as it goes along the photo's first rows
+        // (a line in linear light)
+        let truth = Rgb32f::from_fn(w, h, |x, y| {
+            if input.known[y * w + x] {
+                return input.image.get(x, y);
+            }
+            let (a, b) = (top, top + 3);
+            let (pa, pb) = (input.lin.get(x, a), input.lin.get(x, b));
+            let t = (y as f32 - a as f32) / (b - a) as f32;
+            std::array::from_fn(|c| ((pa[c] + (pb[c] - pa[c]) * t).max(0.0) / input.scale).clamp(0.0, 1.0).powf(1.0 / 2.2))
+        });
+        let joined = input.joined(&truth);
+        let (worst, at) = (top.saturating_sub(24)..top)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| ((0..3).map(|c| (joined.get(x, y)[c] - truth.get(x, y)[c]).abs()).fold(0.0, f32::max), (x, top - y)))
+            .fold((0.0, (0, 0)), |a, b| if b.0 > a.0 { b } else { a });
+        assert!(worst < 2.0 / 255.0, "the join moved a perfect answer by {:.2} levels at {at:?} (column, rows above the edge)", worst * 255.0);
+    }
+
+    /// Classic's fill on a wall stays at the wall's level along the photo's edge. Before 2026-12-13
+    /// it took its grain from a copy of the photo's pixels, whose level dropped to the photo's over
+    /// its last rows: a line some 5 levels dark along the edge.
+    #[test]
+    fn the_classic_fill_has_no_rim_along_the_edge() {
+        let input = lit_wall(300, 200, 0.3, 0.01);
+        let (w, _) = input.size();
+        let top = top_row(&input);
+        let fill = input.classic();
+        // the wall left of the post
+        let row = |img: &Rgb32f, y: usize| (0..w * 2 / 5).map(|x| img.get(x, y)[0]).sum::<f32>() / (w * 2 / 5) as f32;
+        let edge = row(&input.image, top);
+        for y in top - 4..top {
+            let off = (row(&fill, y) - edge) * 255.0;
+            assert!(off.abs() < 1.0, "row {} above the edge is {off:.2} levels off", top - y);
+        }
     }
 }

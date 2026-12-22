@@ -27,7 +27,9 @@ Sync is optional: LightCraft works without an account or a server, and nothing l
 | **C. Home network only** | `http://192.168.1.20:8080` | none (traffic stays at home) | trying it out; devices that never leave home |
 
 The server itself speaks plain HTTP. **Never open its port (8080) to the internet**: passwords and photos would
-travel in the clear. Put it behind Caddy (A), keep it on a tailnet (B), or keep it on your home network (C).
+travel in the clear. Put it behind Caddy (A), keep it on a tailnet (B), or keep it on your home network (C). Whichever you pick,
+`localhost` is never the address for another device: it names the device itself
+([section 4](#the-address-for-another-device-is-not-localhost)).
 
 ### Anonymous telemetry
 
@@ -334,6 +336,58 @@ device keeps a token of its own, which the admin page can sign out (Users ▸ th
 Address typing: `photos.example.com` means `https://`; a bare address on your home network or tailnet
 (`192.168.1.20:8080`, `nas:8080`, `100.101.102.103:8080`, `*.local`) means `http://`. Type the scheme to choose.
 
+### The address for another device is not `localhost`
+
+`localhost` and `127.0.0.1` reach only the computer you type them on. The admin page of a server on your Mac opens at
+`http://localhost:8080/admin` there, but an iPhone, an iPad or a second Mac given that address looks for a server on
+itself, finds none, and sync says `Can't sync: can't reach the server: Connection refused (os error 61)`. Every other
+device needs the server computer's address on your network:
+
+1. **Let the server listen on the network.** In the LightBites Mac app: Settings ▸ This Mac's Server, turn on
+   **Allow other devices on the network**, then **Apply and Restart**. Without it, only that Mac reaches the server. A
+   program started by hand needs `--listen 0.0.0.0:8080` (the one-command install and `install` do this by default),
+   and Docker needs the port published to the network (`-p 8080:8080`, not `-p 127.0.0.1:8080:8080`). macOS may
+   ask once to allow incoming connections, and Windows to allow the program through its firewall (private networks
+   only): allow it.
+2. **Find the computer's address.** On a Mac: System Settings ▸ Network ▸ your Wi-Fi or Ethernet connection shows its
+   IP address (like `192.168.1.23`), and System Settings ▸ General ▸ Sharing shows its local hostname (like
+   `studio.local`, which keeps working when the IP address changes). On another computer or a NAS: its IP address from
+   the router or its network settings. If the Mac app's This Mac's Server screen lists an address for other devices,
+   use that one.
+3. **Type it on the other device**, with the port the server listens on (`8080` unless you changed it):
+   `http://192.168.1.23:8080` or `http://studio.local:8080`, in Settings ▸ Sync, with the user name and password made
+   on the admin page. Opening the same address in a browser on that device should show the server's page. (The
+   LightBites apps can also [find the server themselves](#devices-find-the-server-on-their-own) on the same network.)
+4. **Keep both devices on the same network** (the same Wi-Fi, or the same Tailscale tailnet). A guest Wi-Fi that
+   keeps devices apart, a VPN that sends all traffic elsewhere, and mobile data cannot reach a home address.
+5. **Away from home**, use a tailnet address or a public `https://` address with your own domain
+   ([section 1](#1-pick-how-your-devices-will-reach-the-server)); never forward port 8080 on your router.
+
+### Devices find the server on their own
+
+While the server listens on a network address (not `127.0.0.1`), it announces itself on that network over Bonjour
+(mDNS, a `_lightbites._tcp` service). In the LightBites apps, **Settings ▸ Sync** lists the servers it finds under
+**On This Network** while you are signed out: tap one to fill in its address, then type your user name and password.
+Typing an address and the list from your other devices (iCloud) work as before; this only saves the typing when the
+server is on the same network.
+
+The announcement says the server's name (this computer's name, or `--name` / `$LIGHTCRAFT_NAME`), a host name of its
+own such as `lightbites-3f2a9c.local`, the port and the version. Nothing about users or photos. The six digits are
+kept in a `server-id` file in the data folder, so an address a device saved keeps working after a restart. It does
+not make the server reachable from anywhere it was not: the network rules above still decide that, and signing in
+still needs a user name and password.
+
+- **Turn it off** with `--discovery off` or `LIGHTCRAFT_DISCOVERY=off`.
+- **Docker:** a container on Docker's default network cannot send multicast to your network, so the server stays
+  quiet there and says so in its log. On Linux, `network_mode: host` (`--network host`) with
+  `LIGHTCRAFT_DISCOVERY=on` makes it announce. Docker Desktop on a Mac or Windows cannot: use the address, or run the
+  program.
+- **iPhone and iPad** ask once to let LightBites find devices on the local network. If the answer was No, turn it on
+  in Settings ▸ Privacy & Security ▸ Local Network.
+- **It does not cross** a guest Wi-Fi or "client isolation" that keeps devices apart, a VLAN, a VPN, or a firewall
+  that blocks UDP port 5353. A server that stops without saying goodbye (a crash, a power cut) leaves the list within
+  two minutes.
+
 ### Desktop (macOS, Windows, Linux)
 
 Sync isn't in a released build yet: build the app from the same source as the server
@@ -426,7 +480,9 @@ lightcraft-cli run --library ~/LightCraft-synced sync.signIn server=photos.examp
 
 | What you see | What to do |
 |---|---|
-| `can't reach the server: …` | Check the address and its scheme (`https://` behind Caddy or `tailscale serve`, `http://` on port 8080), that the container is `healthy`, and the firewall. |
+| `Can't sync: can't reach the server: Connection refused (os error 61)` on an iPhone, iPad or second Mac | The address is `localhost` or `127.0.0.1`, which is the device itself. Use the server computer's network address and let the server listen on the network: [section 4](#the-address-for-another-device-is-not-localhost). |
+| `can't reach the server: …` | Check the address, the port (`8080` unless you changed it) and the scheme (`https://` behind Caddy or `tailscale serve`, `http://` with the port on a home network or tailnet), that the container is `healthy`, that the server listens on the network and the firewall allows the port, and that both devices are on the same network (no guest Wi-Fi that keeps devices apart, no VPN, not mobile data). Open the address in a browser on the device: the server's page should load. |
+| The server isn't listed under **On This Network** in Settings ▸ Sync | Typing its address always works. To be listed it must listen on the network (not `127.0.0.1`), run outside Docker's default network (or with host networking and `LIGHTCRAFT_DISCOVERY=on`), and be on the same network as the device, with no guest Wi-Fi or client isolation between them and UDP port 5353 open. On an iPhone or iPad, Settings ▸ Privacy & Security ▸ Local Network must allow LightBites. [Details](#devices-find-the-server-on-their-own). |
 | `wrong user name or password` | Check them on the admin page (Reset password). |
 | `too many wrong passwords: try again in N s` | Wait: after five wrong passwords each try waits longer (up to 15 minutes), per address and per user name. |
 | The app asks **Sync This Library** after you sign in | This library and the server's both have photos. **Add this library to the server's** uploads this one into it (photos both have are kept once), **Use the server's library instead** replaces this one (a copy is kept in its folder), **Sign Out** leaves things as they are. Details: [sync.md](sync.md#when-this-library-and-the-servers-both-have-photos). |

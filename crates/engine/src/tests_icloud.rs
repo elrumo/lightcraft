@@ -249,6 +249,37 @@ fn shared_settings_travel_item_by_item() {
     assert_eq!(names(&a), ["Travel"]);
 }
 
+/// A native frontend's own shader effects go through iCloud one record each: added on two devices, both kept; one
+/// removed on one device goes on the other.
+#[test]
+fn shader_effects_travel_through_icloud() {
+    let root = temp_dir("shader-effects");
+    let mut cloud = Cloud::default();
+    let (mut a, mut b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+    let effect = |id: &str| json!({"id": id, "fx": format!("@effect {id} | {id} | Yours | test\nreturn c;\n")});
+    a.s.execute("shaderEffects.add", &json!({"effects": [effect("user_aa")]})).unwrap();
+    b.s.execute("shaderEffects.add", &json!({"effects": [effect("user_bb")]})).unwrap();
+    a.sync(&mut cloud);
+    b.sync(&mut cloud);
+    a.sync(&mut cloud);
+    let ids = |d: &mut Device| {
+        let list = d.s.execute("shaderEffects.list", &json!({})).unwrap();
+        let mut v: Vec<String> = list["effects"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(ids(&mut a), ["user_aa", "user_bb"]);
+    assert_eq!(ids(&mut b), ["user_aa", "user_bb"]);
+    assert_eq!(
+        b.s.execute("shaderEffects.list", &json!({})).unwrap()["effects"].as_array().unwrap().iter().find(|e| e["id"] == "user_aa"),
+        Some(&effect("user_aa"))
+    );
+    b.s.execute("shaderEffects.remove", &json!({"ids": ["user_aa"]})).unwrap();
+    b.sync(&mut cloud);
+    a.sync(&mut cloud);
+    assert_eq!(ids(&mut a), ["user_bb"]);
+}
+
 /// LUT profiles go through iCloud with their `.cube` text: one imported as a `.cube`, one converted from a `.3dl`, and a
 /// 65-point table (7.4 MB, a record's data that is held as an asset).
 #[test]
@@ -443,7 +474,7 @@ fn turning_it_off_and_on_again_merges_without_deleting() {
     a.sync(&mut cloud);
     b.sync(&mut cloud);
     b.s.execute("icloud.enable", &json!({"on": false})).unwrap();
-    assert_eq!(b.s.execute("icloud.status", &json!({})).unwrap(), json!({"on": false}));
+    assert_eq!(b.s.execute("icloud.status", &json!({})).unwrap(), json!({"on": false, "chosen": true}));
     // while off, b deletes it: on again, it comes back rather than being deleted for everyone
     b.s.presets.retain(|p| p.id != "one");
     b.s.execute("icloud.enable", &json!({"on": true})).unwrap();
@@ -470,6 +501,20 @@ fn on_again_after_the_clock_went_back_is_a_new_epoch() {
     s.execute("icloud.enable", &json!({"on": true})).unwrap();
     let epoch = s.icloud_epoch().unwrap();
     assert!(epoch > ahead && epoch != seen, "{epoch} after {ahead}");
+}
+
+// Given a library nobody turned sync on for, and one turned on and off again, `icloud.status` says which: a frontend
+// turns sync on by default only for the first
+#[test]
+fn status_says_whether_sync_was_ever_chosen() {
+    let root = temp_dir("chosen");
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    assert_eq!(s.execute("icloud.status", &json!({})).unwrap(), json!({"on": false, "chosen": false}));
+    s.execute("icloud.enable", &json!({"on": true})).unwrap();
+    assert_eq!(s.execute("icloud.status", &json!({})).unwrap()["on"], json!(true));
+    s.execute("icloud.enable", &json!({"on": false})).unwrap();
+    assert_eq!(s.execute("icloud.status", &json!({})).unwrap(), json!({"on": false, "chosen": true}));
 }
 
 #[test]
@@ -719,6 +764,48 @@ fn originals_the_library_keeps_move_into_icloud_drive() {
     assert!(new.ends_with(&rel_old), "{new} keeps {rel_old}");
     assert!(a.s.undo.iter().all(|u| !u.label.contains("Rename")), "not an undo step");
     assert_eq!(a.s.execute("icloud.status", &json!({})).unwrap()["inFolder"], 2);
+}
+
+/// Import a picture made from `seed` as `IMG_1.png` of 1 May 2024: each device's own picture, with one name and day.
+fn import_img_1(d: &mut Device, seed: u8) -> PhotoId {
+    let p = d.root.join("camera").join("IMG_1.png");
+    png(&p, seed);
+    let may = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_714_564_800);
+    std::fs::File::options().write(true).open(&p).unwrap().set_modified(may).unwrap();
+    let r = d.s.execute("library.import", &json!({"paths": [p.to_string_lossy()], "mode": "copy"})).unwrap();
+    PhotoId(r["imported"][0].as_u64().unwrap_or_else(|| panic!("{r}")))
+}
+
+// Given a photo another device keeps in iCloud Drive whose file hasn't come yet, when an original of this library with
+// the same name and day moves in, then it takes another name, and the other device's photo comes once its file does; and
+// a photo of a device's own at such a place (imported there before the record came) is never wanted: the device would
+// take its own file for the other's and the host hand it over again and again (#777)
+#[test]
+fn an_original_moving_in_leaves_the_name_another_devices_photo_has() {
+    let root = temp_dir("claimed");
+    let mut cloud = Cloud::default();
+    let (mut a, mut b, mut c) = (with_drive(&root, "a"), Device::new(&root, "b"), with_drive(&root, "c"));
+    let on_a = import_img_1(&mut a, 7);
+    let a_rel = path_of(&a, on_a).strip_prefix(&*drive(&a).to_string_lossy()).unwrap().to_string();
+    assert!(a_rel.ends_with("IMG_1.png"), "{a_rel}");
+    a.sync(&mut cloud);
+
+    let on_b = import_img_1(&mut b, 8);
+    b.sync(&mut cloud);
+    std::fs::create_dir_all(drive(&b)).unwrap();
+    b.s.execute("icloud.folder", &json!({"path": drive(&b).to_string_lossy()})).unwrap();
+    b.s.execute("icloud.photos", &json!({"on": true})).unwrap();
+    assert_eq!(b.s.execute("icloud.moveIn", &json!({})).unwrap()["moved"], 1);
+    assert_eq!(path_of(&b, on_b), format!("{}{}", drive(&b).to_string_lossy(), a_rel.replace("IMG_1.png", "IMG_1-1.png")));
+    drive_sync(&[&a, &b]);
+    let r = bring(&mut b);
+    assert_eq!((r["added"].as_u64(), r["left"].as_u64()), (Some(1), Some(0)), "{r}");
+
+    let on_c = import_img_1(&mut c, 9);
+    assert_eq!(path_of(&c, on_c), format!("{}{a_rel}", drive(&c).to_string_lossy()));
+    c.sync(&mut cloud);
+    let w = c.s.execute("icloud.wanted", &json!({})).unwrap();
+    assert_eq!(w["total"], 0, "{w}");
 }
 
 #[test]

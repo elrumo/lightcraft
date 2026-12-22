@@ -293,8 +293,13 @@ fn from_album(s: &mut Session, p: &Value) -> Result<Value> {
         Some(n) => n,
         None => a.name.trim().chars().take(NAME_MAX).collect::<String>(),
     };
-    let times: Vec<i64> =
-        a.photos.iter().filter_map(|id| s.catalog.photo(*id)).filter(|p| !p.deleted && !p.hidden).filter_map(|p| capture_ms(p)).collect();
+    let times: Vec<i64> = a
+        .photos
+        .iter()
+        .filter_map(|id| s.catalog.photo(*id))
+        .filter(|p| !p.deleted && !s.catalog.is_hidden(p))
+        .filter_map(|p| capture_ms(p))
+        .collect();
     let mut t = Map::new();
     t.insert("name".into(), json!(if name.is_empty() { "Trip".to_string() } else { name }));
     t.insert("createdMs".into(), json!(store::now_ms()));

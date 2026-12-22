@@ -1,6 +1,8 @@
 //! Video export: a clip written again with its edits as an H.264 MP4: the kept part (trim), the develop settings applied to
-//! every picture, a size and a quality, and the clip's sound copied as it is. Runs in the background with a row in the
-//! activity stack (`video.export`, `video.exportStatus`); a cancelled or failed export leaves nothing behind.
+//! every picture, its speed and frame rate (pictures held or dropped, none made between), a size and a quality, and the clip's sound
+//! copied as it is (none for a muted clip, one at volume 0, or one at another speed: the sound is copied, not decoded, so it can't be
+//! retimed or levelled here). Runs in the background with a row in the activity stack (`video.export`, `video.exportStatus`); a
+//! cancelled or failed export leaves nothing behind.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -53,6 +55,16 @@ impl Quality {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// The clip's edits this engine's export leaves out, by their `video.source` names: steadying (`stabilize`) and temporal noise
+/// reduction (`denoise`) need the camera's motion measured (image registration from each picture to the one before), which a native
+/// frontend does with its own and this engine doesn't. `video.info` and `video.export` name them, so a clip written here isn't taken
+/// for the one that plays steadied there.
+pub fn not_applied(edit: &lightcraft_develop::VideoEdit) -> Vec<&'static str> {
+    let set = |v: Option<f64>| v.is_some_and(|v| v.is_finite() && v > 0.0);
+    [("stabilize", edit.stabilize), ("denoise", edit.denoise)].into_iter().filter(|(_, v)| set(*v)).map(|(name, _)| name).collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 /// A video export ready to run: everything it needs, detached from the session.
 pub struct Prepared {
     pub path: String,
@@ -64,12 +76,21 @@ pub struct Prepared {
     long_edge: usize,
     quality: Quality,
     apply_edits: bool,
+    /// No sound is written: the clip is muted or at volume 0, or plays at another speed (`VideoEdit`, with the edits).
+    muted: bool,
+    /// How fast the part kept plays (`VideoEdit::rate`, with the edits; 1: as recorded).
+    speed: f64,
+    /// The pictures are put on a grid of `fps` a second (held or dropped): the speed or the frame rate is not the clip's own.
+    retimed: bool,
     guard: crate::originals::OriginalGuard,
     /// The pictures the part kept holds, at the clip's own rate.
     pub frames: u64,
     pub width: u32,
     pub height: u32,
+    /// Pictures a second written: the clip's own, or the frame rate it was given.
     pub fps: f64,
+    /// The clip's edits it leaves out ([`not_applied`]; none when it is written without its edits).
+    pub not_applied: Vec<&'static str>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -116,6 +137,10 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
         return Err("the kept part of the clip is empty".into());
     }
     let fps = if v.fps > 1.0 { v.fps } else { 30.0 };
+    // (speed, frame rate and sound level are edits: an export without the edits writes the clip as recorded)
+    let timing = photo.develop.video.filter(|_| apply_edits).unwrap_or_default();
+    let speed = timing.rate();
+    let rate = timing.fps.filter(|f| f.is_finite() && lightcraft_develop::VideoEdit::FPS.contains(f)).unwrap_or(fps);
     // (the output is the size the crop and the long edge give; the first picture says exactly)
     let scale = (long_edge as f64 / f64::from(v.width.max(v.height)).max(1.0)).min(1.0);
     s.check_write_target(path)?;
@@ -129,19 +154,24 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
         long_edge,
         quality,
         apply_edits,
+        muted: timing.level() <= 0.0 || (speed - 1.0).abs() > 1e-6,
+        speed,
+        retimed: (speed - 1.0).abs() > 1e-6 || timing.fps.is_some(),
         guard: s.original_guard(),
         frames: ((end - start) * fps).round().max(1.0) as u64,
         width: (f64::from(v.width) * scale).round() as u32,
         height: (f64::from(v.height) * scale).round() as u32,
-        fps,
+        fps: rate,
+        not_applied: if apply_edits { not_applied(&photo.develop.video.unwrap_or_default()) } else { Vec::new() },
     })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 const CANCELLED: &str = "Video export cancelled";
 
-/// A decoded picture (linear Rec.2020) as 8-bit sRGB: with the develop settings applied and the crop (`edits`), the way
-/// an export shows it, else as recorded.
+/// A decoded picture (linear Rec.2020) `seconds` into its clip as 8-bit sRGB: with the develop settings applied and the crop
+/// (`edits`), the way an export shows it, else as recorded. Each picture draws its own grain and film marks and the clip's
+/// own film kinds by its time (`DevelopSettings::at_clip_time`, `SourceInfo::clip_time`).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finish_picture(
     picture: lightcraft_raster::Rgb32f,
@@ -149,9 +179,11 @@ pub(crate) fn finish_picture(
     settings: &DevelopSettings,
     req: &RenderRequest,
     edits: bool,
+    seconds: f64,
 ) -> Rgba8 {
     if edits {
-        return crate::media::develop(picture, info, settings, req, None, true).image;
+        let info = SourceInfo { clip_time: Some(seconds), ..info.clone() };
+        return crate::media::develop(picture, &info, &settings.at_clip_time(seconds), req, None, true).image;
     }
     let m = lightcraft_color::WORKING.to_space(&lightcraft_color::SRGB).to_f32();
     let enc = lightcraft_color::transfer::encode_srgb8;
@@ -160,6 +192,24 @@ pub(crate) fn finish_picture(
         let q = [0, 1, 2].map(|r| m[r][0] * px[0] + m[r][1] * px[1] + m[r][2] * px[2]);
         [enc(q[0]), enc(q[1]), enc(q[2]), 255]
     })
+}
+
+/// When a picture `into` seconds into the part kept is shown in the file: at `into / speed`, and with a grid of `fps` pictures a second, on
+/// the grid line nearest that (and which one; halfway goes to the earlier line, so at twice the speed every other picture is the one
+/// kept, and a time a hair early from rounding stays on its line). `None` for a time that is not usable.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn output_time(into: f64, speed: f64, fps: Option<f64>) -> Option<(f64, Option<i64>)> {
+    let t = into.max(0.0) / speed;
+    if !t.is_finite() || !speed.is_finite() || speed <= 0.0 {
+        return None;
+    }
+    match fps.filter(|f| f.is_finite() && *f > 0.0) {
+        None => Some((t, None)),
+        Some(fps) => {
+            let slot = (t * fps + 0.49).floor();
+            (slot < 1e12).then(|| (slot / fps, Some(slot as i64)))
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -177,18 +227,33 @@ impl Prepared {
     /// Write the file: `progress(done, total)` after each picture; stops (leaving nothing) when `cancel` is set.
     pub fn run(self, progress: &dyn Fn(u64, u64), cancel: &AtomicBool) -> Result<Value, String> {
         let clip = lightcraft_video::Clip::open_path(Path::new(&self.source)).map_err(|e| e.to_string())?;
-        let sound = clip.audio_track();
+        let sound = if self.muted { None } else { clip.audio_track() };
         let (part, file) = PartFile::new(Path::new(&self.path))?;
         let mut encoder: Option<lightcraft_video::Mp4Encoder<std::io::BufWriter<std::fs::File>>> = None;
         let mut file = Some(std::io::BufWriter::new(file));
         let (mut done, mut size) = (0u64, (0usize, 0usize));
+        // (with another speed or frame rate, each picture goes on the output's grid of `fps` a second: one that lands where the last one
+        // did is dropped, and a gap holds the last one longer)
+        let (mut written, mut last_slot) = (0u64, None::<i64>);
         let req = RenderRequest::fit(self.long_edge, self.long_edge);
         let settings = self.settings.clone();
         clip.for_each_frame(self.start, self.end, self.long_edge, |seconds, picture| {
             if cancel.load(Ordering::Relaxed) {
                 return Err(lightcraft_video::Error::Io(CANCELLED.into()));
             }
-            let frame = finish_picture(picture, &self.info, &settings, &req, self.apply_edits);
+            let at = output_time(seconds - self.start, self.speed, self.retimed.then_some(self.fps));
+            // (a picture rounded onto the grid line at the end of the output would make it longer: the one before holds to the end)
+            let end = (self.end - self.start) / self.speed - 1e-6;
+            let Some(at) = at.filter(|(t, slot)| {
+                last_slot.is_none_or(|last| slot.is_none_or(|slot| slot > last)) && (slot.is_none() || *t < end || last_slot.is_none())
+            }) else {
+                done += 1;
+                progress(done, self.frames.max(done));
+                return Ok(true);
+            };
+            last_slot = at.1.or(last_slot);
+            // (each picture draws its own grain, film marks and film kinds, by its time in the clip)
+            let frame = finish_picture(picture, &self.info, &settings, &req, self.apply_edits, seconds);
             let frame = even(frame);
             if encoder.is_none() {
                 size = (frame.width, frame.height);
@@ -201,8 +266,9 @@ impl Prepared {
                 return Err(lightcraft_video::Error::Malformed("the pictures of the clip changed size".into()));
             }
             if let Some(e) = &mut encoder {
-                e.push(&frame, (seconds - self.start).max(0.0))?;
+                e.push(&frame, at.0)?;
             }
+            written += 1;
             done += 1;
             progress(done, self.frames.max(done));
             Ok(true)
@@ -219,9 +285,10 @@ impl Prepared {
         encoder.finish().map_err(|e| e.to_string())?;
         part.commit(&self.guard)?;
         let bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        Ok(
-            json!({"path": self.path, "frames": done, "width": size.0, "height": size.1, "seconds": self.end - self.start, "bytes": bytes, "audio": copied > 0}),
-        )
+        Ok(json!({
+            "path": self.path, "frames": written, "width": size.0, "height": size.1, "seconds": (self.end - self.start) / self.speed,
+            "bytes": bytes, "audio": copied > 0, "fps": self.fps, "notApplied": self.not_applied,
+        }))
     }
 }
 
@@ -261,7 +328,10 @@ pub fn start(s: &mut crate::Session, p: &Value, wait: bool) -> Result<Value, Str
         ..Default::default()
     });
     s.video_export = Some(run.clone());
-    let started = json!({"taskId": task.id(), "background": !wait, "path": prepared.path, "frames": prepared.frames, "width": prepared.width, "height": prepared.height});
+    let started = json!({
+        "taskId": task.id(), "background": !wait, "path": prepared.path, "frames": prepared.frames, "width": prepared.width,
+        "height": prepared.height, "notApplied": prepared.not_applied,
+    });
     if wait {
         run_to_end(prepared, &run, &task);
         drop(task);

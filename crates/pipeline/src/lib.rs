@@ -51,6 +51,7 @@ pub mod local_tone;
 pub mod lut;
 pub mod mask_space;
 pub mod masks;
+pub mod negative;
 pub mod nrc_joint;
 #[cfg(test)]
 mod nrc_joint_reference;
@@ -59,6 +60,7 @@ pub mod output;
 pub mod profiles;
 pub mod redeye;
 pub mod relight;
+pub mod smooth;
 pub mod spots;
 pub mod straighten;
 pub mod tone;
@@ -164,6 +166,9 @@ pub struct SourceInfo {
     /// The photo's id hashed ([`film::salt_of`]): film marks that vary per photo mix it into their seeds. 0 for a render
     /// of no particular photo.
     pub film_salt: u32,
+    /// The picture's time in its clip, seconds: a clip's own film kinds (`FilmKind::CLIP`) are drawn by it. `None` for a photo, which
+    /// draws none of them.
+    pub clip_time: Option<f64>,
 }
 
 impl Default for SourceInfo {
@@ -183,6 +188,7 @@ impl Default for SourceInfo {
             local_tone: None,
             hdr_gain: None,
             native_long: None,
+            clip_time: None,
         }
     }
 }
@@ -579,6 +585,8 @@ pub struct Plan<'a> {
     pub blur: Option<lensblur::Setup>,
     /// Blur (Effects panel: Gaussian, lens, motion, spin, zoom; the photo's and the masks'), when it blurs anything.
     pub fx_blur: Option<blur::Setup>,
+    /// Smooth (frequency separation, the photo's and the masks'), when anything smooths.
+    pub smooth: Option<smooth::Setup>,
     /// Depth Map, when it draws the depth.
     pub depth_look: Option<relight::Look>,
     /// Relight, when it lights anything.
@@ -633,13 +641,14 @@ pub fn plan<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a Dev
     let mattes = lensblur::mattes_for(s, info.mattes.as_ref());
     let blur = lensblur::Setup::new(s, mattes.as_deref(), px_per_long);
     let fx_blur = blur::Setup::new(s, px_per_long);
+    let smooth = smooth::Setup::new(s, px_per_long);
     let glow = glow::Setup::new(s, px_per_long).map(|g| g.with_white(glow::source_white(info)));
     let depth_look = relight::Look::new(s, mattes.as_deref());
     let relight = relight::Setup::new(s, mattes.as_deref(), s.orientation);
     let flash = flash::Setup::new(s, mattes.as_deref(), s.orientation);
     let colorize = colorize::Setup::new(s);
     // (the Crop tool's uncropped view shows the photo, not the frame it sits in)
-    let film = film::Setup::new(s, info.film_salt, req.space, req.apply_crop);
+    let film = film::Setup::new_at(s, info.film_salt, info.clip_time, req.space, req.apply_crop);
     let src_long = src.width().max(src.height());
     // (an original reported smaller than the source is the source)
     let native_long = info.native_long.unwrap_or(0).max(src_long).max(1);
@@ -674,6 +683,11 @@ pub fn plan<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a Dev
                 Some(b) => grown(work, b.reach([full_w, full_h]), full_w, full_h),
                 None => work,
             };
+            // (and so does Smooth, by its widest blur)
+            let work = match &smooth {
+                Some(m) => grown(work, m.reach(), full_w, full_h),
+                None => work,
+            };
             // (and so does the glow, by how far its light spreads)
             let work = match &glow {
                 Some(g) => grown(work, g.reach(full_w.max(full_h)), full_w, full_h),
@@ -684,10 +698,11 @@ pub fn plan<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a Dev
                 Some(params) => grown(work, params.passes.last().map_or(0, |p| (6.0 * p.sigma).ceil() as usize).saturating_add(4), full_w, full_h),
                 None => work,
             };
-            // (a film frame shrinks the whole photo into its window: the window is cut from the whole output.
+            // (a film frame shrinks the whole photo into its window, and a clip's halation, gauge and weave read and move the whole
+            // picture: the window is cut from the whole output.
             // ponytail: maps the window back to the photo if a zoomed engine render with a frame ever needs to be fast)
             let work = match &film {
-                Some(f) if f.has_frame() => PixelWindow { x: 0, y: 0, w: full_w, h: full_h },
+                Some(f) if f.needs_whole() => PixelWindow { x: 0, y: 0, w: full_w, h: full_h },
                 _ => work,
             };
             if work != win {
@@ -724,10 +739,10 @@ pub fn plan<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a Dev
         depth_look.as_ref().map(|l| l.key),
         // (and Flash follows Relight; one element, a tuple hashes up to twelve)
         (relight.as_ref().map(|r| (r.key, req.quality == Quality::Draft)), flash.as_ref().map(|f| (f.key, req.quality == Quality::Draft))),
-        // and Blur follows Lens Blur
-        fx_blur.as_ref().map(|b| b.key),
-        // Colorize follows the white balance
-        colorize.as_ref().map(|c| c.key),
+        // and Blur follows Lens Blur, and Smooth follows Blur (one element: twelve is the most)
+        (fx_blur.as_ref().map(|b| b.key), smooth.as_ref().map(|m| m.key)),
+        // Colorize follows the white balance, and a negative's conversion comes before it (one element: twelve is the most)
+        (colorize.as_ref().map(|c| c.key), negative::active(s).then(|| format!("{:?}", s.negative))),
     ));
     let base_key = hash_of((
         pre_nr_key,
@@ -766,6 +781,7 @@ pub fn plan<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a Dev
         mattes,
         blur,
         fx_blur,
+        smooth,
         depth_look,
         relight,
         flash,
@@ -816,6 +832,7 @@ pub fn colour_noise<'a>(src: impl Into<PixelView<'a>>, info: &SourceInfo, p: &Pl
                 mattes: None,
                 blur: None,
                 fx_blur: None,
+                smooth: None,
                 depth_look: None,
                 relight: None,
                 flash: None,
@@ -841,24 +858,24 @@ pub fn colour_noise<'a>(src: impl Into<PixelView<'a>>, info: &SourceInfo, p: &Pl
     Some(noise)
 }
 
-/// Whether the scene-linear stage needs work only the CPU does (defringe, spot removal, Colorize).
+/// Whether the scene-linear stage needs work only the CPU does (defringe, spot removal, Colorize, a negative's conversion).
 pub fn lin_needs_cpu(s: &DevelopSettings, info: &SourceInfo) -> bool {
     let o = &s.optics;
     let defringe = s.section_enabled("optics") && (o.defringe_purple_amount > 0.0 || o.defringe_green_amount > 0.0);
-    defringe || !s.spots.is_empty() || local_tone::enabled(info, s) || colorize::active(s)
+    defringe || !s.spots.is_empty() || local_tone::enabled(info, s) || colorize::active(s) || negative::active(s)
 }
 
 /// The white-balanced, defringed, retouched image (before noise reduction): the CPU part of the
 /// scene-linear stage, in place.
 pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
+    lin_cpu_around(img, info, p, None);
+}
+
+/// [`lin_cpu`] given the source the render samples, `src`: a spot by the edge of a crop then works on the photo past
+/// it ([`spots::around`]) instead of on a mirror of what the crop shows.
+pub fn lin_cpu_around(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, src: Option<PixelView<'_>>) {
     let s = &*p.settings;
-    // (before the white balance: the gain's input is the as-shot development, as in the file)
-    local_tone::apply(img, info, p);
-    local::white_balance(img, info, s);
-    if let Some(c) = &p.colorize {
-        colorize::apply(img, c, &p.frame);
-    }
-    optics::defringe(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG);
+    before_spots(img, info, p, p.colorize.as_ref());
     // (an AI fill stored in the plain light is given the per-pixel steps the picture just got, in their order)
     let light = if s.spots.iter().any(|sp| sp.fill.as_ref().is_some_and(|f| f.plain)) {
         spots::FillLight {
@@ -869,12 +886,68 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
     } else {
         spots::FillLight::default()
     };
-    spots::apply_lit(img, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), &light);
+    let around = |r: [i64; 4]| src.and_then(|src| spots::around(src, info, p, r));
+    spots::apply_around(img, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), &light, &around);
     redeye::apply(img, &p.eyes);
 }
 
-/// What follows noise reduction in the scene-linear stage, in place: Depth Map, Relight, Flash, Lens Blur, then Blur
-/// (`draft`: their interactive quality). The GPU renderer runs it on the CPU too.
+/// The steps of the scene-linear stage before the retouching, on `img` drawn in `p`'s frame (`colorize`: the render's).
+fn before_spots(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, colorize: Option<&colorize::Setup>) {
+    let s = &*p.settings;
+    // (before the white balance: the gain's input is the as-shot development, as in the file)
+    local_tone::apply(img, info, p);
+    local::white_balance(img, info, s);
+    if let Some(c) = colorize {
+        colorize::apply(img, c, &p.frame);
+    }
+    optics::defringe(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG);
+}
+
+/// The photo over `r` (x0, y0, x1, y1) of `p`'s whole output, which reaches past it, at the retouching stage: sampled
+/// through the whole output's frame and given the steps before the retouching, with whether each pixel shows the photo.
+/// A window of a crop, so past the crop's edge it is the photo the crop leaves out; `None` where none of that shows it.
+pub(crate) fn around_crop(src: PixelView<'_>, info: &SourceInfo, p: &Plan<'_>, r: [i64; 4]) -> Option<(Rgb32f, Vec<bool>)> {
+    let (full, fw, fh) = &p.full_frame;
+    let (w, h) = (usize::try_from(r[2] - r[0]).ok()?, usize::try_from(r[3] - r[1]).ok()?);
+    let frame = full.window_at(*fw, *fh, r.map(|v| v as f64));
+    let shows = frame.shows_photo(w, h);
+    let (fw, fh) = (*fw as i64, *fh as i64);
+    let past = |i: usize| {
+        let (x, y) = (r[0] + (i % w.max(1)) as i64, r[1] + (i / w.max(1)) as i64);
+        x < 0 || y < 0 || x >= fw || y >= fh
+    };
+    if !shows.iter().enumerate().any(|(i, s)| *s && past(i)) {
+        return None;
+    }
+    let mut img = frame.sample(src, w, h);
+    let part = Plan {
+        settings: Cow::Borrowed(&*p.settings),
+        frame,
+        w,
+        h,
+        glow: None,
+        eyes: Vec::new(),
+        fixed_air: None,
+        keep: None,
+        mattes: None,
+        blur: None,
+        fx_blur: None,
+        smooth: None,
+        depth_look: None,
+        relight: None,
+        flash: None,
+        colorize: None,
+        film: None,
+        origin: [0, 0],
+        full_frame: p.full_frame.clone(),
+        ..*p
+    };
+    before_spots(&mut img, info, &part, p.colorize.as_ref());
+    Some((img, shows))
+}
+
+/// What follows noise reduction in the scene-linear stage, in place: Depth Map, Relight, Flash, Lens Blur, Blur, then
+/// Smooth (`draft`: their interactive quality). The GPU renderer runs it on the CPU too.
 pub fn after_denoise(img: &mut Rgb32f, p: &Plan<'_>, draft: bool) {
     if let Some(l) = &p.depth_look {
         relight::apply_look(img, l, &p.frame, p.px_per_long);
@@ -891,11 +964,19 @@ pub fn after_denoise(img: &mut Rgb32f, p: &Plan<'_>, draft: bool) {
     if let Some(b) = &p.fx_blur {
         blur::apply(img, b, &p.frame, p.origin, p.full, p.settings.light.exposure as f32, p.mattes.as_deref());
     }
+    if let Some(m) = &p.smooth {
+        smooth::apply(img, m, &p.frame, p.settings.light.exposure as f32, p.mattes.as_deref(), mask_spread(p).as_ref());
+    }
+}
+
+/// The photo's Blur as it spreads the alphas of the masks drawn after it ([`blur::Spread`]); `None` without one.
+pub fn mask_spread(p: &Plan<'_>) -> Option<blur::Spread> {
+    p.fx_blur.as_ref().and_then(|b| b.spread(p.origin, p.full))
 }
 
 /// Whether anything follows noise reduction in the scene-linear stage ([`after_denoise`]).
 pub fn has_after_denoise(p: &Plan<'_>) -> bool {
-    p.depth_look.is_some() || p.relight.is_some() || p.flash.is_some() || p.blur.is_some() || p.fx_blur.is_some()
+    p.depth_look.is_some() || p.relight.is_some() || p.flash.is_some() || p.blur.is_some() || p.fx_blur.is_some() || p.smooth.is_some()
 }
 
 /// The picture the AI Defringe model reads ([`lightcraft_denoise::defringe`], docs/ai-defringe.md): `s` rendered for
@@ -1031,7 +1112,7 @@ fn render_impl(
         None => {
             // Without a cache the resampled buffer is ours: work on it in place.
             let mut img = if shared.is_some() { (*sampled).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
-            lin_cpu(&mut img, info, &plan);
+            lin_cpu_around(&mut img, info, &plan, Some(src_img));
             if colour_noise.is_none() {
                 colour_noise = self::colour_noise(src_img, info, &plan).map(|n| (plan.noise_key, n));
             }
@@ -1044,7 +1125,7 @@ fn render_impl(
     // the glow, on the image the cache keeps without it
     let lin = match &plan.glow {
         Some(g) => {
-            let lit = Arc::new(glow::apply(&base, g));
+            let lit = Arc::new(glow::apply_in(&base, g, frame));
             lap("glow", &mut t);
             lit
         }
@@ -1062,7 +1143,9 @@ fn render_impl(
     };
     let capture = local::capture_sharpen(s, detail_scale);
     let keys = masks::AlphaKeys { geo, image: lin_key };
-    let mut prep = local::prepare(lin.clone(), s, frame, px_per_long, req.quality, capture, &mut planes, plan.mattes.as_ref(), (&mut alphas, keys));
+    let (spread, mattes) = (mask_spread(&plan), plan.mattes.as_ref());
+    let mut prep =
+        local::prepare(lin.clone(), s, frame, px_per_long, req.quality, capture, &mut planes, mattes, (&mut alphas, keys), spread.as_ref());
     if let Some(a) = plan.fixed_air {
         prep.air = a;
     }
@@ -1137,7 +1220,7 @@ pub fn color_range_sample<'a>(
     let rendition = settings_for(&effective, req);
     let plan = plan(src, info, &rendition, req);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
-    lin_cpu(&mut img, info, &plan);
+    lin_cpu_around(&mut img, info, &plan, Some(src));
     let o = plan.frame.norm_to_out(plan.w, plan.h).apply(p);
     let (cx, cy) = (o.x.floor() as i64, o.y.floor() as i64);
     if cx < 0 || cy < 0 || cx >= plan.w as i64 || cy >= plan.h as i64 {
@@ -1160,14 +1243,15 @@ pub fn color_range_sample<'a>(
 }
 
 /// The plane an overlay shows: a sharpening view's detail plane, or the alpha of a mask overlay
-/// (the one the render evaluated, or for a hidden mask a fresh evaluation).
+/// (the one the render evaluated, or for a hidden mask a fresh evaluation). A mask shows as drawn: under the photo's
+/// Blur, whose spread the render's alphas have had ([`blur::Spread`]), it is evaluated again.
 fn overlay_alpha(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Plane> {
     if o.reads_detail() {
         let capture = prep.sharpen.as_ref().map(|(c, b)| (c, &**b));
         return visualize::sharpen_plane(o, plan, &prep.log_l, prep.texture_blur.as_deref(), capture);
     }
     let m = o.mask(&plan.settings)?;
-    if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
+    if let Some(e) = prep.masks.iter().find(|e| e.id == m.id).filter(|_| mask_spread(plan).is_none()) {
         return Some((*e.alpha).clone());
     }
     let ev = plan.settings.light.exposure as f32;
@@ -1175,15 +1259,17 @@ fn overlay_alpha(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Plane> 
 }
 
 /// The alpha planes an `Overlay::AllMasks` shows: one per visible mask that has components,
-/// reusing the render's own evaluation where available (a fresh evaluation otherwise).
+/// reusing the render's own evaluation where available (a fresh evaluation otherwise, and under the photo's Blur: the
+/// masks show as drawn, as in [`overlay_alpha`]).
 fn overlay_alphas_all(o: Overlay, plan: &Plan<'_>, prep: &Prepared) -> Option<Vec<Plane>> {
     if !matches!(o, Overlay::AllMasks { .. }) {
         return None;
     }
     let ev = plan.settings.light.exposure as f32;
+    let spreads = mask_spread(plan).is_some();
     let mut out = Vec::new();
     for m in plan.settings.masks.iter().filter(|m| m.visible && !m.components.is_empty()) {
-        if let Some(e) = prep.masks.iter().find(|e| e.id == m.id) {
+        if let Some(e) = prep.masks.iter().find(|e| e.id == m.id).filter(|_| !spreads) {
             out.push((*e.alpha).clone());
         } else {
             out.push(masks::evaluate_one(m, &plan.frame, plan.w, plan.h, &prep.img, &prep.log_l, ev, plan.mattes.as_deref()));

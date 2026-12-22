@@ -20,7 +20,7 @@ use lightcraft_catalog::sync::{Outbox, carry_local};
 use lightcraft_catalog::{Catalog, Store};
 use web_time::Instant;
 
-use super::{Body, CONFIG, DOCS, Job, OLD_OUTBOX, OUTBOX, PRESETS, SyncConfig, SyncState, Task, UPLOADED};
+use super::{Body, CONFIG, DOCS, Job, OLD_OUTBOX, OUTBOX, PRESETS, QUEUE, SyncConfig, SyncState, Task, UPLOADED};
 use crate::activity::Cancel;
 use crate::{EngineError, LibrarySource, Result, Session};
 
@@ -197,7 +197,7 @@ impl Session {
     fn stop_leaving_saved(&mut self, st: &mut SyncState) {
         st.stop_leaving();
         if let Some(lib) = self.library.as_mut()
-            && let Err(e) = st.save_config(lib.files_mut())
+            && let Err(e) = st.save_config(lib.files_mut(), None)
         {
             log::warn!("sync: {CONFIG}: {e}");
         }
@@ -243,7 +243,7 @@ impl Session {
         let lib = self.library.as_mut().ok_or_else(|| other("sync needs a library that is saved (open or create one first)"))?;
         let (token, leaving) = (std::mem::take(&mut st.config.token), std::mem::take(&mut st.config.leaving));
         st.config.wiping = true;
-        if let Err(e) = st.save_config(lib.files_mut()) {
+        if let Err(e) = st.save_config(lib.files_mut(), None) {
             st.config.token = token;
             st.config.leaving = leaving;
             st.config.wiping = false;
@@ -261,8 +261,10 @@ impl Session {
         {
             let lib = self.library.as_mut().ok_or_else(|| other("sync needs a library that is saved (open or create one first)"))?;
             let files = lib.files_mut();
-            empty(files, OUTBOX, &serde_json::to_vec(&Outbox::default()).unwrap_or_default())?;
-            empty(files, OLD_OUTBOX, &serde_json::to_vec(&Outbox::default()).unwrap_or_default())?;
+            let none = serde_json::to_vec(&Outbox::default()).unwrap_or_default();
+            for name in [QUEUE, OUTBOX, OLD_OUTBOX] {
+                empty(files, name, &none)?;
+            }
             // (appended to as files are uploaded: left, it would tell the next server it has files it lacks)
             empty(files, UPLOADED, b"")?;
             empty(files, PRESETS, b"[]")?;

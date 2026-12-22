@@ -22,13 +22,17 @@ never run a model.
    best model for this device; then press **Generate**. It runs in the background with a row in the
    activity stack; ✕ there (or Cancel in the panel, or a tap on the phone's Generate button) stops
    it. The result lands as one undo step, "Generative Expand" (in a native frontend the engine host
-   stores it, `apphost` polling the job, and says so).
+   stores it, `apphost` polling the job, and says so). One that lands while a slider or a pinch is
+   held is a step of its own under that drag: cancelling the drag keeps the fill.
 4. Every edit after that applies to the new area as to the photo: white balance, tone, colour,
    masks, Remove spots, grain. Moving the crop past what was painted shows the checkerboard again;
-   Generate paints the whole crop afresh.
+   Generate paints the whole crop afresh. Generate paints the same fill for the same crop; to get
+   another, give `crop.generate` a `seed` (a frontend's Regenerate picks a new one each time): it
+   varies a diffusion model's starting noise and the texture taken from the photo.
 
 Turning Expand off brings the crop back inside the photo and drops the painted area (undo brings
-both back). Reset Crop does the same.
+both back). Reset Crop brings the crop back to the whole photo but keeps Expand on and the painted
+area: drawing the crop past the photo again shows it, with no new Generate.
 
 ## What paints the new area
 
@@ -118,7 +122,7 @@ context at up to 1024 px a side, the photo where it is, the Classic fill as a pl
 needs of it:
 - the picture is resized to the canvas (refused when its proportions are more than 8 % off the canvas's);
 - its tones are matched to the photo's (a mean and a spread per channel over the strip of photo along the new
-  area), and it is faded in from the photo's own edge colours over 4 % of the canvas, so the join does not show;
+  area), and it meets the photo at the join every answer gets (below);
 - the photo's pixels never change, and the photo's grain is added over the new area, as for the other painters;
 - the result is stored like any other fill (`ExpandFill.model` is `appleCloud`), one undo step, so renders and exports
   never contact the platform's service. Turning Expand off, or moving the crop while the frontend's model is working,
@@ -143,16 +147,26 @@ The web and desktop apps do not have this painter.
   takes the network's darkened border. A diffusion model paints a canvas in the picture's own
   proportions (up to 2 : 1, each side a multiple of 64) of about its native size: 512 × 512 pixels'
   worth for Stable Diffusion 1.5, 768 for Kandinsky, 1024 for SDXL.
-- **Detail.** MI-GAN's and LaMa's answer has 512 pixels of detail over the canvas. The photo's grain and
-  fine texture are added on top from LightCraft's content-aware fill (the Remove tool's patch
-  synthesis): `blur(answer) + synthesis − blur(synthesis)`, as AI Remove does for its spots.
+- **Detail.** MI-GAN's and LaMa's answer has 512 pixels of detail over the canvas. It is blurred over
+  the new area alone (by a network pixel and a half; the photo's level doesn't bleed in), and the
+  photo's grain and fine texture go on top: what the photo has finer than that blur around its own
+  local mean, a layer about zero carried over the new area by LightCraft's content-aware fill (the
+  Remove tool's patch synthesis). Until 2026-12-13 the fill copied the photo's pixels and their
+  detail was taken after; the copy meets the photo's level at the edge and that of the patches it
+  brings a few pixels out, and that step read as detail: a line up to 6 levels dark along the edge.
   Painting the canvas again in 512-pixel windows at full scale was tried and dropped: windows far
   from the photo saw too little of it and the networks painted streaks there.
 - **The diffusion models** (`crates/diffuse`, on candle: Metal on macOS and iOS in 16-bit, the CPU
   elsewhere in 32-bit). An inpainting UNet reads the noisy latents, the hole at the latents' size
-  and the latents of the canvas with the hole made grey; Generate starts from noise with a fixed
-  seed (the same canvas gives the same answer) and takes 20 DPM-Solver++ steps on a GPU, 15 on a
-  CPU, with classifier-free guidance 4. No prompt is asked of you, as in Lightroom: Stable
+  and the latents of the canvas with the hole made grey; Generate takes 20 DPM-Solver++ steps on a
+  GPU, 15 on a CPU, with classifier-free guidance 4. Stable Diffusion and SDXL don't start from
+  pure noise but 0.9 of the way (`EXPAND_STRENGTH`): from the canvas with the photo's edge colours
+  carried over the new area by membrane interpolation, noised with a fixed seed to the second step
+  (the same canvas gives the same answer), so the steps go from the photo's own layout and the
+  model draws the detail. From pure noise, a new area all round the photo was painted as a picture
+  hung in a frame (an oval mirror with wallpaper in the corners, a silver border: a portrait
+  against a plain wall grown on all four sides, 2026-12-14), in the phone's square canvas and in a
+  canvas of the photo's own shape alike. AI Remove's Ultra quality still starts from pure noise. No prompt is asked of you, as in Lightroom: Stable
   Diffusion and SDXL are given an empty text and a fixed negative text ("frame, border, text,
   watermark, blurry, …", the usual failures of an outpainted edge), encoded once per Generate;
   Kandinsky, which reads an image embedding instead of text, is given the photo's own (OpenCLIP
@@ -164,11 +178,33 @@ The web and desktop apps do not have this painter.
   a line. Its answer has detail of its own, so no texture is synthesized on it. The weights are
   read a tensor at a time and the text and image encoders a layer at a time, so loading never
   holds a file twice; a model is loaded for each Generate and dropped after it (gigabytes).
+- **The join.** Before it is stored, every answer is made to meet the photo in the gradient domain,
+  as Poisson image editing does (Pérez, Gangnet & Blake, 2003; `ExpandInput::joined`). At each
+  pixel along the edge the photo is carried half a pixel outward and the answer half a pixel inward
+  (a line fitted to the last four pixels on each side); their difference, smoothed along the edge
+  over 1/96 of the canvas (colour and light, not grain), is spread over the new area by membrane
+  interpolation and faded out over a fifth of the canvas's long side. Only that difference moves:
+  the answer keeps its own light, shapes and detail, so one that goes on as the photo does (a wall's
+  light, a shape crossing the edge) is left as it was painted. Until 2026-12-13 the answer was
+  instead drawn to the photo's edge colours spread flat over 4 % of the canvas: a gradient across
+  the edge stopped there and drew a band along it (the line people saw on a lit wall), and a
+  perfect answer came back up to 28 levels off where shapes crossed the edge. Measured with
+  `crates/engine/examples/expand_eval.rs` (the top fifth of a portrait cut off and painted back,
+  each answer stored, rendered and compared with the uncut photo; mean of the rows, 8-bit), the
+  step across the edge went from up to 4.4 levels (Classic), 3.2 (MI-GAN), 2.7 (LaMa) and 2.0 (a
+  perfect answer) to at most 0.35 for all of them, and the band a diffusion model's drift drew
+  within 40 rows of the edge from 8.5 levels to 1.0.
 - **What is stored.** The answer over the new area plus three pixels of the photo inside its edge
   (black elsewhere, which compresses to almost nothing), at most 1024 pixels a side, 8-bit,
   deflated, in the photo's settings (`expand_fill`, in normalized coordinates of the transformed
   photo, past 0..1 on the sides it extends). Copy Settings, presets and sync never carry it: it is a
-  picture of this photo.
+  picture of this photo. It is stored without the vignetting correction (the Vignetting slider and a
+  lens profile's vignette, `Warp::gain`; marked `ungained`), and a render gives each of its pixels
+  the correction at the photo's nearest edge (`Warp::edge_gain`). Stored with it, a fill was only
+  right while the correction stayed what it was at Generate: a raw whose lens vignette is measured
+  from its pixels (a CR3) can measure it differently another time, and the new area then met the
+  photo with a step along its edge (17 levels of green on the left of a portrait, 54 at the top,
+  HB-904). A fill made before is drawn as it is.
 - **Where it goes back.** At the resample (`lightcraft_pipeline::expand`): output pixels whose
   source is past the photo take the stored fill, fading in over one fill pixel at the edge. The
   GPU renderer resamples such frames on the CPU. Area past the photo with no fill renders as an

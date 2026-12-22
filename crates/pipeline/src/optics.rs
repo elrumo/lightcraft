@@ -291,6 +291,15 @@ impl Warp {
         Point::new(gx, gy)
     }
 
+    /// The vignetting gain ([`gain`](Self::gain)) at the source position of output pixel `(x, y)` held on the image: a
+    /// pixel on the photo gets its own, one past it the photo's nearest edge's (Generative Expand's new area, whose
+    /// fill is stored without it). The image's centre for a position that isn't finite.
+    pub fn edge_gain(&self, o2t: &Affine, x: usize, y: usize) -> f32 {
+        let s = self.source_pos(o2t, x, y);
+        let s = if s.x.is_finite() && s.y.is_finite() { Point::new(s.x.clamp(0.0, self.w), s.y.clamp(0.0, self.h)) } else { self.centre() };
+        self.gain(s)
+    }
+
     /// [`covers`](Self::covers) for every pixel of the output block `x0..x1 × y0..y1` at once, when that is
     /// certain: `Some(true)` if all are covered, `Some(false)` if none is, `None` if the block may straddle the
     /// image edge (or can't be bounded) and each pixel must be decided alone.

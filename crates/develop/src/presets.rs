@@ -50,10 +50,11 @@ pub enum SettingsGroup {
     Flash,
     DepthMap,
     Film,
+    Negative,
 }
 
 impl SettingsGroup {
-    pub const ALL: [SettingsGroup; 24] = [
+    pub const ALL: [SettingsGroup; 25] = [
         SettingsGroup::Profile,
         SettingsGroup::Treatment,
         SettingsGroup::WhiteBalance,
@@ -78,13 +79,17 @@ impl SettingsGroup {
         SettingsGroup::Flash,
         SettingsGroup::DepthMap,
         SettingsGroup::Film,
+        SettingsGroup::Negative,
     ];
 
-    /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default).
+    /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default; the negative conversion too).
     pub fn default_copy() -> Vec<SettingsGroup> {
         SettingsGroup::ALL
             .into_iter()
-            .filter(|g| !matches!(g, SettingsGroup::Crop | SettingsGroup::Masks | SettingsGroup::Spots | SettingsGroup::RedEye))
+            // (a negative's conversion is of one roll's scans: copied when ticked, never by a look's copy or preset)
+            .filter(|g| {
+                !matches!(g, SettingsGroup::Crop | SettingsGroup::Masks | SettingsGroup::Spots | SettingsGroup::RedEye | SettingsGroup::Negative)
+            })
             .collect()
     }
 
@@ -114,6 +119,7 @@ impl SettingsGroup {
             SettingsGroup::Flash => "Flash",
             SettingsGroup::DepthMap => "Depth Map",
             SettingsGroup::Film => "Film Effects",
+            SettingsGroup::Negative => "Negative",
         }
     }
 
@@ -129,7 +135,7 @@ impl SettingsGroup {
             SettingsGroup::ColorMixer => &["mixer", "bw_mix", "point_colors"],
             SettingsGroup::ColorGrading => &["grading"],
             // (Glow sits in the Effects panel, as Lightroom has it)
-            SettingsGroup::Effects => &["effects", "glow", "blur"],
+            SettingsGroup::Effects => &["effects", "glow", "blur", "smooth"],
             SettingsGroup::Vignette => &["vignette"],
             SettingsGroup::Grain => &["grain"],
             SettingsGroup::Detail => &["detail", "enhance"],
@@ -144,7 +150,8 @@ impl SettingsGroup {
             SettingsGroup::Relight => &["relight"],
             SettingsGroup::Flash => &["flash"],
             SettingsGroup::DepthMap => &["depth_map"],
-            SettingsGroup::Film => &["film"],
+            SettingsGroup::Film => &["film", "border"],
+            SettingsGroup::Negative => &["negative"],
         }
     }
 }
@@ -170,6 +177,17 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
         && let Ok(v) = serde_json::to_value(crate::settings::Film::default())
     {
         out.insert("film".into(), v);
+    }
+    // (and no border is a choice too, as no film effects is)
+    if groups.contains(&SettingsGroup::Film)
+        && !out.contains_key("border")
+        && let Ok(v) = serde_json::to_value(crate::settings::Border::default())
+    {
+        out.insert("border".into(), v);
+    }
+    // (and a border with no colour of its own takes the colour of the photo it lands on back to its style's: a merge keeps a key it is not given)
+    if let Some(border) = out.get_mut("border").and_then(Value::as_object_mut) {
+        border.entry("color").or_insert(Value::Null);
     }
     // (what is written or drawn on an instant frame is that photo's own: a copy or preset takes the frame and leaves the words and sketch behind,
     // and the photo it lands on keeps its own, as the merge leaves what it does not name)
@@ -618,6 +636,7 @@ mod tests {
                     seg: seg.clone(),
                     detail: vec![],
                     edge: 0.0,
+                    people: None,
                 }),
                 comp(crate::MaskShape::Prompt { text: "the red car".into(), seg, detail: vec![], edge: 0.0 }),
             ],

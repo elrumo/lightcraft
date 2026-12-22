@@ -26,7 +26,7 @@ mod watermark;
 
 #[cfg(test)]
 use batch::run_batch_with;
-pub use batch::{export_parallelism, run_batch};
+pub use batch::{export_parallelism, run_batch, run_batch_seen};
 pub use border::{BORDER_PARAMS, BORDER_WIDTH_RANGE, Border, add_border, add_border_deep};
 pub use encoding::{
     encode_deep, encode_deep_owned, encode_gain_map_jpeg, encode_image, encode_rendered, encode_with_metadata, export_metadata, named_space,

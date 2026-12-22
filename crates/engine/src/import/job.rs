@@ -749,6 +749,7 @@ impl Session {
             layers: Vec::new(),
             ai_defringe: None,
             curve_input: None,
+            edited_clip: false,
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),

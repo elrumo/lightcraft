@@ -11,7 +11,7 @@ use lightcraft_engine::Session;
 use lightcraft_engine::activity::{Cancel, TaskGuard, TaskHandle};
 use lightcraft_engine::export::{
     AfterExport, Destination, ExportFormat, ExportOptions, HostFile, HostPixels, OutputSpace, PixelSource, PreparedExport, Resize,
-    prepare_batch_hosted, prepare_export, run_batch,
+    prepare_batch_hosted, prepare_export, run_batch, run_batch_seen,
 };
 use serde_json::{Value, json};
 
@@ -237,6 +237,12 @@ pub struct Pending {
     tx: Sender<Outcome>,
 }
 
+/// The photos of a batch's results that failed: not one Stop ended while it was made, which is the stop.
+fn failed_photos(placed: &[Value]) -> Vec<u64> {
+    let stopped = |e: &str| e.ends_with(lightcraft_engine::export::CANCELLED);
+    placed.iter().filter(|f| f["error"].as_str().is_some_and(|e| !stopped(e))).filter_map(|f| f["photo"].as_u64()).collect()
+}
+
 impl Pending {
     /// The batch is over: [`Batch::poll`] reports `outcome`. (Dropped without this, it reports
     /// that the export stopped unexpectedly.)
@@ -291,7 +297,10 @@ impl Batch {
         Self::spawn(session, "Exporting", items.len(), move |p, c, row| {
             items.iter_mut().for_each(|i| i.set_cancel(c.clone()));
             let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
-            let r = run_batch(items, &opts, &to, &mut w, &|path| Path::new(path).exists(), false, &mut |done, name| {
+            let r = run_batch_seen(items, &opts, &to, &mut w, &|path| Path::new(path).exists(), false, &mut |done, name, placed| {
+                // (the photos that failed so far, on the row, so a frontend marks them as they fail, card #660; before the
+                // count moves on, which the row takes from here, so a failed photo is never shown done for a moment)
+                row.set_failed(failed_photos(placed));
                 if let Ok(mut g) = p.lock() {
                     *g = (done, name.to_string());
                 }
@@ -376,6 +385,31 @@ mod tests {
         let (files, _, cancelled) = batch.rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap().unwrap();
         assert!(cancelled);
         assert!(files.len() < 3, "{files:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Card #660: a photo that fails is on the row while the batch goes on (a frontend marks it failed, not done); Stop is no failure
+    #[test]
+    fn the_row_lists_the_photos_that_failed_as_the_batch_goes_on() {
+        use lightcraft_catalog::{Op, Photo, Source};
+        let dir = std::env::temp_dir().join(format!("lc-apphost-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Session::with_demo();
+        let gone =
+            Photo::new(PhotoId(9_660), Source::File { path: "no/such/dir/gone.jpg".into() }, "gone.jpg", "JPEG", 600, 400, "2026-12-06T00:00:00");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(gone) }).unwrap();
+        let mut ids: Vec<u64> = s.visible_cloned().iter().filter(|id| id.0 != 9_660).take(2).map(|id| id.0).collect();
+        ids.insert(1, 9_660);
+        let p = json!({"dir": dir.to_string_lossy(), "ids": ids, "longEdge": 64, "format": "png"});
+        let write: SharedWrite = Arc::new(lightcraft_engine::export::write_file);
+        let prepared = prepare(&mut s, &p).unwrap();
+        let batch = Batch::start(&s, prepared, write, String::new()).unwrap();
+        let (files, _, _) = batch.rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap().unwrap();
+        assert!(files[1]["error"].is_string(), "{files:?}");
+        // (the row lasts as long as the batch: its last word came at the third photo's turn)
+        assert_eq!(s.activity.list()[0].failed, [9_660]);
+        let stop = json!({"photo": 5, "error": format!("x: {}", lightcraft_engine::export::CANCELLED)});
+        assert_eq!(failed_photos(&[json!({"photo": 4, "path": "a.png"}), stop, json!({"photo": 6, "error": "gone"})]), [6]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

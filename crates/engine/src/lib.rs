@@ -110,8 +110,10 @@ pub(crate) mod read_file;
 pub mod relocate;
 pub mod rename;
 pub mod render_dng;
+pub mod rolls;
 pub mod scene_level;
 pub mod segment;
+pub mod shader_effects;
 pub mod share;
 pub mod sidecar;
 pub mod slide;
@@ -121,6 +123,7 @@ pub mod slide_title;
 pub mod slideshow;
 pub mod slideshow_export;
 pub mod smart;
+pub mod smart_import;
 pub mod sync;
 mod sync_same;
 pub mod text;
@@ -306,6 +309,9 @@ pub struct Session {
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
     /// that changed, nothing else).
     pub auto_sync: bool,
+    /// Auto Sync's sliders move each photo by as much as the active photo's moved (+0.5 exposure on each), not to the
+    /// active photo's value: a batch edit of photos that differ (`develop.autoSync {relative}`).
+    pub auto_sync_relative: bool,
     pub catalog: Catalog,
     pub source: LibrarySource,
     pub filter: Filter,
@@ -332,6 +338,9 @@ pub struct Session {
     /// Photos a developer pinned to an older rendering process (`develop.setProcess`), which the automatic update to the
     /// latest one leaves where they are ([`process_update`]). Saved with the library's preferences.
     pub(crate) process_pins: std::collections::BTreeMap<PhotoId, lightcraft_develop::ProcessVersion>,
+    /// A synced library may have photos on an older process left to move: they go a piece at a time, as the server
+    /// takes them ([`Session::process_update_step`]).
+    pub(crate) process_update_due: bool,
     /// The view last worked out, the catalog's revision then, and the photos in it before stacks are arranged.
     /// A small edit is followed from it: only the photos the edit touched are asked about again and put at their
     /// place in the order ([`Session::visible`]). It is also what a held view holds ([`Session::hold_view`]).
@@ -362,6 +371,9 @@ pub struct Session {
     /// The last step [`Session::join_repeated`] saw: its photo and label, and `commits` and the
     /// history's length right after it.
     repeated: Option<(PhotoId, &'static str, u64, usize)>,
+    /// The step the AI work a paste left to be made again joins (`develop.paste` → `ai`): `commits` and the history's
+    /// length right after the paste, moved on by each edit made [`Session::joining`] it.
+    paste_step: Option<(u64, usize)>,
     pub redo: Vec<UndoEntry>,
     /// Exact filesystem repairs from discarded history; catalog inverses stay discarded.
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
@@ -383,6 +395,10 @@ pub struct Session {
     pub(crate) trips: trips::Trips,
     /// Items of the shared `prefs` document this build doesn't know, kept and sent on as they came.
     pub(crate) prefs_kept: Vec<Value>,
+    /// A native frontend's own shader effects (`shader-effects.json`; see [`shader_effects`]), and a count that moves when
+    /// they change.
+    pub(crate) shader_effects: Vec<Value>,
+    pub(crate) shader_effects_gen: u64,
     /// What was selected before a photo-library photo was opened, to come back to when it is left.
     pub(crate) photo_library_return: Option<Selection>,
     /// The order of Reload from Disk runs, so an older one finishing late is dropped ([`cmd::reload`]).
@@ -646,6 +662,7 @@ impl Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             auto_sync: false,
+            auto_sync_relative: false,
             catalog: Catalog::new(),
             source: LibrarySource::All,
             filter: Filter::default(),
@@ -659,6 +676,7 @@ impl Session {
             hidden: Default::default(),
             blur_sensitive: true,
             process_pins: Default::default(),
+            process_update_due: false,
             base: None,
             view_followed: 0,
             view_worked_out: 0,
@@ -672,6 +690,7 @@ impl Session {
             undo: Vec::new(),
             commits: 0,
             repeated: None,
+            paste_step: None,
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             interaction: None,
@@ -683,6 +702,8 @@ impl Session {
             tracks: Default::default(),
             trips: Default::default(),
             prefs_kept: Vec::new(),
+            shader_effects: Vec::new(),
+            shader_effects_gen: 0,
             photo_library_return: None,
             reload_tickets: Default::default(),
             unsaved_sidecars: Default::default(),
@@ -881,11 +902,12 @@ impl Session {
     }
 
     fn run_command(&mut self, id: &str, journal: Option<&Value>, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+        let t0 = web_time::Instant::now();
         let log_start = self.pending_log.len();
         let (was_active, was_library) = (self.active(), self.library_generation);
         self.depth += 1;
         // last-resort guard: a panic in a command is that command's error, not a crash
-        let r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
+        let mut r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
         self.depth -= 1;
         if self.depth == 0 {
             self.forget_missing_mask();
@@ -925,9 +947,13 @@ impl Session {
                 && produced
                 && r.is_ok()
             {
-                return Err(e);
+                r = Err(e);
             }
         }
+        lightcraft_catalog::slow::note(
+            t0.elapsed(),
+            format_args!("command {id} ({} photos, {} selected)", self.catalog.len(), self.selection.ids.len()),
+        );
         r
     }
 
@@ -1134,6 +1160,29 @@ impl Session {
             }
         }
         self.repeated = Some((id, label, self.commits, self.undo.len()));
+    }
+
+    /// The step just committed is a paste whose AI work is made again after it (`develop.paste` → `ai`): the edits that
+    /// make it again ([`Session::joining`]) join its undo step.
+    pub(crate) fn open_paste_step(&mut self) {
+        self.paste_step = Some((self.commits, self.undo.len()));
+    }
+
+    /// Run `edit`, which commits at most one step, as part of the paste whose AI work it makes again (card #898): when
+    /// nothing else was done since the paste (no other step, undo or redo), its step joins the paste's, so one Undo takes
+    /// back the paste and what was made again for it, and one Redo brings both back. Otherwise it stays a step of its
+    /// own, which the next edit made joining joins.
+    pub(crate) fn joining<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let before = (self.commits, self.undo.len());
+        let out = edit(self)?;
+        if self.commits == before.0.wrapping_add(1) {
+            let older = self.undo.len().checked_sub(2).and_then(|i| self.undo.get(i)).map(|e| e.label.clone());
+            if let (true, Some(label)) = (self.paste_step == Some(before), older) {
+                self.merge_undo(2, &label);
+            }
+            self.paste_step = Some((self.commits, self.undo.len()));
+        }
+        Ok(out)
     }
 
     pub fn merge_undo(&mut self, n: usize, label: &str) {
@@ -1451,6 +1500,8 @@ impl Session {
         new_json["depth_map"] = serde_json::json!(new.depth_map);
         old_json["film"] = serde_json::json!(old.film);
         new_json["film"] = serde_json::json!(new.film);
+        old_json["negative"] = serde_json::json!(old.negative);
+        new_json["negative"] = serde_json::json!(new.negative);
         // (and the grain's style, left out while it is film's: going back to film grain is a change)
         old_json["grain"]["style"] = serde_json::json!(old.grain.style);
         new_json["grain"]["style"] = serde_json::json!(new.grain.style);
@@ -1508,6 +1559,18 @@ impl Session {
                     Some(p) => crate::upright_transfer::transferred(p, &d, &delta, source.as_ref()),
                     None => lightcraft_develop::apply_partial(&d, &delta, 1.0),
                 };
+                // (relative: a slider that moved moves each photo's own value as far, kept in its range; curves, masks,
+                // switches and the rest are set as on the active photo, white balance below on each photo's own scale)
+                if self.auto_sync_relative {
+                    use lightcraft_develop::controls;
+                    for c in lightcraft_develop::CONTROLS {
+                        if let (Some(a), Some(b), Some(t)) = (controls::get(&old, c.id), controls::get(new, c.id), controls::get(&d, c.id))
+                            && a != b
+                        {
+                            controls::set(&mut synced, c.id, t + (b - a));
+                        }
+                    }
+                }
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
@@ -1581,10 +1644,9 @@ impl Session {
             }
         }
         let settings = Arc::new(settings);
-        let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone() };
-        Some(Op::Batch {
-            ops: vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }, Op::PushHistory { id, step }],
-        })
+        let now = (self.clock)();
+        let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone(), at: Some(now.clone()) };
+        Some(Op::Batch { ops: vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some(now) }, Op::PushHistory { id, step }] })
     }
 
     /// Put the old masks of `d` (on the corrected frame, `Mask::on_photo` false) on photo `id`
@@ -1812,11 +1874,13 @@ impl Session {
                 let (cat, avail) = (&self.catalog, &self.media.availability);
                 visible.retain(|id| cmd::missing::is_missing(cat, avail, *id));
             }
+            // several people and no rule: each combination of them together, most of them first (HB-939)
+            self.catalog.order_by_people(&self.filter, &mut visible);
             let mut stacked = Default::default();
             if self.source != LibrarySource::RecentlyDeleted {
                 // (with View ▸ Stacks off, a virtual copy's stack still shows: a copy is always with its original)
                 (visible, stacked) = if self.stacks_off {
-                    self.catalog.arrange_stacks_counted_if(&visible, |st| self.catalog.stack_holds_copy(st))
+                    self.catalog.arrange_stacks_counted_if(&visible, |st| self.catalog.stack_of_copies(st))
                 } else {
                     self.catalog.arrange_stacks_counted(&visible)
                 };
@@ -1836,13 +1900,18 @@ impl Session {
     fn album_folder_view(&self, folder: AlbumId, base: &Filter) -> AlbumFolderView {
         let mut view = AlbumFolderView::default();
         let mut seen = std::collections::HashSet::new();
+        let folder_under_hidden = self.catalog.album_in_hidden(folder);
         for album in self.catalog.albums_in_folder(folder) {
+            // (a hidden album in a folder that is not shows under Hidden only)
+            if !folder_under_hidden && self.catalog.album_in_hidden(album) {
+                continue;
+            }
             let f = self.view_filter(LibrarySource::Album(album), base);
             view.clocked |= filter_depends_on_clock(&f, &self.catalog);
             let ids: Vec<PhotoId> = self.catalog.query(&f, &self.sort).into_iter().filter(|id| seen.insert(*id)).collect();
             view.photos += ids.len();
             let (ids, stacked) = if self.stacks_off {
-                self.catalog.arrange_stacks_counted_if(&ids, |st| self.catalog.stack_holds_copy(st))
+                self.catalog.arrange_stacks_counted_if(&ids, |st| self.catalog.stack_of_copies(st))
             } else {
                 self.catalog.arrange_stacks_counted(&ids)
             };
@@ -1880,11 +1949,26 @@ impl Session {
             .collect()
     }
 
+    /// The headers of a view of several people with no rule (`library.groups`, HB-939): one per combination of them,
+    /// see [`lightcraft_catalog::Catalog::people_runs`]. None when the view doesn't head them (a folder of albums heads
+    /// its albums).
+    pub fn people_runs(&mut self) -> Option<Vec<lightcraft_catalog::dates::DateRun>> {
+        if !self.filter.people_sections() || matches!(self.source, LibrarySource::AlbumFolder(_)) {
+            return None;
+        }
+        let _ = self.visible();
+        Some(self.catalog.people_runs(&self.filter, &self.visible, &self.visible_stacked))
+    }
+
     /// `source` as a filter over `base` (the filter bar's, or none), with the folder it shows.
     fn view_filter(&self, source: LibrarySource, base: &Filter) -> Filter {
         let mut f = source.to_filter(base, &self.catalog);
-        // (the Hidden album asks for hidden photos itself; every other view shows them only with Show Hidden)
-        if source != LibrarySource::Hidden {
+        // (the Hidden album asks for hidden photos itself, and an album under Hidden shows every photo it has; every
+        // other view shows them only with Show Hidden)
+        let under_hidden = matches!(source, LibrarySource::Album(a) | LibrarySource::AlbumFolder(a) if self.catalog.album_in_hidden(a));
+        if under_hidden {
+            f.hidden = lightcraft_catalog::HiddenMode::Include;
+        } else if source != LibrarySource::Hidden {
             f.hidden = self.hidden.mode();
         }
         if source == LibrarySource::Folder {
@@ -2063,14 +2147,46 @@ pub const AUTO_VERSIONS: usize = 20;
 
 /// Starts rayon's global pool, where nothing has yet, with its threads named `lc-rayon-N`: a profile, and a frontend's list of its
 /// threads (a native frontend's `ui.inspect {threads}`), then tell its decodes and renders apart from the system's unnamed
-/// threads (card #521). Its size is rayon's own default; a pool already running (a server sized its own) stays as it is.
-/// Not on the web, where rayon falls back to the calling thread only when it builds the pool itself.
+/// threads (card #521). Its threads run at the calling thread's quality of service ([`pool_builder`]). Its size is rayon's own
+/// default; a pool already running (a server sized its own) stays as it is. Not on the web, where rayon falls back to the
+/// calling thread only when it builds the pool itself.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn name_pool_threads() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let _ = rayon::ThreadPoolBuilder::new().thread_name(|i| format!("lc-rayon-{i}")).build_global();
+        let _ = pool_builder(lightcraft_sysmem::Qos::current()).build_global();
     });
+}
+
+/// The global pool's builder: threads named `lc-rayon-N` that run at `qos` (HB-936). A thread std starts runs at the default
+/// class, below the user-initiated one a native frontend opens the engine at, so the engine thread waited on the decodes of
+/// the photo on screen at a lower class (a priority inversion, [`lightcraft_sysmem::Qos`]). The size stays rayon's: every
+/// core, performance and efficiency (`hw.perflevel0` and `perflevel1`'s logical CPUs), whose work stealing gives each core
+/// what it takes, with no fixed share per thread (Apple Silicon CPU Optimization Guide 5.0, chapter 7).
+#[cfg(not(target_arch = "wasm32"))]
+fn pool_builder(qos: lightcraft_sysmem::Qos) -> rayon::ThreadPoolBuilder {
+    rayon::ThreadPoolBuilder::new().thread_name(|i| format!("lc-rayon-{i}")).start_handler(move |_| {
+        qos.apply();
+    })
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+mod pool_tests {
+    // The pool's threads run at the class of the thread that starts it, not std's default (HB-936).
+    #[test]
+    fn the_pool_runs_at_its_starters_class() {
+        let (starter, seen) = std::thread::spawn(|| {
+            lightcraft_sysmem::utility_thread_priority();
+            let starter = lightcraft_sysmem::Qos::current();
+            let pool = super::pool_builder(starter).num_threads(3).build().unwrap();
+            (starter, pool.broadcast(|_| lightcraft_sysmem::Qos::current()))
+        })
+        .join()
+        .unwrap();
+        let default = std::thread::spawn(lightcraft_sysmem::Qos::current).join().unwrap();
+        assert_ne!(starter, default, "the starter left std's default class");
+        assert_eq!(seen, vec![starter; 3]);
+    }
 }
 
 /// The parts of `new` that differ from `old` (objects recurse; anything else is taken whole).
@@ -2122,6 +2238,8 @@ mod tests_hdr_sources;
 #[cfg(test)]
 mod tests_hidden;
 #[cfg(test)]
+mod tests_hidden_albums;
+#[cfg(test)]
 mod tests_icloud;
 #[cfg(test)]
 mod tests_invalidation;
@@ -2138,6 +2256,8 @@ mod tests_mask_feel;
 #[cfg(test)]
 mod tests_models;
 #[cfg(test)]
+mod tests_negative;
+#[cfg(test)]
 mod tests_olympus;
 #[cfg(test)]
 mod tests_pack;
@@ -2150,11 +2270,15 @@ mod tests_photo_library;
 #[cfg(test)]
 mod tests_relight;
 #[cfg(test)]
+mod tests_rolls;
+#[cfg(test)]
 mod tests_sliders;
 #[cfg(test)]
 mod tests_sliders_raw;
 #[cfg(test)]
 mod tests_sliders_store;
+#[cfg(test)]
+mod tests_slow_steps;
 #[cfg(test)]
 mod tests_tracks;
 #[cfg(test)]

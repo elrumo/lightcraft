@@ -399,6 +399,15 @@ fn api(st: &State, req: &mut Request, method: &Method, path: &str, q: &str) -> R
         (Method::Post, ["work", "release"]) => crate::work::release(st, req, &who.user),
         (Method::Get, ["work", "settings"]) => crate::work::settings(st, &who.user),
         (Method::Put, ["work", "settings"]) => crate::work::set_settings(st, req, &who.user),
+        // encrypted AI jobs between this user's devices; the server never opens them (see `ai`)
+        (Method::Post, ["ai", "jobs"]) => crate::ai::submit(st, req, &who.user),
+        (Method::Get, ["ai", "hosts", host, "jobs"]) => crate::ai::claim(st, &who.user, host),
+        (Method::Post, ["ai", "hosts", host]) => crate::ai::publish(st, req, &who.user, host),
+        (Method::Get, ["ai", "hosts"]) => crate::ai::directory(st, &who.user),
+        (Method::Get, ["ai", "jobs", id]) => crate::ai::status(st, &who.user, id),
+        (Method::Post, ["ai", "jobs", id, "progress"]) => crate::ai::progress(st, req, &who.user, id),
+        (Method::Post, ["ai", "jobs", id, "result"]) => crate::ai::result(st, req, &who.user, id),
+        (Method::Post, ["ai", "jobs", id, "cancel"]) => crate::ai::cancel(st, &who.user, id),
         // which photo this device shows, and who else shows it (see `presence`)
         (Method::Post, ["presence"]) => crate::presence::heartbeat(st, req, &l, &who),
         (Method::Post, ["render"]) => render(st, req, &l, &who.user),
@@ -551,7 +560,9 @@ fn activity(st: &State, l: &Mutex<UserLib>, who: &Session) -> Resp {
     let previews = proto::Progress { done: s.previews_done as u64, total: s.previews_total as u64, eta_secs: s.previews_eta_secs };
     let (search, text, faces) = crate::vision::progress(st, l, &who.user);
     let video = st.video.progress(st, &who.user);
-    json(200, &json!(proto::Activity { scan, previews, search, text, faces, video }))
+    // (what the user's other devices say they are working on: kept in memory by presence, gone when they go quiet)
+    let devices = st.presence.peers(&who.user, who.device, Instant::now());
+    json(200, &json!(proto::Activity { scan, previews, search, text, faces, video, devices }))
 }
 
 /// The files of one kind under `blobs/<kind>/<xx>/<hash>`.

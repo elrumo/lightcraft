@@ -952,7 +952,7 @@ mod tests {
         let img = Rgb32f::from_fn(w, h, |x, _| if x % 4 < 2 { [0.3; 3] } else { [0.1; 3] });
         let mut s = on(100.0);
         let mut m = Mask { id: 9, ..Mask::default() };
-        let pending = MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0 };
+        let pending = MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0, people: None };
         m.components.push(MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: pending });
         assert!(awaiting_ai(&m));
         s.masks.push(m);

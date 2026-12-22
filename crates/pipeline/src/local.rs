@@ -94,7 +94,9 @@ pub fn balance_for(info: &SourceInfo, s: &DevelopSettings) -> Option<Balance> {
         let g = m.apply([1.0, 1.0, 1.0]);
         1.0 / (g[0] * 0.2627 + g[1] * 0.6780 + g[2] * 0.0593)
     });
-    Some(Balance { matrix: m.mul(&lightcraft_color::Mat3::diag(scale, scale, scale)).to_f32(), keeps_white: in_kelvin })
+    // (a converted negative's whites are the film's densest parts, not the sensor's clip)
+    let keeps_white = in_kelvin && !crate::negative::active(s);
+    Some(Balance { matrix: m.mul(&lightcraft_color::Mat3::diag(scale, scale, scale)).to_f32(), keeps_white })
 }
 
 /// Whether `s` uses the checked Bradford white-balance adaptation (process V11 on, upstream's V10:
@@ -134,6 +136,9 @@ fn camera_green(adapted: &lightcraft_color::Mat3) -> Option<f64> {
 }
 
 fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32) {
+    // (a film negative is turned into its positive first: the white balance and everything after it work on the positive,
+    // and so does every analysis of the white-balanced picture)
+    crate::negative::apply(img, s);
     let balance = balance_for(info, s);
     let w = img.width;
     for_rows(&mut img.data, w, |_, row| {
@@ -1038,7 +1043,8 @@ pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, q: Quality) -> PlaneS
 
 /// The spatial planes and mask alphas the per-pixel stage needs for `img` (white-balanced, before
 /// exposure), reusing whatever `planes` and `alphas` already hold for it. Missing planes are computed side by side (each
-/// one alone scales poorly: the guided filters work on small subsampled grids).
+/// one alone scales poorly: the guided filters work on small subsampled grids). The alphas are spread by `spread`, the
+/// photo's Blur that `img` has had ([`crate::blur::Spread`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare(
     img: Arc<Rgb32f>,
@@ -1050,6 +1056,7 @@ pub(crate) fn prepare(
     planes: &mut Planes,
     mattes: Option<&Arc<masks::Mattes>>,
     alphas: (&mut masks::AlphaCache, masks::AlphaKeys),
+    spread: Option<&crate::blur::Spread>,
 ) -> Prepared {
     let log_l = planes.log_l.get_or_insert_with(|| Arc::new(timed("log_l", || img.map(log_lum)))).clone();
     let PlaneSigmas {
@@ -1112,7 +1119,7 @@ pub(crate) fn prepare(
     };
     let ev = s.light.exposure as f32;
     let (cache, keys) = alphas;
-    let masks = timed("masks", || masks::evaluate_cached(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes, keys, cache));
+    let masks = timed("masks", || masks::evaluate_cached(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes, keys, cache, spread));
     Prepared { img, log_l, base, clarity_blur, texture_blur, sharpen, dark, chroma_blur, air, key: None, masks, px_per_long }
 }
 

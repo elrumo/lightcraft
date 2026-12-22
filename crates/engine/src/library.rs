@@ -358,6 +358,12 @@ impl Library {
     pub fn originals_dir(&self) -> PathBuf {
         self.dir.join("Originals")
     }
+    /// The folder a native frontend's Free Up Space keeps its working files in (the originals it reads out of a photo
+    /// library, the converted files waiting to replace them): all of it can be made again. The core only measures it
+    /// (`library.diskReport`); the frontend writes it, under this name.
+    pub fn free_up_space_dir(&self) -> PathBuf {
+        self.dir.join("free-up-space")
+    }
 }
 
 /// [`PrefsFile`]'s `prep`, read leniently (see there).
@@ -913,8 +919,26 @@ impl Session {
             kept
         };
         let (trips, notes) = (doc(crate::trips::TRIPS_FILE, crate::trips::Doc::Trips), doc(crate::trips::NOTES_FILE, crate::trips::Doc::Notes));
-        self.trips = crate::trips::Trips::load(trips, notes);
+        // (the film rolls share the trips' machinery)
+        let rolls = doc(crate::rolls::FILE, crate::trips::Doc::Rolls);
+        self.trips = crate::trips::Trips::load(trips, notes, rolls);
         self.prefs_kept = prefs.shared_prefs;
+        // a native frontend's own shader effects (as the tracks: a damaged item sets the file aside, the others are kept)
+        let items = settings.read::<Vec<serde_json::Value>>(files.as_mut(), crate::shader_effects::FILE).unwrap_or_default();
+        let (effects, dropped) = crate::shader_effects::take(&items);
+        if dropped > 0
+            && let Ok(Some(bytes)) = files.read(crate::shader_effects::FILE)
+        {
+            settings.set_aside(
+                files.as_mut(),
+                crate::shader_effects::FILE,
+                &bytes,
+                &format!("{dropped} of its effects can't be read"),
+                "the others are kept",
+            );
+        }
+        self.shader_effects = effects;
+        self.shader_effects_gen = self.shader_effects_gen.wrapping_add(1);
         // which photo-library assets were opened as which photos (this device's own)
         self.photo_library = files
             .read(crate::photo_library::PhotoLibraryMap::FILE)
@@ -928,6 +952,8 @@ impl Session {
             files.read(crate::live_photo::LivePhotos::FILE).ok().flatten().map(|b| crate::live_photo::LivePhotos::from_json(&b)).unwrap_or_default();
         // sync: its state, and the id space this device allocates new ids in
         self.sync = crate::cloud_sync::SyncState::load(files.as_mut());
+        // (its pending changes made again on the catalog read; a log that lost what was pulled reads the server's library)
+        self.sync_opened(journal.seq());
         // iCloud sync (on for this library, or not)
         self.icloud = crate::icloud::ICloud::load(files.as_mut());
         // (the trips' album references are as this library last wrote them)
@@ -1069,8 +1095,12 @@ impl Session {
         if on_disk {
             crate::cmd::stand_in::drop_second_lens_corrections(self);
         }
-        // every photo renders with the latest process, but for those a developer pinned (docs/process-versions.md)
-        if self.update_outdated_processes() > 0
+        // every photo renders with the latest process, but for those a developer pinned (docs/process-versions.md). A
+        // synced library's move a piece at a time once it is open: each photo moved is its whole settings queued for the
+        // server, and moving 200,000 while it opened kept a phone on "Opening your library…" (0.8.5)
+        if self.sync.as_ref().is_some_and(|st| !st.config.library.is_empty()) {
+            self.process_update_due = true;
+        } else if self.update_outdated_processes() > 0
             && let Err(e) = self.persist()
         {
             log::error!("library: {e}");
@@ -1244,6 +1274,14 @@ impl Session {
     /// Called after every top-level command; cheap when nothing changed. Fails (with
     /// [`EngineError::NotSaved`]) only when the queued ops couldn't be written; they stay queued.
     pub fn persist(&mut self) -> Result<()> {
+        let t0 = web_time::Instant::now();
+        let changes = self.pending_log.len();
+        let r = self.save_library();
+        lightcraft_catalog::slow::note(t0.elapsed(), format_args!("library save ({changes} changes, {} photos)", self.catalog.len()));
+        r
+    }
+
+    fn save_library(&mut self) -> Result<()> {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
             // the sync outbox first: a change is never logged without being queued for the server
@@ -1299,7 +1337,7 @@ impl Session {
                 log::error!("library: {}: {e}", crate::cloud_sync::DOCS);
             }
             if self.pending_log.is_empty()
-                && let Err(e) = st.save_config(lib.files.as_mut())
+                && let Err(e) = st.save_config(lib.files.as_mut(), Some(lib.journal.seq()))
             {
                 log::error!("library: {}: {e}", crate::cloud_sync::CONFIG);
             }
@@ -1488,12 +1526,6 @@ impl Session {
     /// A small file of the library's folder (the library's own stores: not a photo's file), if there is one.
     pub(crate) fn read_library_file(&mut self, name: &str) -> Option<Vec<u8>> {
         self.library.as_mut().and_then(|l| l.files.read(name).ok().flatten())
-    }
-
-    /// Write a small file of the library's folder, all or nothing.
-    pub(crate) fn write_library_file(&mut self, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
-        let lib = self.library.as_mut().ok_or("no library is open")?;
-        lib.files.write_atomic(name, bytes).map_err(|e| e.to_string())
     }
 
     /// Save when the XMP sidecars were last read or written, if that changed (`sidecars.json`; a

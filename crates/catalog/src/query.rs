@@ -75,6 +75,10 @@ pub struct Filter {
     /// the session sets it.
     #[serde(skip)]
     pub hidden: HiddenMode,
+    /// The All Photos view: photos of albums left out of it ([`crate::Catalog::left_out`]) don't show. Never
+    /// (de)serialized, like `hidden`: only the session's All Photos sets it.
+    #[serde(skip)]
+    pub all_photos: bool,
     /// Capture date prefix (`2026`, `2026-04`, `2026-04-12`).
     pub date: Option<String>,
     /// A folder the library's photos were imported from: those photos and the ones imported from
@@ -85,11 +89,23 @@ pub struct Filter {
     pub keyword: Option<String>,
     /// A person: photos with a named face region of this name (case-insensitive), as read from XMP.
     pub person: Option<String>,
+    /// Several people at once (HB-939): photos showing these people ([`Photo::people`]; names compared trimmed and
+    /// case-insensitively), as many of them as [`Filter::people_match`] asks, one or more by default. Two or more people
+    /// with no rule ([`PeopleMatch::Any`]) head each combination of them in the grid ([`Filter::people_sections`]).
+    /// Narrows together with `person`.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_empty")]
+    pub people: Vec<String>,
+    /// How many of [`Filter::people`] a photo must show.
+    #[serde(skip_serializing_if = "PeopleMatch::is_any")]
+    pub people_match: PeopleMatch,
     /// A place: photos whose location, city, state / province or country is this name
     /// (case-insensitive), as [`Catalog::places`] lists them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
     pub camera: Option<String>,
+    /// Film stock, as [`Catalog::film_stocks`] lists them (case-insensitive, whole name).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub film_stock: Option<String>,
     /// Lens (case-insensitive substring).
     pub lens: Option<String>,
     /// Capture date range, inclusive: `dateFrom` is compared as a lower bound (`2026-04-01`),
@@ -102,6 +118,10 @@ pub struct Filter {
     pub imported_from: Option<String>,
     /// Photo Merge results: `hdr`, `panorama`, `hdrPanorama` or `any` (see [`merged_kind`]).
     pub merged: Option<String>,
+    /// How the picture was made: `screenshot` (screenshots and screen recordings) or `noCamera` (its file names no camera,
+    /// screenshots included); see [`crate::made`]. Left out when unset, so filters written before it read the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub made: Option<crate::Made>,
     /// A folder on disk: its files only (browsed ones too); `subfolders` includes everything below.
     pub folder: Option<String>,
     pub subfolders: bool,
@@ -112,6 +132,34 @@ pub struct Filter {
     /// Smart-album rules (all / any / none, nested groups; see [`crate::rules`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_set: Option<crate::RuleSet>,
+}
+
+/// How many of [`Filter::people`] a photo must show: `"any"`, `"all"` or `{"atLeast": n}`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PeopleMatch {
+    /// One of them at least: the photos of any of them.
+    #[default]
+    Any,
+    /// Every one of them, together.
+    All,
+    /// At least this many of them: 0 and 1 are [`PeopleMatch::Any`], more than are named is [`PeopleMatch::All`].
+    AtLeast(u32),
+}
+
+impl PeopleMatch {
+    pub fn is_any(&self) -> bool {
+        *self == PeopleMatch::Any
+    }
+
+    /// How many of `named` people a photo must show (one at least).
+    pub fn needs(self, named: usize) -> usize {
+        match self {
+            PeopleMatch::Any => 1,
+            PeopleMatch::All => named.max(1),
+            PeopleMatch::AtLeast(n) => usize::try_from(n).unwrap_or(usize::MAX).clamp(1, named.max(1)),
+        }
+    }
 }
 
 /// A list that may be given as `null`, read as empty: agents clear `flags` the way they clear `flag`.
@@ -234,6 +282,8 @@ pub(crate) struct Prepared {
     /// [`Filter::rule_set`] with its rules in the order to test them ([`crate::RuleSet::by_cost`]);
     /// `None` tests them as written.
     rules: Option<crate::RuleSet>,
+    /// [`Filter::people_keys`].
+    people: Vec<String>,
 }
 
 /// A photo's lower-cased text for the free-text search: the one the catalog keeps when `p` is its
@@ -300,6 +350,39 @@ impl Filter {
         Some([Flag::Pick, Flag::Reject, Flag::None].into_iter().filter(passes).collect())
     }
 
+    /// [`Filter::people`] each once, blank names left out, in the order given: each name as written (trimmed) and as
+    /// compared (lower-cased). "Ana" and "ana" are one person, named as first written.
+    pub fn people_named(&self) -> Vec<(&str, String)> {
+        let mut out: Vec<(&str, String)> = Vec::new();
+        for name in self.people.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+            let key = name.to_lowercase();
+            if !out.iter().any(|(_, k)| *k == key) {
+                out.push((name, key));
+            }
+        }
+        out
+    }
+
+    /// [`Filter::people_named`] as compared (lower-cased).
+    pub fn people_keys(&self) -> Vec<String> {
+        self.people_named().into_iter().map(|(_, key)| key).collect()
+    }
+
+    /// Which of the people `keys` ([`Filter::people_keys`]) photo `p` shows, by their place in `keys`.
+    pub fn people_shown(keys: &[String], p: &Photo) -> Vec<usize> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let shown: Vec<String> = p.people().iter().map(|n| n.to_lowercase()).collect();
+        keys.iter().enumerate().filter(|(_, k)| shown.contains(k)).map(|(i, _)| i).collect()
+    }
+
+    /// Whether the grid heads each combination of [`Filter::people`] with a section of its own: two people or more, and
+    /// no rule about how many of them a photo shows ([`PeopleMatch::Any`]).
+    pub fn people_sections(&self) -> bool {
+        self.people_match.is_any() && self.people_named().len() >= 2
+    }
+
     fn describe_in(&self, cat: Option<&crate::Catalog>) -> String {
         let mut v: Vec<String> = Vec::new();
         if self.rating_filters() {
@@ -336,6 +419,7 @@ impl Filter {
             ("person", &self.person),
             ("place", &self.place),
             ("camera", &self.camera),
+            ("film", &self.film_stock),
             ("lens", &self.lens),
             ("date", &self.date),
             ("folder", &self.library_folder),
@@ -344,6 +428,14 @@ impl Filter {
             if let Some(x) = val {
                 v.push(format!("{name} {x}"));
             }
+        }
+        let people: Vec<&str> = self.people_named().into_iter().map(|(name, _)| name).collect();
+        match (people.len(), self.people_match.needs(people.len())) {
+            (0, _) => {}
+            (1, _) => v.push(format!("person {}", people.concat())),
+            (n, need) if need >= n => v.push(format!("people {}", people.join(" and "))),
+            (_, 1) => v.push(format!("people {}", people.join(" or "))),
+            (_, need) => v.push(format!("at least {need} of {}", people.join(", "))),
         }
         match (&self.date_from, &self.date_to) {
             (Some(a), Some(b)) => v.push(format!("captured {a} – {b}")),
@@ -379,13 +471,31 @@ impl Filter {
     /// [`Catalog::count`] read it once for all photos.
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
         // one photo: its rules are tested as written (ordering them would cost more than it saves)
-        self.matches_in(p, cat, &Prepared { root: self.library_root(), only: None, text: TextQuery::parse(&self.text), whole: false, rules: None })
+        self.matches_in(
+            p,
+            cat,
+            &Prepared {
+                root: self.library_root(),
+                only: None,
+                text: TextQuery::parse(&self.text),
+                whole: false,
+                rules: None,
+                people: self.people_keys(),
+            },
+        )
     }
 
     /// [`Filter::prepare`] for testing one photo at a time, with what each needs worked out once
     /// (the `only` ids are looked through, not hashed).
     pub(crate) fn prepare_one(&self, cat: &Catalog) -> Prepared {
-        Prepared { root: self.library_root(), only: None, text: TextQuery::parse(&self.text), whole: false, rules: self.ordered_rules(cat) }
+        Prepared {
+            root: self.library_root(),
+            only: None,
+            text: TextQuery::parse(&self.text),
+            whole: false,
+            rules: self.ordered_rules(cat),
+            people: self.people_keys(),
+        }
     }
 
     /// The rule set to test, cheapest rule first: once per prepared filter, not per photo. `None`
@@ -408,6 +518,7 @@ impl Filter {
             text: TextQuery::parse(&self.text),
             whole: true,
             rules: self.ordered_rules(cat),
+            people: self.people_keys(),
         }
     }
 
@@ -425,9 +536,13 @@ impl Filter {
         if p.deleted != self.deleted {
             return false;
         }
-        match (self.hidden, p.hidden) {
+        // (hidden itself, or by a hidden album)
+        match (self.hidden, cat.is_hidden(p)) {
             (HiddenMode::Exclude, true) | (HiddenMode::Only, false) => return false,
             _ => {}
+        }
+        if self.all_photos && cat.left_out(p) {
+            return false;
         }
         // a Live Photo's clip is part of the photo, not a video to browse
         if !self.motion_clips && p.kind == crate::MediaKind::Video && cat.is_motion_clip(p.id) {
@@ -491,6 +606,9 @@ impl Filter {
                 _ => return false,
             }
         }
+        if self.made.is_some_and(|m| !m.matches(p)) {
+            return false;
+        }
         if let Some(a) = self.album
             && !cat.album_contains(a, p)
         {
@@ -547,8 +665,16 @@ impl Filter {
         {
             return false;
         }
+        if !prepared.people.is_empty() && Filter::people_shown(&prepared.people, p).len() < self.people_match.needs(prepared.people.len()) {
+            return false;
+        }
         if let Some(c) = &self.camera
             && !p.meta.camera.eq_ignore_ascii_case(c)
+        {
+            return false;
+        }
+        if let Some(f) = &self.film_stock
+            && !p.meta.film_stock().eq_ignore_ascii_case(f.trim())
         {
             return false;
         }
@@ -626,7 +752,7 @@ impl Catalog {
         if filter.text.trim().is_empty() {
             return vec![];
         }
-        let photos: Vec<&Photo> = self.photos().map(|p| p.as_ref()).filter(|p| p.visible()).collect();
+        let photos: Vec<&Photo> = self.photos().map(|p| p.as_ref()).filter(|p| self.shows(p)).collect();
         TextQuery::parse(&filter.text).understood(&photos)
     }
 
@@ -634,7 +760,7 @@ impl Catalog {
     pub fn date_groups(&self) -> Vec<DateGroup> {
         use std::collections::BTreeMap;
         let mut years: BTreeMap<&str, (BTreeMap<&str, usize>, BTreeMap<&str, usize>)> = BTreeMap::new();
-        for p in self.photos().filter(|p| p.visible()) {
+        for p in self.photos().filter(|p| self.shows(p)) {
             let Some(d) = p.captured.as_deref() else { continue };
             // `get`, not `[..]`: a corrupt or foreign `captured` (a Lightroom catalog's
             // captureTime is copied verbatim) may not be ASCII, and slicing it on a byte index
@@ -664,7 +790,7 @@ impl Catalog {
     /// by name. What [`Filter::place`] picks from.
     pub fn places(&self) -> Vec<(String, usize)> {
         let mut m: std::collections::HashMap<String, (String, usize)> = Default::default();
-        for p in self.photos().filter(|p| p.visible()) {
+        for p in self.photos().filter(|p| self.shows(p)) {
             let mut seen: Vec<String> = Vec::new();
             for name in place_names(p) {
                 let key = name.to_lowercase();
@@ -684,9 +810,21 @@ impl Catalog {
     /// [`Filter::camera`] matches them: names that differ only in case are one (shown as first
     /// seen). Most photos first, then by name.
     pub fn cameras(&self) -> Vec<(String, usize)> {
+        self.names_counted(|p| &p.meta.camera)
+    }
+
+    /// The film stocks the library's photos were shot on, with how many photos each, as [`Catalog::cameras`] lists cameras
+    /// and [`Filter::film_stock`] matches them.
+    pub fn film_stocks(&self) -> Vec<(String, usize)> {
+        self.names_counted(|p| p.meta.film_stock())
+    }
+
+    /// The names `of` gives the photos shown, each with how many photos have it: names that differ only in case are one
+    /// (shown as first seen). Most photos first, then by name.
+    fn names_counted(&self, of: impl Fn(&Photo) -> &str) -> Vec<(String, usize)> {
         let mut m: std::collections::HashMap<String, (String, usize)> = Default::default();
-        for p in self.photos().filter(|p| p.visible()) {
-            let name = p.meta.camera.trim();
+        for p in self.photos().filter(|p| self.shows(p)) {
+            let name = of(p).trim();
             if !name.is_empty() {
                 m.entry(name.to_lowercase()).or_insert_with(|| (name.to_string(), 0)).1 += 1;
             }
@@ -700,7 +838,7 @@ impl Catalog {
     /// photos each. Most photos first, then by name.
     pub fn formats(&self) -> Vec<(String, usize)> {
         let mut m: std::collections::BTreeMap<String, usize> = Default::default();
-        for p in self.photos().filter(|p| p.visible()) {
+        for p in self.photos().filter(|p| self.shows(p)) {
             let f = p.format.trim().to_uppercase();
             let f = match f.as_str() {
                 "JPG" => "JPEG".to_string(),
@@ -719,7 +857,7 @@ impl Catalog {
     /// All keywords with usage counts, sorted by name.
     pub fn keywords(&self) -> Vec<(String, usize)> {
         let mut m: std::collections::BTreeMap<String, usize> = Default::default();
-        for p in self.photos().filter(|p| p.visible()) {
+        for p in self.photos().filter(|p| self.shows(p)) {
             for k in &p.meta.keywords {
                 *m.entry(k.clone()).or_default() += 1;
             }
@@ -735,11 +873,11 @@ impl Catalog {
         self.people_in(&Filter::default())
     }
 
-    /// [`Self::people`] among the photos `filter` lets through (its `person` is ignored): what the
+    /// [`Self::people`] among the photos `filter` lets through (its `person` and `people` are ignored): what the
     /// People view offers while other filters (a date, a rating, an album…) are active, so picking
     /// a person never ends in an empty grid.
     pub fn people_in(&self, filter: &Filter) -> Vec<Person> {
-        let filter = Filter { person: None, ..filter.clone() };
+        let filter = Filter { person: None, people: Vec::new(), ..filter.clone() };
         let mut m: std::collections::HashMap<String, (Person, f64)> = Default::default();
         let prepared = filter.prepare(self);
         for p in self.photos().filter(|p| filter.matches_in(p, self, &prepared)) {
@@ -763,6 +901,55 @@ impl Catalog {
         let mut v: Vec<Person> = m.into_values().map(|(p, _)| p).collect();
         v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         v
+    }
+
+    /// `ids` with the photos of each combination of `filter`'s people together (HB-939): the combinations of most of them
+    /// first, then in the order the people were named (A and B, A and C, B and C, A, B, C); within one, the order `ids`
+    /// had (the sort's). Photos showing none of them (held by the view after an edit) go last. Nothing moves unless the
+    /// filter heads combinations ([`Filter::people_sections`]).
+    pub fn order_by_people(&self, filter: &Filter, ids: &mut [PhotoId]) {
+        if !filter.people_sections() {
+            return;
+        }
+        let keys = filter.people_keys();
+        // (a stable sort: each combination keeps the sort's order)
+        ids.sort_by_cached_key(|id| {
+            let shown = self.photo(*id).map(|p| Filter::people_shown(&keys, p)).unwrap_or_default();
+            (std::cmp::Reverse(shown.len()), shown)
+        });
+    }
+
+    /// The grid's headers for `ids` in [`Catalog::order_by_people`]'s order: one per combination of `filter`'s people,
+    /// keyed `people:<names>` and labelled with their names ("Ana + Bo"; "Others" for photos showing none of them). A
+    /// stack's photos take the header of its first photo in the list, as [`crate::dates::date_runs_of`] does. Empty when
+    /// the filter doesn't head combinations.
+    pub fn people_runs(&self, filter: &Filter, ids: &[PhotoId], stacked: &std::collections::HashMap<PhotoId, usize>) -> Vec<crate::dates::DateRun> {
+        if !filter.people_sections() {
+            return Vec::new();
+        }
+        let named = filter.people_named();
+        let keys: Vec<String> = named.iter().map(|(_, key)| key.clone()).collect();
+        let mut labels: std::collections::HashMap<String, String> = Default::default();
+        let mut runs = crate::dates::date_runs_of(
+            ids,
+            stacked,
+            |id| self.stack_id_of(id),
+            |_, id| {
+                let shown = self.photo(id).map(|p| Filter::people_shown(&keys, p)).unwrap_or_default();
+                let key = format!("people:{}", shown.iter().filter_map(|&i| keys.get(i).map(String::as_str)).collect::<Vec<_>>().join("+"));
+                labels.entry(key.clone()).or_insert_with(|| {
+                    let names: Vec<&str> = shown.iter().filter_map(|&i| named.get(i).map(|(name, _)| *name)).collect();
+                    if names.is_empty() { "Others".to_string() } else { names.join(" + ") }
+                });
+                key
+            },
+        );
+        for run in &mut runs {
+            if let Some(label) = labels.get(&run.key) {
+                run.label.clone_from(label);
+            }
+        }
+        runs
     }
 }
 

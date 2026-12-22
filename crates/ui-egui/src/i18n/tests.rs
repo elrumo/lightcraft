@@ -168,6 +168,20 @@ fn the_welcome_tour_is_translated_in_every_catalog() {
     }
 }
 
+/// Every built-in preset's name and group is in every catalog: the Presets panel shows a built-in's
+/// in the language (`builtin_label`), and a name a catalog lacks would be English among translated ones.
+#[test]
+fn builtin_presets_are_translated_in_every_catalog() {
+    let presets = lightcraft_engine::presets::builtin();
+    for language in Locale::ALL.iter().copied().filter(|language| *language != Locale::En) {
+        let catalog = language.catalog();
+        let mut missing: Vec<&str> =
+            presets.iter().flat_map(|p| [p.name.as_str(), p.group.as_str()]).filter(|key| !catalog.contains_key(*key)).collect();
+        missing.dedup();
+        assert!(missing.is_empty(), "{}: no translation for {missing:?}", language.code());
+    }
+}
+
 /// Locale tags are matched leniently, so a system locale reaches a shipped language.
 /// The message box for a desktop start that failed (issue #260) names the error and the log
 /// file, in the UI language.

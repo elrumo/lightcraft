@@ -109,6 +109,7 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("flash", "Flash", Kind::Bool),
     ("exposureBias", "Exposure Bias", Kind::Number),
     ("cameraSerial", "Camera Serial Number", Kind::Text),
+    ("filmStock", "Film Stock", Kind::Text),
     // Location
     ("location", "Location", Kind::Text),
     ("place", "Place (from GPS)", Kind::Text),
@@ -141,7 +142,7 @@ pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
     ("Date", &["captureDate", "importDate", "editDate"]),
     ("Keywords & People", &["keywords", "keywordCount", "person", "personCount"]),
     ("Description", &["title", "caption", "altText", "creator", "copyright", "copyrightStatus"]),
-    ("Camera Info", &["camera", "lens", "focalLength", "aperture", "shutterSpeed", "iso", "flash", "exposureBias", "cameraSerial"]),
+    ("Camera Info", &["camera", "lens", "focalLength", "aperture", "shutterSpeed", "iso", "flash", "exposureBias", "cameraSerial", "filmStock"]),
     ("Location", &["location", "place", "city", "state", "country", "hasGps"]),
     ("Size", &["longEdge", "shortEdge", "aspect", "megapixels"]),
     ("Develop", &["edited", "cropped", "treatment"]),
@@ -759,6 +760,7 @@ pub(crate) fn rule_text(p: &Photo) -> String {
         &m.caption,
         &m.camera,
         &m.lens,
+        m.film_stock(),
         &m.location,
         &m.city,
         &m.state,
@@ -1165,6 +1167,7 @@ impl Rule {
             "flash" => yes(m.details().flash.unwrap_or(false)),
             "exposureBias" => num_op(op, m.details().exposure_bias.map(f32_as_decimal), value),
             "cameraSerial" => text(&m.details().serial_number),
+            "filmStock" => text(m.film_stock()),
             "aperture" => num_op(op, m.aperture.map(f32_as_decimal), value),
             "focalLength" => num_op(op, m.focal_mm.map(f32_as_decimal), value),
             "longEdge" | "shortEdge" => {
@@ -1213,7 +1216,7 @@ impl Rule {
                 "text" | "filePath" | "location" | "place" => COST_TEXT,
                 "keywords" | "person" | "personCount" | "stacked" | "copyName" | "fileName" | "extension" | "format" | "title" | "caption"
                 | "altText" | "city" | "state" | "country" | "camera" | "lens" | "creator" | "copyright" | "captureDate" | "importDate"
-                | "editDate" | "shutterSpeed" | "aspect" | "flash" | "cameraSerial" | "exposureBias" => COST_SMALL,
+                | "editDate" | "shutterSpeed" | "aspect" | "flash" | "cameraSerial" | "exposureBias" | "filmStock" => COST_SMALL,
                 _ => COST_SCALAR,
             },
         }

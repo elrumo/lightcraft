@@ -14,6 +14,11 @@ aren't final isn't progress either: the loupe's "Rendering…" pill (`loupe:rend
 out-of-date render on the photo itself, and the render behind it holds no row (a slider drag replaces it many times a
 second).
 
+A device with a sync account also tells its *other* devices what is running, so their sync sheets can show it: each
+row's `kind`, label, progress and age, never what it is on (a photo, a file; only a model download keeps its model's
+name), at most six rows, and not the sync's own (`sync`, `signOut`, `cloudFolder`, `icloud`). Nothing to do when adding a
+task: the row goes with the rest. How it travels: `docs/sync.md` → *Work on your other devices*.
+
 ## Adding a task
 
 ```rust
@@ -33,7 +38,7 @@ guard.detail(&file_name);
   dead job never leaves a stuck bar. A worker that only reports progress takes a `TaskHandle` (`guard.handle()`,
   `Clone + Send`).
 - **`kind`** is a stable camelCase id that agents filter by (`export`, `import`, `scan`, `sync`, `previews`,
-  `download`, `faces`, `signOut`, `cache`, `focus`, `index`, `icloud`, `cloudFolder`…). **`label`** is a short English name in sentence case ("Building previews"). The stack shows it
+  `download`, `ai`, `faces`, `signOut`, `cache`, `focus`, `index`, `icloud`, `cloudFolder`…). **`label`** is a short English name in sentence case ("Building previews"). The stack shows it
   translated, so add it to every catalog in `crates/ui-egui/locales/`.
 - **Progress:** `progress(done, total)`. A `total` of 0 means the amount of work isn't known yet, and the bar sweeps.
   `set_unit(Unit::Bytes)` makes the count read "12 of 340 MB"; `Unit::Percent` reads "40 %". The default `Unit::Count`
@@ -49,6 +54,9 @@ guard.detail(&file_name);
 - **Speed and time left:** every row reports `rate` (units a second, from half-second steps of its progress; the first
   jump after it starts is not counted, so a download that resumes from what is on disk doesn't look fast) and `etaMs`
   (the time left at that rate). Both are empty while not known, and the rate is dropped after 3 s without progress.
+- **Failures as they happen:** a task over many photos lists the ones it could not do so far with
+  `handle.set_failed(ids)` (`failed` on the row, at most 1000), so a frontend can mark them failed rather than done
+  before the task ends. The export does (from its batch's results so far, `run_batch_seen`); Stop is not a failure.
 - **Taking turns:** work limited to a few at once takes a turn: `activity.try_turn(pool, limit)`, else
   `set_queued(true)` on its row and `activity.wait_turn(pool, limit, &cancel)` on its own thread, in the order asked
   (`None` when cancelled while waiting). Model downloads (`crates/engine/src/download.rs`) run two at once this way;
@@ -74,6 +82,7 @@ busy, as before. A waiting task whose start fails (there is no smart previews fo
 |---|---|---|
 | Export, contact sheet | `crates/ui-egui/src/export_task.rs` | adopt the job's flag; update the row each frame |
 | Build Previews | `crates/engine/src/cmd/previews.rs` | move the guard into the worker thread |
+| Smart previews' look refresh (opening a library) | `crates/engine/src/cmd/previews.rs` (`refresh_stale_smart_previews`) | a job no command starts: the row is made on its thread from a clone of `session.activity`, only once it has found work; `Cancel::Flag`; it waits for the photo on screen, runs at the lowest priority on a rayon pool of its own, and stopped, leaves the rest for the next opening |
 | Slideshow export | `crates/engine/src/cmd/slideshow.rs`, `crates/engine/src/slideshow_export.rs` | an engine command that owns its worker and row; progress from the worker through a `TaskHandle`; results read back by command |
 | Model downloads | `crates/engine/src/face_download.rs` | report progress through a `TaskHandle` in shared state |
 | Lightroom catalog import | `crates/ui-egui/src/lightroom_import.rs` | stop being cancellable for a phase that must finish |
@@ -81,7 +90,7 @@ busy, as before. A waiting task whose start fails (there is no smart previews fo
 | Find Missing Photos | `crates/ui-egui/src/tasks.rs` | a generic background task with a row (`kind: Some(..)`) |
 | Sign out (the wait, the clean-up) | `crates/engine/src/cloud_sync/leave.rs` | a row made by a state machine that has no job of its own (held in `SyncState`, created when the wait is first seen, also after a relaunch); ✕ until the point of no return, then `set_cancellable(false)` and the flag read again; a second row, `Cancel::No`, for the thread that removes the files |
 | Cloud-folder sync pass | `crates/apphost/src/sync.rs` (`FolderPoll`) | the pass runs on a thread of its own (`lightcraft_engine::icloud::folder::run`); the row, `Cancel::No`, is made only once a pass has run for a second, so the 30 s polls that find nothing never flicker one; English label only so far |
-| Work a native frontend does itself (a platform model download) | `crates/engine/src/cmd/activity.rs` (`activity.external`) | the frontend starts a `download` row, reports `done` of 100, watches `cancelling` for its id and ends the row |
+| Work a native frontend does itself (a platform model download) | `crates/engine/src/cmd/activity.rs` (`activity.external`) | the frontend starts a `download` row (or `kind: ai` for its own models' work), reports `done` of 100 (or, with `unit: count`, of its `total`), watches `cancelling` for its id and ends the row |
 | Reload from Disk | `crates/ui-egui/src/reload.rs`, `crates/engine/src/cmd/reload.rs` | a command split into plan / probe / apply so the app reads the files on a worker thread (`tasks::spawn_tracked`: progress and `Cancel::Flag`); the result is committed through `Session::execute_fn` (undo step, save, XMP auto-write), and dropped for a photo a later-started reload has already updated; `wait: true` runs it in place |
 | Find Similar Photos | `crates/ui-egui/src/find_similar.rs`, `crates/engine/src/cmd/similar.rs` | a command split into plan / measure / apply, whose reads are kept when it is stopped; a control request is answered when it ends (`Outcome::Later`) |
 | Reading focus points | `crates/engine/src/focus_scan.rs` | a worker paced by the UI's per-frame pump (`focus.pump {pace}`); `Cancel::Flag`; commits in batches without undo steps |

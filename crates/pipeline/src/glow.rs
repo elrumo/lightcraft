@@ -14,12 +14,15 @@
 //! 3. **Colour and screen.** The spread light is coloured by Warmth (cool to warm; Halation's glow is the light's
 //!    luminance alone in orange to red, as film's red layer records it) and screened over the picture: it lifts each
 //!    channel by its share of the room left below white, so a dark wall beside a lamp glows and white stays white.
+//! 4. **Kept out.** Where the photo's no-glow strokes are painted (`Glow::exclude`), the picture is as without the glow
+//!    ([`apply_in`]).
 
 use lightcraft_color::{LUMA_2020, REC2020, SRGB};
-use lightcraft_develop::{DevelopSettings, GlowStyle};
+use lightcraft_develop::{BrushStroke, DevelopSettings, GlowStyle};
 use lightcraft_raster::{Image, Rgb32f, blur, par_rows};
 
 use crate::SourceInfo;
+use crate::geometry::Frame;
 
 /// Spread 0 → 100 takes the blur's sigma from `SIGMA_MIN` to `SIGMA_MIN · 2^SIGMA_STOPS` of the long edge.
 pub const SIGMA_MIN: f32 = 0.003;
@@ -39,10 +42,18 @@ pub struct Setup {
     pub tint: [f32; 3],
     /// The base blur size, output pixels: each style's blurs are multiples of it (`blurs`).
     pub sigma: f32,
-    /// Unit direction of Motion and Streak in output pixels (y down), from Angle (counter-clockwise, 0: horizontal).
+    /// Unit direction of Motion and Streak in output pixels (y down), from Angle (counter-clockwise, 0: horizontal; a whole
+    /// turn, -180..180, for Motion's trail, which runs one way: card #855).
     pub dir: [f32; 2],
     /// How much of the spread light is screened over the picture.
     pub add: f32,
+    /// Where the photo keeps no glow (`Glow::exclude`), drawn through the render's frame ([`apply_in`]).
+    pub exclude: Vec<BrushStroke>,
+    /// How much of the glow shows where no stroke is painted, 0..1 (`Glow::opacity`), or with `on_strokes` how much the
+    /// strokes take away.
+    pub opacity: f32,
+    /// The opacity is the strokes' (`Glow::opacity_on_strokes`): the glow is whole where nothing is painted.
+    pub on_strokes: bool,
 }
 
 /// The constants of a style (`docs/glow.md`, table "Styles"), fitted to Lightroom's renders at Glow 100, Range 50 and
@@ -108,8 +119,9 @@ impl Setup {
     /// the Effects eye off, a value that is not a number).
     pub fn new(s: &DevelopSettings, px_per_long: f64) -> Option<Setup> {
         let g = &s.glow;
-        let finite = [g.amount, g.range, g.spread, g.warmth, g.angle, s.light.exposure, px_per_long].iter().all(|v| v.is_finite());
-        if !finite || g.amount <= 0.0 || !s.section_enabled("effects") || px_per_long <= 0.0 {
+        let finite = [g.amount, g.range, g.spread, g.warmth, g.angle, g.opacity, s.light.exposure, px_per_long].iter().all(|v| v.is_finite());
+        // (an opacity of 0 on the strokes leaves the whole glow)
+        if !finite || g.amount <= 0.0 || (g.opacity <= 0.0 && !g.opacity_on_strokes) || !s.section_enabled("effects") || px_per_long <= 0.0 {
             return None;
         }
         let spec = style_spec(g.style);
@@ -122,7 +134,7 @@ impl Setup {
             let y = luma(c).max(1e-6);
             c.map(|v| v / y)
         };
-        let a = (g.angle.clamp(-90.0, 90.0) as f32).to_radians();
+        let a = (g.angle.clamp(-180.0, 180.0) as f32).to_radians();
         Some(Setup {
             style: g.style,
             amount: (g.amount / 100.0).clamp(0.0, 1.0) as f32,
@@ -132,6 +144,9 @@ impl Setup {
             sigma: sigma.max(0.0),
             dir: [a.cos(), -a.sin()],
             add: spec.add,
+            exclude: g.exclude.clone(),
+            opacity: (g.opacity / 100.0).clamp(0.0, 1.0) as f32,
+            on_strokes: g.opacity_on_strokes,
         })
     }
 
@@ -149,7 +164,15 @@ impl Setup {
         use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
         let words =
             [self.amount, self.knee[0], self.knee[1], self.gain, self.tint[0], self.tint[1], self.tint[2], self.sigma, self.dir[0], self.dir[1]];
-        BuildHasherDefault::<DefaultHasher>::default().hash_one((self.style as u8, words.map(f32::to_bits)))
+        let key = BuildHasherDefault::<DefaultHasher>::default().hash_one((self.style as u8, words.map(f32::to_bits)));
+        // (a glow without no-glow strokes, at full opacity, keeps the key it had before there were either)
+        if self.exclude.is_empty() && self.opacity >= 1.0 {
+            key
+        } else if self.on_strokes {
+            crate::hash_of((key, self.opacity.to_bits(), true, crate::hash_of(format!("{:?}", self.exclude))))
+        } else {
+            crate::hash_of((key, self.opacity.to_bits(), crate::hash_of(format!("{:?}", self.exclude))))
+        }
     }
 
     /// How far (output px) the glow reaches: what a windowed render reads around its window, at most an eighth of the
@@ -237,6 +260,29 @@ pub fn apply(img: &Rgb32f, g: &Setup) -> Rgb32f {
     let mut out = img.clone();
     for (o, s) in out.data.iter_mut().zip(&spread.data) {
         *o = std::array::from_fn(|c| screen(o[c], k * g.tint[c] * s[c], g.gain));
+    }
+    out
+}
+
+/// [`apply`] through the render's `frame`: the glow shows by `Setup::opacity` where no no-glow stroke (`Setup::exclude`)
+/// is painted, and under the strokes as much less again as they cover (none where they cover fully). With
+/// `Setup::on_strokes` it is whole where nothing is painted, and under a stroke less by the opacity times its cover.
+pub fn apply_in(img: &Rgb32f, g: &Setup, frame: &Frame) -> Rgb32f {
+    let mut out = apply(img, g);
+    let opacity = if g.opacity.is_finite() { g.opacity.clamp(0.0, 1.0) } else { 1.0 };
+    if g.exclude.is_empty() && (opacity >= 1.0 || g.on_strokes) {
+        return out;
+    }
+    let alpha = (!g.exclude.is_empty()).then(|| {
+        let log_l = crate::lensblur::log_luma(img);
+        crate::masks::brush_alpha(&g.exclude, frame, img.width, img.height, img, &log_l)
+    });
+    for (k, (o, i)) in out.data.iter_mut().zip(&img.data).enumerate() {
+        let a = alpha.as_ref().and_then(|p| p.data.get(k)).copied().unwrap_or(0.0);
+        let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
+        // (how much of the glow shows here)
+        let shown = if g.on_strokes { 1.0 - opacity * a } else { opacity * (1.0 - a) };
+        *o = std::array::from_fn(|c| i[c] + (o[c] - i[c]) * shown);
     }
     out
 }
@@ -401,6 +447,83 @@ mod tests {
     }
 
     #[test]
+    fn no_glow_strokes_keep_the_picture_as_it_was_under_them() {
+        let img = lamp(96, 64);
+        // (a hard stroke right of the lamp: x 48..58 at the lamp's row)
+        let stroke =
+            lightcraft_develop::BrushStroke { points: vec![lightcraft_geom::Point::new(0.55, 0.5)], size: 0.05, feather: 0.0, ..Default::default() };
+        let s = settings(Glow { amount: 80.0, spread: 60.0, exclude: vec![stroke], ..Default::default() });
+        let g = Setup::new(&s, 96.0).unwrap();
+        let plain = Setup { exclude: Vec::new(), ..g.clone() };
+        assert_ne!(g.key(), plain.key(), "the strokes are part of the cache key");
+        let frame = Frame::new(96, 64, &DevelopSettings::default(), true);
+        let out = apply_in(&img, &g, &frame);
+        assert_eq!(out.get(52, 32), img.get(52, 32), "no glow under the stroke");
+        let left = out.get(44, 32)[1];
+        assert!(left > img.get(44, 32)[1] + 1e-3, "the other side of the lamp still glows ({left})");
+        // (an erase stroke over it takes the painting back)
+        let erase = lightcraft_develop::BrushStroke { erase: true, size: 0.2, ..s.glow.exclude[0].clone() };
+        let back = settings(Glow { exclude: vec![s.glow.exclude[0].clone(), erase], ..s.glow.clone() });
+        let out = apply_in(&img, &Setup::new(&back, 96.0).unwrap(), &frame);
+        assert!(out.get(52, 32)[1] > img.get(52, 32)[1] + 1e-3, "erased: it glows again");
+    }
+
+    #[test]
+    fn opacity_lets_part_of_the_glow_through_where_nothing_is_painted() {
+        let img = lamp(96, 64);
+        let frame = Frame::new(96, 64, &DevelopSettings::default(), true);
+        let full = Setup::new(&settings(Glow { amount: 80.0, spread: 60.0, ..Default::default() }), 96.0).unwrap();
+        let half = Setup::new(&settings(Glow { amount: 80.0, spread: 60.0, opacity: 40.0, ..Default::default() }), 96.0).unwrap();
+        assert_ne!(full.key(), half.key(), "the opacity is part of the cache key");
+        let (lit, part) = (apply_in(&img, &full, &frame), apply_in(&img, &half, &frame));
+        let added = |o: &Rgb32f| o.get(44, 32)[1] - img.get(44, 32)[1];
+        assert!(added(&lit) > 1e-3);
+        assert!((added(&part) - 0.4 * added(&lit)).abs() < 1e-5, "40 % of the glow ({} of {})", added(&part), added(&lit));
+        // (a stroke at half density takes half of what shows away under it)
+        let stroke = lightcraft_develop::BrushStroke {
+            points: vec![lightcraft_geom::Point::new(0.55, 0.5)],
+            size: 0.05,
+            feather: 0.0,
+            density: 50.0,
+            ..Default::default()
+        };
+        let painted = Setup { exclude: vec![stroke], ..half.clone() };
+        let out = apply_in(&img, &painted, &frame);
+        let under = out.get(52, 32)[1] - img.get(52, 32)[1];
+        let bare = apply_in(&img, &half, &frame).get(52, 32)[1] - img.get(52, 32)[1];
+        assert!((under - 0.5 * bare).abs() < 1e-5, "half of it under the stroke ({under} of {bare})");
+        assert!(Setup::new(&settings(Glow { amount: 80.0, opacity: 0.0, ..Default::default() }), 96.0).is_none(), "none at 0");
+        // (settings from before the opacity keep their JSON)
+        assert!(serde_json::to_value(Glow::default()).unwrap().get("opacity").is_none());
+    }
+
+    #[test]
+    fn an_opacity_on_the_strokes_keeps_the_glow_whole_where_nothing_is_painted() {
+        let img = lamp(96, 64);
+        let frame = Frame::new(96, 64, &DevelopSettings::default(), true);
+        let full = Setup::new(&settings(Glow { amount: 80.0, spread: 60.0, ..Default::default() }), 96.0).unwrap();
+        let glow = Glow { amount: 80.0, spread: 60.0, opacity: 40.0, opacity_on_strokes: true, ..Default::default() };
+        let mild = Setup::new(&settings(glow.clone()), 96.0).unwrap();
+        let added = |o: &Rgb32f, x: usize| o.get(x, 32)[1] - img.get(x, 32)[1];
+        let lit = apply_in(&img, &full, &frame);
+        assert!((added(&apply_in(&img, &mild, &frame), 44) - added(&lit, 44)).abs() < 1e-6, "no strokes: the whole glow");
+        // (a full stroke takes 40 % of the glow away under it, and none of it beside it)
+        let stroke =
+            lightcraft_develop::BrushStroke { points: vec![lightcraft_geom::Point::new(0.55, 0.5)], size: 0.05, feather: 0.0, ..Default::default() };
+        let painted = Setup { exclude: vec![stroke.clone()], ..mild.clone() };
+        let out = apply_in(&img, &painted, &frame);
+        assert!((added(&out, 52) - 0.6 * added(&lit, 52)).abs() < 1e-5, "60 % under it ({} of {})", added(&out, 52), added(&lit, 52));
+        assert!((added(&out, 30) - added(&lit, 30)).abs() < 1e-6, "whole beside it");
+        let plain = Setup { exclude: vec![stroke.clone()], on_strokes: false, ..mild.clone() };
+        assert_ne!(plain.key(), painted.key(), "the mode is part of the cache key");
+        // (at 0 the strokes take nothing away: the glow is still drawn)
+        let none = Setup::new(&settings(Glow { opacity: 0.0, exclude: vec![stroke], ..glow }), 96.0).unwrap();
+        assert!((added(&apply_in(&img, &none, &frame), 52) - added(&lit, 52)).abs() < 1e-6);
+        // (left out of the JSON while off)
+        assert!(serde_json::to_value(Glow::default()).unwrap().get("opacityOnStrokes").is_none());
+    }
+
+    #[test]
     fn every_style_lights_the_dark_round_a_lamp_and_leaves_far_corners_alone() {
         let img = lamp(96, 64);
         for style in GlowStyle::ALL {
@@ -519,6 +642,34 @@ mod tests {
         };
         assert!(at(90.0, 50) > 0.02 && at(90.0, 70) < 0.2 * at(90.0, 50), "90 degrees trails up");
         assert!(at(-90.0, 70) > 0.02 && at(-90.0, 50) < 0.2 * at(-90.0, 70), "-90 degrees trails down");
+    }
+
+    /// Card #855: the angle goes all the way round, so Motion trails left too (180 and -180 alike, the mirror of 0), and
+    /// up-left at 135; Streak, which runs both ways, is the same at 180 as at 0.
+    #[test]
+    fn the_angle_turns_all_the_way_round() {
+        // (121 pixels across: the lamp, columns 58..=62, is its own mirror about the middle column)
+        let img = lamp(121, 121);
+        let out = |style: GlowStyle, angle: f64| {
+            let g = Setup::new(&settings(Glow { amount: 80.0, style, angle, ..Default::default() }), 120.0).unwrap();
+            apply(&img, &g)
+        };
+        let at = |o: &Rgb32f, x: usize, y: usize| o.get(x, y)[1] - 0.02;
+        for angle in [180.0, -180.0] {
+            let left = out(GlowStyle::Motion, angle);
+            assert!(at(&left, 50, 60) > 0.02 && at(&left, 70, 60) < 0.2 * at(&left, 50, 60), "Motion at {angle} trails to the left");
+        }
+        let (right, left) = (out(GlowStyle::Motion, 0.0), out(GlowStyle::Motion, 180.0));
+        let mirrored = (0..121).all(|y| (0..121).all(|x| (left.get(x, y)[1] - right.get(120 - x, y)[1]).abs() < 1e-3));
+        assert!(mirrored, "180 is 0 mirrored");
+        let up_left = out(GlowStyle::Motion, 135.0);
+        assert!(at(&up_left, 53, 53) > 0.02 && at(&up_left, 67, 67) < 0.2 * at(&up_left, 53, 53), "135 degrees trails up and to the left");
+        let (a, b) = (out(GlowStyle::Streak, 0.0), out(GlowStyle::Streak, 180.0));
+        let worst = a.data.iter().flatten().zip(b.data.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-3, "Streak runs both ways: 180 is 0 ({worst})");
+        // (past a whole turn it stops there)
+        let dir = |angle: f64| Setup::new(&settings(Glow { amount: 80.0, angle, ..Default::default() }), 120.0).unwrap().dir;
+        assert_eq!(dir(400.0), dir(180.0));
     }
 
     #[test]

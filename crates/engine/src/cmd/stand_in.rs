@@ -72,12 +72,14 @@ fn derived_dir(library: &Path, id_part: &str) -> std::path::PathBuf {
     library.join("Derived").join(id_part)
 }
 
-/// Where each stand-in's original is, kept in the library's folder (a stand-in's photo is linked to its DNG, so the file
-/// the person keeps, which decides the photo's place in its folder, is written down here): the DNG's path below `Derived`
-/// (`<hash>/<name>.dng`) → the original's path. The catalog has no field for it ([`lightcraft_catalog::Photo::stand_in_for`]).
+/// Where each stand-in's original was kept before the catalog had a field for it (format 24, [`Photo::stand_in_for`]): the
+/// DNG's path below the library's `Derived` folder (`<hash>/<name>.dng`) → the original's path. Nothing writes it any more; a
+/// library that has it is moved into the catalog when it opens ([`note_stand_ins`]).
+///
+/// [`Photo::stand_in_for`]: lightcraft_catalog::Photo::stand_in_for
 const HOMES_FILE: &str = "stand-ins.json";
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 struct Homes {
     #[serde(default)]
     homes: std::collections::BTreeMap<String, String>,
@@ -93,44 +95,34 @@ fn read_homes(s: &mut Session) -> Homes {
     s.read_library_file(HOMES_FILE).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// Note that the photos of `group` are stand-ins of the file `original`, now and in the library's file for the next time it
-/// opens (a cache of where the files are: a failure to write it is logged, and the photos go back to the DNG's folder then).
-fn remember_home(s: &mut Session, derived: &Path, dng: &Path, original: &str, group: impl Iterator<Item = lightcraft_catalog::PhotoId>) {
-    s.catalog.note_stand_ins(group.map(|id| (id, Some(original.to_string()))));
-    let Some(key) = home_key(derived, dng) else { return };
-    let mut homes = read_homes(s);
-    homes.homes.insert(key, original.to_string());
-    match serde_json::to_vec_pretty(&homes) {
-        Ok(bytes) => {
-            if let Err(e) = s.write_library_file(HOMES_FILE, &bytes) {
-                log::warn!("stand-ins: {HOMES_FILE}: {e}");
-            }
-        }
-        Err(e) => log::warn!("stand-ins: {HOMES_FILE}: {e}"),
-    }
-}
-
-/// Called when a library opens: the photos linked to a stand-in DNG that [`Homes`] knows are noted as stand-ins of their
-/// originals again ([`lightcraft_catalog::Catalog::note_stand_ins`]). A photo since linked elsewhere is not in the file's
-/// list (it has another DNG, or none), and so is left as it is.
+/// Called when a library opens: the photos linked to a stand-in DNG that [`Homes`] (the file of a build before catalog format
+/// 24) knows, and that don't say yet whose stand-in they are, are given their originals ([`Op::SetStandIn`], journaled, not an
+/// undo step). A photo since linked elsewhere is not in the file's list (it has another DNG, or none), and so is left as it is.
+/// Once moved, nothing more is done: the file is read again at each opening, and finds nothing missing.
 pub(crate) fn note_stand_ins(s: &mut Session) {
     let Some(derived) = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Derived")) else { return };
     let homes = read_homes(s).homes;
     if homes.is_empty() {
         return;
     }
-    let kept: Vec<_> = s
+    let ops: Vec<Op> = s
         .catalog
         .photos()
+        .filter(|p| p.stand_in_for.is_none())
         .filter_map(|p| match &p.source {
             Source::File { path } => {
                 let original = homes.get(&home_key(&derived, Path::new(path))?)?;
-                Some((p.id, Some(original.clone())))
+                Some(Op::SetStandIn { id: p.id, path: Some(original.clone()) })
             }
             Source::Demo { .. } => None,
         })
         .collect();
-    s.catalog.note_stand_ins(kept);
+    let n = ops.len();
+    if n > 0
+        && let Err(e) = s.apply_system(Op::Batch { ops })
+    {
+        log::warn!("stand-ins: can't move {n} from {HOMES_FILE} into the catalog: {e}");
+    }
 }
 
 /// `photo.attachDecoded {id, path, previewPath?, whiteXY?, baselineExposure?, force?}`: `path` is the host's linear development of
@@ -243,13 +235,18 @@ fn attach(s: &mut Session, p: &Value) -> Result<Value> {
     let file_name = out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
 
     // like Convert to DNG (the photo and its virtual copies follow the file), but not an undo step: the user did nothing
+    // (the photos stay in the folder the original is in, and their sidecar beside it: card #556, a Local folder showed "No Photos"
+    // once its raw was exported; card #573)
     let ops: Vec<Op> = group
         .iter()
-        .map(|g| Op::Relink { id: g.id, file_name: file_name.clone(), source: Source::File { path: out_path.clone() }, format: Some("DNG".into()) })
+        .flat_map(|g| {
+            [
+                Op::Relink { id: g.id, file_name: file_name.clone(), source: Source::File { path: out_path.clone() }, format: Some("DNG".into()) },
+                Op::SetStandIn { id: g.id, path: Some(original.clone()) },
+            ]
+        })
         .collect();
     s.apply_quiet(Op::Batch { ops }).map_err(|e| bad(C, e.to_string()))?;
-    // (the photos stay in the folder the original is in: card #556, a Local folder showed "No Photos" once its raw was exported)
-    remember_home(s, &library.join("Derived"), &out, original, group.iter().map(|g| g.id));
     // size, hash and "Preview only" now come from the DNG; an unedited photo gets the raw defaults; renders from the JPEG go
     super::convert::heal_preview_only(s, master_id);
     for g in &group {
@@ -544,6 +541,121 @@ mod tests {
         assert_eq!((r["photos"].as_u64(), r["new"].as_u64()), (Some(2), Some(0)), "{r}");
         assert_eq!(named(&mut s), ["DSC_0001.dng", "DSC_0002.cr3"]);
         assert_eq!(s.catalog.photos().count(), 2);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in's photo goes by its original (card #573): its XMP sidecar is written beside the original, not beside the DNG in
+    /// the library's Derived folder, and read again from there once another app changed it; renaming the folder, or locating it
+    /// where it went, takes the photo along (undo brings it back), and all of it lasts through a reopen.
+    #[test]
+    fn a_stand_in_follows_its_original_s_sidecar_and_folder() {
+        let (mut s, dir, files) = library("stand-in-follows");
+        let trip = files.join("trip");
+        std::fs::create_dir_all(&trip).unwrap();
+        std::fs::write(trip.join("DSC_0001.cr3"), cr3_with_preview(96, 64)).unwrap();
+        std::fs::write(trip.join("DSC_0002.cr3"), cr3_with_preview(80, 60)).unwrap();
+        let tiff = dir.join("linear.tif");
+        std::fs::write(&tiff, linear_tiff(64, 48, 1.0)).unwrap();
+        let browse =
+            |s: &mut crate::Session, folder: &std::path::Path| s.execute("library.browse", &json!({"path": folder.to_string_lossy()})).unwrap();
+        browse(&mut s, &trip);
+        let id = s.catalog.photos().find(|p| p.file_name == "DSC_0001.cr3").map(|p| p.id).unwrap();
+        let r = s.execute("photo.attachDecoded", &json!({"id": id.0, "path": tiff.to_string_lossy()})).unwrap();
+        let derived = std::path::PathBuf::from(r["path"].as_str().unwrap()).parent().unwrap().to_path_buf();
+        let kept = |s: &crate::Session| s.catalog.photo(id).unwrap().kept_path().unwrap().to_string();
+        let in_folder = |folder: &std::path::Path| folder.join("DSC_0001.cr3").to_string_lossy().to_string();
+        assert_eq!(kept(&s), in_folder(&trip));
+
+        // the sidecar: written beside the original by an edit (a Local photo writes it always), none in Derived
+        s.execute("develop.set", &json!({"ids": [id.0], "control": "light.exposure", "value": 0.5})).unwrap();
+        let sidecar = crate::sidecar::sidecar_path(&kept(&s), s.sidecar_naming(id));
+        assert_eq!(sidecar.parent(), Some(trip.as_path()), "{}", sidecar.display());
+        assert!(sidecar.is_file(), "the sidecar is beside the original");
+        let stray: Vec<_> =
+            std::fs::read_dir(&derived).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp"))).collect();
+        assert!(stray.is_empty(), "no sidecar beside the stand-in: {stray:?}");
+        // another app rates it in that sidecar: browsing the folder again reads it
+        std::fs::write(
+            &sidecar,
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+              <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&sidecar).unwrap().set_modified(later).unwrap();
+        browse(&mut s, &trip);
+        assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "the original's sidecar was read again");
+
+        // the folder renamed: the photo goes along, and comes back with undo
+        let holiday = files.join("holiday");
+        s.execute("folder.rename", &json!({"path": trip.to_string_lossy(), "name": "holiday"})).unwrap();
+        assert_eq!(kept(&s), in_folder(&holiday));
+        assert_eq!(s.visible().len(), 2, "the renamed folder shows both photos");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(kept(&s), in_folder(&trip));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(kept(&s), in_folder(&holiday));
+
+        // the folder moved behind the library's back (a drive mounted elsewhere, a bookmark that leads elsewhere), then located
+        let away = files.join("away");
+        std::fs::rename(&holiday, &away).unwrap();
+        let r = s.execute("folder.updateLocation", &json!({"from": holiday.to_string_lossy(), "to": away.to_string_lossy()})).unwrap();
+        assert_eq!(r["relinked"].as_u64(), Some(1), "{r}");
+        assert_eq!(kept(&s), in_folder(&away));
+        let sidecar = crate::sidecar::sidecar_path(&kept(&s), s.sidecar_naming(id));
+        std::fs::remove_file(&sidecar).unwrap();
+        s.execute("develop.set", &json!({"ids": [id.0], "control": "light.exposure", "value": 0.25})).unwrap();
+        assert!(sidecar.is_file(), "the next edit writes it beside the original, where it went");
+
+        // the catalog keeps it
+        s.persist().unwrap();
+        drop(s);
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(dir.join("lib"), false).unwrap();
+        assert_eq!(kept(&s), in_folder(&away));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A library of a build before the catalog kept a stand-in's original (format 23 and older: the library's `stand-ins.json`)
+    /// has it moved into the catalog when it opens, journaled, with nothing to undo; a photo that already says, or that is not
+    /// linked to a DNG the file names, is left as it is.
+    #[test]
+    fn stand_ins_json_moves_into_the_catalog() {
+        use lightcraft_catalog::Op;
+        let (mut s, dir, files) = library("stand-in-json");
+        let id = import_preview_only(&mut s, &files, "DSC_0008.cr3");
+        // (another photo, not the same file: an import of the same content finds it already there)
+        let other_path = files.join("DSC_0009.cr3");
+        std::fs::write(&other_path, cr3_with_preview(80, 60)).unwrap();
+        let other = PhotoId(s.execute("library.import", &json!({"paths": [other_path.to_string_lossy()]})).unwrap()["imported"][0].as_u64().unwrap());
+        let tiff = dir.join("linear.tif");
+        std::fs::write(&tiff, linear_tiff(32, 32, 1.0)).unwrap();
+        let r = s.execute("photo.attachDecoded", &json!({"id": id.0, "path": tiff.to_string_lossy()})).unwrap();
+        let original = files.join("DSC_0008.cr3").to_string_lossy().to_string();
+        assert_eq!(r["original"].as_str(), Some(original.as_str()));
+        // as an older build left it: no field, the file
+        s.apply_quiet(Op::SetStandIn { id, path: None }).unwrap();
+        let derived = dir.join("lib").join("Derived");
+        let key = std::path::Path::new(r["path"].as_str().unwrap()).strip_prefix(&derived).unwrap().to_string_lossy().replace('\\', "/");
+        let homes = json!({"homes": {key: original, "gone/x.dng": "/nowhere/x.cr3"}});
+        std::fs::write(dir.join("lib").join(super::HOMES_FILE), homes.to_string()).unwrap();
+        s.persist().unwrap();
+        drop(s);
+
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(dir.join("lib"), false).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().kept_path(), Some(original.as_str()));
+        assert_eq!(s.catalog.photo(other).unwrap().stand_in_for, None);
+        assert!(s.undo.is_empty(), "not an undo step");
+        s.persist().unwrap();
+        drop(s);
+        // journaled: it holds without the file
+        std::fs::remove_file(dir.join("lib").join(super::HOMES_FILE)).unwrap();
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(dir.join("lib"), false).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().kept_path(), Some(original.as_str()));
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

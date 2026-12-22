@@ -5,7 +5,9 @@ use lightcraft_develop::{DevelopSettings, Preset, ProcessVersion, Section, Setti
 use lightcraft_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, crop_around, crop_cover_angle, crop_fit_angle, drag_crop_in};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, f64_req, has_active, has_clipboard, has_selection, index_req, ok, str_param};
+use super::{
+    CommandSpec, always, bad, bool_or, cmd, f64_or, f64_req, has_active, has_clipboard, has_selection, index_req, ok, photo_or_active, str_param,
+};
 use crate::{Result, Session, media::SourceLevel};
 
 fn active(s: &Session, c: &str) -> Result<PhotoId> {
@@ -365,6 +367,67 @@ fn settle_wb(d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo) {
     }
 }
 
+/// A preset's clip edits (`video`: a clip film preset's frame rate) are a clip's: a photo it lands on leaves them out.
+fn clip_edits_on_clips_only(settings: &mut Value, clip: bool) {
+    if !clip && let Some(o) = settings.as_object_mut() {
+        o.remove("video");
+    }
+}
+
+/// The values a call sets: `control` + `value` and `values: {controlId: number}`, a rendered photo's white balance on its
+/// relative scale (`wb.tempRel`, `wb.tintRel`) as Kelvin and tint, every id a known control.
+pub(super) fn values_param(p: &Value, c: &str) -> Result<Vec<(String, f64)>> {
+    let mut vals: Vec<(String, f64)> = Vec::new();
+    if let (Some(k), Some(v)) = (str_param(p, "control"), p.get("value").and_then(Value::as_f64)) {
+        vals.push((k.to_string(), v));
+    }
+    if let Some(o) = p.get("values").and_then(Value::as_object) {
+        for (k, v) in o {
+            vals.push((k.clone(), v.as_f64().ok_or_else(|| bad(c, format!("`{k}` must be a number")))?));
+        }
+    }
+    if vals.is_empty() {
+        return Err(bad(c, "give `control`+`value` or `values`"));
+    }
+    // a rendered photo's white balance on its relative scale (`develop.controls` lists it so)
+    for (k, v) in vals.iter_mut() {
+        match k.as_str() {
+            "wb.tempRel" => {
+                *k = "wb.temp".into();
+                *v = controls::relative_to_kelvin(*v);
+            }
+            "wb.tintRel" => *k = "wb.tint".into(),
+            _ => {}
+        }
+    }
+    if let Some((k, _)) = vals.iter().find(|(k, _)| controls::find(k).is_none()) {
+        return Err(bad(c, format!("unknown control `{k}`")));
+    }
+    Ok(vals)
+}
+
+/// Set `vals` (control id, value) on `d` as `develop.set` does: white balance from the photo's as-shot values (`info`) and
+/// made custom, a turned crop refitted into the frame (`dims`). Ids are known controls.
+pub(super) fn set_values(d: &mut DevelopSettings, vals: &[(String, f64)], info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)) {
+    let angle = vals.iter().any(|(k, _)| k == CROP_ANGLE);
+    let before = d.crop.geometry;
+    if vals.iter().any(|(k, _)| k == "wb.temp" || k == "wb.tint") {
+        lightcraft_pipeline::local::normalize_wb(d, info);
+        if d.wb.mode == WbMode::AsShot {
+            d.wb.temp = info.as_shot_temp;
+            d.wb.tint = info.as_shot_tint;
+        }
+    }
+    for (k, v) in vals {
+        controls::set(d, k, *v);
+        if k == "wb.temp" || k == "wb.tint" {
+            d.wb.mode = WbMode::Custom;
+        }
+    }
+    settle_wb(d, info);
+    refit_crop_angle(angle, before, d, dims);
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -375,54 +438,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "{control?: controlId, value?: number, values?: {controlId: number}, ids?: [photo]} — see develop.controls; `crop.angle` turns the crop as crop.straighten does (kept if it still fits, else the largest of its aspect inside the photo)",
             has_active,
             |s, p| {
-                let mut vals: Vec<(String, f64)> = Vec::new();
-                if let (Some(c), Some(v)) = (str_param(p, "control"), p.get("value").and_then(Value::as_f64)) {
-                    vals.push((c.to_string(), v));
-                }
-                if let Some(o) = p.get("values").and_then(Value::as_object) {
-                    for (k, v) in o {
-                        vals.push((k.clone(), v.as_f64().ok_or_else(|| bad("develop.set", format!("`{k}` must be a number")))?));
-                    }
-                }
-                if vals.is_empty() {
-                    return Err(bad("develop.set", "give `control`+`value` or `values`"));
-                }
-                // a rendered photo's white balance on its relative scale (`develop.controls` lists it so)
-                for (k, v) in vals.iter_mut() {
-                    match k.as_str() {
-                        "wb.tempRel" => {
-                            *k = "wb.temp".into();
-                            *v = controls::relative_to_kelvin(*v);
-                        }
-                        "wb.tintRel" => *k = "wb.tint".into(),
-                        _ => {}
-                    }
-                }
-                for (k, _) in &vals {
-                    if controls::find(k).is_none() {
-                        return Err(bad("develop.set", format!("unknown control `{k}`")));
-                    }
-                }
+                let vals = values_param(p, "develop.set")?;
                 let label = if vals.len() == 1 { controls::find(&vals[0].0).map(|c| c.label).unwrap_or("Edit").to_string() } else { "Edit".into() };
-                let angle = vals.iter().any(|(k, _)| k == CROP_ANGLE);
-                let apply = |d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)| {
-                    let before = d.crop.geometry;
-                    if vals.iter().any(|(k, _)| k == "wb.temp" || k == "wb.tint") {
-                        lightcraft_pipeline::local::normalize_wb(d, info);
-                        if d.wb.mode == WbMode::AsShot {
-                            d.wb.temp = info.as_shot_temp;
-                            d.wb.tint = info.as_shot_tint;
-                        }
-                    }
-                    for (k, v) in &vals {
-                        controls::set(d, k, *v);
-                        if k == "wb.temp" || k == "wb.tint" {
-                            d.wb.mode = WbMode::Custom;
-                        }
-                    }
-                    settle_wb(d, info);
-                    refit_crop_angle(angle, before, d, dims);
-                };
+                let apply = |d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo, dims: (f64, f64)| set_values(d, &vals, info, dims);
                 if let Some(ids) = super::photo_ids(p, "develop.set")? {
                     let ops = ids
                         .iter()
@@ -798,7 +816,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     WbMode::AsShot => (info.as_shot_temp, info.as_shot_tint),
                     WbMode::Auto => {
                         let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wb", e))?;
-                        lightcraft_pipeline::auto::auto_wb(&src, &info)
+                        // (a film negative is balanced as its positive)
+                        let d = s.develop_of(id).unwrap_or_default();
+                        if lightcraft_pipeline::negative::active(&d) {
+                            let mut positive = (*src).clone();
+                            lightcraft_pipeline::negative::apply(&mut positive, &d);
+                            lightcraft_pipeline::auto::auto_wb(&positive, &info)
+                        } else {
+                            lightcraft_pipeline::auto::auto_wb(&src, &info)
+                        }
                     }
                     m => m
                         .preset()
@@ -840,7 +866,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                 }
             }
-            let patch = lightcraft_raster::Rgb32f::filled(4, 4, acc);
+            let mut patch = lightcraft_raster::Rgb32f::filled(4, 4, acc);
+            // (on a film negative, the colour picked is the positive's)
+            lightcraft_pipeline::negative::apply(&mut patch, &d);
             let (t, tint) = lightcraft_pipeline::auto::auto_wb(&patch, &info);
             edit(s, "develop.wbPick", "White Balance", |d| {
                 lightcraft_pipeline::local::normalize_wb(d, &info);
@@ -1203,8 +1231,9 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("crop.reset", "Reset Crop", [], Some("Cmd+Alt+R"), "{}", has_active, |s, _| {
             edit(s, "crop.reset", "Reset Crop", |d| {
-                d.crop = Default::default();
-                d.expand_fill = None;
+                // (Generative Expand stays on and keeps what it painted: a crop drawn past the photo again shows it, with no new
+                // Generate. Turning Expand off drops it)
+                d.crop = lightcraft_develop::Crop { expand: d.crop.expand, ..Default::default() };
                 Ok(())
             })
         }),
@@ -1240,10 +1269,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Generate",
             [],
             None,
-            "{model?: \"migan\"|\"lama\"|\"sd15-inpaint\"|\"kandinsky22-inpaint\"|\"sdxl-inpaint\"|\"classic\" (default: the chosen model when it is downloaded, else the most capable one that is, see crop.expandModels), wait?: bool (default true)} — Generative Expand: paints the area of the crop past the photo's edges on this device and stores it with the photo (one undo step, \"Generative Expand\"). Needs Expand on. The models are optional downloads (models.download, after the user agreed) offered by what this device can run; classic needs none. The diffusion models (sd15-inpaint, kandinsky22-inpaint, sdxl-inpaint) draw new detail and take from tens of seconds on a GPU to minutes on a CPU. With wait: false it runs in the background (a row in the activity stack; activity.cancel stops it)",
+            "{model?: \"migan\"|\"lama\"|\"sd15-inpaint\"|\"kandinsky22-inpaint\"|\"sdxl-inpaint\"|\"classic\" (default: the chosen model when it is downloaded, else the most capable one that is, see crop.expandModels), wait?: bool (default true)} — Generative Expand: paints the area of the crop past the photo's edges on this device and stores it with the photo (one undo step, \"Generative Expand\"). Needs Expand on. The models are optional downloads (models.download, after the user agreed) offered by what this device can run; classic needs none. The diffusion models (sd15-inpaint, kandinsky22-inpaint, sdxl-inpaint) draw new detail and take from tens of seconds on a GPU to minutes on a CPU. With wait: false it runs in the background (a row in the activity stack; activity.cancel stops it, and a stopped Generate stores nothing; crop.expandModels → running says its stage and step). photo?: id (default the active photo). seed?: integer (default 0): another seed paints another fill for the same crop (Regenerate); 0 paints the one a crop always got. join?: bool: a Generate a paste left to be made again (develop.paste → ai), whose step joins the paste's while nothing else was done since",
             has_active,
             |s, p| {
-                let id = active(s, "crop.generate")?;
+                let id = photo_or_active(s, p, "crop.generate")?;
+                let join = bool_or(p, "join", false);
                 let model = match p.get("model").and_then(Value::as_str) {
                     None | Some("auto") => None,
                     Some(m) if crate::expand::EXTERNAL_MODELS.contains(&m) => {
@@ -1259,11 +1289,13 @@ pub fn specs() -> Vec<CommandSpec> {
                             .ok_or_else(|| bad("crop.generate", format!("unknown model `{m}` ({})", expand_ids())))?,
                     ),
                 };
+                s.expand.seed = p.get("seed").and_then(Value::as_u64).unwrap_or(0);
                 if bool_or(p, "wait", true) {
-                    let done = s.expand_now(id, model).map_err(|e| bad("crop.generate", e))?;
+                    let now = |s: &mut Session| s.expand_now(id, model).map_err(|e| bad("crop.generate", e));
+                    let done = if join { s.joining(now)? } else { now(s)? };
                     return serde_json::to_value(done).map_err(|e| bad("crop.generate", e.to_string()));
                 }
-                s.start_expand(id, model).map_err(|e| bad("crop.generate", e))?;
+                s.start_expand(id, model, join).map_err(|e| bad("crop.generate", e))?;
                 Ok(json!({"started": true, "photo": id.0}))
             }
         ),
@@ -1272,10 +1304,10 @@ pub fn specs() -> Vec<CommandSpec> {
             "Generative Expand Models",
             [],
             None,
-            "{} — the ways Generative Expand can paint: models (id, label, note, available: this device runs it, ready: downloaded and on, downloadBytes, licence, credit, restricted: its licence restricts use, diffusion, recommended: Automatic's pick here, chosen: what the pickers show, default: what crop.generate uses without a model); automatic (no model chosen: Automatic); device (class computer|phone|browser, memoryBytes, gpu, cores); running ({photo, model}) while a Generate runs; and ultra (the id of the diffusion model Ultra AI Remove paints with, or null when this device runs none)",
+            "{} — the ways Generative Expand can paint: models (id, label, note, available: this device runs it, ready: downloaded and on, downloadBytes, licence, credit, restricted: its licence restricts use, diffusion, recommended: Automatic's pick here, chosen: what the pickers show, default: what crop.generate uses without a model); automatic (no model chosen: Automatic); device (class computer|phone|browser, memoryBytes, gpu, cores); running ({photo, model, stage: starting|loading|painting|finishing, step and steps: a diffusion model's denoising steps done and in all, 0 before it paints, stopping: activity.cancel was asked}) while a Generate runs; and ultra (the id of the diffusion model Ultra AI Remove paints with, or null when this device runs none)",
             always,
             |s, _| {
-                let running = s.expand_running().map(|(photo, m)| json!({"photo": photo.0, "model": m.id()}));
+                let running = s.expand_state();
                 let ultra = s.ultra_pick().map(|m| m.id());
                 Ok(
                     json!({"models": s.expand_choices(), "automatic": s.expand.preferred.is_none(), "device": s.device, "running": running, "ultra": ultra}),
@@ -1308,12 +1340,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Generative Expand Canvas",
             [],
             None,
-            "{maxEdge?: 1024} → {photo, key, width, height, png: base64}. The area Generative Expand paints as a picture for a painter outside the engine (Apple Image Playground in a native frontend): the photo where it is, a placeholder over the new area. Its answer goes to `crop.applyExpandPicture` with the same `key`. Needs Expand on",
+            "{maxEdge?: 1024, mask?: bool} → {photo, key, width, height, png: base64}. The area Generative Expand paints as a picture for a painter outside the engine (Apple Image Playground in a native frontend, or a model of the engine's on another device): the photo where it is, a placeholder over the new area. mask: the PNG's alpha is 0 over the new area (what `crop.paintCanvas` on the other device takes). Its answer goes to `crop.applyExpandPicture` with the same `key`. Needs Expand on",
             has_active,
             |s, p| {
                 let id = active(s, "crop.expandCanvas")?;
                 let edge = p.get("maxEdge").and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok()).unwrap_or(1024);
-                let canvas = s.expand_canvas(id, edge).map_err(|e| bad("crop.expandCanvas", e))?;
+                let canvas = s.expand_canvas(id, edge, bool_or(p, "mask", false)).map_err(|e| bad("crop.expandCanvas", e))?;
                 use base64::Engine as _;
                 Ok(json!({"photo": id.0, "key": canvas.key, "width": canvas.width, "height": canvas.height, "png": base64::engine::general_purpose::STANDARD.encode(&canvas.png)}))
             }
@@ -1323,11 +1355,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Generative Expand Picture",
             [],
             None,
-            "{key, model?: \"appleCloud\", path | png: base64} → {photo, model, width, height, storedBytes}. Stores a picture of the canvas made outside the engine (see `crop.expandCanvas`) as the fill: the photo stays as it is, the new area comes from the picture in the photo's tones with the photo's grain (one undo step, \"Generative Expand\"). Refused when the crop changed since the canvas was made, or the picture isn't the canvas's shape",
-            has_active,
+            "{key, model?: \"appleCloud\" or a Generative Expand model that painted it on another device (`crop.paintCanvas`), path | png: base64, photo?: id (default: the active photo)} → {photo, model, width, height, storedBytes}. Stores a picture of the canvas made outside the engine (see `crop.expandCanvas`) as the fill: the photo stays as it is, the new area comes from the picture (a model's answer as a Generate here stores it; another painter's in the photo's tones with the photo's grain) (one undo step, \"Generative Expand\"). `photo`: the photo the canvas was made of, for an answer that came back after another photo was opened (a device that was away). Refused when the crop changed since the canvas was made, or the picture isn't the canvas's shape",
+            always,
             |s, p| {
                 const C: &str = "crop.applyExpandPicture";
-                let id = active(s, C)?;
+                let id = match p.get("photo") {
+                    Some(v) => PhotoId(v.as_u64().ok_or_else(|| bad(C, "`photo` must be a photo id"))?),
+                    None => active(s, C)?,
+                };
                 let key = p.get("key").and_then(Value::as_u64).ok_or_else(|| bad(C, "missing `key` (from crop.expandCanvas)"))?;
                 let model = p.get("model").and_then(Value::as_str).unwrap_or("appleCloud");
                 let done = match (p.get("path").and_then(Value::as_str), p.get("png").and_then(Value::as_str)) {
@@ -1343,6 +1378,48 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 .map_err(|e| bad(C, e))?;
                 serde_json::to_value(done).map_err(|e| bad(C, e.to_string()))
+            }
+        ),
+        cmd!(
+            "crop.paintCanvas",
+            "Paint Generative Expand Canvas",
+            [],
+            None,
+            "{model: \"migan\"|\"lama\"|\"sd15-inpaint\"|\"kandinsky22-inpaint\"|\"sdxl-inpaint\", png: base64, seed?: integer (default 0)} → {started: true}. Paints a canvas another device sent (its `crop.expandCanvas` with mask: true) with a model this device runs, as Generate would (seed as crop.generate's), in the background with a row in the activity stack. Nothing of this library is read or changed. Follow it with crop.paintCanvasState; the painted canvas goes back to the other device's crop.applyExpandPicture",
+            always,
+            |s, p| {
+                const C: &str = "crop.paintCanvas";
+                let m = p.get("model").and_then(Value::as_str).ok_or_else(|| bad(C, format!("`model` is required: {}", expand_ids())))?;
+                let model = crate::expand::ExpandModel::from_id(m).ok_or_else(|| bad(C, format!("unknown model `{m}` ({})", expand_ids())))?;
+                let data = p.get("png").and_then(Value::as_str).ok_or_else(|| bad(C, "`png` is required (base64)"))?;
+                use base64::Engine as _;
+                let png =
+                    base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| bad(C, format!("`png` isn't base64: {e}")))?;
+                let seed = p.get("seed").and_then(Value::as_u64).unwrap_or(0);
+                s.start_paint_canvas(model, &png, seed).map_err(|e| bad(C, e))?;
+                Ok(json!({"started": true}))
+            }
+        ),
+        cmd!(
+            "crop.paintCanvasState",
+            "Generative Expand Canvas State",
+            [],
+            None,
+            "{cancel?: bool} → {state: \"idle\"} | {state: \"running\", model, stage: starting|loading|painting|finishing, step, steps, stopping} | {state: \"done\", model, png: base64} | {state: \"failed\", error}. How painting a canvas for another device goes (crop.paintCanvas); cancel stops it. A painted canvas is handed over once",
+            always,
+            |s, p| {
+                use crate::expand::PaintState;
+                use base64::Engine as _;
+                Ok(match s.paint_canvas_state(bool_or(p, "cancel", false)) {
+                    PaintState::Idle => json!({"state": "idle"}),
+                    PaintState::Running { model, stage, step, steps, stopping } => {
+                        json!({"state": "running", "model": model, "stage": stage, "step": step, "steps": steps, "stopping": stopping})
+                    }
+                    PaintState::Done { model, png } => {
+                        json!({"state": "done", "model": model, "png": base64::engine::general_purpose::STANDARD.encode(&png)})
+                    }
+                    PaintState::Failed { error } => json!({"state": "failed", "error": error}),
+                })
             }
         ),
         // ---- HDR editing
@@ -1511,6 +1588,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let n = ops.len();
                 s.commit("Paste from Previous", Op::Batch { ops })?;
+                s.open_paste_step();
                 Ok(json!({"changed": n, "from": prev.0, "ai": ai_redo(&work, &changed)}))
             }
         ),
@@ -1519,7 +1597,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Edit Settings",
             ["Edit"],
             Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, ai: [{photo, masks: [{mask, component}], spots: [index], expand}]}: what a model made on the copied photo (Object / Describe selections, AI Remove fills, Generative Expand) and is not carried over: make it again on each listed photo (`mask.setObject` / `mask.objectPoint`…, `spot.erase`, `crop.generate`); the selections arrive without their picture, from the same clicks or words",
+            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, ai: [{photo, masks: [{mask, component}], spots: [index], expand}]}: what a model made on the copied photo (Object / Describe selections, AI Remove fills, Generative Expand) and is not carried over: make it again on each listed photo (`mask.setObject` / `mask.objectPoint`…, `spot.erase`, `crop.generate`, each with that `photo` and `join`, so one Undo takes back the paste and what was made again for it); the selections arrive without their picture, from the same clicks or words",
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
@@ -1546,7 +1624,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let n = ops.len();
                 s.commit("Paste Settings", Op::Batch { ops })?;
-                // (`ai`: what the copied photo's models made, to be made again on each of these)
+                s.open_paste_step();
+                // (`ai`: what the copied photo's models made, to be made again on each of these: with `join`, in the
+                // paste's undo step)
                 Ok(json!({"changed": n, "ai": ai_redo(&work, &changed)}))
             }
         ),
@@ -1667,11 +1747,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Auto Sync",
             ["Edit"],
             Some("Cmd+Alt+Shift+A"),
-            "{on?: bool} (toggles when omitted) — edits to the active photo also change the other selected photos (only the settings that changed; not spot removal / red eye) → {on}",
+            "{on?: bool (toggles when omitted), relative?: bool (kept when omitted)} — edits to the active photo also change the other selected photos (only the settings that changed; not spot removal / red eye). `relative`: a slider moves each photo by as much as the active photo's moved, instead of to its value → {on, relative}",
             always,
             |s, p| {
                 s.auto_sync = p.get("on").and_then(Value::as_bool).unwrap_or(!s.auto_sync);
-                Ok(json!({"on": s.auto_sync}))
+                if let Some(r) = p.get("relative").and_then(Value::as_bool) {
+                    s.auto_sync_relative = r;
+                }
+                Ok(json!({"on": s.auto_sync, "relative": s.auto_sync_relative}))
             }
         ),
         // ---- presets
@@ -1688,6 +1771,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let (id, before) = (i.photo, i.original.clone());
                 let mut preset = preset;
                 let Some(photo) = s.catalog.photo(id) else { return ok() };
+                clip_edits_on_clips_only(&mut preset.settings, photo.is_video());
                 crate::crs::lightroom_white_to_dial(&mut preset.settings, &photo.meta.camera);
                 crate::crs::lightroom_shadow_tint_to_slider(&mut preset.settings, &photo.meta.camera);
                 s.lightroom_crop_to_frame(id, &mut preset.settings);
@@ -1704,6 +1788,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     // it, or solves its own for another mode
                     // Lightroom's Kelvin is read on this body's own scale
                     let mut preset = preset.clone();
+                    clip_edits_on_clips_only(&mut preset.settings, s.catalog.photo(id).is_some_and(|p| p.is_video()));
                     if let Some(p) = s.catalog.photo(id) {
                         crate::crs::lightroom_white_to_dial(&mut preset.settings, &p.meta.camera);
                         crate::crs::lightroom_shadow_tint_to_slider(&mut preset.settings, &p.meta.camera);
@@ -2037,7 +2122,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("history.clear", "Clear History", [], None, "{} — keeps the current settings as the only step", has_active, |s, _| {
             let id = active(s, "history.clear")?;
             let d = s.develop_of(id).unwrap_or_default();
-            let history = vec![lightcraft_catalog::HistoryStep { label: "Cleared History".into(), settings: d }];
+            let history = vec![lightcraft_catalog::HistoryStep { label: "Cleared History".into(), settings: d, at: Some((s.clock)()) }];
             s.commit("Clear History", Op::Batch { ops: vec![Op::SetHistory { id, history }, Op::SetHistoryCursor { id, cursor: None }] })?;
             ok()
         }),

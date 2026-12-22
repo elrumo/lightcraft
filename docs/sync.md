@@ -365,6 +365,54 @@ The device is listed on the server under the computer's name (`$LIGHTCRAFT_DEVIC
 Users and devices are managed on the server: on [the admin page](#the-admin-page) or from its command line
 (`user add / passwd / admin / remove / list`, `device list / revoke`, `gc`; see the table above).
 
+### The address for another device is not `localhost`
+
+`localhost` and `127.0.0.1` name the device you type them on, so they reach a server only when it runs on that same device.
+An iPhone, an iPad or a second computer given the address a Mac shows for its own server (`http://127.0.0.1:8080`) looks for
+a server on itself and fails with `Can't sync: can't reach the server: Connection refused (os error 61)`. Such a device needs:
+
+- **The server computer's address on the network**: its IP address (`http://192.168.1.23:8080`) or its name
+  (`http://studio.local:8080`, the local hostname of a Mac), with the port the server listens on.
+- **A server that listens on the network.** `serve` listens on `127.0.0.1` unless told otherwise
+  (`--listen 0.0.0.0:8080`; `install` and the Mac app's *Allow other devices on the network* in Settings ▸ This Mac's
+  Server, then *Apply and Restart*, do this; a Docker container publishes it with `-p 8080:8080`). macOS and Windows may
+  ask once to allow incoming connections: allow it, or allow the port in the computer's firewall.
+- **The same network** (the same Wi-Fi, or the same tailnet). A guest Wi-Fi that keeps devices apart, a VPN that sends
+  all traffic elsewhere, and mobile data cannot reach a home address. Away from home, use a tailnet address or an
+  `https://` address ([TLS](#tls-a-reverse-proxy-or-a-private-network)).
+
+[self-hosting.md](self-hosting.md#the-address-for-another-device-is-not-localhost) has the steps in order.
+
+### Finding a server on the network
+
+A server that listens on a network address announces itself over mDNS (Bonjour) as `_lightbites._tcp.local.`, so a
+client on the same network can list it without a typed address
+([self-hosting.md](self-hosting.md#devices-find-the-server-on-their-own) says how to turn it off and where it can't work).
+The instance name is the name to show (this computer's, or `--name` / `$LIGHTCRAFT_NAME`). The TXT records:
+
+| Key | Value |
+|---|---|
+| `v` | `1`: the version of these keys. A client reads only a version it knows; new keys are added without bumping it. |
+| `host` | The server's own host name, `<product>-<six hex digits>.local` (the digits are kept in `<data>/server-id`). |
+| `port` | The port it listens on. |
+| `ver` | The server's version. |
+
+A client builds `http://<host>:<port>` from `host` and `port`, takes only a `<label>.local` host name (letters, digits and
+hyphens) and a port from 1 to 65535, and shows the address next to the name before the person signs in: anything on the
+network can announce anything. Records live two minutes, so a server that is gone without a goodbye leaves the list soon.
+Nothing is announced for a server that listens on `127.0.0.1` only or runs in a container (set
+`LIGHTCRAFT_DISCOVERY=on` for host networking, `off` to never announce). The apps that browse for it are the native
+(non-Rust) frontends; the desktop (egui) app has no list yet.
+
+### When the server's address changes, or it has two
+
+`sync.setServer {server?, fallback?}` changes the address a signed-in library syncs with, without signing out: the user,
+this device's token, the library and what waits to be sent stay. If the address is a different server in fact, it doesn't
+know the token and signs the device out, and signing in again as the same user goes on. `fallback` is a second address of
+the same server (a local one at home, an external one away; empty removes it). When a request to the first gets no answer
+(no connection, not an HTTP error), the next ones go to the second; the first is tried again after five minutes, or at
+once by setting it again. Signing in again may use either address. `sync.status` has `fallbackServer` and `onFallback`.
+
 ### A web build on another site
 
 The server serves the web build itself, at its own address, and that needs nothing more. A web build hosted somewhere
@@ -506,6 +554,8 @@ trouble) and opens, as Lightroom's cloud does, a panel (`view.syncStatus`, File 
   uploaded), making lighter copies of videos, indexing photos for search, reading the text in them, finding people, or that it has nothing to do
   (and when the folders were last scanned); files or folders in the library folders it couldn't read (listed on the
   admin page). Asked of `GET /api/activity` every 2 seconds, only while the panel is open.
+- **Other devices:** what the account's other devices are working on, a section for each device that has work
+  running (see *Work on your other devices* below).
 - **Storage:** what the library takes on the server in all (what the server keeps of it, plus the photos read in
   place from library folders), as a share of its disk with what is left free, and how much of the total is those
   photos.
@@ -574,7 +624,10 @@ web app keeps giving new files the old hash (its browser storage is keyed by it)
 - **Make Available Offline:** right-click an album (✓ marks it in the sidebar), or **Photo ▸ Make Available Offline**
   for selected photos: their smart previews stay on the device, so they open and edit without a network.
   `photo.makeAvailableOffline {ids, on: false}` on a photo that an offline album holds leaves just that photo out of the
-  album's copy (the album switched off and on brings it back). `sync.offline` says how far it has come: per offline
+  album's copy (the album switched off and on brings it back). An album can keep its photos' originals here too, those it
+  gains later as well (`album.makeAvailableOffline {originals: true}`, *Everything, Including Originals* in the album's
+  menu; without it, *Smart Previews Only*); the choice is the album's, and `sync.status` → `offlineOriginals` lists the
+  albums that keep their originals, so a menu can tick the one each album has. `sync.offline` says how far it has come: per offline
   album the photos it holds and how many are here (a smart preview or the original is on this device), and the ids of
   the photos kept offline that are here (`ready`) and still to come (`waiting`), for a native frontend's album rows,
   photo marks and sync popover. It walks every photo kept offline: ask when the sync state moves, not every frame.
@@ -626,7 +679,29 @@ at once):
   have only previews here.
 
 The same numbers, in bytes, are the `sync.usage` command (`lightcraft-cli run --library DIR sync.usage refresh=true`,
-MCP, control channel); `serverTotal` is the server's total. Disk space comes from `df`, so it's missing on Windows and in the browser.
+MCP, control channel); `serverTotal` is the server's total. Disk space comes from `statvfs`, so it's missing only in the browser.
+
+### Disk space: what can go from this computer
+
+A native (non-Rust) frontend's Disk Space page breaks the same room down by what a person can do about it, with four commands (all of them
+work on a library saved on a disk):
+
+- `library.diskReport` → the library's folder, the total it takes, the disk, and `categories` (`id`, `files`, `bytes`, `path`, `action`):
+  `originalsOnServer` (action `review`: copies imported into the library whose original the server has), `originalsUnsent` (`send`: the
+  server does not have them yet, so they are the only copies), `originalsOther` (files in Originals that no photo uses), `downloaded`,
+  `previews` and `thumbnails` (`clear`), `freeUpSpace` (`frontend`: the frontend's own temporary copies, in the library's `free-up-space`
+  folder, which only it writes and removes), `otherCaches` and `catalog`.
+- `library.releasable {limit?, offset?}` → the copies the server has, biggest first (`photos`: `id`, `fileName`, `bytes`, `kind`,
+  `captured`, `path`), and their `total`. A photo is listed only when it was imported with Copy (it is not kept in place, a virtual copy or a
+  stand-in), its file is in the Originals folder, and the server has confirmed its original (`sync.uploaded`).
+- `library.release {ids}` (at most 5,000) points each photo at the server's original (`Op::Relink`, so it syncs like any edit of the
+  library) and answers `released` (`id`, `path`, `bytes`: the files the library no longer reads, which the frontend removes, to the Trash
+  where there is one) and `skipped` (`id`, `reason`). A photo is skipped when the server does not have its original, its file is not there, or
+  its size is not the one the catalog recorded (it changed since it was added). The relink comes first, so a file left behind is only wasted room,
+  never a photo without a file. Signed out, nothing is released.
+- `library.clearSpace {what: thumbnails|previews|downloaded}` removes those files and answers `removed`, `bytes` and `failed`. Thumbnails and
+  smart previews are made again; `downloaded` keeps what is offline, selected or in use and never a file the server does not have (the budget's
+  eviction, `sync.originalsBudget`). Smart previews in a folder chosen in Settings (which another library may share) are not cleared.
 
 ## Share an album
 
@@ -704,7 +779,7 @@ pipeline and encoder as the apps, and sends the image back, which the device sav
 | user presets (created or imported on any device, the web and iOS included; rename, move, delete, favourite) | favourites among the built-in presets, recent profiles |
 | export, metadata and filter presets, curve presets, colour-label and keyword sets, LUT profiles (with their `.cube` files), the order of the develop preset groups, the import defaults that don't name a place | the watched folder for auto import, the folders and the external editor, the cache size, the search-sharing choices |
 | metadata and keywords, analysis results | undo / redo |
-| recorded tracks and the privacy trim for them (the `tracks` document, [below](#recorded-tracks)), saved trips and the notes of a trip (the `trips` and `trip-notes` documents, [below](#trips)) | a recording in progress (the frontend keeps it until it hands the track over) |
+| recorded tracks and the privacy trim for them (the `tracks` document, [below](#recorded-tracks)), saved trips and the notes of a trip (the `trips` and `trip-notes` documents, [below](#trips)), film rolls (the `rolls` document, [film-rolls.md](film-rolls.md)), a native frontend's own shader effects (the `shader-effects` document, [below](#shader-effects-of-a-native-frontend)) | a recording in progress (the frontend keeps it until it hands the track over) |
 | albums, folders, smart albums, stacks | the view (`view.json`, `ui.json`) |
 | | Local records (photos seen while browsing a folder, or opened from the Photos library, until added to the library; which Photos library picture is which photo, `photo-library.json`) |
 
@@ -760,6 +835,7 @@ never costs the other document, and a damaged one is set aside as `<name>.corrup
 |---|---|---|
 | `trips` | `{id: "t…", name, createdMs, cover?: {key: content hash}, albums: [album reference], range?: {fromMs, toMs}, photosInRange, tracks: "range" \| [session], overrides: [{atMs, mode}], photos?: [content hash], people?: [name]}` | `trips.json` |
 | `trip-notes` | `{id: "n…", trip, tMs, lat?, lon?, text, photo?: content hash, createdMs}` | `trip-notes.json` |
+| `rolls` | a film roll with its logged frames, `{id: "r…", name, createdMs, stock, iso, …}` ([film-rolls.md](film-rolls.md)) | `rolls.json` |
 
 Times are milliseconds since 1970 (UTC). A cover and a note's photo are named by content, so they mean the same photo
 on every device that has it.
@@ -789,6 +865,27 @@ on every device that has it.
   up to the 2000 items a device keeps of a document and the 24 MiB a server takes; fields this build doesn't know are kept, and an item with a newer `fmt`
   is kept as it is and listed as `unreadable` (shown, deletable, not changed here).
 - **An older server** answers `404` for these names: they are left alone for the session and stay on the device.
+  **Signing out** removes them with the account's other shared documents.
+
+### Shader effects of a native frontend
+
+A native (non-Rust) frontend can let a person write their own shader effects; a photo's edit names one by its id only.
+So that a photo that uses one looks the same on every device, the effects are the shared document `shader-effects`, in
+the library's own `shader-effects.json` (`crates/engine/src/shader_effects.rs`; commands `shaderEffects.list`,
+`shaderEffects.add {effects: [{id, fx}]}`, `shaderEffects.remove {ids}`; the host state's `shaderEffectsGeneration`
+moves when they change). One item is one effect, `{id, fx}`: the effect's id and its source text.
+
+- **The engine never reads the text.** The frontend gives each effect the id of its content (the same effect made on two
+  devices is one item), and checks one that came from another device (it parses, compiles and tries it) before it keeps
+  or draws it. The Rust renderers draw no such effects and leave that layer out, as before.
+- **Through a server** the document is merged item by item like the others; **through iCloud or a cloud folder** each
+  effect is one record. Effects added on two devices are all kept, and a removal goes everywhere.
+- **Limits.** An id is 1 to 64 ASCII letters, digits, `_` or `-`, and a text at most 64 KiB. A device keeps at most 200
+  (`shaderEffects.add` refuses past them with `limit: …`): twice the 100 a frontend lets a person make, so two devices
+  that made effects apart lose none when they meet. What comes from elsewhere or from the file is hostile until checked:
+  an item whose id or text isn't one, or that repeats an id, is left out (logged) and the others are kept; a damaged
+  file is set aside as `shader-effects.json.corrupt-<time>`.
+- **An older server** answers `404` for the name: the effects stay on each device, and the rest of the sync goes on.
   **Signing out** removes them with the account's other shared documents.
 
 ## The same photo open on two devices
@@ -821,6 +918,34 @@ and `crates/engine/src/tests_cloud_sync/presence.rs`):
 
 Over iCloud there is no server to ask: see *iCloud* below for what is (and isn't) there.
 
+### Work on your other devices
+
+The sync sheet also shows what the account's *other* devices are working on: freeing space, model downloads, AI
+processing (Remove, Colorize, Expand, Lens Blur, finding people…), exporting, importing, building previews, indexing,
+video conversion, whatever the activity stack (`docs/background-tasks.md`) lists there. It rides the presence message
+and the activity answer, so it adds no route and no polling of its own:
+
+- **Said** (`POST /api/presence`, new optional fields): `work`, the device's activity rows cut down to
+  `{kind, label, detail, done, total, unit, queued, ageMs}` (at most 6, running ones first), and `platform` (`macos`,
+  `ios`, `windows`, `linux`, `android`, `web`). Never what a row is on: `detail` is kept for model downloads only (a
+  model's name), a photo's or file's name never leaves the device, and the server cuts text, drops a row whose `kind`
+  isn't letters and digits, and keeps six at most, whatever it is sent. The device's own sync rows (`sync`, `signOut`,
+  `cloudFolder`, `icloud`) are left out: the other sheet shows what the server and the sync are doing.
+- **When:** at once when a row starts or ends (never faster than 1.2 s), then on the server's rhythm (`next`, about 8 s)
+  while any runs, which also keeps the server's entry alive (it expires after 20 s), and once more with an empty list
+  when the last one ends, then nothing. From the background too: a Mac behind other windows is where long jobs run.
+  A device alone on its account (`GET /api/me`, asked every 5 minutes) or with nothing running sends nothing, and the
+  back-off, the quiet period and the admin's switch above apply as they do to a photo.
+- **Read** (`GET /api/activity` → `devices`): `[{device, name, platform, ageSecs, work: [..]}]` for the *same user's* other
+  devices (never the asker's own, never another user's) that spoke in the last 20 s and have work. Kept in memory with the
+  presence entry, never on disk, never logged. The sheet asks every 2 s while it is open (`sync.activity` → `devices`);
+  the engine shows them while the last answer is under 10 s old, so a server that stops answering clears the rows.
+- **Older servers and apps:** an older server ignores `work` and `platform` (no `devices` in its answer, so none are
+  shown); an older app sends no `work` (its entry says nothing of work and keeps its photo presence as before) and
+  ignores `devices`. A device that has stopped (quit, asleep, offline) disappears within 20 s.
+- A device with work but no photo open is listed too, but a device with *nothing* running isn't: it sends nothing, so it
+  can't be told from one that is away.
+
 ## When two devices change the same thing
 
 The server keeps **one order** of every change. A device sends its changes on top of the newest one it has seen; if
@@ -849,17 +974,31 @@ another device got there first it pulls, merges, and sends again. What the merge
 Ids never collide: the server gives each device an id space at sign-in, and ids a device hands out are
 `space · 2³² + n` (still exact in JavaScript). The library uploaded first keeps the ids it had.
 
-**Never lose a change:** every change is queued in the library's `sync.queue` *before* it is written to the catalog
+**Never lose a change:** every change is queued in the library's `sync.changes` *before* it is written to the catalog
 log, and the position in the server's order (`sync.json`) only *after*; a crash in between re-sends or re-pulls, and
-both end up the same. A change the server refuses (it no longer applies there) is dropped and the device reloads the
+both end up the same. A library that opens with changes still waiting makes them again on the catalog it read (one
+the log lost in a crash is back) and pulls what the other devices changed since, merged with them as while it is open;
+it doesn't read the server's whole library for that (it did before HB-630). `sync.json` also keeps the log's length
+(`logged`) as it was written: natively the log is written by a thread of its own, so a crash can leave the position
+ahead of what the log got, and a log found shorter than `logged` reads the server's library again. A change the server
+refuses (it no longer applies there) is dropped and the device reloads the
 server's state, replaying its other pending changes on top.
 
-**A queue that can't be read is rebuilt, not dropped.** The queue lives in `sync.queue` (since 2026-11-08; before, in
-`sync.outbox`). Builds from before HB-270 can't read its form (a photo waiting to go is `[id, rev]`) and would reload
-the server's library, dropping the photos still waiting to go, so they never see it: a newer build reads `sync.outbox` once (its changes go
-after `sync.queue`'s, for a device coming back from an older build) and leaves it empty, which an older build reads as
-nothing waiting; the photos stay in its library and go once a newer build runs again. A `sync.queue` that is damaged or
-from a later version is rebuilt: the device pulls up to the server's head (so photos removed on other devices are gone
+**The queue is written a line at a time.** It lives in `sync.changes` (since HB-629): its first line is the queue
+whole, then each save appends a line of what it changed (the places in the queue it changed, each with what is there
+now), so a change costs its own few hundred bytes however many wait. The queue is written whole again once those lines
+outweigh it (and 1 MiB), once the gaps that changes taken out leave are squeezed out, and once nothing waits. A line
+that a crash or a full disk cut short is left out when the library opens (its change never reached the catalog log
+either, since the queue is written first), and the next save writes the queue whole, so no line ever follows it.
+Before HB-629 every save wrote the whole queue again, in `sync.queue` (from 2026-11-08; before that in `sync.outbox`):
+a big batch of changes in a big queue rewrote all of it for each one.
+
+**A queue that can't be read is rebuilt, not dropped.** Builds from before HB-270 can't read the queue's form (a photo
+waiting to go is `[id, rev]`) and would reload the server's library, dropping the photos still waiting to go, so they
+never see it, and builds from before HB-629 don't read `sync.changes`. A newer build reads `sync.queue` and
+`sync.outbox` once (their changes go after `sync.changes`'s, for a device coming back from an older build) and leaves
+them empty, which an older build reads as nothing waiting; the changes stay in its library and go once a newer build
+runs again. A `sync.changes` that is damaged or from a later version is rebuilt: the device pulls up to the server's head (so photos removed on other devices are gone
 here too), reads the server's library and queues again every photo it has that the server lacks (`requeue` in
 `sync.json` keeps that across a restart). Edits, ratings and album changes that were waiting are not rebuilt; the
 server's values stay.
@@ -899,7 +1038,9 @@ same. A record taken from the cloud that this version stores a little differentl
 **Turning it off** forgets what the cloud has (the cloud keeps it for the other devices, and this device keeps its
 presets, settings and edits); turning it on again merges as a new device does: nothing is deleted. The uids its albums
 and stacks were sent under stay with the library, so they meet the cloud's copies again rather than doubling. Signing
-out of iCloud or switching accounts does the same.
+out of iCloud or switching accounts does the same. Off, `icloud.status` says `chosen` once it was ever turned on for
+the library (its `icloud.json` stays): a native frontend turns sync on by default for a saved library nobody chose for,
+and leaves one turned off alone.
 
 ### The same photo on two devices (not there yet)
 
@@ -1046,10 +1187,16 @@ Big JSON answers (the library, pulled changes, the presets; 16 KiB and up) come 
 | `POST /api/login` | `{user, password, device}` → `{token, device, space, library}` · `401` |
 | `POST /api/logout` | signs this device out |
 | `GET /api/me` | `{user, device, library, devices}` |
-| `POST /api/presence` | `{photo: "p<id>" \| null}` → `{others: [{device, name}], head, next, off?}`: which of the user's other devices show the same photo, the log's head and the seconds to wait before saying again · `429` (too soon) / `503` (full or busy), both with `Retry-After` · `404` on an older server |
+| `POST /api/presence` | `{photo: "p<id>" \| null, work?: [{kind, label, detail, done, total, unit, queued, ageMs}], platform?}` → `{others: [{device, name}], head, next, off?}`: which of the user's other devices show the same photo, the log's head and the seconds to wait before saying again; `work` is what this device is working on, passed on in `GET /api/activity` (at most 6 rows, cleaned, no photo names) · `429` (too soon) / `503` (full or busy), both with `Retry-After` · `404` on an older server |
+| `POST /api/ai/jobs` | `{host, envelope}` → `202 {id}`: an encrypted AI job for the user's own paired desktop `host` (a native (non-Rust) frontend's; the server never opens it, `src/ai.rs`) · `404` that desktop hasn't asked for work in 45 s · `413` over 44 MB · `429` 4 open jobs · `503` 256 MB held for everyone |
+| `GET /api/ai/hosts/<host>/jobs` | the desktop asks for its next job (and counts as connected): `{id, envelope}`, or `204` |
+| `POST /api/ai/hosts/<host>` | `{name, key}` → `{account}`: the desktop lists itself for the user's own devices (and counts as connected): its name (80 characters at most) and its Curve25519 public key (base64, 32 bytes), so a device on the same account derives the pair's key without a QR code. The server vouches for the key; it never sees the derived one · `400` a bad id, key or name |
+| `GET /api/ai/hosts` | `{account, hosts: [{id, name, key}]}`: the user's own desktops connected now that listed a key (another account's are never listed) |
+| `GET /api/ai/jobs/<id>` | `{state: queued \| running \| completed \| cancelled \| failed, envelope?, progress?: {done, total, detail}, error?: {code, message}}`; a running job its desktop says nothing of for 90 s fails |
+| `POST /api/ai/jobs/<id>/progress` · `/result` · `/cancel` | the desktop's `{done, detail}` (`409` once stopped, so it stops too) · its `{envelope}` answer · the phone's Stop |
 | `GET /api/snapshot?limit=N[&compact=1][&cursor=C]` | `{defaults, library, seq, catalog, next, total}`: the library after change `seq`, in pages of at most `N` photos (and about 8 MiB), like a cloud photo service's asset listing. With `compact=1` each photo's develop settings (edit, import look, versions) are a JSON merge patch (RFC 7396) against the page's `defaults` (the server's default settings, written first), so an unedited photo takes a few hundred bytes, not ~4 KB, and a default changed in a later version changes no photo. The first page (no `cursor`) also has the albums, stacks and the rest; each page's `next` is the next page's `cursor`, absent on the last; `total` is the library's photo count. Every page comes from the copy taken at the first page, however the library changes meanwhile; the device adopts it after the last page, then pulls the changes since `seq`. `410`: that copy is gone (the server keeps four, and a restart keeps none unless nothing changed): start again. Without `limit` (devices from before paging): the whole library in one answer |
 | `GET /api/usage` | what this user takes on the server ([`proto::Usage`](../crates/catalog/src/sync.rs)): `{photos, videos, albums, devices, original, smart, mini, folders: {files, bytes}, foldersOnDisk, disk: {total, free}, quota, video: {originals, encoded, saved}}`; a few seconds old at most. `photos` and `videos` count the library's photos and its videos apart, leaving out Recently Deleted and virtual copies (worked out once per library revision, not per request; a server from before videos counted every record as a photo and says no `videos`, which reads as 0). `video` is what the videos take: `originals` their own files by the sizes the library knows (wherever they are kept), `encoded` the lighter copies the server keeps of them (`blobs/video/<xx>/<content hash>`, none until the server makes them), `saved` the bytes those copies are smaller than the originals they stand for. `original`, `smart` and `mini` are the files the server keeps; `folders` the photos it reads in place from the user's library folders, and `foldersOnDisk` how many of their bytes are on the same disk as its data. What the library takes in all is `original + smart + mini + folders`; `foldersOnDisk` is for the disk's bar (a server that doesn't say it has none on its disk). `quota` is their [storage limit](#storage-limits) in bytes (`null`: none); it counts `original + smart + mini` and the lighter video copies (`video.encoded`) only. A server older than the route answers `404` |
-| `GET /api/activity` | what the server is doing for this user now ([`proto::Activity`](../crates/catalog/src/sync.rs)): `{scan: {scanning, phase, done, todo, files, etaSecs, lastScan, problems} \| null, previews: {done, total, etaSecs}, search, text, faces, video: {done, total, etaSecs} \| null}`; `scan` is null for a user without library folders, the others null when not installed / not turned on. `video` is making lighter copies of the user's videos: `done` counts the videos that have a copy or need none, `total` those plus the ones still to do (a failed video is left out), `null` when an admin has it off or there are no videos; a server from before it sends none, which reads as `null`. A server older than the route answers `404` |
+| `GET /api/activity` | what the server is doing for this user now ([`proto::Activity`](../crates/catalog/src/sync.rs)): `{scan: {scanning, phase, done, todo, files, etaSecs, lastScan, problems} \| null, previews: {done, total, etaSecs}, search, text, faces, video: {done, total, etaSecs} \| null, devices: [{device, name, platform, ageSecs, work: [{kind, label, detail, done, total, unit, queued, ageMs}]}]}`; `devices` is what the user's other devices are working on (*Work on your other devices*), empty from a server from before; `scan` is null for a user without library folders, the others null when not installed / not turned on. `video` is making lighter copies of the user's videos: `done` counts the videos that have a copy or need none, `total` those plus the ones still to do (a failed video is left out), `null` when an admin has it off or there are no videos; a server from before it sends none, which reads as `null`. A server older than the route answers `404` |
 | `GET /api/ops?since=N&limit=M[&wait=S]` | `{head, ops: [[seq, op]…], presets, docs, format, wait}` (presets = the presets document's version, `docs` the other shared documents' versions, `format` the catalog format it keeps, `wait` the longest it [holds a pull](#held-pulls), 25 s; a server older than a field leaves it out) · with `wait`, a pull that would bring nothing is held until something the devices pull changes or `S` seconds pass · `410`: reload the snapshot |
 | `POST /api/ops` | `{base, ops}` → `200 {head}` · `409 {head}` (behind: pull first) · `422 {index, error}` (op `index` doesn't apply; nothing was) |
 | `HEAD`/`GET`/`PUT /api/blobs/{original\|smart\|mini\|video}/{hash}` | photo files by 128-bit content hash (`video`: a clip's lighter copy, an MP4 named by the *original's* hash, served as `video/mp4`; see below); `GET` takes `Range`; `GET` of a preview the server hasn't built yet (and has the original of) puts its build first in line and answers `404` `{"error": …, "previews": "queued" \| "failed"}` with `Retry-After: 3`; an original is only kept if its bytes hash to its name, previews must be LightCraft previews and arrive whole; a `PUT` over the user's [storage limit](#storage-limits) is `507`. **Resuming an upload:** an original that breaks off is kept (`tmp/original-<hash>.part`); `HEAD` of a file the server doesn't have yet answers `404` with `Upload-Offset: N` (the bytes kept, `0` if none), and `PUT` with `Content-Range: bytes N-<last>/<total>` carries on from there (`409` with `{"offset": N}` if the server has another number of bytes or another request is writing the file; a plain `PUT` starts over). Downloads of originals resume with `Range`. **`video`:** a `PUT` needs the digest of the copy's own bytes (128-bit, the same hash as a content hash) in `X-LightCraft-Digest` (`400` without), because a copy does not hash to the original's name; the server hashes what it receives and refuses a mismatch (`422`), a file that is not an MP4 or MOV it can read (`422`), one whose length differs from the video's by more than 1% (and half a second; `422`), a hash that names no video in the user's library (`404`), and any copy while lighter videos are off (`409`). It resumes like an original (`tmp/video-<hash>.part`, `HEAD` `Upload-Offset`, `Content-Range`) and may carry `X-LightCraft-Video: {"hardware": true}` (at most 1 KiB) to say a hardware encoder made it. With *Keep only copies at least 15% smaller* on, a copy that is not is dropped, the clip is marked "already efficient" and the answer is `200 {"kept": false, "efficient": true, "srcBytes", "dstBytes"}` (a kept copy answers `200 {}`). A `GET` of a copy that is not there is a plain `404` (no preview is built for it). The copy counts in `Usage.video.encoded` and in the storage limit |
@@ -1057,7 +1204,7 @@ Big JSON answers (the library, pulled changes, the presets; 16 KiB and up) come 
 | `GET`/`POST /api/shares`, `DELETE /api/shares/{id}` | the user's album links ([`proto::Share`](../crates/catalog/src/sync.rs): `password` and `upload` say what each asks and allows): `{shares: [...]}`; `POST {album, expiresDays?, originals?, password?, upload?}` → the new link (`400` for a folder or smart album or a password under 4 characters, `404` no such album, `409` over 200 links); `DELETE` takes one back |
 | `GET /s/{token}`, `GET /s/{token}/{photo}[?play=1]`, `GET /s/{token}/{photo}/{thumb\|view\|original}`, `GET /s/{token}/download` | **no sign-in**: the album's page, a photo's page (`play`: the slideshow), the pictures, and Download All (a ZIP of the originals) ([above](#share-an-album)); `404` for anything else (unknown, ended or revoked token, a photo not in the album, `original` or `download` on a link that doesn't offer them), `401` until a link's password was typed, `429` when an address keeps guessing, `503` + `Retry-After` while the server is busy rendering |
 | `POST /s/{token}/unlock`, `POST /s/{token}/upload` | **no sign-in**: a link's password (`password=…`, a form; the answer sets the cookie that opens the link), and photos a visitor adds (`multipart/form-data`, field `photos`, optional `name`; `303` back to the album with `?added=N&skipped=M`; `403` on a link that doesn't take photos, `507` over the owner's [storage limit](#storage-limits)) |
-| `GET`/`PUT /api/docs/{name}` | the other shared settings, `name` one of `export-presets`, `metadata-presets`, `filter-presets`, `curve-presets`, `label-sets`, `keyword-sets`, `lut-profiles`, `prefs`, `preset-groups` (the order of the develop preset groups), `hidden-presets` (the presets and groups the user hid, one item each: `{id: "preset:<id>"}`, `{id: "group:<name>"}`), `privacy` (the Hidden password's hash and the blur choice; this name was missing from the list), `tracks` (the tracks a device recorded, in chunks, one item each, [above](#recorded-tracks)), `trips` (the saved trips, one item each) and `trip-notes` (the notes of a trip, one item each; both [above](#trips)); every item has an `id`: `{version, items}` (a list; the whole request body is at most 24 MiB, above it the server answers 413; the server does not count items, but a device takes at most 2000 items of a document and loses the rest, so a document must stay under that), merged by the devices item by item like presets; `PUT` with a stale `version` → `412` with the current document; another name → `404`. A server from before tracks, trips and trip-notes answers 404 for them; the device then leaves that document alone and the rest of the sync goes on. Their versions come with every pull (`docs`) |
+| `GET`/`PUT /api/docs/{name}` | the other shared settings, `name` one of `export-presets`, `metadata-presets`, `filter-presets`, `curve-presets`, `label-sets`, `keyword-sets`, `lut-profiles`, `prefs`, `preset-groups` (the order of the develop preset groups), `hidden-presets` (the presets and groups the user hid, one item each: `{id: "preset:<id>"}`, `{id: "group:<name>"}`), `privacy` (the Hidden password's hash and the blur choice; this name was missing from the list), `tracks` (the tracks a device recorded, in chunks, one item each, [above](#recorded-tracks)), `trips` (the saved trips, one item each), `trip-notes` (the notes of a trip, one item each; both [above](#trips)), `rolls` (the film rolls, one item each, [film-rolls.md](film-rolls.md)) and `shader-effects` (a native frontend's own shader effects, one item each, [above](#shader-effects-of-a-native-frontend)); every item has an `id`: `{version, items}` (a list; the whole request body is at most 24 MiB, above it the server answers 413; the server does not count items, but a device takes at most 2000 items of a document and loses the rest, so a document must stay under that), merged by the devices item by item like presets; `PUT` with a stale `version` → `412` with the current document; another name → `404`. A server from before tracks, trips, trip-notes, rolls and shader-effects answers 404 for them; the device then leaves that document alone and the rest of the sync goes on. Their versions come with every pull (`docs`) |
 | `GET /api/docs/server-presets` | the presets an admin shares with every user ([admin page](#the-admin-page) → Presets): `{version, items}`, each preset `{id: "srv.…", name, group, settings}` and one item `{id: "hidden", presets, groups}` (built-in presets and groups hidden for everyone). The presets the admin disabled (`disabled: true` on the admin's copy) are left out, so older devices need nothing to respect it. Read-only (`PUT` → `403`); its version comes with every pull (`docs`) once an admin has written it. Devices take it as it is, never merge or send it |
 | `POST /api/admin/login`, `POST /api/admin/logout` | the admin session ([above](#the-admin-page)): `login {user, password, remember?, cookie?}` → `{token, user}`, or with `cookie: true` (the page) `{user}` and a `Set-Cookie: lc_admin=…`; `remember` keeps it for weeks and across restarts; `logout` ends it (and clears the cookie). Anything else under `/api/admin/` takes the token as a bearer or the cookie (with `X-LightCraft-Admin` on what changes something) |
 | `GET /api/admin/usage` | (admin session) the Overview's numbers ([`usage.rs`](../apps/lightcraft-server/src/usage.rs)): `{since, supported, cores, memory, history: [{at, cpu, machineCpu, rss, memUsed, requests, out}], users: [{name, devices: [{id, name, requests, in, out, busyMs, lastSeen}]}]}`. `history` is a sample of the machine every 30 s for the last 24 h, averaged to at most 240 points (`cpu`: the server's CPU in cores, `machineCpu`: the whole machine's, 0 to 1, `rss` and `memUsed`: the server's memory and what the machine or container uses, `requests` and `out`: the devices' requests and the bytes sent to them since the point before); `null` where the platform doesn't say (`supported` is false off Linux). The counts are in memory and start again with the server |

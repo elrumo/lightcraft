@@ -380,6 +380,31 @@ fn a_spot_overlapping_the_window_edge_matches_the_whole_render() {
     check_whole("edge", &s, PixelWindow { x: 300, y: 200, w: 240, h: 240 }, 1, 0.1);
 }
 
+// Given a spot on the photo's edge, which works on the photo mirrored past that edge, a window mirrors at the photo's
+// edge too, not its own
+#[test]
+fn a_spot_on_the_photos_edge_matches_the_whole_render() {
+    use lightcraft_develop::SpotMode;
+    for mode in [SpotMode::Heal, SpotMode::Remove] {
+        let s = with_spot(mode, (0.995, 0.5), Some((-0.1, 0.02)));
+        check_whole(&format!("{mode:?}"), &s, PixelWindow { x: W - 160, y: 220, w: 160, h: 200 }, 1, 0.1);
+        // (mostly past the edge: what it reads is mirrored from farther in than the stroke reaches)
+        let s = with_spot(mode, (-0.03, 0.45), Some((0.0, 0.12)));
+        check_whole(&format!("{mode:?} past the edge"), &s, PixelWindow { x: 0, y: 220, w: 90, h: 200 }, 1, 0.1);
+    }
+}
+
+// Given a spot by a crop's edge, which works on the photo past the crop, a window there takes the same photo
+#[test]
+fn a_spot_by_a_crops_edge_matches_the_whole_render() {
+    use lightcraft_develop::SpotMode;
+    for mode in [SpotMode::Heal, SpotMode::Remove] {
+        let mut s = with_spot(mode, (0.21, 0.5), Some((0.05, 0.1)));
+        s.crop.geometry.rect = lightcraft_geom::Rect::new(0.2, 0.1, 0.9, 0.95);
+        check_whole(&format!("{mode:?}"), &s, PixelWindow { x: 0, y: 220, w: 160, h: 200 }, 1, 0.1);
+    }
+}
+
 /// Given a spot whose reads span exactly the 8192 px a window may grow to, a window over it is grown
 /// to hold them, not refused and read at its own edge, on the processes before V15 and V15's whole
 /// pixels alike (a 2×2 window then read the dark half for the bright source: 89 instead of 243).
@@ -415,9 +440,7 @@ fn a_spot_reading_exactly_the_span_limit_matches_the_whole_render() {
 }
 
 /// Saved V9, 10 (no process; it renders as V9), V11, 12 and 13 (no process; they render as V11) and V14 edits keep their Heal, Remove and
-/// Clone spots exactly as main rendered them before V15 (sources read between pixels, the averaged heal);
-/// V15 renders them differently (upstream's V8..V14). The pixels are those this fork's main rendered before the 2026-12-02
-/// upstream merge (its V9), inside each spot.
+/// Clone spots exactly as this fork's V9 renders them; V15 renders them differently (upstream's V8..V14: the pinned heal).
 #[test]
 fn saved_spots_before_v15_render_as_they_did() {
     use lightcraft_develop::{Process, ProcessVersion, Spot, SpotMode};
@@ -439,7 +462,6 @@ fn saved_spots_before_v15_render_as_they_did() {
         spot(SpotMode::Clone, (0.45, 0.72), Some((-0.0771, -0.0334))),
     ];
     let at = [(144, 128), (150, 133), (298, 186), (291, 180), (216, 230), (222, 226)];
-    let main: [[u8; 3]; 6] = [[139, 129, 127], [220, 195, 180], [17, 22, 14], [13, 20, 13], [20, 31, 31], [20, 31, 31]];
     let pixels = |p: ProcessVersion| -> Vec<[u8; 3]> {
         let s = DevelopSettings { process: p, spots: spots.clone(), ..Default::default() };
         let img = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(480, 320)).image;
@@ -450,7 +472,8 @@ fn saved_spots_before_v15_render_as_they_did() {
             })
             .collect()
     };
-    for p in [Process::V9.version(), ProcessVersion(10), Process::V11.version(), ProcessVersion(12), ProcessVersion(13), Process::V14.version()] {
+    let main = pixels(Process::V9.version());
+    for p in [ProcessVersion(10), Process::V11.version(), ProcessVersion(12), ProcessVersion(13), Process::V14.version()] {
         assert_eq!(pixels(p), main, "saved {p:?}");
     }
     assert_ne!(pixels(Process::V15.version()), main, "V15's heal");

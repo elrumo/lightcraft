@@ -37,11 +37,20 @@ enforces it, and refuses `filmcraft-codecs` and `symphonia` (MPL-2.0)). The H.26
   thumbnails, the loupe, smart and mini previews and the server's proxies all use it; `cloud_sync::build_proxies` branches
   on video before reading the original, which serves the server scanner, device uploads and the admin's "Build missing
   previews".
+- **Edited clips' thumbnails from a frontend's renderer.** A native frontend that plays a clip with its own renderer
+  drawing the edits can draw its edited clips' thumbnails too (`media::set_host_clip_drawer`): the engine still picks and
+  decodes the frame (the cover, else the poster and its time), keys, caches and retains the thumbnail; the frontend gets
+  the frame, its time, the clip's file, its settings and sliders (`develop.controls`' list, `controls::listed`), and
+  answers the developed picture, or nothing to leave it to the engine (an edit its renderer lacks). Edited clips'
+  thumbnails have keys of their own, so one the engine drew before is not shown again. A frontend that steadies a clip
+  draws its thumbnail with the steadying's zoom and move at the frame's time, from the camera's motion it measured; when
+  that measurement comes after the thumbnail was drawn (the settings unchanged), `render.redrawThumb` (the engine host)
+  draws it again.
 - **Server libraries.** A library folder of phone clips is scanned like photos (`import::EXTENSIONS` now lists `mp4`,
   `m4v`, `mov`): `folders.rs` describes a clip from its header in place, builds its smart and mini previews from the poster,
   and serves the original with Range.
 - **Commands.** `video.info {id?}` (what the file says; `unsupported` names what this version can't decode) and
-  `video.frame {id?, time?, maxEdge?, path?}` (the picture at `time`, else the poster; PNG base64, or written to `path`).
+  `video.frame {id?, time?, maxEdge?, path?}` (the picture at `time`, else the poster, and the `time` it is at; PNG base64, or written to `path`).
   Both read the file in place, so they need the file on this computer. Develop settings are not applied to them yet.
   `video.source {id?}` says where a system player can play the clip from (`path`, or `remote` for a synced clip whose
   original `sync.downloadOriginals` has yet to bring), and `catalog.query` photos carry `duration`.
@@ -52,7 +61,8 @@ enforces it, and refuses `filmcraft-codecs` and `symphonia` (MPL-2.0)). The H.26
 ## Editing a clip
 
 A clip's own edits (the part kept, the poster frame) are in its develop settings (`DevelopSettings.video`: `trim_start`,
-`trim_end`, `cover`, seconds into the clip; catalog format 12), so they are undoable, kept in the history, synced, and left
+`trim_end`, `cover`, seconds into the clip, `muted`, `volume`, `speed`, `smooth`, `fps` and `motion_blur`; catalog format 12; each
+written only while it is set), so they are undoable, kept in the history, synced, and left
 out of Copy Settings and presets. The develop settings themselves (exposure, colour, tone, effects, crop…) are the clip's
 too: they show on its poster frame like on a photo and are applied to every picture when it is exported.
 
@@ -60,14 +70,45 @@ too: they show on its poster frame like on a photo and are applied to every pict
 - `video.setCover {id?, time}`: the poster frame, the picture the grid, the loupe and the previews show. The source path the
   loader reads carries the time (`files::at_time` / `split_time`, a NUL between the file and the seconds) and the render
   caches' content key includes it (`media::content_key`), so a new frame is a new picture everywhere.
-- `video.frame {time?, edits?}`: one picture; with `edits` as an export shows it (develop settings and crop applied), without
-  as recorded. No `time` is the poster frame the clip was given, else the library's pick.
+- `video.setMuted {id?, muted}`: the clip plays and is exported without its sound (`muted`, written only while on); the file
+  is not touched. One undo step.
+- `video.setVolume {id?, volume}`: the level of its sound, 0 to 1 (`null` or 1: as recorded). Mute is apart from it and keeps it.
+  A slider's steps in a row are one undo step.
+- `video.setSpeed {id?, speed?, smooth?}`: how fast it plays and is exported, 0.25 to 4 (`null` or 1: as recorded). The trim stays
+  in the clip's own seconds. `smooth` asks a frontend that can make pictures between the clip's own (frame interpolation) to do so
+  for a slowed clip; where none can, each picture is held. One undo step.
+- `video.setFrameRate {id?, fps?, motionBlur?}`: the pictures a second it plays and is exported at (`null`: its own), 1 to 120: a
+  lower rate holds each picture longer, a film's cadence (24, 18 for Super 8, 12). `motionBlur` asks a frontend that can blur
+  each picture along its motion to do so. One undo step. `video.source` says these five (`speed`, `smooth`, `volume`, `fps`,
+  `motionBlur`); `video.info`'s `fps` stays the file's own.
+- `video.setStabilize {id?, strength}` and `video.setDenoise {id?, strength}`: how much a frontend steadies the clip's camera
+  and takes the noise out of its pictures with the pictures around each one (temporal noise reduction), 0 to 100 (`null` or 0:
+  none; `stabilize` and `denoise` in its `video` settings, written only while set). A slider's steps in a row are one undo
+  step. Both are a native frontend's work, done on the clip's pictures before its develop settings: it measures how the camera
+  moved (image registration from each picture to the one before), smooths that path and moves each picture onto it, zoomed in
+  to hide the edges that uncovers, and filters the noise with the system's temporal filter or a recursive one of its own. This
+  engine's `video.export` does neither: `video.source` / `video.info` give both strengths, and `video.info` and the export's
+  answers name the ones set in `notApplied` (`video_export::not_applied`), so a clip written here is not taken for the one that
+  plays steadied in that frontend. Porting them needs motion estimation of this engine's own (image registration), which it
+  doesn't have.
+- `video.frame {time?, edits?}`: one picture; with `edits` as an export shows it (develop settings and crop applied, and
+  the clip's own film kinds drawn by its time), without as recorded. No `time` is the poster frame the clip was given, else the library's pick; the answer's `time` says which, so a
+  frontend that draws a paused clip itself shows the same picture.
 - `video.export {id?, path, maxEdge?, quality?, edits?, trim?, wait?}`: the clip written again as an H.264 MP4 in the
   background (a row in the activity stack; cancelling leaves no file; written as `.part` and renamed; never over an
   original). Each picture is decoded once, in order (`Clip::for_each_frame`), goes through the same pipeline as a still
-  (`media::develop`, on the GPU when there is one), is made even and encoded by FilmCraft's pure-Rust encoder
+  (`media::develop`, on the GPU when there is one) with its own grain and film marks (`DevelopSettings::at_clip_time`, by its
+  time) and the clip's own film kinds (weave, flicker, halation, fade, bleach, breathe, the film gauges, letterbox:
+  `SourceInfo::clip_time`, `docs/film-effects.md` → *On a clip*), is made even and encoded by FilmCraft's pure-Rust encoder
   (`Mp4Encoder`: constant quality 28 / 23 / 19 for smaller / balanced / better, two B pictures, key frames every two seconds).
   The kept part's sound is copied sample for sample, not decoded. `video.exportStatus` reads the progress.
+  Speed and frame rate: each picture is shown at its time into the part kept over the speed and, when either is not the clip's
+  own, put on a grid of the clip's rate or the frame rate it was given (`video_export::output_time`): a picture that lands where
+  the last one did is dropped, a gap holds the last one longer, and one rounded onto the line at the very end is dropped (it would
+  make the clip longer). No picture is made between two (`smooth`) and none is blurred
+  (`motion_blur`): those are a frontend's, as steadying and temporal noise reduction are (the answer's `notApplied` names
+  those two when set). The sound is left out at volume 0 or at another speed, and copied as recorded at any
+  other volume (it is not decoded, so this encoder can neither retime nor level it; a frontend's writer can).
 
 A native (non-Rust) frontend does not have to call `video.export` for every clip. The edit (trim, poster frame, develop
 settings) stays the engine's and is read with `photo.inspect`; the frontend may then write the file itself: the original stream
@@ -75,8 +116,17 @@ cut to the trim when nothing else is set and the size is the clip's own (no pict
 HDR kept), or each picture decoded by the system, drawn by the frontend's own renderer and written by the system's hardware
 encoder. It may also play the edited clip live, the same renderer drawing each picture as it plays (measured on a Mac: a 1080p
 clip with an exposure edit played at its full 30 pictures a second at a 720p preview size, so edits show while playing with no
-render pass). A clip with anything that renderer does not draw (masks, spots, lens blur, Expand, HDR, and for live playback a
-crop) is still `video.export`'s: it renders a preview file.
+render pass). An HDR clip (HLG or PQ) is drawn and written in 10 bits in its own transfer and colours, so it stays HDR. A clip
+with anything that renderer does not draw (spots, Expand, and for live playback a crop) is still `video.export`'s: it renders
+a preview file.
+
+Masks and Lens Blur on a clip (a native frontend's): the mask settings are a photo's, drawn on every picture. What changes from
+picture to picture the frontend works out once per clip and keeps: an AI selection (subject, object, people) is found again on
+each picture, a mask marked `mask.setFollow {id?, follow?}` (`Mask.follow`, written only while on; one undo step) has the area
+under it tracked through the clip and its gradients and strokes moved with it, and Lens Blur reads a depth map per picture.
+`depth.estimatePicture {png}` gives that depth for a picture that is no photo of the library (a frame the frontend read
+itself) with the model Lens Blur uses, in the `lens_blur.depth` format; a clip filmed with depth (a phone's cinematic mode)
+carries its own. The core's renderer and `video.export` draw masks and Lens Blur at the same place in every picture.
 
 Keeping that fast (measured on a Mac with the GPU free, a 1080p H.264 clip with an exposure edit): the picture reading, the
 drawing and the encoding must overlap, as the GPU takes the pictures one at a time and the rest is waiting. Read ahead on a
@@ -89,8 +139,8 @@ to 190 for `video.frame` with edits, which opens the file, decodes in Rust and r
 
 Not built in the engine: playing an edited clip in real time (a native frontend draws it itself, or renders a small preview file
 with `video.export` and plays that), the hardware encoder in the engine itself (see *Hardware video*), HDR output, joining clips, copying the video
-stream of an untouched trim without re-encoding, and following a moving subject with a mask (masks, spots and lens blur apply at
-the same place in every picture).
+stream of an untouched trim without re-encoding, and following a moving subject with a mask in `video.export` (it draws masks,
+spots and lens blur at the same place in every picture; a native frontend follows them, above).
 
 ## Live Photos
 
@@ -426,5 +476,12 @@ Photo movies) have not been tried.
 
 | Date | Change |
 |---|---|
+| 2026-12-10 | `video.info` and `video.export` name the clip's edits the export leaves out (`notApplied`: `stabilize`, `denoise`); a native frontend's steadied clip thumbnail is drawn again with `render.redrawThumb` once its motion is measured. |
+| 2026-12-09 | The export and `video.frame {edits}` draw a clip's own film kinds by each picture's time, as the app does. |
+| 2026-12-09 | `video.setStabilize` and `video.setDenoise` (`VideoEdit.stabilize`, `VideoEdit.denoise`: a native frontend steadies a clip and filters its noise over time). |
+| 2026-12-08 | An edited clip's thumbnail can be a native frontend's picture (`media::set_host_clip_drawer`), in the colours the clip plays in. |
+| 2026-12-08 | Masks and Lens Blur on a clip: `mask.setFollow` (`Mask.follow`), `depth.estimatePicture`; a native frontend tracks masks and reads depth per picture. |
+| 2026-12-08 | `video.setSpeed`, `video.setVolume` and `video.setFrameRate` (speed with smooth slow motion, sound level, frame rate with motion blur; the export retimes the pictures). |
+| 2026-12-08 | `video.setMuted` (a clip without its sound, played and exported); `video.frame` says the time of the picture it gave. |
 | 2026-11-15 | Header in the revision-history form upstream's `cargo xtask parity` asks for (upstream v0.21.1 merged). |
 | 2026-11-04 | minor (Keeping a native frontend's editing and export fast: read ahead, draw on two threads, write in order; edits to a playing clip change its settings in place; trim handle pictures from the system's image generator; numbers; A native frontend may also play an edited clip live, its renderer drawing each picture as it plays; a native frontend may write a clip itself: its own cut of the original stream for a trim alone, or its own renderer and hardware encoder, with `video.export` left for what that renderer does not draw; Lighter copies: a sync server keeps a smaller copy of every video beside the original, set from the admin page, made by a Mac helper later or by the server's own pure-Rust encoder at the lowest priority; the helper and replacing originals remain; poster frames cost 3 to 6 times less CPU: profiled, the decoder was fed pictures past the key frame and every pixel paid three `powf`; Hardware video: VideoToolbox decode and encode measured against the pure-Rust ones on a Mac, with a go / no-go; the FilmCraft pin moves with `cargo xtask filmcraft`; library stats; Live Photos, `live.*`; import, poster frames, `video.info` / `video.frame`; first revision) |

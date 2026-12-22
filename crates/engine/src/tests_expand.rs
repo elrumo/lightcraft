@@ -6,7 +6,7 @@ use lightcraft_geom::{CropGeometry, EXPAND_MAX, Rect};
 use serde_json::json;
 
 use crate::Session;
-use crate::expand::ExpandModel;
+use crate::expand::{ExpandModel, ExpandStage};
 use crate::hardware::{DeviceClass, DeviceProfile, GB};
 
 /// A computer with `gb` GB, `gpu`, `cores` threads.
@@ -107,12 +107,97 @@ fn classic_generate_fills_the_new_area_as_one_undo_step() {
     assert!(!has_fill(&s));
     s.execute("edit.redo", &json!({})).unwrap();
     assert!(has_fill(&s));
-    // Expand off drops it; Reset Crop too
+    // Expand off drops it
     s.execute("crop.expand", &json!({"on": false})).unwrap();
     assert!(!has_fill(&s));
     s.execute("edit.undo", &json!({})).unwrap();
+    assert!(has_fill(&s));
+}
+
+/// Regenerate (`crop.generate` with a `seed`): another fill for the same crop. The same request paints the same fill, and the
+/// seed is for one Generate: the next one without it paints the fill a crop always got.
+#[test]
+fn a_seed_paints_another_fill_for_the_same_crop() {
+    let mut s = session();
+    let id = s.active().unwrap();
+    s.execute("crop.expand", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [-0.15, 0.0, 1.15, 1.0]})).unwrap();
+    let mut fill = |p: serde_json::Value| {
+        s.execute("crop.generate", &p).unwrap();
+        s.develop_of(id).unwrap().expand_fill.clone().unwrap().fill.data
+    };
+    let first = fill(json!({"model": "classic"}));
+    let again = fill(json!({"model": "classic"}));
+    let other = fill(json!({"model": "classic", "seed": 7}));
+    let back = fill(json!({"model": "classic"}));
+    assert_eq!(first, again, "the same request paints the same fill");
+    assert_ne!(first, other, "another seed paints another fill");
+    assert_eq!(first, back, "the seed is for one Generate");
+    assert_eq!(crop(&s).rect, Rect::new(-0.15, 0.0, 1.15, 1.0));
+}
+
+/// Reset Crop brings the crop back to the whole photo and keeps Expand on with what it painted: a crop drawn past the photo
+/// again shows the painted area with no new Generate (a double tap in the crop tool lost the fill).
+#[test]
+fn reset_crop_keeps_the_painted_area_for_a_crop_drawn_out_again() {
+    let mut s = session();
+    let id = s.active().unwrap();
+    s.execute("crop.expand", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [-0.15, 0.0, 1.15, 1.0]})).unwrap();
+    s.execute("crop.generate", &json!({"model": "classic"})).unwrap();
+    let fill = s.develop_of(id).unwrap().expand_fill.clone();
+    assert!(fill.is_some());
     s.execute("crop.reset", &json!({})).unwrap();
-    assert!(!has_fill(&s) && !s.develop_of(id).unwrap().crop.expand);
+    let d = s.develop_of(id).unwrap();
+    assert_eq!(d.crop.geometry.rect, Rect::UNIT);
+    assert!(d.crop.expand && d.expand_fill == fill, "Expand and its fill stay");
+    assert_eq!(s.catalog.photo(id).unwrap().history.last().map(|h| h.label.as_str()), Some("Reset Crop"));
+    // drawn out again: the painted area is there, nothing transparent
+    s.execute("crop.set", &json!({"rect": [-0.1, 0.0, 1.1, 1.0]})).unwrap();
+    let again = s.render_now(id, 400, 400).unwrap().image;
+    assert!(again.data.iter().all(|p| p[3] == 255), "the kept fill covers the crop drawn out again");
+}
+
+/// A Generate that finishes while a slider is held (an interaction open on the photo) stores its fill as a step of its
+/// own under the drag: cancelling the drag, as a frontend does when another tool opens, keeps the fill, and ending one
+/// commits only the drag's edit. (The fill went into the drag's preview, and the cancel took it away.)
+#[test]
+fn a_fill_that_comes_during_a_drag_outlives_the_drags_cancel() {
+    let exposure = |s: &Session, id| s.develop_of(id).unwrap().light.exposure;
+    for end in [false, true] {
+        let mut s = session();
+        let id = s.active().unwrap();
+        s.execute("crop.expand", &json!({"on": true})).unwrap();
+        s.execute("crop.set", &json!({"rect": [-0.15, 0.0, 1.15, 1.0]})).unwrap();
+        let steps = s.undo.len();
+        s.start_expand(id, Some(ExpandModel::Classic), false).unwrap();
+        s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.7})).unwrap();
+        let res = loop {
+            if let Some(r) = s.poll_expand() {
+                break r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(res, Ok(ExpandModel::Classic));
+        assert!(has_fill(&s) && exposure(&s, id) == 0.7, "the drag shows the fill and its own edit");
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.9})).unwrap();
+        assert!(has_fill(&s), "the drag goes on with the fill");
+        if end {
+            s.execute("develop.endInteraction", &json!({})).unwrap();
+            assert!(has_fill(&s) && exposure(&s, id) == 0.9);
+            assert_eq!(s.undo.len(), steps + 2, "the fill and the drag, a step each");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(has_fill(&s) && exposure(&s, id) == 0.0, "the drag's undo keeps the fill");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(!has_fill(&s), "the fill's own undo takes it");
+        } else {
+            s.execute("develop.cancelInteraction", &json!({})).unwrap();
+            assert!(has_fill(&s), "the drag's cancel keeps the fill");
+            assert_eq!(exposure(&s, id), 0.0, "and takes back the drag");
+            assert_eq!(s.undo.len(), steps + 1, "the fill is a step of its own");
+        }
+    }
 }
 
 /// The Before side keeps the framing, the area painted past the photo's edges included (it is part of the crop, not
@@ -139,6 +224,9 @@ fn generate_in_the_background_shows_in_the_activity_stack() {
     assert!(s.execute("crop.generate", &json!({"model": "classic", "wait": false})).is_err(), "one at a time");
     let models = s.execute("crop.expandModels", &json!({})).unwrap();
     assert_eq!(models["running"]["model"], "classic");
+    // what it is doing, for the frontend to say: a stage, and no steps (Classic has none)
+    assert!(["starting", "loading", "painting", "finishing"].contains(&models["running"]["stage"].as_str().unwrap()), "{models}");
+    assert_eq!((models["running"]["steps"].as_u64(), models["running"]["stopping"].as_bool()), (Some(0), Some(false)));
     let mut saw_row = false;
     let res = loop {
         saw_row |= s.activity.list().iter().any(|t| t.kind == "expand");
@@ -158,20 +246,49 @@ fn a_cancelled_generate_stores_nothing() {
     let mut s = session();
     s.execute("crop.expand", &json!({"on": true})).unwrap();
     s.execute("crop.set", &json!({"rect": [-0.3, -0.3, 1.3, 1.3]})).unwrap();
-    s.start_expand(s.active().unwrap(), Some(ExpandModel::Classic)).unwrap();
+    s.start_expand(s.active().unwrap(), Some(ExpandModel::Classic), false).unwrap();
     assert!(s.cancel_expand());
+    assert_eq!(s.expand_state().map(|r| r.stopping), Some(true), "the frontend can say it is stopping");
     let res = loop {
         if let Some(r) = s.poll_expand() {
             break r;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
-    // (Classic checks once before it starts: a cancel that lands later lets it finish)
-    if let Err(e) = res {
-        assert!(e.contains("cancelled"), "{e}");
-        assert!(!has_fill(&s));
-    }
+    // (Classic checks once before it starts: a cancel that lands later lets it finish, and its fill is dropped)
+    assert!(res.is_err_and(|e| e.contains("cancelled")));
+    assert!(!has_fill(&s));
     assert!(!s.cancel_expand(), "nothing runs now");
+}
+
+/// Stop pressed when the job had just finished, before its fill was stored (the frame between them): the row is still
+/// there to take the Stop, and nothing is stored. (The ✕ of the crop takes the crop back after a Stop: a fill stored
+/// after that was a half-applied edit.)
+#[test]
+fn a_generate_stopped_after_it_finished_stores_nothing() {
+    let mut s = session();
+    s.execute("crop.expand", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [-0.3, 0.0, 1.3, 1.0]})).unwrap();
+    s.start_expand(s.active().unwrap(), Some(ExpandModel::Classic), false).unwrap();
+    // the worker is done once it is finishing and its progress is full; the result waits for poll_expand
+    let row = |s: &Session| s.activity.list().into_iter().find(|t| t.kind == "expand");
+    let start = std::time::Instant::now();
+    while !(s.expand_state().is_some_and(|r| r.stage == ExpandStage::Finishing) && row(&s).is_some_and(|t| t.done == 100)) {
+        assert!(start.elapsed().as_secs() < 30, "Classic never finished");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let id = row(&s).expect("the row stays until the fill is stored").id;
+    s.execute("activity.cancel", &json!({"id": id})).unwrap();
+    let res = loop {
+        if let Some(r) = s.poll_expand() {
+            break r;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(res.is_err_and(|e| e.contains("cancelled")));
+    assert!(!has_fill(&s), "no fill after a Stop");
+    assert!(row(&s).is_none() && s.expand_state().is_none(), "the row ends with the job");
 }
 
 #[test]
@@ -410,7 +527,7 @@ fn an_outside_picture_is_refused_when_it_does_not_fit() {
     // not a picture; a picture of another shape; a painter that isn't one
     assert!(apply(&mut s, json!({"key": key, "png": b64(b"not a picture")})).contains("couldn't be read"));
     assert!(apply(&mut s, json!({"key": key, "png": b64(&png(w / 4, h, |_, _| [1, 2, 3]))})).contains("shape"));
-    assert!(apply(&mut s, json!({"key": key, "model": "migan", "png": b64(&good)})).contains("unknown painter"));
+    assert!(apply(&mut s, json!({"key": key, "model": "dall-e", "png": b64(&good)})).contains("unknown painter"));
     assert!(apply(&mut s, json!({"png": b64(&good)})).contains("key"));
     assert!(apply(&mut s, json!({"key": key})).contains("path"));
     assert!(apply(&mut s, json!({"key": key, "path": "/definitely/not/here.png"})).contains("couldn't be read"));
@@ -548,4 +665,105 @@ fn a_phone_never_loads_the_engines_own_stable_diffusion() {
     assert!(s.expand_job(s.active().unwrap(), Some(ExpandModel::Sd15)).is_ok());
     set_runner(None);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A Generate a paste left to be made again, run on a photo other than the active one, joins the paste's undo step: one
+/// Undo takes back the paste and its fill (card #898).
+#[test]
+fn a_pasted_expand_generated_again_joins_the_paste() {
+    let mut s = session();
+    let ids = s.visible().to_vec();
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    s.execute("crop.expand", &json!({"on": true})).unwrap();
+    s.execute("crop.set", &json!({"rect": [-0.3, 0.0, 1.3, 1.0]})).unwrap();
+    s.execute("crop.generate", &json!({"model": "classic"})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["crop"]})).unwrap();
+    let r = s.execute("develop.paste", &json!({"ids": [ids[1].0]})).unwrap();
+    assert_eq!(r["ai"][0]["expand"], true, "{r}");
+    let steps = s.undo.len();
+    s.execute("crop.generate", &json!({"photo": ids[1].0, "model": "classic", "wait": false, "join": true})).unwrap();
+    let start = std::time::Instant::now();
+    let res = loop {
+        if let Some(r) = s.poll_expand() {
+            break r;
+        }
+        assert!(start.elapsed().as_secs() < 60, "Classic never finished");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(res, Ok(ExpandModel::Classic));
+    assert_eq!(s.active(), Some(ids[0]));
+    assert!(s.develop_of(ids[1]).unwrap().expand_fill.is_some(), "painted on the photo pasted onto");
+    assert_eq!(s.undo.len(), steps, "its step joined the paste's");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let d = s.develop_of(ids[1]).unwrap();
+    assert!(d.expand_fill.is_none() && !d.crop.expand, "one Undo takes back the paste and its fill");
+}
+
+/// A phone that leaves Generate to a computer: its canvas says in its alpha what the model paints, the computer paints
+/// it (MI-GAN when `$LIGHTCRAFT_MIGAN` names a copy) without touching its own library, and the phone stores the answer
+/// as that model's fill, as a Generate of its own would.
+#[test]
+fn a_canvas_painted_on_another_device_becomes_that_models_fill() {
+    let mut phone = Session::with_demo();
+    phone.execute("crop.expand", &json!({})).unwrap();
+    phone.execute("crop.set", &json!({"rect": [-0.2, 0.0, 1.0, 1.0]})).unwrap();
+    let c = phone.execute("crop.expandCanvas", &json!({"maxEdge": 300, "mask": true})).unwrap();
+    let (w, h, key) = (c["width"].as_u64().unwrap() as usize, c["height"].as_u64().unwrap() as usize, c["key"].as_u64().unwrap());
+    let canvas = lightcraft_codecs::decode(&unb64(c["png"].as_str().unwrap()), Default::default()).unwrap().to_srgb8();
+    // the new area is on the left, the photo on the right
+    assert_eq!((canvas.get(1, h / 2)[3], canvas.get(w - 2, h / 2)[3]), (0, 255));
+
+    // the computer refuses what it can't paint, and nothing runs
+    let mut mac = session();
+    let start = |s: &mut Session, p: serde_json::Value| s.execute("crop.paintCanvas", &p).unwrap_err().to_string();
+    assert!(start(&mut mac, json!({"model": "classic", "png": c["png"]})).contains("Classic"));
+    assert!(start(&mut mac, json!({"model": "migan", "png": b64(b"not a picture")})).contains("PNG"));
+    assert!(start(&mut mac, json!({"model": "migan", "png": b64(&png(1100, 8, |_, _| [9, 9, 9]))})).contains("at most"));
+    assert!(start(&mut mac, json!({"model": "nope", "png": c["png"]})).contains("unknown model"));
+    assert_eq!(mac.execute("crop.paintCanvasState", &json!({})).unwrap()["state"], "idle");
+
+    // its answer: blue over the new area; a diffusion model's is stored as it was painted
+    let answer = png(w, h, |x, y| {
+        let p = canvas.get(x, y);
+        if p[3] == 0 { [20, 40, 200] } else { [p[0], p[1], p[2]] }
+    });
+    let done = phone.execute("crop.applyExpandPicture", &json!({"key": key, "model": "sdxl-inpaint", "png": b64(&answer)})).unwrap();
+    assert_eq!(done["model"], "sdxl-inpaint");
+    let d = phone.develop_of(phone.active().unwrap()).unwrap();
+    assert_eq!(d.expand_fill.as_ref().map(|f| f.model.as_str()), Some("sdxl-inpaint"));
+    assert!(phone.execute("crop.applyExpandPicture", &json!({"key": key, "model": "classic", "png": b64(&answer)})).is_err());
+
+    // an answer that came back once another photo was open is stored on the photo it was painted for
+    let first = phone.active().unwrap();
+    phone.execute("crop.set", &json!({"rect": [-0.25, 0.0, 1.0, 1.0]})).unwrap();
+    let again = phone.execute("crop.expandCanvas", &json!({"maxEdge": 300, "mask": true})).unwrap();
+    let (aw, ah) = (again["width"].as_u64().unwrap() as usize, again["height"].as_u64().unwrap() as usize);
+    let other = phone.catalog.photos().map(|p| p.id).find(|id| *id != first).unwrap();
+    phone.execute("library.select", &json!({"ids": [other.0], "active": other.0})).unwrap();
+    assert_eq!(phone.active(), Some(other));
+    let late = json!({"key": again["key"], "model": "migan", "png": b64(&png(aw, ah, |_, _| [200, 40, 20])), "photo": first.0});
+    assert_eq!(phone.execute("crop.applyExpandPicture", &late).unwrap()["photo"], first.0);
+    assert_eq!(phone.develop_of(first).unwrap().expand_fill.as_ref().map(|f| f.model.as_str()), Some("migan"));
+    assert!(phone.develop_of(other).unwrap().expand_fill.is_none());
+    assert!(phone.execute("crop.applyExpandPicture", &json!({"key": 1, "png": b64(&answer), "photo": 999_999})).is_err());
+
+    // the whole way, with a model this machine has
+    let Some(file) = std::env::var_os("LIGHTCRAFT_MIGAN") else { return };
+    mac.set_device(computer(64, false, 16));
+    mac.install_eraser(&std::fs::read(file).unwrap()).unwrap();
+    let before = mac.develop_of(mac.active().unwrap()).unwrap();
+    mac.execute("crop.paintCanvas", &json!({"model": "migan", "png": c["png"]})).unwrap();
+    assert!(mac.execute("crop.paintCanvas", &json!({"model": "migan", "png": c["png"]})).unwrap_err().to_string().contains("already"));
+    let painted = loop {
+        let st = mac.execute("crop.paintCanvasState", &json!({})).unwrap();
+        match st["state"].as_str().unwrap() {
+            "running" => std::thread::sleep(std::time::Duration::from_millis(20)),
+            "done" => break st["png"].as_str().unwrap().to_string(),
+            other => panic!("{other}: {st}"),
+        }
+    };
+    assert_eq!(mac.execute("crop.paintCanvasState", &json!({})).unwrap()["state"], "idle");
+    assert_eq!(mac.develop_of(mac.active().unwrap()).unwrap(), before);
+    let done = phone.execute("crop.applyExpandPicture", &json!({"key": key, "model": "migan", "png": painted})).unwrap();
+    assert_eq!(done["model"], "migan");
 }

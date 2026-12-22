@@ -223,8 +223,10 @@ impl Writer {
             return Ok(());
         }
         self.hook(crate::fault::Step::Write)?;
+        let t0 = web_time::Instant::now();
         let (mut f, good) = self.open()?;
         let written = f.write_all(&self.held).and_then(|()| self.hook(crate::fault::Step::Sync)).and_then(|()| crate::store::sync_file(&f, true));
+        crate::slow::note(t0.elapsed(), format_args!("catalog log write ({} bytes)", self.held.len()));
         self.torn = written.is_err().then_some(f);
         written?;
         self.good = Some(good.saturating_add(self.held.len() as u64));

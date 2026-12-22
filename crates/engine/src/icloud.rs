@@ -1202,12 +1202,17 @@ impl Session {
         Ok(())
     }
 
-    /// What `icloud.status` reports.
+    /// What `icloud.status` reports. Off, `chosen` says whether it was ever turned on for this library (its `icloud.json`
+    /// stays when turned off): a frontend may turn sync on for a library nobody chose for, and leaves one turned off alone.
     pub fn icloud_status(&mut self, transport: bool) -> Value {
+        if self.icloud.is_none() {
+            let chosen = self.library.as_mut().is_some_and(|l| l.files_mut().read(STATE).ok().flatten().is_some());
+            return json!({"on": false, "chosen": chosen});
+        }
         let linked = self.server_linked();
         let rev = self.icloud_rev();
         let changes = self.icloud_on().then(|| self.icloud_changes());
-        let Some(ic) = self.icloud.as_ref() else { return json!({"on": false}) };
+        let Some(ic) = self.icloud.as_ref() else { return json!({"on": false, "chosen": true}) };
         let servers: Vec<Value> = ic
             .held
             .values()
@@ -1397,7 +1402,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         // (none journaled: they move this device's sync state, which replaying would undo)
         cmd!(query "icloud.status", "iCloud Sync Status", [], None,
-            "{transport?: bool}: {on, epoch (changes when this device forgot what the cloud has: fetch everything again), rev, serverLinked (a server keeps the presets, settings and edits: only the server travels through iCloud), pending (records to send), presets, settings, edits (photos sent: from the Photos library or kept in iCloud Drive), heldEdits (edits of pictures not here yet), analysis (photos whose faces, text… are sent), servers ([{server, user}] other devices are signed in to), known, photos (Keep Photos in iCloud Drive), folder (the host gave its iCloud Drive folder), inFolder (photos kept there), movable {photos, bytes} (could move there), elsewhere (with Keep Photos in iCloud Drive off: the photos other devices keep there, which turning it on brings here)} or {on: false}; `transport`: also the host's own state as it gave it",
+            "{transport?: bool}: {on, epoch (changes when this device forgot what the cloud has: fetch everything again), rev, serverLinked (a server keeps the presets, settings and edits: only the server travels through iCloud), pending (records to send), presets, settings, edits (photos sent: from the Photos library or kept in iCloud Drive), heldEdits (edits of pictures not here yet), analysis (photos whose faces, text… are sent), servers ([{server, user}] other devices are signed in to), known, photos (Keep Photos in iCloud Drive), folder (the host gave its iCloud Drive folder), inFolder (photos kept there), movable {photos, bytes} (could move there), elsewhere (with Keep Photos in iCloud Drive off: the photos other devices keep there, which turning it on brings here)} or {on: false, chosen (it was ever turned on for this library: a frontend may turn it on for one nobody chose for)}; `transport`: also the host's own state as it gave it",
             always, status),
         cmd!(query "icloud.enable", "Sync with iCloud", [], None,
             "{on: bool}: sync this library's presets, settings, sync server and photo-library edits with the person's other devices through the host's iCloud (docs/sync.md → iCloud). Off forgets what the cloud has (it keeps it, and this device keeps its own); on again merges as a new device does. Answers icloud.status",

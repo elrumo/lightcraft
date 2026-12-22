@@ -37,7 +37,7 @@ impl DevelopSettings {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
-    /// [`Self::to_json`] with the groups left out while they are the default (HDR, Glow, Blur, Film, Relight, Depth Map, Colorize)
+    /// [`Self::to_json`] with the groups left out while they are the default (HDR, Glow, Blur, Smooth, Film, Border, Relight, Depth Map, Colorize, Negative)
     /// written out, and Remove Hot Pixels stated ([`Self::to_json_for_merge`]): what a value is interpolated from or
     /// compared with needs every leaf, not a missing key.
     pub fn to_json_full(&self) -> Value {
@@ -45,13 +45,16 @@ impl DevelopSettings {
         if let Some(o) = v.as_object_mut() {
             let groups = [
                 ("hdr", serde_json::to_value(self.hdr)),
-                ("glow", serde_json::to_value(self.glow)),
+                ("glow", serde_json::to_value(&self.glow)),
                 ("blur", serde_json::to_value(self.blur)),
+                ("smooth", serde_json::to_value(self.smooth)),
                 ("film", serde_json::to_value(&self.film)),
+                ("border", serde_json::to_value(&self.border)),
                 ("relight", serde_json::to_value(&self.relight)),
                 ("flash", serde_json::to_value(&self.flash)),
                 ("depth_map", serde_json::to_value(self.depth_map)),
                 ("colorize", serde_json::to_value(&self.colorize)),
+                ("negative", serde_json::to_value(self.negative)),
             ];
             for (k, g) in groups {
                 if let Ok(g) = g {
@@ -136,8 +139,10 @@ impl DevelopSettings {
     /// What crs XMP import does to the values it reads, for settings that arrive as JSON (presets, `develop.merge`,
     /// `render --settings`; issue #1946): every slider clamped through its control spec, point curves in 0..1, and a
     /// crop with no area left as it was in `before`. The angle is kept within ±45° (not finite: 0). Unrotated, the crop
-    /// is clipped to the photo first; a turned crop may reach past 0..1 and is bounded where the photo's size is known
-    /// (`CropGeometry::bounded`, applied by the pipeline).
+    /// is clipped to the photo first (with Generative Expand on, to the photo grown by `EXPAND_MAX`, where a drag may
+    /// take it: clipped to the photo, an expanded crop fell back inside it at the next merge or sidecar read); a turned
+    /// crop may reach past 0..1 and is bounded where the photo's size is known (`CropGeometry::bounded`, applied by the
+    /// pipeline).
     fn keep_in_range(&mut self, before: &DevelopSettings) {
         for c in controls::CONTROLS {
             if let Some(v) = controls::get(self, c.id) {
@@ -146,14 +151,17 @@ impl DevelopSettings {
         }
         // (an instant frame's words and sketch from a file or another device: bounded)
         self.film.caption = self.film.caption.take().map(|c| c.sane());
+        // (a border's style id and colour from a file or another device: bounded)
+        self.border.sane();
         let c = &mut self.curve;
         for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().flatten() {
             *p = lightcraft_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
         }
+        let e = if self.crop.expand { lightcraft_geom::EXPAND_MAX } else { 0.0 };
         let g = &mut self.crop.geometry;
         g.angle = if g.angle.is_finite() { g.angle.clamp(-45.0, 45.0) } else { 0.0 };
         if g.angle == 0.0 {
-            g.rect = g.rect.intersect(&lightcraft_geom::Rect::UNIT);
+            g.rect = g.rect.intersect(&lightcraft_geom::Rect::new(-e, -e, 1.0 + e, 1.0 + e));
         }
         if g.rect.is_empty() {
             let old = before.crop.geometry.rect;
@@ -279,6 +287,8 @@ impl DevelopSettings {
             }
             // (the frame, the switches and the layers are not sliders: the whole group starts over)
             Section::Film | Section::FilmLayer => self.film = settings::Film::default(),
+            // (the style and the colour are not sliders: the whole group starts over)
+            Section::Border => self.border = settings::Border::default(),
             // (the style is not a slider either)
             Section::Blur => self.blur = settings::Blur::default(),
             // the creative profile is not a control: the chosen look goes back to the default one,
@@ -472,6 +482,44 @@ mod tests {
         assert!(on.film.is_default());
     }
 
+    /// Card #1008: a border is kept, copied and bounded by the core, which draws nothing of it.
+    #[test]
+    fn a_border_is_kept_copied_and_bounded_and_leaves_no_trace_when_off() {
+        let plain = DevelopSettings::default();
+        assert!(plain.to_json().get("border").is_none(), "no border must not change the settings JSON or hash64");
+        assert!(!plain.border.is_on());
+        // a slider moved with no border on turns the plain one on; the value is clamped to the control's range
+        let mut s = plain.clone();
+        assert!(controls::set(&mut s, "border.width", 250.0));
+        assert_eq!(s.border.width, 100.0);
+        // a style a newer frontend knows survives the round trip, with its colour
+        let framed = plain.merged(&json!({"border": {"style": "walnut", "width": 40, "color": [0.9, 0.85, 0.7]}})).unwrap();
+        assert_eq!((framed.border.style.as_str(), framed.border.width, framed.border.color), ("walnut", 40.0, Some([0.9, 0.85, 0.7])));
+        assert_ne!(framed.hash64(), plain.hash64());
+        assert_eq!(DevelopSettings::from_json(&framed.to_json()).unwrap(), framed);
+        // hostile ids and colours from a file are brought back
+        let hostile = plain.merged(&json!({"border": {"style": "../etc passwd", "color": [7.0, -3.0, 0.5], "corners": 1e308}})).unwrap();
+        assert_eq!(hostile.border.style, "none");
+        assert_eq!(hostile.border.color, Some([1.0, 0.0, 0.5]));
+        assert_eq!(hostile.border.corners, 100.0);
+        let long = plain.merged(&json!({"border": {"style": "a".repeat(BORDER_STYLE_MAX + 1)}})).unwrap();
+        assert_eq!(long.border.style, "none");
+        // a copy or a preset with the film group takes the border, and no border clears the one it lands on
+        let partial = presets::extract_groups(&framed, &[SettingsGroup::Film]);
+        assert_eq!(partial["border"]["style"], "walnut");
+        let landed = plain.merged(&partial).unwrap();
+        assert_eq!(landed.border, framed.border);
+        let cleared = framed.merged(&presets::extract_groups(&plain, &[SettingsGroup::Film])).unwrap();
+        assert!(cleared.border.is_default());
+        // the colour can be put back to the style's own
+        let own = framed.merged(&json!({"border": {"color": null}})).unwrap();
+        assert_eq!(own.border.color, None);
+        framed.clone().reset_section(Section::Border);
+        let mut reset = framed;
+        reset.reset_section(Section::Border);
+        assert!(reset.border.is_default());
+    }
+
     #[test]
     fn a_gallery_layer_keeps_its_effect_and_leaves_no_trace_when_empty() {
         let mut s = DevelopSettings::default();
@@ -506,6 +554,38 @@ mod tests {
         let kinds: Vec<FilmKind> = s.film.layers.iter().map(|l| l.kind).collect();
         assert_eq!(kinds, [FilmKind::Dust, FilmKind::Unknown, FilmKind::Shader]);
         assert!(FilmKind::Dust.is_mark() && !FilmKind::Shader.is_mark() && !FilmKind::Unknown.is_mark());
+    }
+
+    #[test]
+    fn a_clips_film_kinds_round_trip_and_are_not_the_cores_marks() {
+        for k in FilmKind::CLIP {
+            let v = serde_json::to_value(k).unwrap();
+            assert_eq!(serde_json::from_value::<FilmKind>(v).unwrap(), k);
+            assert!(k.is_clip() && !k.is_mark() && !FilmKind::ALL.contains(&k), "{k:?}");
+            assert!(!k.fields().is_empty());
+        }
+        assert_eq!(serde_json::to_value(FilmKind::Gauge8).unwrap(), "gauge8");
+        assert!((FilmKind::letterbox_ratio(69.5) - 2.39).abs() < 1e-9 && FilmKind::letterbox_ratio(f64::NAN) == 1.0);
+    }
+
+    #[test]
+    fn a_clip_draws_its_grain_and_dust_anew_each_picture_and_a_photo_keeps_its_own() {
+        let mut s = DevelopSettings::default();
+        s.grain.seed = 11;
+        s.film.layers.push(FilmLayer::new(1, FilmKind::Dust, 7));
+        s.film.layers.push(FilmLayer::new(2, FilmKind::Scratches, 8));
+        s.film.layers.push(FilmLayer::new(3, FilmKind::Leak, 9));
+        let (a, b) = (s.at_clip_time(1.0), s.at_clip_time(1.0 + 1.0 / 30.0));
+        assert_eq!(a, s.at_clip_time(1.0), "the same picture draws the same");
+        assert_ne!(a.grain.seed, b.grain.seed);
+        assert_ne!(a.film.layers[0].seed, b.film.layers[0].seed);
+        assert_eq!(a.film.layers[1].seed, b.film.layers[1].seed, "a scratch stays for a while");
+        assert_ne!(a.film.layers[1].seed, s.at_clip_time(1.6).film.layers[1].seed);
+        assert!(a.film.layers[2].amount <= 60.0 && a.film.layers[2].amount >= 0.55 * 60.0);
+        assert_eq!(s.grain.seed, 11, "the photo's own settings are left alone");
+        assert_eq!(clip_seed(5, f64::NAN, CLIP_GRAIN_PERIOD), clip_seed(5, 0.0, CLIP_GRAIN_PERIOD));
+        // (pinned: a native frontend's `ClipTime.seed` gives the same numbers)
+        assert_eq!((clip_seed(7, 1.0, CLIP_GRAIN_PERIOD), clip_seed(5, 0.0, CLIP_SCRATCH_PERIOD)), (0x484d_343e, 0xa389_c35a));
     }
 
     #[test]
@@ -683,6 +763,16 @@ mod tests {
         // unrotated, the crop stays inside the photo
         let m = base.merged(&json!({"crop": {"geometry": {"rect": {"x0": -1e308, "y0": 0.25, "x1": 1e308, "y1": 0.75}}}})).unwrap();
         assert_eq!(m.crop.geometry.rect, lightcraft_geom::Rect::new(0.0, 0.25, 1.0, 0.75));
+        // with Expand on an unrotated crop keeps the area past the photo (a merge of another group, or the sidecar read
+        // again, pulled it back inside: card #861), and stays within the photo grown by `EXPAND_MAX`
+        base.crop.expand = true;
+        base.crop.geometry.rect = lightcraft_geom::Rect::new(-0.3, 0.0, 1.0, 1.2);
+        let m = base.merged(&json!({"glow": {"amount": 40}})).unwrap();
+        assert_eq!(m.crop.geometry.rect, lightcraft_geom::Rect::new(-0.3, 0.0, 1.0, 1.2));
+        let read = DevelopSettings::from_untrusted_json(&base.to_json()).unwrap();
+        assert_eq!(read.crop.geometry.rect, base.crop.geometry.rect);
+        let m = base.merged(&json!({"crop": {"geometry": {"rect": {"x0": -1e308, "y0": 0.25, "x1": 1e308, "y1": 0.75}}}})).unwrap();
+        assert_eq!(m.crop.geometry.rect, lightcraft_geom::Rect::new(-1.0, 0.25, 2.0, 0.75));
     }
 
     #[test]

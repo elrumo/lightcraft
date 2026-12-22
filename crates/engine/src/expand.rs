@@ -40,11 +40,11 @@
 //! or inline for scripts and agents ([`Session::expand_now`]). Either way the result lands as one
 //! undo step, "Generative Expand".
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lightcraft_catalog::PhotoId;
+use lightcraft_catalog::{Op, PhotoId};
 use lightcraft_develop::ExpandFill;
 use lightcraft_erase::Painter;
 use lightcraft_erase::expand::Monitor;
@@ -53,7 +53,7 @@ use lightcraft_pipeline::expand::ExpandInput;
 use serde::Serialize;
 
 use crate::Session;
-use crate::activity::{Cancel, Unit};
+use crate::activity::{Cancel, TaskGuard, Unit};
 use crate::hardware::{DeviceClass, DeviceProfile, GB};
 use crate::media::SourceLevel;
 
@@ -74,6 +74,42 @@ pub struct ExternalCanvas {
     pub png: Vec<u8>,
 }
 
+/// The canvas and the photo's pixels in it from a PNG another device sent ([`Session::expand_canvas`] with `mask`):
+/// display-encoded, 0 where the model paints. Its size is read from the header before anything is inflated.
+fn canvas_from_png(png: &[u8]) -> Result<(lightcraft_raster::Rgb32f, Vec<bool>), String> {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let be = |at: usize| png.get(at..at + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_be_bytes);
+    let (w, h) = match (png.get(..8) == Some(&SIGNATURE[..]) && png.get(12..16) == Some(&b"IHDR"[..]), be(16), be(20)) {
+        (true, Some(w), Some(h)) => (w as usize, h as usize),
+        _ => return Err("The canvas isn't a PNG".into()),
+    };
+    let max = lightcraft_pipeline::expand::MAX_CANVAS;
+    if w == 0 || h == 0 || w > max || h > max {
+        return Err(format!("The canvas is {w} x {h}; at most {max} a side"));
+    }
+    let decoded = lightcraft_codecs::decode(png, Default::default()).map_err(|e| format!("The canvas couldn't be read: {e}"))?.to_srgb8();
+    if (decoded.width, decoded.height) != (w, h) {
+        return Err("The canvas couldn't be read".into());
+    }
+    let known: Vec<bool> = decoded.data.iter().map(|p| p[3] >= 128).collect();
+    let image = lightcraft_raster::Rgb32f::from_fn(w, h, |x, y| {
+        let p = decoded.get(x, y);
+        if p[3] >= 128 { [p[0], p[1], p[2]].map(|v| f32::from(v) / 255.0) } else { [0.0; 3] }
+    });
+    Ok((image, known))
+}
+
+/// A painted canvas (display-encoded) as a PNG.
+fn canvas_png(img: &lightcraft_raster::Rgb32f) -> Result<Vec<u8>, String> {
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let rgba = lightcraft_raster::Rgba8::from_fn(img.width, img.height, |x, y| {
+        let p = img.get(x, y);
+        [byte(p[0]), byte(p[1]), byte(p[2]), 255]
+    });
+    lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&rgba), &lightcraft_codecs::EncodeMeta::default())
+        .map_err(|e| format!("couldn't make the picture: {e}"))
+}
+
 /// Names photo `id`'s crop (FNV-1a over its settings, in 53 bits: a number every JSON reader keeps whole).
 fn expand_key(id: PhotoId, d: &lightcraft_develop::DevelopSettings) -> u64 {
     let text = format!("{}:{}", id.0, serde_json::to_string(&d.crop).unwrap_or_default());
@@ -85,6 +121,7 @@ const MAX_PICTURE_BYTES: u64 = 64 << 20;
 
 /// Taken by a test that sets the process-wide frontend runner (`lightcraft_vision::host::set_runner`), so two don't race.
 #[cfg(test)]
+#[cfg_attr(not(feature = "enhance"), allow(dead_code))] // (its tests need the engine's own models)
 pub(crate) static HOST_RUNNER_TEST: Mutex<()> = Mutex::new(());
 
 /// The id of the frontend's Core ML Stable Diffusion 1.5 among the downloads.
@@ -271,8 +308,13 @@ pub struct ExpandChoice {
 pub struct ExpandState {
     lama: Arc<Mutex<Option<Arc<Lama>>>>,
     task: Mutex<Option<ExpandTask>>,
+    /// A canvas another device sent to be painted here ([`Session::start_paint_canvas`]).
+    outside: Mutex<Option<OutsideTask>>,
     /// The model the user chose (`None`: Automatic, the best for this device).
     pub preferred: Option<ExpandModel>,
+    /// The variation the next Generate paints (`crop.generate`'s `seed`, taken by the job it plans): 0 paints the fill a
+    /// crop always got; another number another fill for the same crop (Regenerate).
+    pub seed: u64,
 }
 
 /// A job on its worker thread.
@@ -281,6 +323,105 @@ struct ExpandTask {
     model: ExpandModel,
     cancel: Arc<AtomicBool>,
     rx: Receiver<Result<ExpandFill, String>>,
+    status: Arc<ExpandStatus>,
+    /// Its step joins a paste's ([`Session::joining`]).
+    join: bool,
+    /// Its row in the activity stack, kept until the result is stored, so a Stop (`activity.cancel`) still reaches a job
+    /// that has just finished and keeps its fill out.
+    _row: TaskGuard,
+}
+
+/// Painting a canvas another device sent, on its worker thread: the answer is a PNG of the painted canvas, stored by
+/// nothing here.
+struct OutsideTask {
+    model: ExpandModel,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<Result<Vec<u8>, String>>,
+    status: Arc<ExpandStatus>,
+    _row: TaskGuard,
+}
+
+/// Where painting a canvas another device sent is (`crop.paintCanvasState`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaintState {
+    /// Nothing runs and no answer waits.
+    Idle,
+    Running {
+        model: &'static str,
+        stage: ExpandStage,
+        step: usize,
+        steps: usize,
+        stopping: bool,
+    },
+    /// The painted canvas, as a PNG (taken: the next state is `Idle`).
+    Done {
+        model: &'static str,
+        png: Vec<u8>,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+/// Where a Generate is ([`ExpandStatus`]), for a frontend to say what is happening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExpandStage {
+    /// The canvas is being made.
+    Starting,
+    /// The model is being loaded (LaMa, a diffusion model).
+    Loading,
+    /// The model (or Classic) paints the new area.
+    Painting,
+    /// The painted area is joined to the photo and stored.
+    Finishing,
+}
+
+/// What a running Generate is doing, written by its worker.
+#[derive(Default)]
+pub struct ExpandStatus {
+    stage: AtomicU8,
+    step: AtomicUsize,
+    steps: AtomicUsize,
+}
+
+impl ExpandStatus {
+    fn set_stage(&self, stage: ExpandStage) {
+        self.stage.store(stage as u8, Ordering::Relaxed);
+    }
+
+    fn set_step(&self, step: usize, steps: usize) {
+        self.steps.store(steps, Ordering::Relaxed);
+        self.step.store(step.min(steps), Ordering::Relaxed);
+    }
+
+    pub fn stage(&self) -> ExpandStage {
+        match self.stage.load(Ordering::Relaxed) {
+            1 => ExpandStage::Loading,
+            2 => ExpandStage::Painting,
+            3 => ExpandStage::Finishing,
+            _ => ExpandStage::Starting,
+        }
+    }
+
+    /// A diffusion model's steps done and in all (`(0, 0)` before its first step, and for a model that has none).
+    pub fn step(&self) -> (usize, usize) {
+        (self.step.load(Ordering::Relaxed), self.steps.load(Ordering::Relaxed))
+    }
+}
+
+/// The running Generate, as `crop.expandModels` → `running` says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpandRunning {
+    pub photo: u64,
+    pub model: &'static str,
+    pub stage: ExpandStage,
+    /// A diffusion model's denoising steps done, and in all (0 and 0 until it paints, and for a model without steps).
+    pub step: usize,
+    pub steps: usize,
+    /// Stop was asked: it ends at its next step and stores nothing.
+    pub stopping: bool,
 }
 
 /// What paints, resolved before the work starts (LaMa and the diffusion models load on the
@@ -303,6 +444,8 @@ pub struct ExpandJob {
     pub model: ExpandModel,
     input: ExpandInput,
     brush: Brush,
+    /// The variation it paints ([`ExpandState::seed`]).
+    seed: u64,
 }
 
 /// What a finished Generate did (`crop.generate`'s answer).
@@ -330,55 +473,94 @@ impl ExpandJob {
     }
 
     /// Paint the new area. `cancelled` is asked between passes (and a diffusion model's steps);
-    /// `progress` hears the fraction done.
-    pub fn run(&self, cancelled: &(dyn Fn() -> bool + Sync), progress: &(dyn Fn(f32) + Sync)) -> Result<ExpandFill, String> {
-        // (the network's pass is most of a model's time on a phone, the texture after it on a computer)
-        let net_progress = |f: f32| progress(0.6 * f);
-        let mon = Monitor { cancelled, progress: &net_progress };
-        let outpaint = |p: &dyn Painter, mon: &Monitor<'_>| {
-            lightcraft_erase::expand::outpaint(p, &self.input.image, &self.input.known, mon).map_err(|e| e.to_string())
-        };
+    /// `progress` hears the fraction done, and `status` the stage and a diffusion model's step.
+    pub fn run(&self, cancelled: &(dyn Fn() -> bool + Sync), progress: &(dyn Fn(f32) + Sync), status: &ExpandStatus) -> Result<ExpandFill, String> {
+        let paint = || paint(&self.brush, self.model, self.seed, &self.input.image, &self.input.known, cancelled, progress, status);
         let filled = match &self.brush {
             Brush::Classic => {
                 if cancelled() {
                     return Err("cancelled".into());
                 }
+                status.set_stage(ExpandStage::Painting);
                 let f = self.input.classic();
                 progress(1.0);
                 f
             }
+            // a diffusion model's answer has its own detail
+            Brush::Diffusion(_) => paint()?,
             // the network's structure, the photo's grain on it
-            Brush::Net(p) => self.input.with_texture(&outpaint(&**p, &mon)?),
-            Brush::LamaFile { file, slot } => {
-                let lama = load_lama(file, slot)?;
-                self.input.with_texture(&outpaint(&*lama, &mon)?)
-            }
-            // a diffusion model's answer has its own detail; loading it is the first fifth
-            Brush::Diffusion(dir) => {
-                let load = |f: f32| progress(0.2 * f);
-                let painter = load_diffusion(self.model, dir, &Monitor { cancelled, progress: &load })?;
-                let paint = |f: f32| progress(0.2 + 0.8 * f);
-                outpaint(&*painter, &Monitor { cancelled, progress: &paint })?
-            }
+            Brush::Net(_) | Brush::LamaFile { .. } => self.input.with_texture(&paint()?),
         };
+        status.set_stage(ExpandStage::Finishing);
         progress(1.0);
         self.input.finish(&filled, self.model.id()).ok_or_else(|| "Generative Expand made no fill".to_string())
     }
 }
 
-/// Diffusion model `model` from its folder `dir` (on the GPU when there is one).
-fn load_diffusion(model: ExpandModel, dir: &std::path::Path, mon: &Monitor<'_>) -> Result<Box<dyn Painter>, String> {
-    load_diffusion_for(model, dir, mon, false)
+/// The canvas `image` painted by `brush` where `known` isn't set: the model's own answer, before the photo's grain a
+/// network's answer gets ([`ExpandInput::with_texture`]). Classic paints no canvas of its own.
+#[allow(clippy::too_many_arguments)] // (one painting's inputs and its three monitors)
+fn paint(
+    brush: &Brush,
+    model: ExpandModel,
+    seed: u64,
+    image: &lightcraft_raster::Rgb32f,
+    known: &[bool],
+    cancelled: &(dyn Fn() -> bool + Sync),
+    progress: &(dyn Fn(f32) + Sync),
+    status: &ExpandStatus,
+) -> Result<lightcraft_raster::Rgb32f, String> {
+    // (the network's pass is most of a model's time on a phone, the texture after it on a computer)
+    let net_progress = |f: f32| progress(0.6 * f);
+    let step = |i: usize, n: usize| status.set_step(i, n);
+    let mon = Monitor { cancelled, progress: &net_progress, step: &step };
+    let outpaint = |p: &dyn Painter, mon: &Monitor<'_>| {
+        status.set_stage(ExpandStage::Painting);
+        lightcraft_erase::expand::outpaint(p, image, known, mon).map_err(|e| e.to_string())
+    };
+    match brush {
+        Brush::Classic => Err("Classic paints no canvas of its own".into()),
+        Brush::Net(p) => outpaint(&**p, &mon),
+        Brush::LamaFile { file, slot } => {
+            status.set_stage(ExpandStage::Loading);
+            let lama = load_lama(file, slot)?;
+            outpaint(&*lama, &mon)
+        }
+        // loading a diffusion model is the first fifth
+        Brush::Diffusion(dir) => {
+            status.set_stage(ExpandStage::Loading);
+            let load = |f: f32| progress(0.2 * f);
+            let painter = load_diffusion_seeded(model, dir, &Monitor { cancelled, progress: &load, step: &|_, _| {} }, false, seed)?;
+            let paint = |f: f32| progress(0.2 + 0.8 * f);
+            outpaint(&*painter, &Monitor { cancelled, progress: &paint, step: &step })
+        }
+    }
 }
 
-/// [`load_diffusion`], asked to paint what AI Remove needs (`removal`: the background behind an object, no new object)
-/// instead of what Generative Expand needs (more of the scene).
-#[cfg(feature = "enhance")]
+/// Diffusion model `model` from its folder `dir` (on the GPU when there is one), asked to paint what AI Remove needs
+/// (`removal`: the background behind an object, no new object) instead of what Generative Expand needs (more of the scene).
 pub(crate) fn load_diffusion_for(model: ExpandModel, dir: &std::path::Path, mon: &Monitor<'_>, removal: bool) -> Result<Box<dyn Painter>, String> {
+    load_diffusion_seeded(model, dir, mon, removal, 0)
+}
+
+/// A recipe's noise seed varied by a Generate's `seed` (0 keeps it).
+#[cfg_attr(not(feature = "enhance"), allow(dead_code))]
+fn varied(base: u64, seed: u64) -> u64 {
+    base ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// [`load_diffusion_for`] with its starting noise varied by `seed` ([`ExpandState::seed`]).
+#[cfg(feature = "enhance")]
+fn load_diffusion_seeded(model: ExpandModel, dir: &std::path::Path, mon: &Monitor<'_>, removal: bool, seed: u64) -> Result<Box<dyn Painter>, String> {
     use lightcraft_diffuse::{Target, kandinsky, sd};
+    let recipe = |kind| {
+        let mut r = if removal { sd::Recipe::for_removal(kind, true) } else { sd::Recipe::for_kind(kind, true) };
+        r.seed = varied(r.seed, seed);
+        r
+    };
     // the frontend's Core ML copy: its networks are the frontend's, which holds almost no memory of the app's
     if model == ExpandModel::Sd15 && lightcraft_diffuse::coreml::is_host_dir(dir) {
-        let r = if removal { sd::Recipe::for_removal(sd::Kind::Sd15, true) } else { sd::Recipe::for_kind(sd::Kind::Sd15, true) };
+        let r = recipe(sd::Kind::Sd15);
         return lightcraft_diffuse::coreml::HostStableDiffusion::load(dir, r)
             .map(|m| Box::new(m) as Box<dyn Painter>)
             .map_err(|e| e.into_erase(model.label()).to_string());
@@ -390,7 +572,11 @@ pub(crate) fn load_diffusion_for(model: ExpandModel, dir: &std::path::Path, mon:
     }
     let target = Target::best();
     let gpu = target.gpu();
-    let recipe = |kind| if removal { sd::Recipe::for_removal(kind, gpu) } else { sd::Recipe::for_kind(kind, gpu) };
+    let recipe = |kind| {
+        let mut r = if removal { sd::Recipe::for_removal(kind, gpu) } else { sd::Recipe::for_kind(kind, gpu) };
+        r.seed = varied(r.seed, seed);
+        r
+    };
     let r: Result<Box<dyn Painter>, lightcraft_diffuse::Error> = match model {
         ExpandModel::Sd15 => {
             sd::StableDiffusion::load(sd::Kind::Sd15, dir, target, recipe(sd::Kind::Sd15), mon).map(|m| Box::new(m) as Box<dyn Painter>)
@@ -398,7 +584,11 @@ pub(crate) fn load_diffusion_for(model: ExpandModel, dir: &std::path::Path, mon:
         ExpandModel::Sdxl => {
             sd::StableDiffusion::load(sd::Kind::Sdxl, dir, target, recipe(sd::Kind::Sdxl), mon).map(|m| Box::new(m) as Box<dyn Painter>)
         }
-        ExpandModel::Kandinsky => kandinsky::Kandinsky::load(dir, target, kandinsky::Recipe::new(gpu), mon).map(|m| Box::new(m) as Box<dyn Painter>),
+        ExpandModel::Kandinsky => {
+            let mut r = kandinsky::Recipe::new(gpu);
+            r.seed = varied(r.seed, seed);
+            kandinsky::Kandinsky::load(dir, target, r, mon).map(|m| Box::new(m) as Box<dyn Painter>)
+        }
         _ => return Err(format!("{} isn't a diffusion model", model.label())),
     };
     r.map_err(|e| e.into_erase(model.label()).to_string())
@@ -411,7 +601,13 @@ pub(crate) fn load_diffusion_for_test(model: ExpandModel, dir: &std::path::Path)
 }
 
 #[cfg(not(feature = "enhance"))]
-pub(crate) fn load_diffusion_for(model: ExpandModel, _dir: &std::path::Path, _mon: &Monitor<'_>, _removal: bool) -> Result<Box<dyn Painter>, String> {
+fn load_diffusion_seeded(
+    model: ExpandModel,
+    _dir: &std::path::Path,
+    _mon: &Monitor<'_>,
+    _removal: bool,
+    _seed: u64,
+) -> Result<Box<dyn Painter>, String> {
     Err(format!("{} isn't available in this build", model.label()))
 }
 
@@ -419,6 +615,7 @@ pub(crate) fn load_diffusion_for(model: ExpandModel, _dir: &std::path::Path, _mo
 /// weights held on the GPU plus the peak of a pass. Stable Diffusion 1.5 (fp16, 512 pixels), measured on an iPhone 17 Pro
 /// (card #616): 4.6 GB of GPU memory and still growing when iOS ended the app at its 6.6 GB limit (about 6 GB of it free
 /// at launch), so 7 GB. `None`: the model only runs on computers.
+#[cfg_attr(not(feature = "enhance"), allow(dead_code))] // (a build without the engine's own models loads none)
 fn room_needed(model: ExpandModel) -> Option<u64> {
     match model {
         ExpandModel::Sd15 => Some(7 * GB),
@@ -428,6 +625,7 @@ fn room_needed(model: ExpandModel) -> Option<u64> {
 
 /// Why `model` can't load now, when the system says only `available` bytes are left before it ends the app (`None`: no
 /// such limit, as on a computer).
+#[cfg_attr(not(feature = "enhance"), allow(dead_code))]
 pub(crate) fn room_error(model: ExpandModel, available: Option<usize>) -> Option<String> {
     let (need, left) = (room_needed(model)?, available? as u64);
     (left < need).then(|| {
@@ -659,7 +857,16 @@ impl Session {
         if !d.crop.expand {
             return Err("Turn on Expand in the crop tool first, then drag the crop past the photo's edges".into());
         }
-        let brush = match model {
+        let brush = self.expand_brush(model)?;
+        let mut input = self.expand_canvas_input(id, canvas_side(model))?;
+        let seed = std::mem::take(&mut self.expand.seed);
+        input.seed = seed;
+        Ok(ExpandJob { photo: id, model, input, brush, seed })
+    }
+
+    /// What paints with `model` here, or why it can't.
+    fn expand_brush(&self, model: ExpandModel) -> Result<Brush, String> {
+        Ok(match model {
             ExpandModel::Classic => Brush::Classic,
             ExpandModel::MiGan => Brush::Net(self.fast_painter().map_err(|e| e.replace("AI Remove", "Generative Expand"))?),
             ExpandModel::Lama => {
@@ -688,9 +895,7 @@ impl Session {
                     _ => return Err(self.diffusion_missing(m)),
                 }
             }
-        };
-        let input = self.expand_canvas_input(id, canvas_side(model))?;
-        Ok(ExpandJob { photo: id, model, input, brush })
+        })
     }
 
     /// The canvas photo `id` shows for Generative Expand at up to `side` pixels a side: what every
@@ -716,8 +921,10 @@ impl Session {
     }
 
     /// The canvas for a painter outside the engine (`crop.expandCanvas`), as a picture of at most
-    /// `max_side` pixels a side (the photo where it is, the Classic fill over the new area).
-    pub fn expand_canvas(&mut self, id: PhotoId, max_side: usize) -> Result<ExternalCanvas, String> {
+    /// `max_side` pixels a side (the photo where it is, the Classic fill over the new area). `mask`: the alpha channel
+    /// says which pixels are the photo (255) and which the model paints (0), for a device that paints it with a model
+    /// of the engine's ([`Session::start_paint_canvas`]).
+    pub fn expand_canvas(&mut self, id: PhotoId, max_side: usize, mask: bool) -> Result<ExternalCanvas, String> {
         let input = self.expand_canvas_input(id, max_side.clamp(64, lightcraft_pipeline::expand::MAX_CANVAS))?;
         let d = self.develop_of(id).ok_or("no such photo")?;
         let (width, height) = input.size();
@@ -728,7 +935,8 @@ impl Session {
         let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let rgba = lightcraft_raster::Rgba8::from_fn(width, height, |x, y| {
             let p = canvas.get(x, y);
-            [byte(p[0]), byte(p[1]), byte(p[2]), 255]
+            let known = input.known.get(y * width + x).copied().unwrap_or(true);
+            [byte(p[0]), byte(p[1]), byte(p[2]), if mask && !known { 0 } else { 255 }]
         });
         let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&rgba), &lightcraft_codecs::EncodeMeta::default())
             .map_err(|e| format!("couldn't make the picture: {e}"))?;
@@ -740,8 +948,10 @@ impl Session {
     /// fill: one undo step, "Generative Expand". Refused when the crop changed meanwhile or the
     /// picture isn't the canvas's shape.
     pub fn apply_expand_picture(&mut self, id: PhotoId, bytes: &[u8], key: u64, model: &str) -> Result<ExpandDone, String> {
-        if !EXTERNAL_MODELS.contains(&model) {
-            return Err(format!("unknown painter `{model}` (expected {})", EXTERNAL_MODELS.join(", ")));
+        // a model of the engine's that painted the canvas on another device (`crop.paintCanvas` there)
+        let engine = ExpandModel::from_id(model).filter(|m| *m != ExpandModel::Classic);
+        if !EXTERNAL_MODELS.contains(&model) && engine.is_none() {
+            return Err(format!("unknown painter `{model}` (expected {} or a Generative Expand model)", EXTERNAL_MODELS.join(", ")));
         }
         let d = self.develop_of(id).ok_or("no such photo")?;
         if expand_key(id, &d) != key {
@@ -759,16 +969,18 @@ impl Session {
         let guard = self.activity.start("expand", "Generative Expand", Cancel::No);
         guard.set_photo(id.0);
         guard.detail(model);
-        let filled = input
-            .from_picture(&answer)
-            .ok_or_else(|| format!("The picture ({aw} x {ah}) doesn't have the shape of the area ({width} x {height}); Generate again"))?;
+        let filled = match engine {
+            Some(m) => input.from_painted(&answer, m.diffusion()),
+            None => input.from_picture(&answer),
+        }
+        .ok_or_else(|| format!("The picture ({aw} x {ah}) doesn't have the shape of the area ({width} x {height}); Generate again"))?;
         let fill = input.finish(&filled, model).ok_or("Generative Expand made no fill")?;
         drop(guard);
         let stored_bytes = fill.fill.data.len();
         self.finish_expand(id, fill)?;
         Ok(ExpandDone {
             photo: id.0,
-            model: EXTERNAL_MODELS.iter().copied().find(|m| *m == model).unwrap_or(EXTERNAL_MODELS[0]),
+            model: engine.map(ExpandModel::id).or_else(|| EXTERNAL_MODELS.iter().copied().find(|m| *m == model)).unwrap_or(EXTERNAL_MODELS[0]),
             passes: 0,
             width,
             height,
@@ -787,14 +999,32 @@ impl Session {
     }
 
     /// Store a finished fill on photo `id`: one undo step. Refused when Expand was turned off
-    /// meanwhile.
+    /// meanwhile. An interaction open on the photo (a slider or a pinch held) gets the fill as a step
+    /// of its own under it: stored into what the interaction began from as well as into what it shows,
+    /// so its cancel (a frontend's when another tool opens) keeps the fill and its end commits only
+    /// its own edit. (Stored as any edit during an interaction is, into what it shows, a cancel took it
+    /// away.) When the interaction itself turned Expand on, its cancel turns it off and the fill goes.
     pub fn finish_expand(&mut self, id: PhotoId, fill: ExpandFill) -> Result<(), String> {
         let mut d = (*self.develop_of(id).ok_or("the photo is gone")?).clone();
         if !d.crop.expand {
             return Err("Expand was turned off while the new area was painted".into());
         }
-        d.expand_fill = Some(fill);
-        self.set_develop(id, d, "Generative Expand").map_err(|e| e.to_string())
+        d.expand_fill = Some(fill.clone());
+        let Some(mut i) = self.interaction.take_if(|i| i.photo == id && i.original.crop.expand) else {
+            return self.set_develop(id, d, "Generative Expand").map_err(|e| e.to_string());
+        };
+        let mut began = (*i.original).clone();
+        began.expand_fill = Some(fill);
+        // back to where the interaction began (the step's undo goes there), the fill there as a step, then what it showed
+        let stored = self
+            .apply_silent(Op::SetDevelop { id, settings: i.original.clone(), label: i.label.clone(), edited: None })
+            .and_then(|()| self.set_develop(id, began, "Generative Expand"));
+        if stored.is_ok() {
+            i.original = self.develop_of(id).unwrap_or(i.original);
+        }
+        let shown = self.apply_silent(Op::SetDevelop { id, settings: Arc::new(d), label: i.label.clone(), edited: None });
+        self.interaction = Some(i);
+        stored.and(shown).map_err(|e| e.to_string())
     }
 
     /// Generate for photo `id` here and now (scripts, agents, the browser), as one undo step.
@@ -807,7 +1037,7 @@ impl Session {
         guard.set_unit(Unit::Percent);
         guard.detail(job.model.label());
         let h = guard.handle();
-        let fill = job.run(&|| false, &|f| h.progress((f * 100.0).round() as u64, 100))?;
+        let fill = job.run(&|| false, &|f| h.progress((f * 100.0).round() as u64, 100), &ExpandStatus::default())?;
         drop(guard);
         let stored_bytes = fill.fill.data.len();
         self.finish_expand(id, fill)?;
@@ -815,8 +1045,11 @@ impl Session {
     }
 
     /// Start Generate for photo `id` on a worker thread, with a row in the activity stack (✕
-    /// cancels). The result is stored by [`Session::poll_expand`]. In the browser it runs inline.
-    pub fn start_expand(&mut self, id: PhotoId, model: Option<ExpandModel>) -> Result<(), String> {
+    /// cancels). The result is stored by [`Session::poll_expand`], and [`Session::expand_state`]
+    /// says what it is doing meanwhile. In the browser it runs inline.
+    ///
+    /// `join`: a Generate a paste left to be made again (`develop.paste` → `ai`), whose step joins the paste's.
+    pub fn start_expand(&mut self, id: PhotoId, model: Option<ExpandModel>, join: bool) -> Result<(), String> {
         if self.expand_running().is_some() {
             return Err("Generative Expand is already running".into());
         }
@@ -829,26 +1062,107 @@ impl Session {
         let (tx, rx) = channel();
         let (photo, model) = (job.photo, job.model);
         let flag = cancel.clone();
+        let status = Arc::new(ExpandStatus::default());
+        let said = status.clone();
+        let h = guard.handle();
         let work = move || {
-            let h = guard.handle();
-            let run = || job.run(&|| flag.load(Ordering::Relaxed), &|f| h.progress((f * 100.0).round() as u64, 100));
-            // a panicking job reports an error instead of leaving the row up forever
+            let run = || job.run(&|| flag.load(Ordering::Relaxed), &|f| h.progress((f * 100.0).round() as u64, 100), &said);
+            // a panicking job reports an error (stored by `poll_expand`, which ends the row) instead of leaving it up forever
             let r =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| Err("Generative Expand failed unexpectedly".into()));
             let _ = tx.send(r);
-            drop(guard);
         };
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::Builder::new().name("generative-expand".into()).spawn(work).map_err(|e| e.to_string())?;
         #[cfg(target_arch = "wasm32")]
         work();
-        *self.expand.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(ExpandTask { photo, model, cancel, rx });
+        *self.expand.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(ExpandTask { photo, model, cancel, rx, status, join, _row: guard });
         Ok(())
+    }
+
+    /// What the running Generate is doing (its stage, a diffusion model's step, whether Stop was asked), if one runs.
+    pub fn expand_state(&self) -> Option<ExpandRunning> {
+        self.expand.task.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|t| {
+            let (step, steps) = t.status.step();
+            ExpandRunning { photo: t.photo.0, model: t.model.id(), stage: t.status.stage(), step, steps, stopping: t.cancel.load(Ordering::Relaxed) }
+        })
     }
 
     /// The photo and model of the running Generate, if one runs.
     pub fn expand_running(&self) -> Option<(PhotoId, ExpandModel)> {
         self.expand.task.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|t| (t.photo, t.model))
+    }
+
+    /// Paint a canvas another device sent (a phone that leaves a model too big for it to this computer): `png` as
+    /// [`Session::expand_canvas`] makes it with `mask` (at most [`lightcraft_pipeline::expand::MAX_CANVAS`] a side; alpha
+    /// 0 where the model paints), with `model` as Generate here would (`seed` as `crop.generate`'s). Runs off the UI
+    /// thread with a row in the activity stack; [`Session::paint_canvas_state`] says how it goes and hands over the
+    /// answer. Nothing of this session's photos is read or changed.
+    pub fn start_paint_canvas(&mut self, model: ExpandModel, png: &[u8], seed: u64) -> Result<(), String> {
+        if self.expand.outside.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+            return Err("This computer is already painting a canvas for another device".into());
+        }
+        if self.expand_running().is_some() {
+            return Err("Generative Expand is already running on this computer".into());
+        }
+        if model == ExpandModel::Classic {
+            return Err("Classic runs on every device: paint it there".into());
+        }
+        if !self.expand_available(model) {
+            return Err(format!("{} isn't available on this computer ({})", model.label(), self.device.describe()));
+        }
+        let (image, known) = canvas_from_png(png)?;
+        let brush = self.expand_brush(model)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let guard = self.activity.start("expand", "Generative Expand", Cancel::Flag(cancel.clone()));
+        guard.set_unit(Unit::Percent);
+        guard.detail(model.label());
+        let (tx, rx) = channel();
+        let flag = cancel.clone();
+        let status = Arc::new(ExpandStatus::default());
+        let said = status.clone();
+        let h = guard.handle();
+        let work = move || {
+            let run = || {
+                let progress = |f: f32| h.progress((f * 100.0).round() as u64, 100);
+                let painted = paint(&brush, model, seed, &image, &known, &|| flag.load(Ordering::Relaxed), &progress, &said)?;
+                said.set_stage(ExpandStage::Finishing);
+                canvas_png(&painted)
+            };
+            let r =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| Err("Generative Expand failed unexpectedly".into()));
+            let _ = tx.send(r);
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::Builder::new().name("generative-expand-canvas".into()).spawn(work).map_err(|e| e.to_string())?;
+        #[cfg(target_arch = "wasm32")]
+        work();
+        *self.expand.outside.lock().unwrap_or_else(PoisonError::into_inner) = Some(OutsideTask { model, cancel, rx, status, _row: guard });
+        Ok(())
+    }
+
+    /// How painting a canvas for another device goes ([`Session::start_paint_canvas`]); `cancel` stops it first (it
+    /// ends at its next step). A finished answer is handed over once.
+    pub fn paint_canvas_state(&mut self, cancel: bool) -> PaintState {
+        let mut slot = self.expand.outside.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(t) = slot.as_ref() else { return PaintState::Idle };
+        if cancel {
+            t.cancel.store(true, Ordering::Relaxed);
+        }
+        let r = match t.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => {
+                let (step, steps) = t.status.step();
+                return PaintState::Running { model: t.model.id(), stage: t.status.stage(), step, steps, stopping: t.cancel.load(Ordering::Relaxed) };
+            }
+            Err(TryRecvError::Disconnected) => Err("Generative Expand stopped unexpectedly".into()),
+        };
+        let Some(t) = slot.take() else { return PaintState::Idle };
+        match r {
+            _ if t.cancel.load(Ordering::Relaxed) => PaintState::Failed { error: "cancelled".into() },
+            Ok(png) => PaintState::Done { model: t.model.id(), png },
+            Err(error) => PaintState::Failed { error },
+        }
     }
 
     /// Stop the running Generate. Whether one was running.
@@ -864,9 +1178,10 @@ impl Session {
 
     /// Store the running Generate's result once it is done (call every frame). `None` while it
     /// runs or when none does; `Some(Ok(model))` when the fill was stored, `Some(Err(..))` when it
-    /// failed or was cancelled (the message then starts with "cancelled").
+    /// failed or was cancelled (the message then starts with "cancelled"). A job stopped after it
+    /// had finished (its result not stored yet) stores nothing either: Stop never leaves a fill.
     pub fn poll_expand(&mut self) -> Option<Result<ExpandModel, String>> {
-        let (photo, model, r) = {
+        let done = {
             let mut slot = self.expand.task.lock().unwrap_or_else(PoisonError::into_inner);
             let t = slot.as_ref()?;
             let r = match t.rx.try_recv() {
@@ -875,8 +1190,14 @@ impl Session {
                 Err(TryRecvError::Disconnected) => Err("Generative Expand stopped unexpectedly".into()),
             };
             let t = slot.take()?;
-            (t.photo, t.model, r)
+            let r = if t.cancel.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { r };
+            (t.photo, t.model, t.join, r)
         };
-        Some(r.and_then(|fill| self.finish_expand(photo, fill)).map(|()| model))
+        let (photo, model, join, r) = done;
+        let store = |s: &mut Self, fill| match join {
+            true => s.joining(|s| s.finish_expand(photo, fill).map_err(crate::EngineError::Other)).map_err(|e| e.to_string()),
+            false => s.finish_expand(photo, fill),
+        };
+        Some(r.and_then(|fill| store(self, fill)).map(|()| model))
     }
 }

@@ -1,6 +1,6 @@
 # Glow
 
-> **Last reviewed:** 2026-11-15 · **Status:** built (Effects panel, under Grain; `ctl:glow.*`), fitted to Lightroom at Glow 100, Range 50, Spread 50 (card #444) · **Changes:** [revision history](#revision-history)
+> **Last reviewed:** 2026-12-11 · **Status:** built (Effects panel, under Grain; `ctl:glow.*`), fitted to Lightroom at Glow 100, Range 50, Spread 50 (card #444) · **Changes:** [revision history](#revision-history)
 
 Glow is light spread from a photo's bright parts, as a lens, a diffusion filter or film scatters it. Lightroom added
 it to the Effects panel in 2026 (Glow, a Style menu with Bloom, Diffusion and Halation on the desktop and also Motion
@@ -21,9 +21,19 @@ Effects group of Copy Settings, presets and sync carries it.
 | `glow.range` (Range) | 0..100 | 50 | which tones glow: only the brightest at 0, down into the midtones and shadows at 100 |
 | `glow.spread` (Spread) | 0..100 | 50 | how far the light reaches |
 | `glow.warmth` (Warmth) | −100..100 | 0 | the glow's colour, cool to warm; Halation's runs from yellow-orange to red |
-| `glow.angle` (Angle) | −90..90° | 0 | the direction of Motion and Streak (0: horizontal, positive turns counter-clockwise); shown for those two only |
+| `glow.angle` (Angle) | −180..180° | 0 | the direction of Motion and Streak (0: horizontal, positive turns counter-clockwise; a whole turn, for Motion's trail runs one way); shown for those two only |
+| `glow.opacity` (Opacity) | 0..100 | 100 | how much of the glow shows where no no-glow stroke is painted (ours); left out of the JSON at 100 |
 
 Angle is ours: Lightroom's controls for Motion and Streak beyond the four above were not seen.
+
+`glow.exclude` holds brush strokes painted where the photo keeps no glow (ours, not Lightroom's): under them the
+picture is as without the glow, partly so where a stroke's feather, flow or density covers partly, and an erase stroke
+takes painting back. Where nothing is painted the glow shows by Opacity, and under a stroke by Opacity times what the
+stroke leaves uncovered. With `glow.opacityOnStrokes` (ours; left out of the JSON while off) the Opacity is the
+strokes' instead: the glow is whole where nothing is painted, and under a stroke less by Opacity times what the stroke
+covers (at 0 the strokes take nothing away). `glow.brushStroke` (`{points, erase?, size?, feather?, flow?, density?, autoMask?}`, the stroke as Lens
+Blur's Refine brush takes it) paints one stroke and `glow.clearBrush` removes them all, each an undo step. Left out of
+the JSON while empty. The strokes travel with the Effects group, as Lens Blur's Refine strokes do with Lens Blur.
 
 ## Method (`crates/pipeline/src/glow.rs`)
 
@@ -52,9 +62,9 @@ glow (and the picture the native frontend keeps before the local tone).
    along the angle (the image sheared so the line is a row, each row blurred by the same three boxes with running sums,
    sheared back: linear in the pixels whatever the length; a mostly vertical line is transposed first), each sigma at
    most the long edge. Streak's are centred on each light; Motion's are moved `trail` of their sigmas along the angle,
-   so a light's trail runs one way, ahead of it (to the right at 0°, up at 90°, down at −90°). Core Image's motion blur,
-   which the native frontend uses for them, is a Gaussian along the line whose sigma is its radius (measured: 0.61 of the
-   centre one radius out, 0.32 at one and a half), so the two renderers draw the same kernel.
+   so a light's trail runs one way, ahead of it (to the right at 0°, up at 90°, left at ±180°, down at −90°). Core
+   Image's motion blur, which the native frontend uses for them, is a Gaussian along the line whose sigma is its radius
+   (measured: 0.61 of the centre one radius out, 0.32 at one and a half), so the two renderers draw the same kernel.
 3. **Colour and screen.** `G = Glow · add · tint · spread`, screened over each channel in exposed light:
    `out = c + min(G, 1) · (1 − c)` (the room below white clamped to 0..1), so a dark wall beside a lamp is lifted
    most, nothing is lifted past white and a light already over white is left alone. A large glow over a dark subject
@@ -93,15 +103,19 @@ knee 2.5 to 4 stops lower, which turned Bloom and Streak at Glow 100 into a whit
 - **Windows** (a zoomed view's region): the window grows by the glow's reach (three widest sigmas, plus Motion's
   trail), at most an eighth of the long edge, so the glow inside it is the whole frame's up to that distance; the
   far tail of a wider blur is cut there.
+- **No-glow strokes** (`glow::apply_in`): the strokes' coverage through the render's frame (`masks::brush_alpha`, as
+  Lens Blur's Refine), and the picture with the glow mixed back to the picture without it by that coverage. They are
+  in the glow's cache key.
 - **A native (non-Rust) frontend** draws the same steps with its own blurs (the numbers above are its specification).
 
 ## Tests
 
 `glow::tests` (every style lights the dark beside a lamp and leaves far corners alone; Range reaches further down the
 tones; Exposure brings more of the photo over the knee; Warmth colours the glow and Halation is red; a line glow runs
-along its angle, −90 and 90 both vertical; the screen lifts a dark wall more than a light one and nothing past white;
-Motion trails one way and Streak both; the glow is the same size at any resolution; hostile numbers and one-pixel
-pictures), and the slider sweep (`tests_sliders`: every control changes the picture at both ends, more the further it
+along its angle, −90 and 90 both vertical; the angle turns all the way round, Motion trailing left at ±180; the screen
+lifts a dark wall more than a light one and nothing past white; Motion trails one way and Streak both; the glow is the
+same size at any resolution; hostile numbers and one-pixel pictures; no glow under a no-glow stroke, and again once it
+is erased), `cmd::glow::tests` (the brush's strokes, erase, clear and undo), and the slider sweep (`tests_sliders`: every control changes the picture at both ends, more the further it
 goes). The native frontend's parity harness has a case per style at Glow 100 (`glow full ...`).
 
 ## Open
@@ -115,7 +129,6 @@ goes). The native frontend's parity harness has a case per style at Glow 100 (`g
   ceiling round it. Lightroom's Bloom, drawn from the HDR original, puts more light round the lamp than over the
   ceiling and colours it yellow (the lamp's own colour, 0.72 blue to green 10 to 30 pixels out); the fit weights the
   lamp's surroundings to keep the halo on the light. Bloom keeps the light's own colour; no style tint was added.
-- **Motion's way.** Angle runs −90..90°, so Motion trails right, up or down, never left.
 - **Streak and large bright areas.** As in Lightroom, Streak and Motion spread every bright area in their range along
   the line, a bright sky too, which streaks over what stands in front of it; lowering Range keeps it to the brightest
   lights.
@@ -126,6 +139,8 @@ goes). The native frontend's parity harness has a case per style at Glow 100 (`g
 
 | Date | Change |
 |---|---|
+| 2026-12-13 | No-glow brush strokes (`glow.exclude`, `glow.brushStroke`, `glow.clearBrush`): the picture without the glow where they are painted. |
+| 2026-12-11 | Angle turns all the way round (−180..180°), so Motion's trail can run left (card #855). |
 | 2026-11-15 | The five styles fitted to Lightroom mobile's renders at Glow 100, Range 50, Spread 50 (card #444). |
 | 2026-11-15 | Header in the revision-history form upstream's `cargo xtask parity` asks for (upstream v0.21.1 merged). |
 | 2026-11-09 | Last change before the header rule (recorded in the old header, no note). |

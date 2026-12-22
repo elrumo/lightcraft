@@ -68,6 +68,9 @@ struct Fake {
     /// Which photo each signed-in device (by token) says it shows (`POST /api/presence`); a server from before
     /// presence answers `404`; `presence_status`: answer that instead (the server asking for calm).
     presence: HashMap<String, Option<String>>,
+    /// The work each device says it runs (`work` of the same message), and the whole body of its last message.
+    work: HashMap<String, Value>,
+    said: HashMap<String, Value>,
     no_presence: bool,
     presence_status: Option<u16>,
     /// A server from before held pulls (`GET /api/ops?wait=`): its answers don't say `wait`.
@@ -80,6 +83,9 @@ mod content_hash;
 mod keep_in_place;
 mod old_builds;
 mod presence;
+mod queue_file;
+mod release;
+mod shader_effects;
 mod sign_out;
 mod tracks;
 mod trips;
@@ -114,6 +120,8 @@ impl Fake {
             revoked: false,
             format: None,
             presence: HashMap::new(),
+            work: HashMap::new(),
+            said: HashMap::new(),
             no_presence: false,
             presence_status: None,
             no_wait: false,
@@ -244,7 +252,20 @@ impl Fake {
                 self.docs.insert(name, proto::Doc { version, items: sent.items });
                 ok(json!({"version": version}))
             }
-            ("GET", "/api/activity") if !self.no_activity => ok(serde_json::to_value(&self.activity).unwrap()),
+            ("GET", "/api/activity") if !self.no_activity => {
+                let mut answer = serde_json::to_value(&self.activity).unwrap();
+                // (the other devices' work, as the real server passes it on: devices that said some and still do)
+                let devices: Vec<Value> = self
+                    .work
+                    .iter()
+                    .filter(|(t, w)| *t != token && w.as_array().is_some_and(|a| !a.is_empty()))
+                    .map(|(t, w)| json!({"device": 0, "name": format!("Device {}", t.trim_start_matches('t')), "platform": "macos", "ageSecs": 1, "work": w}))
+                    .collect();
+                if !devices.is_empty() {
+                    answer["devices"] = json!(devices);
+                }
+                ok(answer)
+            }
             ("GET", "/api/presets") => ok(serde_json::to_value(&self.presets).unwrap()),
             ("PUT", "/api/presets") => {
                 let p: proto::Presets = serde_json::from_str(&json_body()).unwrap();
@@ -310,6 +331,8 @@ impl Fake {
                 let said: Value = serde_json::from_str(&json_body()).unwrap();
                 let photo = said["photo"].as_str().map(str::to_string);
                 self.presence.insert(token.clone(), photo.clone());
+                self.work.insert(token.clone(), said["work"].clone());
+                self.said.insert(token.clone(), said.clone());
                 let others: Vec<Value> = self
                     .presence
                     .iter()
@@ -550,7 +573,7 @@ fn changes_made_offline_survive_a_restart() {
     // a crash: nothing but what's on disk is left
     drop(a);
     let mut a = open(&root.join("a"));
-    assert_eq!(a.sync_state().unwrap().outbox.len(), 1, "the change waits in sync.queue");
+    assert_eq!(a.sync_state().unwrap().outbox.len(), 1, "the change waits in sync.changes");
     f.down = false;
     let st = sync(&mut a, &mut f);
     assert_eq!(st["state"], "idle", "{st}");
@@ -2189,6 +2212,38 @@ fn an_offline_album_can_keep_its_originals_too() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// HB-923: `sync.status` says which offline albums keep their originals too (`offlineOriginals`), so a frontend's album menu
+/// ticks the choice the album has and offers the other one.
+#[test]
+fn the_status_says_which_offline_albums_keep_their_originals() {
+    let mut f = Fake::new();
+    let (a, root, ids) = first_device("offline-originals-status", &mut f);
+    drop(a);
+    let mut b = open(&root.join("b"));
+    sign_in(&mut b);
+    sync(&mut b, &mut f);
+    b.selection = crate::Selection { ids: ids.clone(), ..Default::default() };
+    let album = b.execute("album.create", &json!({"name": "Trip", "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+    b.selection = crate::Selection::default();
+    let status = |b: &mut Session| b.execute("sync.status", &json!({})).unwrap();
+
+    b.execute("album.makeAvailableOffline", &json!({"id": album, "on": true})).unwrap();
+    let s = status(&mut b);
+    assert_eq!(s["offlineAlbums"], json!([album]));
+    assert_eq!(s["offlineOriginals"], json!([]), "smart previews only: {s}");
+    b.execute("album.makeAvailableOffline", &json!({"id": album, "on": true, "originals": true})).unwrap();
+    assert_eq!(status(&mut b)["offlineOriginals"], json!([album]), "everything, including originals");
+    // back to smart previews only (the album stays offline), then everything again and off altogether
+    b.execute("album.makeAvailableOffline", &json!({"id": album, "on": true})).unwrap();
+    let s = status(&mut b);
+    assert_eq!((&s["offlineAlbums"], &s["offlineOriginals"]), (&json!([album]), &json!([])));
+    b.execute("album.makeAvailableOffline", &json!({"id": album, "on": true, "originals": true})).unwrap();
+    b.execute("album.makeAvailableOffline", &json!({"id": album, "on": false})).unwrap();
+    let s = status(&mut b);
+    assert_eq!((&s["offlineAlbums"], &s["offlineOriginals"]), (&json!([]), &json!([])));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // ---- the other shared documents ----
 
 fn names(v: &Value) -> Vec<String> {
@@ -2912,6 +2967,10 @@ fn big_synced_library_timings() {
             let path = lightcraft_catalog::sync::original_path(&hash, &format!("IMG_{i}.CR2"));
             let mut p = lightcraft_catalog::Photo::new(id, Source::File { path }, &format!("IMG_{i}.CR2"), "CR2", 6000, 4000, "2026-01-01T00:00:00Z");
             p.content_hash = Some(hash);
+            // (a library from before the latest rendering process: the automatic update moves it in pieces, HB-621)
+            if std::env::var("LC_BIG_OLD").is_ok() {
+                std::sync::Arc::make_mut(&mut p.develop).process = lightcraft_develop::ProcessVersion::V1;
+            }
             Op::AddPhoto { photo: Box::new(p) }
         })
         .collect();
@@ -2947,6 +3006,20 @@ fn big_synced_library_timings() {
     time("visible (cold)", &mut b, &mut |b| {
         b.visible();
     });
+    time("persist", &mut b, &mut |b| {
+        b.persist().unwrap();
+    });
+    let first = b.catalog.photos().next().unwrap().id;
+    time("photo.inspect", &mut b, &mut |b| {
+        b.execute("photo.inspect", &json!({"id": first.0})).unwrap();
+    });
+    for i in 0..3 {
+        time(&format!("sync_tasks (process piece {i}, then persist)"), &mut b, &mut |b| {
+            b.process_update_due = true;
+            b.sync_tasks();
+            b.persist().unwrap();
+        });
+    }
     time("sync_tasks (no change)", &mut b, &mut |b| {
         b.sync_tasks();
     });
@@ -3314,4 +3387,315 @@ fn originals_asked_by_id_need_a_synced_library() {
     s.selection = crate::Selection::default();
     let e = s.execute("sync.downloadOriginals", &json!({"ids": [id.0]})).unwrap_err().to_string();
     assert!(e.contains("isn't synced"), "{e}");
+}
+
+/// The older photos of a synced library move once a sync tick, never when a request ends: run after each of the dozens
+/// of previews a phone downloads in one tick, the pieces kept the engine thread busy and the loupe and the info panel
+/// waited for it (HB-626). The moves are not queued for the server (HB-627).
+#[test]
+fn older_photos_move_once_a_tick_and_never_when_a_request_ends() {
+    use crate::process_update::PIECE;
+    use lightcraft_develop::{DevelopSettings, ProcessVersion};
+    let mut f = Fake::new();
+    let (mut a, root, ids) = first_device("process-tick", &mut f);
+    let base = (**a.catalog.photo(ids[0]).unwrap()).clone();
+    for _ in 0..3 * PIECE + 50 {
+        let mut p = base.clone();
+        p.id = a.catalog.alloc_photo_id();
+        p.develop = std::sync::Arc::new(DevelopSettings { process: ProcessVersion(5), ..(*p.develop).clone() });
+        let id = p.id;
+        a.apply_system(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        // (pinned while they reach the server as they are, older process and all)
+        a.pin_process(id, ProcessVersion(5));
+    }
+    let st = sync(&mut a, &mut f);
+    assert_eq!(st["state"], "idle", "{st}");
+    let outdated = |s: &Session| s.catalog.photos().filter(|p| p.develop.process.is_outdated()).count();
+    assert_eq!(outdated(&a), 3 * PIECE + 50);
+    let pinned: Vec<PhotoId> = a.process_pins.keys().copied().collect();
+    for id in pinned {
+        a.pin_process(id, ProcessVersion::LATEST);
+    }
+    a.close_library().unwrap();
+    drop(a);
+
+    let mut a = open(&root.join("a"));
+    a.sync_soon();
+    for _ in 0..10_000 {
+        let tasks = a.sync_tasks();
+        assert!(a.sync.as_ref().unwrap().outbox.is_empty(), "moves are not queued for the server");
+        if tasks.is_empty() && !a.sync_upkeep_due() {
+            break;
+        }
+        for t in tasks {
+            let d = f.handle(&t);
+            let before = outdated(&a);
+            a.sync_done(d);
+            assert_eq!(outdated(&a), before, "a request that ends moves nothing");
+        }
+    }
+    assert_eq!(outdated(&a), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Photos of a synced library on an older rendering process (HB-621) are not moved while it opens: 0.8.5 moving a whole
+/// server library at once kept a phone on "Opening your library…". They move a piece a sync tick once it is open, all of
+/// them get there, and none is queued for the server (HB-627).
+#[test]
+fn a_synced_librarys_older_photos_move_in_pieces_after_it_opens() {
+    use crate::process_update::CHUNK;
+    use lightcraft_develop::{DevelopSettings, ProcessVersion};
+    let mut f = Fake::new();
+    let (mut a, root, ids) = first_device("process-pieces", &mut f);
+    let base = (**a.catalog.photo(ids[0]).unwrap()).clone();
+    for _ in 0..2 * CHUNK + 500 {
+        let mut p = base.clone();
+        p.id = a.catalog.alloc_photo_id();
+        p.develop = std::sync::Arc::new(DevelopSettings { process: ProcessVersion(5), ..(*p.develop).clone() });
+        a.apply_system(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    a.persist().unwrap();
+    let outdated = |s: &Session| s.catalog.photos().filter(|p| p.develop.process.is_outdated()).count();
+    assert_eq!(outdated(&a), 2 * CHUNK + 500);
+    a.close_library().unwrap();
+    drop(a);
+
+    let mut a = open(&root.join("a"));
+    assert_eq!(outdated(&a), 2 * CHUNK + 500, "nothing moves while the library opens");
+    // a piece a tick, with the server down too: the photos added, still to be sent, don't read its library again (HB-630)
+    f.down = true;
+    for t in a.sync_tasks() {
+        let d = f.handle(&t);
+        a.sync_done(d);
+    }
+    assert_eq!(outdated(&a), 2 * CHUNK + 500 - crate::process_update::PIECE, "a piece at a time");
+    f.down = false;
+    let st = sync(&mut a, &mut f);
+    assert_eq!(st["state"], "idle", "{st}");
+    assert_eq!(outdated(&a), 0);
+    assert!(a.sync.as_ref().unwrap().outbox.is_empty());
+    assert!(!a.process_update_due);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A phone's queue held a move to the current process for every photo of a 228,000-photo library (0.8.5 builds queued
+/// them): 669 MB read at every launch and written at every save, which held "Opening your library…", the info panel and
+/// the sliders (HB-627, HB-628). Loading the queue drops those moves and keeps the edits; the server's copy keeps its
+/// process.
+#[test]
+fn queued_moves_to_the_current_process_are_dropped_when_the_library_opens() {
+    use lightcraft_develop::{DevelopSettings, ProcessVersion};
+    let mut f = Fake::new();
+    let (mut a, root, ids) = first_device("process-queued", &mut f);
+    for id in &ids {
+        let p = a.catalog.photo(*id).unwrap().clone();
+        let old = Op::SetDevelop {
+            id: *id,
+            settings: std::sync::Arc::new(DevelopSettings { process: ProcessVersion(5), ..(*p.develop).clone() }),
+            label: "old".into(),
+            edited: p.edited.clone(),
+        };
+        a.apply_system(old).unwrap();
+        a.pin_process(*id, ProcessVersion(5));
+    }
+    let st = sync(&mut a, &mut f);
+    assert_eq!(st["state"], "idle", "{st}");
+    // as a 0.8.5 build did: each move queued (apply_system records it), then an edit, all unsent when it closed
+    for id in &ids {
+        a.pin_process(*id, ProcessVersion::LATEST);
+        let p = a.catalog.photo(*id).unwrap().clone();
+        a.apply_system(Op::SetDevelop {
+            id: *id,
+            settings: std::sync::Arc::new(DevelopSettings { process: ProcessVersion::LATEST, ..(*p.develop).clone() }),
+            label: "Update to Current Process".into(),
+            edited: p.edited.clone(),
+        })
+        .unwrap();
+    }
+    a.selection = crate::Selection::single(ids[1]);
+    a.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    assert_eq!(a.sync.as_ref().unwrap().outbox.len(), ids.len() + 1);
+    a.close_library().unwrap();
+    drop(a);
+
+    let mut a = open(&root.join("a"));
+    assert_eq!(a.sync.as_ref().unwrap().outbox.len(), 1, "only the edit is left to send");
+    let st = sync(&mut a, &mut f);
+    assert_eq!(st["state"], "idle", "{st}");
+    assert!(a.catalog.photos().all(|p| !p.develop.process.is_outdated()), "every photo here on the current process");
+    let server = f.core.catalog();
+    assert_eq!(server.photo(ids[1]).unwrap().rating, 4, "the edit reached the server");
+    assert_eq!(server.photo(ids[0]).unwrap().develop.process, ProcessVersion(5), "the server's copy keeps its process");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A library closed with changes still waiting opens without reading the server's library again (HB-630: every such
+/// open read it all, which on a big library kept the engine busy for long): its first pull brings what changed since,
+/// merged with what waits, as while it is open. Another device's edit of the same photo meanwhile is kept beside this
+/// device's.
+#[test]
+fn a_library_closed_with_changes_waiting_pulls_what_changed_instead_of_reading_it_all_again() {
+    let mut f = Fake::new();
+    let (mut a, root, ids) = first_device("pending-open", &mut f);
+    let mut b = open(&root.join("b"));
+    sign_in(&mut b);
+    sync(&mut b, &mut f);
+    // B edits while the server is away, and closes with both changes waiting
+    f.down = true;
+    b.selection = crate::Selection::single(ids[0]);
+    b.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    b.selection = crate::Selection::single(ids[1]);
+    b.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    assert_eq!(sync(&mut b, &mut f)["state"], "error");
+    b.close_library().unwrap();
+    drop(b);
+    f.down = false;
+    // meanwhile A edits the same photo, and rates it
+    a.selection = crate::Selection::single(ids[0]);
+    a.execute("develop.set", &json!({"control": "light.contrast", "value": 25.0})).unwrap();
+    a.execute("photo.rate", &json!({"rating": 5})).unwrap();
+    sync(&mut a, &mut f);
+
+    let reads = snapshots(&f);
+    let mut b = open(&root.join("b"));
+    assert_eq!(b.sync_state().unwrap().outbox.len(), 2, "both changes wait");
+    assert_eq!(sync(&mut b, &mut f)["state"], "idle");
+    assert_eq!(snapshots(&f), reads, "the server's library wasn't read again: {:?}", f.requests);
+    sync(&mut a, &mut f);
+    for s in [&a, &b] {
+        let p = s.catalog.photo(ids[0]).unwrap();
+        assert_eq!((p.develop.light.exposure, p.develop.light.contrast, p.rating), (1.0, 25.0, 5), "both edits of the photo");
+        assert_eq!(s.catalog.photo(ids[1]).unwrap().rating, 2);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The length of a library's catalog log once its thread wrote all it was handed (what a crash leaves on disk then).
+fn log_len(s: &mut Session, dir: &Path) -> u64 {
+    s.library.as_mut().unwrap().journal_mut().flush().unwrap();
+    std::fs::metadata(dir.join(lightcraft_catalog::journal::LOG)).map_or(0, |m| m.len())
+}
+
+/// A crash that cut the catalog log of `dir` back to `len` bytes.
+fn cut_log(dir: &Path, len: u64) {
+    std::fs::OpenOptions::new().write(true).open(dir.join(lightcraft_catalog::journal::LOG)).unwrap().set_len(len).unwrap();
+}
+
+/// The queue is written before the catalog log, so a crash in between leaves a change in the queue that the library
+/// read back lacks: it is made again as the library opens, without reading the server's library for it (HB-630).
+#[test]
+fn a_change_the_queue_holds_and_the_catalog_log_lost_is_made_again_at_open() {
+    let mut f = Fake::new();
+    let (_a, root, ids) = first_device("lost-change", &mut f);
+    let dir = root.join("b");
+    let mut b = open(&dir);
+    sign_in(&mut b);
+    sync(&mut b, &mut f);
+    let before = log_len(&mut b, &dir);
+    f.down = true;
+    b.selection = crate::Selection::single(ids[1]);
+    b.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    sync(&mut b, &mut f);
+    assert!(log_len(&mut b, &dir) > before);
+    drop(b);
+    cut_log(&dir, before);
+    f.down = false;
+
+    let reads = snapshots(&f);
+    let mut b = open(&dir);
+    assert_eq!(b.catalog.photo(ids[1]).unwrap().rating, 2, "made again from the queue");
+    assert_eq!(sync(&mut b, &mut f)["state"], "idle");
+    assert_eq!(snapshots(&f), reads, "{:?}", f.requests);
+    assert_eq!(f.core.catalog().photo(ids[1]).unwrap().rating, 2, "and sent");
+    // (logged now: it outlives the next restart)
+    b.close_library().unwrap();
+    drop(b);
+    assert_eq!(open(&dir).catalog.photo(ids[1]).unwrap().rating, 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Natively the catalog log is written by a thread of its own, so a crash can leave `sync.json` saying changes were
+/// pulled that the log never got. That log is shorter than when `sync.json` was written: the server's library is read
+/// again, and the changes are here.
+#[test]
+fn a_catalog_log_that_lost_pulled_changes_reads_the_library_again() {
+    let mut f = Fake::new();
+    let (mut a, root, ids) = first_device("lost-pull", &mut f);
+    let dir = root.join("b");
+    let mut b = open(&dir);
+    sign_in(&mut b);
+    sync(&mut b, &mut f);
+    let before = log_len(&mut b, &dir);
+    a.selection = crate::Selection::single(ids[0]);
+    a.execute("photo.rate", &json!({"rating": 5})).unwrap();
+    sync(&mut a, &mut f);
+    sync(&mut b, &mut f);
+    assert_eq!(b.catalog.photo(ids[0]).unwrap().rating, 5);
+    assert!(log_len(&mut b, &dir) > before);
+    drop(b);
+    cut_log(&dir, before);
+
+    let reads = snapshots(&f);
+    let mut b = open(&dir);
+    assert_eq!(b.catalog.photo(ids[0]).unwrap().rating, 0, "the log lost it");
+    assert_eq!(sync(&mut b, &mut f)["state"], "idle");
+    assert!(snapshots(&f) > reads, "read again: {:?}", f.requests);
+    assert_eq!(b.catalog.photo(ids[0]).unwrap().rating, 5);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_server_address_changes_without_signing_out() {
+    let mut f = Fake::new();
+    let (mut a, _root, ids) = first_device("set_server", &mut f);
+    // typed loosely, kept tidily; the user, the token and the library stay
+    let st = a.execute("sync.setServer", &json!({"server": "Photos.Example.com:8443"})).unwrap();
+    assert_eq!((&st["server"], &st["user"], &st["signedIn"]), (&json!("https://photos.example.com:8443"), &json!("ann"), &json!(true)), "{st}");
+    // not an address: refused, and the address stays
+    assert!(a.execute("sync.setServer", &json!({"server": "not an address"})).is_err());
+    assert!(a.execute("sync.setServer", &json!({})).is_err());
+    assert_eq!(a.execute("sync.status", &json!({})).unwrap()["server"], "https://photos.example.com:8443");
+    // the server is back at its first address: an edit made meanwhile reaches it, without signing in again
+    a.execute("sync.setServer", &json!({"server": "http://fake/"})).unwrap();
+    a.selection = crate::Selection::single(ids[0]);
+    a.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    let st = sync(&mut a, &mut f);
+    assert_eq!((&st["state"], &st["server"]), (&json!("idle"), &json!("http://fake")), "{st}");
+    assert_eq!(f.core.catalog().photo(ids[0]).unwrap().develop.light.exposure, 0.5);
+    assert_eq!(f.core.catalog().len(), 2);
+}
+
+/// The server's two addresses: `http://fake` is the first, `http://backup` the second (the same server); with `first_up`
+/// off nothing answers at the first.
+fn reach(t: &Task, f: &mut Fake, first_up: bool) -> Done {
+    let Task::Http { id, url, .. } = t else { return f.handle(t) };
+    if url.starts_with("http://fake") && !first_up {
+        return Done::failed(*id, "no route to host");
+    }
+    let Some(rest) = url.strip_prefix("http://backup") else { return f.handle(t) };
+    let mut t = t.clone();
+    if let Task::Http { url, .. } = &mut t {
+        *url = format!("http://fake{rest}");
+    }
+    f.handle(&t)
+}
+
+#[test]
+fn a_second_address_takes_over_while_the_first_gets_no_answer() {
+    let mut f = Fake::new();
+    let (mut a, _root, ids) = first_device("fallback", &mut f);
+    let st = a.execute("sync.setServer", &json!({"fallback": "http://backup/"})).unwrap();
+    assert_eq!((&st["server"], &st["fallbackServer"], &st["onFallback"]), (&json!("http://fake"), &json!("http://backup"), &json!(false)), "{st}");
+    // the first address stops answering: the edit goes out through the second, without signing in again
+    a.selection = crate::Selection::single(ids[0]);
+    a.execute("develop.set", &json!({"control": "light.exposure", "value": 0.75})).unwrap();
+    let st = a.sync_now_with(10_000, &mut |t| reach(t, &mut f, false));
+    assert_eq!((&st["state"], &st["onFallback"], &st["signedIn"]), (&json!("idle"), &json!(true), &json!(true)), "{st}");
+    assert_eq!(f.core.catalog().photo(ids[0]).unwrap().develop.light.exposure, 0.75);
+    // no second address: the same failure is only an error
+    a.execute("sync.setServer", &json!({"fallback": ""})).unwrap();
+    a.execute("develop.set", &json!({"control": "light.exposure", "value": 0.25})).unwrap();
+    let st = a.sync_now_with(10_000, &mut |t| reach(t, &mut f, false));
+    assert_eq!(st["state"], "error", "{st}");
+    assert_eq!(st["fallbackServer"], "");
 }

@@ -55,6 +55,27 @@ pub fn match_edges(input: &Rgb32f, painted: &Rgb32f, hole: &[bool]) -> Rgb32f {
     out
 }
 
+/// The first of `steps` steps a painting of `strength` (0..=1 of the way from noise) takes: 0 for pure noise.
+pub fn first_step(strength: f64, steps: usize) -> usize {
+    let s = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 1.0 };
+    (((1.0 - s) * steps as f64).round() as usize).min(steps.saturating_sub(1))
+}
+
+/// What a painting that doesn't start from pure noise starts from: `img` with its edge colours carried over the
+/// `hole` by membrane interpolation (a plain continuation, no shapes and no texture: the model adds those).
+pub fn start_picture(img: &Rgb32f, hole: &[bool]) -> Rgb32f {
+    let (w, h) = (img.width, img.height);
+    if hole.len() != w.saturating_mul(h) || img.data.len() != hole.len() || !hole.iter().any(|&b| !b) {
+        return img.clone();
+    }
+    let flat: Vec<f32> = img.data.iter().flat_map(|p| p.iter().copied()).collect();
+    let filled = lightcraft_inpaint::membrane_fill(w, h, 3, &flat, hole);
+    Rgb32f::from_fn(w, h, |x, y| {
+        let i = (y * w + x) * 3;
+        [0, 1, 2].map(|c| filled.get(i + c).copied().unwrap_or(0.5))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,5 +97,18 @@ mod tests {
         assert_eq!(out.get(0, 0), painted.get(0, 0));
         // mismatched inputs come back as they were
         assert_eq!(match_edges(&input, &painted, &hole[..10]).data, painted.data);
+    }
+
+    #[test]
+    fn a_painting_starts_from_the_photos_edge_colours_carried_over_the_hole() {
+        let (w, h) = (32, 16);
+        let hole: Vec<bool> = (0..w * h).map(|i| i % w >= 16).collect();
+        let img = Rgb32f::from_fn(w, h, |x, _| if x < 16 { [0.6, 0.4, 0.2] } else { [0.0; 3] });
+        let start = start_picture(&img, &hole);
+        // the hole takes the photo's colour, not the black it was given; the photo is kept
+        assert!((start.get(30, 8)[0] - 0.6).abs() < 1e-3, "{:?}", start.get(30, 8));
+        assert_eq!(start.get(3, 3), img.get(3, 3));
+        // 0.9 of 20 steps skips 2; pure noise skips none; nonsense is pure noise; never every step
+        assert_eq!((first_step(0.9, 20), first_step(1.0, 20), first_step(f64::NAN, 20), first_step(0.0, 20)), (2, 0, 0, 19));
     }
 }

@@ -144,3 +144,50 @@ Heal | Remove | each network). Tried and dropped: matching over a wide window (i
 the edge as a mismatch: seam error 0.087 for Remove), smoothing the match along the edge (worse seams, little grain
 gained), asking the model to fill a hole 15–50 % wider than the visible stroke (worse on every measure), and matching
 classic Remove (better on the numbers, grey smudges and colour glows beside leftover legs and neighbours on the real strokes).
+
+`--objects` paints a dark disc (an object) at seven places on each picture, from the middle to past its edge and into a
+corner, removes it with a stroke over it at the app's default feather (50, `--feather`), and compares the result with
+the untouched picture: **tone** (the blurred colour inside the stroke) and **seam** (the step across the stroke's edge,
+on the part of it inside the picture). Soft edges and edges of the picture (2026-12-13), three pictures, tone before →
+after: a soft edge mixed the photo back from 0.6 of the radius out (at feather 100 from a fifth), so a ring of the
+object stayed under every Heal, Remove and AI Remove; Heal, Remove and Fill now replace everything under the brush and
+feather outward past it, to 1.3 radii at feather 100 (Clone still feathers inward), and the ring is gone. A spot on the
+picture's edge got no source (any candidate whose rings left the picture was dropped, and a spot on the edge always has
+some) and healed from a fixed place past the right edge, which smeared the edge's own pixels in: sources are now scored
+on the part of the spot inside the picture. And a spot on or past the edge works on its surroundings mirrored past that
+edge (the stroke is mirrored with them; a window of a larger render mirrors at the render's edge, not its own), so the
+synthesis, the match and the model's fill see the photo on every side: Remove on the edge 1.09 → 0.45, in a corner
+1.49 → 0.69, past the edge 0.29 → 0.02; MI-GAN in a corner 0.11 → 0.09. Strokes may run past the picture: what lands in
+it is kept. By a crop's edge the spot works on the photo the crop leaves out instead of the mirror (`spots::around`: the
+whole output's frame grown past the crop, sampled and given the steps before the retouching, with what it covers past the
+warp's blank edge left to the mirror; not with Generative Expand, whose fill is past the photo): a Heal or Remove there
+is the same, pixel for pixel, as on the uncropped photo, where the mirror was up to 0.19 off (Heal) and 0.06 (Remove).
+
+Heal's automatic source (2026-12-14): a Heal over a shadow by a portrait's edge copied the face. The source's inside was
+scored against the mean of the target's surroundings, so beside a wall lit on one side and dark on the other a source
+whose rings fit could hold anything inside; it is now compared spoke by spoke with the surroundings on the same spoke.
+A source whose inside lies under the stroke is refused (a long stroke down the shadow copied its lower half over its
+upper half), and a long stroke gets candidates past its ends that clear it. The patch is copied at whole pixels (read
+between pixels it was a blend of four, about 0.7 of the photo's grain). 312 cases: Heal seam mean 0.150 → 0.146, tone
+mean 0.068 → 0.065; Remove, whose synthesis starts from the same source, seam median 0.0261 → 0.0242, tone median
+0.0147 → 0.0132; `--objects` about even for Heal, Remove in a corner 0.109 → 0.064. A stroke wider than any clean patch
+of the photo still has no good source: there Remove is the tool. The "grain ln" column is the grain's median with its
+sign: Remove's fills are smoother than the photo around them (−0.40), Heal's less so (−0.20). Tried and dropped: giving
+Remove's synthesized fill the fine detail (below σ 1) of each pixel's own best patch in place of the vote's average.
+Remove's grain moved toward the photo's (median with the sign −0.40 → −0.25, mean 1.45 → 1.33) and LaMa's detail with it
+(median 0.63 → 0.59), but the spread widened (Remove's median 0.55 → 0.59), and it left bright specks where a best patch
+copied an outlier and blotches where neighbours copied from different places.
+
+A Heal from a source that does not fit (2026-12-14, card #917): on the same portrait, the source the stroke got was
+part dark wall, part the body's lit rim. The edge match (`boundary_match`) applied its median gain (x2.1, set by the
+dark part) to the whole patch and lit the rim up into a bright blob. Where the mismatches along the edge lie far apart
+(their interquartile range in log gain, in the widest channel, from 1.0 to 2.0: on the portrait 3.0 to 4.7, on the
+eval's Heals 0.12 at the median and under 1.2 for 95 %), a patch of the photo itself now keeps only its grain (finer
+than 1.5 pixels) on the tones of the photo around the stroke, spread over it as a membrane; the grain is turned down
+where the source is brighter than the tone it lands on (a lit part's grain on a dark wall showed as dark specks). An AI
+fill keeps the match as it was. 312 cases: Heal seam mean 0.146 to 0.126, tone mean 0.065 to 0.062, medians unchanged,
+grain median with the sign -0.20 to -0.26 (only the fine grain of such a source is kept); `--objects` better or even in
+six places of seven (inside 0.165/0.123 to 0.148/0.113, corner 0.113/0.060 to 0.098/0.049, on the edge 0.208/0.278 to
+0.217/0.241). Tried and dropped: bringing that grain to the photo's typical strength (median absolute detail) with a
+soft limit (4 or 8 times it) left fills smoother (-0.33), and with no limit the seam was worse (0.133). A sharp edge in
+such a source can still leave a faint line.

@@ -4,13 +4,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lightcraft_codecs::{EncodeImage, EncodeMeta};
 use lightcraft_develop::{
-    BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, RedEye, Spot, SpotMode, controls,
-    mask_handles,
+    BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, PeopleSource, RedEye, Spot,
+    SpotMode, controls, mask_handles,
 };
 use lightcraft_geom::Point;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_active, ok, point, str_param};
+use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_active, ok, photo_or_active, point, str_param};
 use crate::segment::{Click, INPUT_EDGE, MAX_CLICKS};
 use crate::{Result, Session};
 
@@ -96,7 +96,14 @@ fn shape_from(kind: &str, p: &Value, c: &str, shown: Option<&Shown>) -> Result<M
                 .unwrap_or_default();
             MaskShape::ColorRange { samples, refine: f64_or(p, "refine", 50.0) }
         }
-        "object" => MaskShape::Object { hint: points(p, "points"), exclude: points(p, "exclude"), seg: seg_param(p, c)?, detail: vec![], edge: 0.0 },
+        "object" => MaskShape::Object {
+            hint: points(p, "points"),
+            exclude: points(p, "exclude"),
+            seg: seg_param(p, c)?,
+            detail: vec![],
+            edge: 0.0,
+            people: people_param(p),
+        },
         "prompt" => {
             MaskShape::Prompt { text: str_param(p, "text").unwrap_or_default().trim().to_string(), seg: seg_param(p, c)?, detail: vec![], edge: 0.0 }
         }
@@ -117,6 +124,15 @@ fn points(p: &Value, key: &str) -> Vec<Point> {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?, q.get(1)?.as_f64()?))).collect())
         .unwrap_or_default()
+}
+
+/// `people: {person?, parts: [name, …]}`: what a native frontend's people models selected, kept on the Object part so
+/// a paste can have it made again (`MaskShape::Object`'s `people`). At most `PeopleSource::MAX_PARTS` names, each short.
+fn people_param(p: &Value) -> Option<PeopleSource> {
+    let mut src: PeopleSource = serde_json::from_value(p.get("people")?.clone()).ok()?;
+    src.parts.retain(|n| !n.is_empty() && n.len() <= 64);
+    src.parts.truncate(PeopleSource::MAX_PARTS);
+    (!src.parts.is_empty()).then_some(src)
 }
 
 /// A segmentation passed in (`seg`: a stored or replayed AI mask; or `bitmap`, see [`bitmap_seg`]);
@@ -300,15 +316,23 @@ pub(crate) fn clicks_of(include: &[Point], exclude: &[Point]) -> Vec<Click> {
 
 fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+    masks_edit_on(s, id, label, f)
+}
+
+/// [`masks_edit`] on photo `id`, which need not be the active one (its selected mask then stays as it is).
+fn masks_edit_on(s: &mut Session, id: crate::PhotoId, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
+    let shown = s.active() == Some(id);
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
-    let mut active = s.active_mask;
+    let mut active = if shown { s.active_mask } else { None };
     // the Lens Blur focus follows its mask: a deleted one stops being the focus, so a new mask
     // that gets its id (the next id is the highest + 1) doesn't turn into it
     let focus = d.lens_blur.focus_mask.filter(|f| d.masks.iter().any(|m| m.id == *f));
     f(&mut d.masks, &mut active)?;
     d.lens_blur.focus_mask = focus.filter(|f| d.masks.iter().any(|m| m.id == *f));
     s.set_develop(id, d, label)?;
-    s.active_mask = active;
+    if shown {
+        s.active_mask = active;
+    }
     Ok(json!({"activeMask": active}))
 }
 
@@ -414,7 +438,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create New Mask",
             [],
             None,
-            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|depthRange|colorRange|object|prompt, invert?: bool (the part is taken inverted: Select Background from an object selection), ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; depthRange: lo/hi 0 near … 1 far, feather, needs the photo's depth (its own or Lens Blur's estimate); object: points/exclude [[x,y],…]; prompt: text; object/prompt: seg? a stored segmentation, or bitmap? {width, height, data} a system segmenter's coverage picture, no model needed), name?} — AI kinds need the SAM 3 model; in the app a prompt returns {pending} and the mask appears when found",
+            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|depthRange|colorRange|object|prompt, invert?: bool (the part is taken inverted: Select Background from an object selection), ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; depthRange: lo/hi 0 near … 1 far, feather, needs the photo's depth (its own or Lens Blur's estimate); object: points/exclude [[x,y],…]; prompt: text; object/prompt: seg? a stored segmentation, or bitmap? {width, height, data} a system segmenter's coverage picture, no model needed; object: people? {person?, parts: [name, …]}, what a native frontend's people models selected, kept so a paste can make it again), name?} — AI kinds need the SAM 3 model; in the app a prompt returns {pending} and the mask appears when found",
             has_active,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("radial").to_string();
@@ -470,6 +494,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut comp = 0;
                 let out = masks_edit(s, "mask.addComponent", "Edit Mask", |masks, _| {
                     let i = find(masks, mid, "mask.addComponent")?;
+                    // (the new part acts on what the photo shows: an inverted mask's parts carry the inversion)
+                    masks[i].fold_invert();
                     masks[i].components.push(MaskComponent { name: None, op, invert: bool_or(p, "invert", false), shape });
                     comp = masks[i].components.len() - 1;
                     Ok(())
@@ -494,7 +520,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .collect();
                 let pts_len = pts.len();
                 let d = BrushStroke::default();
-                let stroke = BrushStroke {
+                let mut stroke = BrushStroke {
                     points: pts,
                     size: f64_or(p, "size", d.size),
                     feather: f64_or(p, "feather", d.feather),
@@ -518,7 +544,8 @@ pub fn specs() -> Vec<CommandSpec> {
                             .iter()
                             .filter(|m| Some(m.id) == want)
                             .flat_map(|m| m.components.iter())
-                            .any(|c| matches!(&c.shape, MaskShape::Brush { strokes } if strokes.iter().any(|st| !st.erase)))
+                            // (an inverted brush part shows where it has no paint: erasing there paints into it)
+                            .any(|c| matches!(&c.shape, MaskShape::Brush { strokes } if c.invert || strokes.iter().any(|st| !st.erase)))
                     });
                     if !painted {
                         return Ok(json!({"activeMask": s.active_mask, "connected": false}));
@@ -535,13 +562,17 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     };
                     let m = &mut masks[i];
+                    // (painting adds to what the photo shows: an inverted mask's parts carry the inversion)
+                    m.fold_invert();
                     // the brush part asked for, else the last one (the one a new Add / Subtract Brush made)
                     let target = match part {
                         Some(k) if matches!(m.components.get(k).map(|c| &c.shape), Some(MaskShape::Brush { .. })) => Some(k),
                         Some(_) => return Err(bad("mask.brushStroke", "`component` is not a brush part of the mask")),
                         None => m.components.iter().rposition(|c| matches!(c.shape, MaskShape::Brush { .. })),
                     };
-                    if let Some(MaskComponent { shape: MaskShape::Brush { strokes }, .. }) = target.and_then(|k| m.components.get_mut(k)) {
+                    if let Some(MaskComponent { shape: MaskShape::Brush { strokes }, invert, .. }) = target.and_then(|k| m.components.get_mut(k)) {
+                        // an inverted part shows where it has no paint: painting the photo takes paint from it
+                        stroke.erase ^= *invert;
                         // the previous stroke's end and its brush values (not its points)
                         let anchor = strokes.last().filter(|_| connect).and_then(|l| {
                             Some((
@@ -641,6 +672,50 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(json!({"mask": g.mask, "component": g.component, "handle": g.handle, "shape": shape}))
                 })
                 .unwrap_or(Value::Null))
+            }
+        ),
+        cmd!(
+            query "mask.strokeAt",
+            "Brush Stroke At",
+            [],
+            None,
+            "{at: [x,y], reach?: long-edge units (0)} → {mask, component, stroke} | null the selected mask's painted brush stroke under `at` (its dabs' radius plus `reach`), the last painted first, one that erases as one that paints",
+            has_active,
+            |s, p| {
+                let c = "mask.strokeAt";
+                let at = point(p, "at").ok_or_else(|| bad(c, "missing `at`"))?;
+                let long = long_of(s, c)?;
+                let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+                let d = s.develop_of(id).unwrap_or_default();
+                let Some(m) = d.masks.iter().find(|m| Some(m.id) == s.active_mask) else { return Ok(Value::Null) };
+                Ok(mask_handles::stroke_at(m, at, f64_or(p, "reach", 0.0), long)
+                    .map_or(Value::Null, |(component, stroke)| json!({"mask": m.id, "component": component, "stroke": stroke})))
+            }
+        ),
+        cmd!(
+            "mask.strokeUpdate",
+            "Edit Brush Stroke",
+            [],
+            None,
+            "{id?: maskId (the selected), component, stroke: its index in that brush part, feather?: 0..100} changes one painted stroke (wrap a slider's drag in develop.beginInteraction / endInteraction for one undo step)",
+            has_active,
+            |s, p| {
+                let c = "mask.strokeUpdate";
+                let mid = mask_id(p, s.active_mask, c)?;
+                let comp = optional_index(p, "component", c)?.ok_or_else(|| bad(c, "missing `component`"))?;
+                let k = optional_index(p, "stroke", c)?.ok_or_else(|| bad(c, "missing `stroke`"))?;
+                let feather = p.get("feather").and_then(Value::as_f64);
+                masks_edit(s, c, "Edit Mask", |masks, _| {
+                    let i = find(masks, mid, c)?;
+                    let Some(MaskComponent { shape: MaskShape::Brush { strokes }, .. }) = masks[i].components.get_mut(comp) else {
+                        return Err(bad(c, "`component` is not a brush part of the mask"));
+                    };
+                    let st = strokes.get_mut(k).ok_or_else(|| bad(c, format!("no stroke {k}")))?;
+                    if let Some(v) = feather {
+                        st.feather = v.clamp(0.0, 100.0);
+                    }
+                    Ok(())
+                })
             }
         ),
         cmd!(
@@ -795,38 +870,41 @@ pub fn specs() -> Vec<CommandSpec> {
                 masks_edit(s, c, "Object Mask", |masks, _| {
                     let i = find(masks, mid, c)?;
                     if let Some(comp) = masks[i].components.get_mut(k) {
-                        comp.shape = MaskShape::Object { hint, exclude: ex, seg, detail: vec![], edge };
+                        comp.shape = MaskShape::Object { hint, exclude: ex, seg, detail: vec![], edge, people: None };
                     }
                     Ok(())
                 })?;
                 Ok(out)
             }
         ),
-        cmd!(
-            query "mask.inputImage",
-            "Selection Input Image",
-            [],
-            None,
-            "{maxEdge?: 1008, rect?: [x0, y0, x1, y1]} → {photo, width, height, png: base64, rect}. The active photo as a selection model sees it (uncropped, oriented, without masks), for a system segmenter (Apple Vision in a native frontend); its answer goes back as `bitmap` to `mask.add` / `mask.setObject`. With `rect` (normalized, from `mask.detailRegion`), only that part, rendered from a source sharp enough for it: a zoomed-in pass, whose answer goes to `mask.setDetail`",
-            has_active,
-            |s, p| {
-                let c = "mask.inputImage";
-                let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
-                let edge = (f64_or(p, "maxEdge", INPUT_EDGE as f64) as usize).clamp(64, INPUT_EDGE);
-                let rect = rect_param(p, "rect", c)?;
-                let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
-                d.masks.clear();
-                let job = match rect {
-                    None => s.preview_job(id, edge, edge, false, &d),
-                    Some(r) => s.selection_region_job(id, d, r, edge),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                query "mask.inputImage",
+                "Selection Input Image",
+                [],
+                None,
+                "{id?: photo (default the active one), maxEdge?: 1008, rect?: [x0, y0, x1, y1]} → {photo, width, height, png: base64, rect}. The photo as a selection model sees it (uncropped, oriented, without masks), for a system segmenter (Apple Vision in a native frontend); its answer goes back as `bitmap` to `mask.add` / `mask.setObject`. With `rect` (normalized, from `mask.detailRegion`), only that part, rendered from a source sharp enough for it: a zoomed-in pass, whose answer goes to `mask.setDetail`; a frontend's own detector (dust) reads a photo sharper than `maxEdge` as tiles of `rect`s. `id`: a photo other than the active one (a detector run over a selection)",
+                has_active,
+                |s, p| {
+                    let c = "mask.inputImage";
+                    let id = target_photo(s, p, c)?;
+                    let edge = (f64_or(p, "maxEdge", INPUT_EDGE as f64) as usize).clamp(64, INPUT_EDGE);
+                    let rect = rect_param(p, "rect", c)?;
+                    let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+                    d.masks.clear();
+                    let job = match rect {
+                        None => s.preview_job(id, edge, edge, false, &d),
+                        Some(r) => s.selection_region_job(id, d, r, edge),
+                    }
+                    .ok_or_else(|| bad(c, "no such photo"))?;
+                    let img = job.run().rendered.map_err(|e| ai_err(format!("couldn't render the photo: {e}")))?.image;
+                    let png = lightcraft_codecs::encode_png(&EncodeImage::rgba8(&img), &EncodeMeta::default())
+                        .map_err(|e| ai_err(format!("couldn't encode the photo: {e}")))?;
+                    Ok(json!({"photo": id.0, "width": img.width, "height": img.height, "png": STANDARD.encode(png), "rect": rect}))
                 }
-                .ok_or_else(|| bad(c, "no such photo"))?;
-                let img = job.run().rendered.map_err(|e| ai_err(format!("couldn't render the photo: {e}")))?.image;
-                let png = lightcraft_codecs::encode_png(&EncodeImage::rgba8(&img), &EncodeMeta::default())
-                    .map_err(|e| ai_err(format!("couldn't encode the photo: {e}")))?;
-                Ok(json!({"photo": id.0, "width": img.width, "height": img.height, "png": STANDARD.encode(png), "rect": rect}))
-            }
-        ),
+            )
+        },
         cmd!(
             query "mask.detailRegion",
             "AI Mask Detail Region",
@@ -902,32 +980,40 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Object Selection",
             [],
             None,
-            "{id?: maskId, component?: index (default: the mask's last Object component), bitmap: {width, height, data}, points?, exclude?: [[x,y],…]}. Replaces an Object selection with a bitmap computed outside the engine (see `mask.inputImage`); the taps are kept so their dots show → {activeMask}",
+            "{id?: maskId, component?: index (default: the mask's last Object component), bitmap: {width, height, data}, points?, exclude?: [[x,y],…], photo?: id (default the active photo; another photo's mask needs `id`), join?: bool}. Replaces an Object selection with a bitmap computed outside the engine (see `mask.inputImage`); the taps are kept so their dots show → {activeMask}. `join`: a selection a paste left to be made again (`develop.paste` → `ai`): its step joins the paste's while nothing else was done since, and a part that has its selection already (the paste was undone) is refused",
             has_active,
             |s, p| {
                 let c = "mask.setObject";
                 let seg = bitmap_seg(p, c)?.ok_or_else(|| bad(c, "missing `bitmap`"))?;
-                let mid = mask_id(p, s.active_mask, c)?;
+                let photo = photo_or_active(s, p, c)?;
+                let mid = mask_id(p, if s.active() == Some(photo) { s.active_mask } else { None }, c)?;
                 let (taps, out) = (points(p, "points"), points(p, "exclude"));
-                masks_edit(s, c, "Object Mask", |masks, _| {
-                    let i = find(masks, mid, c)?;
-                    let k = match p.get("component").and_then(Value::as_u64).and_then(|k| usize::try_from(k).ok()) {
-                        Some(k) => k,
-                        None => masks[i]
-                            .components
-                            .iter()
-                            .rposition(|x| matches!(x.shape, MaskShape::Object { .. }))
-                            .ok_or_else(|| bad(c, "the mask has no Object selection (add one first)"))?,
-                    };
-                    match masks[i].components.get_mut(k).map(|x| &mut x.shape) {
-                        Some(MaskShape::Object { hint, exclude, seg: old, detail, .. }) => {
-                            (*hint, *exclude, *old) = (taps, out, Some(seg));
-                            detail.clear();
-                            Ok(())
+                let join = bool_or(p, "join", false);
+                let set = |s: &mut Session| {
+                    masks_edit_on(s, photo, "Object Mask", |masks, _| {
+                        let i = find(masks, mid, c)?;
+                        let k = match p.get("component").and_then(Value::as_u64).and_then(|k| usize::try_from(k).ok()) {
+                            Some(k) => k,
+                            None => masks[i]
+                                .components
+                                .iter()
+                                .rposition(|x| matches!(x.shape, MaskShape::Object { .. }))
+                                .ok_or_else(|| bad(c, "the mask has no Object selection (add one first)"))?,
+                        };
+                        match masks[i].components.get_mut(k).map(|x| &mut x.shape) {
+                            Some(MaskShape::Object { seg: Some(_), .. }) if join => {
+                                Err(bad(c, format!("component {k} has its selection already (the paste was undone, or it was made again)")))
+                            }
+                            Some(MaskShape::Object { hint, exclude, seg: old, detail, .. }) => {
+                                (*hint, *exclude, *old) = (taps, out, Some(seg));
+                                detail.clear();
+                                Ok(())
+                            }
+                            _ => Err(bad(c, format!("component {k} is not an Object selection"))),
                         }
-                        _ => Err(bad(c, format!("component {k} is not an Object selection"))),
-                    }
-                })
+                    })
+                };
+                if join { s.joining(set) } else { set(s) }
             }
         ),
         cmd!(
@@ -1180,7 +1266,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Mask Adjustments",
             [],
             None,
-            "{id?, values: {exposure, contrast, highlights, shadows, whites, blacks, temp, tint, texture, clarity, dehaze, hue, saturation, sharpness, noise, moire, defringe, lens_blur, lens_blur_off, lens_blur_outside, lens_blur_boost, lens_blur_transition, blur, blur_style (gaussian, lens, motion, spin, zoom), blur_angle, blur_center_x, blur_center_y, color_hue, color_sat, amount}}",
+            "{id?, values: {exposure, contrast, highlights, shadows, whites, blacks, temp, tint, texture, clarity, dehaze, hue, saturation, sharpness, noise, moire, defringe, lens_blur, lens_blur_off, lens_blur_outside, lens_blur_boost, lens_blur_transition, blur, blur_style (gaussian, lens, motion, spin, zoom), blur_angle, blur_center_x, blur_center_y, smooth (Smooth Tone 0..100), smooth_detail (Fine Detail -100..100), smooth_size (Detail Size 0..100, 50), color_hue, color_sat, amount}}",
             has_active,
             |s, p| {
                 let vals = p.get("values").cloned().ok_or_else(|| bad("mask.adjust", "missing values"))?;
@@ -1251,14 +1337,22 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(())
             })
         }),
-        cmd!("mask.invert", "Invert Mask", [], None, "{id?}", has_active, |s, p| {
-            let mid = mask_id(p, s.active_mask, "mask.invert")?;
-            masks_edit(s, "mask.invert", "Invert Mask", |masks, _| {
-                let i = find(masks, mid, "mask.invert")?;
-                masks[i].invert = !masks[i].invert;
-                Ok(())
-            })
-        }),
+        cmd!(
+            "mask.invert",
+            "Invert Mask",
+            [],
+            None,
+            "{id?} what the mask selects turns inside out in its parts (the first part inverts, a later add becomes a subtract and back, an intersect an add of its inverse; Shift Edge changes sign), so parts added or painted later act on what the photo shows; a mask with the mask-level `invert` flag drops it instead",
+            has_active,
+            |s, p| {
+                let mid = mask_id(p, s.active_mask, "mask.invert")?;
+                masks_edit(s, "mask.invert", "Invert Mask", |masks, _| {
+                    let i = find(masks, mid, "mask.invert")?;
+                    masks[i].invert_visible();
+                    Ok(())
+                })
+            }
+        ),
         cmd!("mask.visible", "Show/Hide Mask", [], None, "{id?, visible?: bool}", has_active, |s, p| {
             let mid = mask_id(p, s.active_mask, "mask.visible")?;
             masks_edit(s, "mask.visible", "Toggle Mask", |masks, _| {
@@ -1267,6 +1361,22 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(())
             })
         }),
+        cmd!(
+            "mask.setFollow",
+            "Follow in Clip",
+            [],
+            None,
+            "{id?, follow?: bool (default: toggle)}: on a clip, the mask follows what is under it from frame to frame (a native frontend tracks the area and moves the mask's gradients and strokes with it); nothing on a photo. One undo step",
+            has_active,
+            |s, p| {
+                let mid = mask_id(p, s.active_mask, "mask.setFollow")?;
+                masks_edit(s, "mask.setFollow", "Follow in Clip", |masks, _| {
+                    let i = find(masks, mid, "mask.setFollow")?;
+                    masks[i].follow = bool_or(p, "follow", !masks[i].follow);
+                    Ok(())
+                })
+            }
+        ),
         cmd!(
             "mask.duplicate",
             "Duplicate Mask",
@@ -1285,7 +1395,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     m.id = next;
                     m.name = format!("{} copy", m.name);
                     if invert {
-                        m.invert = !m.invert;
+                        m.invert_visible();
                     }
                     masks.insert(i + 1, m);
                     *active = Some(next);
@@ -1523,35 +1633,104 @@ pub fn specs() -> Vec<CommandSpec> {
                 // (started before the spot is stored, so a network that isn't there refuses the whole command)
                 let started = ai && !wait;
                 if started {
-                    s.start_erase(id, &dd, n - 1, quality).map_err(|e| bad("spot.add", e))?;
+                    s.start_erase(id, &dd, n - 1, quality, false).map_err(|e| bad("spot.add", e))?;
                 }
                 s.set_develop(id, dd, if ai && wait { "AI Remove" } else { "Remove" })?;
                 s.active_spot = Some(n - 1);
                 Ok(if started { json!({"index": n - 1, "started": true}) } else { json!({"index": n - 1}) })
             }
         ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "spot.addMany",
+                "Add Spots",
+                [],
+                None,
+                "{id?: photo (default the active one), spots: [{points: [[x,y],…] (one point, or a stroke along a hair or scratch), size: fraction of the long edge, mode?: heal (default) | clone | remove | fill, feather?, opacity?, source?: [dx,dy]}], label?: the undo step's name (default \"Add Spots\")}: spots a frontend's own detector found (dust, hairs and scratches on a film scan), added to the photo as one undo step; a spot without `source` (but a fill) gets the best match nearby now, so it has a pin and stays put. At most 500 at once and 2000 on a photo → {added, first: index of the first new spot}",
+                has_active,
+                |s, p| {
+                    let c = "spot.addMany";
+                    let id = target_photo(s, p, c)?;
+                    let list = p.get("spots").and_then(Value::as_array).ok_or_else(|| bad(c, "missing `spots` (a list)"))?;
+                    if list.len() > ADD_MANY_MAX {
+                        return Err(bad(c, format!("at most {ADD_MANY_MAX} spots at once")));
+                    }
+                    let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
+                    let first = dd.spots.len();
+                    if first.saturating_add(list.len()) > SPOTS_ON_A_PHOTO {
+                        return Err(bad(c, format!("a photo holds at most {SPOTS_ON_A_PHOTO} spots")));
+                    }
+                    if list.is_empty() {
+                        return Ok(json!({"added": 0, "first": first}));
+                    }
+                    let d = Spot::default();
+                    for (k, q) in list.iter().enumerate() {
+                        let points: Vec<Point> = q
+                            .get("points")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(|v| Some(Point::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?))).collect())
+                            .unwrap_or_default();
+                        if points.is_empty() {
+                            return Err(bad(c, format!("spot {k} has no points")));
+                        }
+                        let mode: SpotMode = match q.get("mode") {
+                            None | Some(Value::Null) => SpotMode::Heal,
+                            Some(v) => serde_json::from_value(v.clone()).map_err(|e| bad(c, format!("spot {k}: {e}")))?,
+                        };
+                        let mut spot = Spot {
+                            mode,
+                            points,
+                            size: f64_or(q, "size", d.size).clamp(SPOT_SIZE.0, SPOT_SIZE.1),
+                            feather: f64_or(q, "feather", d.feather).clamp(0.0, 100.0),
+                            opacity: f64_or(q, "opacity", d.opacity).clamp(0.0, 100.0),
+                            source_offset: point(q, "source"),
+                            fill: None,
+                            shape: None,
+                        };
+                        if spot.source_offset.is_none() && spot.mode != SpotMode::Fill {
+                            // (resolved now, as `spot.add` does: a pin, and the same source at every size)
+                            spot.source_offset = pick_source(s, id, &dd, &spot, None);
+                        }
+                        dd.spots.push(spot);
+                    }
+                    let label = str_param(p, "label").filter(|l| !l.is_empty()).unwrap_or("Add Spots").to_string();
+                    s.set_develop(id, dd, &label)?;
+                    Ok(json!({"added": list.len(), "first": first}))
+                }
+            )
+        },
         cmd!(
             "spot.erase",
             "AI Remove Spot",
             [],
             None,
-            "{index? (the selected spot), quality?: \"fast\" | \"high\" | \"ultra\" (as spot.add), wait?: bool (default true; false: the fill follows on a worker, as spot.add)} — (re)fills a Remove spot with the AI Remove model, e.g. after moving or resizing it",
+            "{index? (the selected spot), quality?: \"fast\" | \"high\" | \"ultra\" (as spot.add), wait?: bool (default true; false: the fill follows on a worker, as spot.add), photo?: id (default the active photo; another photo's spot needs `index`), join?: bool (a fill a paste left to be made again, `develop.paste` → `ai`: its step joins the paste's while nothing else was done since)} — (re)fills a Remove spot with the AI Remove model, e.g. after moving or resizing it",
             has_active,
             |s, p| {
                 let c = "spot.erase";
-                let i = spot_index(s, p, c)?;
-                let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+                let id = photo_or_active(s, p, c)?;
+                let i = match s.active() == Some(id) {
+                    true => spot_index(s, p, c)?,
+                    false => optional_index(p, "index", c)?.ok_or_else(|| bad(c, "give `index` for another photo's spot"))?,
+                };
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
                 if dd.spots.get(i).is_none_or(|sp| sp.mode != SpotMode::Remove) {
                     return Err(bad(c, "AI fills Remove spots only"));
                 }
                 let quality = remove_quality(p, c)?;
+                let join = bool_or(p, "join", false);
                 if !bool_or(p, "wait", true) {
-                    s.start_erase(id, &dd, i, quality).map_err(|e| bad(c, e))?;
+                    s.start_erase(id, &dd, i, quality, join).map_err(|e| bad(c, e))?;
                     return Ok(json!({"index": i, "started": true}));
                 }
                 s.erase_spot_with(id, &mut dd, i, quality).map_err(|e| bad(c, e))?;
-                s.set_develop(id, dd, "AI Remove")?;
+                let store = |s: &mut Session| s.set_develop(id, dd, "AI Remove");
+                if join {
+                    s.joining(store)?
+                } else {
+                    store(s)?
+                }
                 Ok(json!({"index": i}))
             }
         ),
@@ -1735,6 +1914,21 @@ fn remove_quality(p: &Value, c: &str) -> Result<crate::erase::RemoveQuality> {
     }
 }
 
+/// Most spots `spot.addMany` takes in one call, and most a photo holds after it.
+const ADD_MANY_MAX: usize = 500;
+const SPOTS_ON_A_PHOTO: usize = 2000;
+
+/// The photo a call names (`id`, checked to be in the catalog), else the active one.
+fn target_photo(s: &Session, p: &Value, c: &str) -> Result<crate::PhotoId> {
+    match p.get("id") {
+        None | Some(Value::Null) => s.active().ok_or_else(|| bad(c, "no active photo")),
+        Some(v) => {
+            let id = v.as_u64().map(crate::PhotoId).ok_or_else(|| bad(c, "`id` must be a photo id"))?;
+            s.catalog.photo(id).map(|_| id).ok_or_else(|| bad(c, "no such photo"))
+        }
+    }
+}
+
 fn spot_index(s: &Session, p: &Value, c: &str) -> Result<usize> {
     let i = optional_index(p, "index", c)?.or(s.active_spot).ok_or_else(|| bad(c, "no spot selected (give `index`)"))?;
     if i >= spots_len(s) {
@@ -1820,6 +2014,9 @@ pub(crate) fn clamp_local(mut a: LocalAdjustments) -> LocalAdjustments {
     for v in [&mut a.blur_center_x, &mut a.blur_center_y] {
         *v = if v.is_finite() { v.clamp(0.0, 100.0) } else { 50.0 };
     }
+    c(&mut a.smooth, 0.0, 100.0);
+    c(&mut a.smooth_detail, -100.0, 100.0);
+    a.smooth_size = if a.smooth_size.is_finite() { a.smooth_size.clamp(0.0, 100.0) } else { 50.0 };
     c(&mut a.color_hue, 0.0, 360.0);
     c(&mut a.color_sat, 0.0, 100.0);
     c(&mut a.amount, 0.0, 200.0);

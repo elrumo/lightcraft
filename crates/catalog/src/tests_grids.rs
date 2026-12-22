@@ -35,6 +35,7 @@ fn settings_with_seg(seg: SegMask, exposure: f64) -> DevelopSettings {
                 seg: Some(seg),
                 detail: vec![],
                 edge: 0.0,
+                people: None,
             },
         }],
         ..Default::default()
@@ -56,6 +57,7 @@ fn object_mask(id: u32, seg: SegMask) -> Mask {
                 seg: Some(seg),
                 detail: vec![],
                 edge: 0.0,
+                people: None,
             },
         }],
         ..Default::default()
@@ -78,7 +80,7 @@ fn masked_catalog(steps: usize) -> (Catalog, Vec<Op>, PhotoId, String) {
         let op = Op::Batch {
             ops: vec![
                 Op::SetDevelop { id, settings: settings.clone(), label: "Exposure".into(), edited: Some(format!("t{i}")) },
-                Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings } },
+                Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings, at: None } },
             ],
         };
         c.apply(op.clone()).unwrap();
@@ -227,7 +229,7 @@ fn versions_share_the_grid_too() {
     let settings = Arc::new(settings_with_seg(seg, 0.5));
     let versions =
         Op::SetVersions { id, versions: vec![Version { name: "v".into(), created: "2026-01-01".into(), settings: settings.clone(), auto: false }] };
-    let history = Op::PushHistory { id, step: HistoryStep { label: "e".into(), settings } };
+    let history = Op::PushHistory { id, step: HistoryStep { label: "e".into(), settings, at: None } };
     let mut live = Catalog::new();
     for op in [&add, &versions, &history] {
         live.apply(op.clone()).unwrap();
@@ -264,7 +266,7 @@ fn import_look_masks_share_the_table_and_resolve_on_load() {
     let mut photo = Photo::new(id, Source::File { path: "/p/2.jpg".into() }, "2.jpg", "JPEG", 60, 40, "2026-01-01");
     photo.develop = edit.clone();
     photo.import_look = Some(Arc::new(look));
-    photo.history.push(HistoryStep { label: "Exposure".into(), settings: edit });
+    photo.history.push(HistoryStep { label: "Exposure".into(), settings: edit, at: None });
     let add = Op::AddPhoto { photo: Box::new(photo) };
     let mut live = Catalog::new();
     live.apply(add.clone()).unwrap();

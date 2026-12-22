@@ -817,7 +817,10 @@ impl crate::Session {
     pub fn vision_helper_set_conditions(&mut self, conditions: HelperConditions) -> Value {
         self.vision.helper_conditions = conditions;
         // (this device's own indexing waits too while it saves power or cools down)
-        self.vision.shared.held.store(super::Hold::of(&conditions).map_or(0, |h| h as u8), Ordering::Relaxed);
+        let held = super::Hold::of(&conditions).map_or(0, |h| h as u8);
+        self.vision.shared.held.store(held, Ordering::Relaxed);
+        // (and so do the background preview builds)
+        self.vision.device_hold.store(held, Ordering::Relaxed);
         self.vision_helper_pace();
         self.vision_helper_status()
     }

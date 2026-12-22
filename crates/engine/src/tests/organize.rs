@@ -495,6 +495,33 @@ fn stack_toggle_takes_the_tapped_photo_without_a_selection_and_stacks_can_be_swi
     assert_eq!(badged(&mut s), 2);
 }
 
+/// A double exposure made from a photo in a stack of other photos (a burst, an auto-stack) joins that stack, and
+/// with Stacks off the whole stack showed, every photo of it badged. Only a stack of a photo and its copies shows then.
+#[test]
+fn a_copy_in_a_stack_of_other_photos_leaves_it_flat_with_stacks_off() {
+    let dir = temp_dir("stacks-copy-in-burst");
+    let mut s = open(&dir);
+    let vis = s.visible_cloned();
+    let n = vis.len();
+    s.execute("library.select", &json!({"ids": [vis[1].0, vis[2].0, vis[3].0]})).unwrap();
+    s.execute("stack.group", &json!({})).unwrap();
+    s.execute("view.stacks", &json!({"on": false})).unwrap();
+    s.execute("library.select", &json!({"ids": [vis[1].0, vis[4].0]})).unwrap();
+    let made = s.execute("photo.doubleExposure", &json!({"base": vis[1].0})).unwrap();
+    let copy = lightcraft_catalog::PhotoId(made["id"].as_u64().unwrap());
+    assert_eq!(s.catalog.stack_of(copy).map(|st| st.photos.len()), Some(4), "the copy joins its base's stack");
+    let page = s.execute("catalog.query", &json!({})).unwrap();
+    let badged = page["photos"].as_array().unwrap().iter().filter(|p| p.get("stack").is_some()).count();
+    assert_eq!(badged, 0, "with Stacks off no photo of that stack is badged");
+    assert_eq!(s.visible_cloned().len(), n + 1, "every photo shows, the copy too");
+    s.execute("view.stacks", &json!({"on": true})).unwrap();
+    let page = s.execute("catalog.query", &json!({})).unwrap();
+    let badged = page["photos"].as_array().unwrap().iter().filter(|p| p.get("stack").is_some()).count();
+    assert_eq!(badged, 4, "with Stacks on the expanded stack shows whole, copy and all");
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A huge `start` is a validation error, not an arithmetic overflow in the numbering.
 #[test]
 fn rename_huge_start_is_a_bad_param() {

@@ -286,6 +286,8 @@ fn join_albums(local: &Catalog, server: &mut Catalog, outbox: &mut Outbox, photo
                     smart,
                     quick: a.quick,
                     order: a.order,
+                    hidden: a.hidden,
+                    left_out: a.left_out,
                 };
                 if apply(server, outbox, Op::AddAlbum { album }) {
                     placed.insert(a.id, id);

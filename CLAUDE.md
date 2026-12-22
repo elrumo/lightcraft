@@ -95,8 +95,10 @@ tool list, for the current parameters instead of trusting this file. Use the adm
     `slot.sh`) into a `batch/` folder in the coordinator's scratchpad, with the children's names in `children.txt`.
   - **Rust and Swift builds run one at a time and as few as possible.** Children write all their code before any build;
     every heavy command (cargo, xcodebuild, swift build/test, `run.sh`, `tools`, `looks.sh`, the app on the simulator)
-    runs while holding `slot.sh take <name>` (the `/tmp/lightbites-xcode.lock` that `ci/once.sh` uses), which the batch's
-    first build holds back until every child's code is written (max 45 min), so one build carries everyone's edits.
+    runs while holding `slot.sh take <name>`: the machine's first-come-first-served build line, which `ci/once.sh` joins
+    too, freed when given back, at a 90-minute wall-clock deadline or when the taker's session ends, and kept outside
+    `/tmp` (`slot.sh status` shows who holds, who waits and whose session is gone). The batch's first build is held back
+    until every child's code is written (max 45 min), so one build carries everyone's edits.
     Builds use the shared warm caches ("Queued builds share one warm cache" in the app's CLAUDE.md), one target each.
   - As each child finishes, it commits its own hunks to `main` in both repos (never push), removes any worktree it made
     once its commits are on main, comments on and moves its cards (above), and adds the HelpBites changelog entries for
@@ -115,11 +117,12 @@ of it.
   "unsupported" error or is disabled. Sole exception: a provably infallible literal, as `#[allow(clippy::expect_used)]`
   + `.expect("why it can't fail")`.
 - **`unsafe` lives only in `crates/sysmem`, `crates/ios-host`, `crates/capture`, `crates/wincolor`.** `sysmem`: libSystem calls,
-  `malloc_zone_pressure_relief` (returns freed allocator pages to macOS / iOS after raw decodes),
+  `malloc_zone_pressure_relief` (returns freed allocator pages after raw decodes on older macOS; a stub on macOS
+  27, see the crate docs),
   `os_proc_available_memory` (the iOS app's memory limit), `fsync` (volumes that refuse std's `F_FULLFSYNC`, such as an SMB share), `setpriority` / `pthread_set_qos_class_self_np` (`lower_thread_priority`: the sync server's video encoder, and a device's work for its server below the High usage, run at the lowest priority; `utility_thread_priority`: a phone's background indexing runs between that and the default), `qos_class_self` / `pthread_set_qos_class_self_np` (`Qos`: a thread std starts runs at the default class, so a thread the engine or a frontend waits on takes its starter's, against priority inversions), and `mmap` / `munmap` for `ReturningAlloc`, every
   app's global allocator (large blocks get pages of their own that go back when freed, but for a few kept for the next
-  block of the same size until `release_free_memory`: macOS / iOS 27's allocator keeps freed large blocks dirty in the
-  footprint), and `CountingAlloc` (`ReturningAlloc` that counts the bytes in use and refuses requests past a limit:
+  block of the same size until `release_free_memory`: macOS 27's allocator keeps freed blocks dirty in the footprint
+  until the kernel needs them), and `CountingAlloc` (`ReturningAlloc` that counts the bytes in use and refuses requests past a limit:
   the global allocator of the corrupt-file sweep, `cargo xtask corrupt-sweep`, never of an app). `ios-host`: the iOS app's Objective-C calls through `objc2`
   (Photos and Files pickers, share sheet, pasteboard, lifecycle notifications, ImageIO decoding, status-bar taps), compiled for iOS only. (The iOS
   app's C entry point, `lightcraft_ios_main`, is the one `#[unsafe(no_mangle)]` there.) `capture`: ImageCaptureCore through
@@ -178,7 +181,9 @@ of it.
 - **Quality gates** before every commit: `cargo xtask ci --quick` (fmt, clippy -D warnings, the changed packages'
   tests, layers, assets, roots, and heif / parity / wasm / ios when touched). The `ios` step is a type-check for `aarch64-apple-ios` (`rustup target add aarch64-apple-ios`); see `docs/ios.md`. GitHub runs the full `cargo xtask ci` on every PR
   (`.github/workflows/ci.yml`); run the full one locally before merging branches (below) or when `--quick` can't see
-  the risk. One `ci` runs at a time per machine; others wait their turn (`xtask/src/ci_lock.rs`).
+  the risk. One `ci` runs at a time per machine; others wait their turn (`xtask/src/ci_lock.rs`). In a checkout other
+  sessions edit at the same time, `ci --quick --only <package>[,…]` runs fmt, clippy and the tests of your packages alone
+  (their dirty files don't widen it; nor does a `Cargo.lock` changed only in the working tree, even without `--only`).
 - **Commits:** one task id per commit (`M2.3: local Laplacian highlights/shadows`). Only green states. End messages with the attribution line required by the environment.
 
 ## Assets: icons, images, fonts (ABSOLUTE RULE — never violate)
@@ -229,6 +234,17 @@ of it.
 - Text boxes use `crates/ui-egui/src/widgets/text_field.rs` (`TextField`), not `egui::TextEdit`: it gives every field the
   Cut / Copy / Paste / Select All menu, Esc restoring the text, and reports how an edit ended. Give each a widget id
   that is unique on screen. Older fields still on `TextEdit` move over as they are touched.
+- **Local image builds use Kiri Forge, not Docker's BuildKit** (measured 2026-11-30, `lightbites-server` `lite` image,
+  linux/arm64, one-file edit: Forge 43-47 s vs BuildKit 60-76 s; unchanged rebuild ~0.1 s vs 2-6 s; a cold build is
+  a tie, since cargo dominates). `make build-server` (or `make build-server-lite`; or `kiri build` / `kfg build`)
+  builds the server image natively and loads it into Kiri. `docker build` and `docker buildx build` still run
+  BuildKit here (Kiri's `kiri-build` builder), so don't use them for a build. Pushes and multi-platform release
+  builds (`make push-server`, `tools/release-server.sh`) use `kfg build --platform linux/amd64,linux/arm64 --push` /
+  `-o type=local` (`kiri build` itself hands those outputs to BuildKit; tested 2026-11-30 against a local registry and
+  a throwaway tag: correct manifest list, per-platform base layers, same `linux_<arch>/` output layout). Forge has the
+  same multi-platform base-image bug as BuildKit (`docker-on-kiri` memory note): a base tag in Kiri's local store is
+  used for every platform, and Forge's single-platform builds leave `rust:1-bookworm` / `debian:bookworm-slim` there.
+  The Makefile and `tools/release-server.sh` refuse to build while they are there: `docker rmi` them first.
 - Shell gotcha: `mv`/`cp` are aliased interactive here — use `/bin/mv -f` / `/bin/cp -f`.
 - **Big rebuildable data goes to the Backup drive when it is mounted** (the main drive is small and fills mid-CI):
   `~/bin/ext-storage <subpath> <fallback>` prints `/Volumes/Backup/dev-cache/<subpath>` while the drive is really

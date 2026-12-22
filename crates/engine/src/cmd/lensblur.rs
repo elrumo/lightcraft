@@ -10,9 +10,41 @@ use serde_json::{Value, json};
 use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, has_active, str_param};
 use crate::{Result, Session};
 
-/// Change the active photo's Lens Blur with `f` as one undo step labelled `label`.
 /// The most strokes one Refine brush keeps: every stroke is painted again at each render.
-const MAX_STROKES: usize = 2000;
+pub(super) const MAX_STROKES: usize = 2000;
+
+/// Change the active photo's Lens Blur with `f` as one undo step labelled `label`.
+/// The stroke a brush command `c` was sent: `points` ([[x,y],…] normalized), `size`, `feather`, `flow`, `density`, `autoMask`.
+/// A value that is not a finite number, as an agent can send, takes the default. No pen pressure is recorded.
+pub(super) fn stroke_param(p: &Value, c: &str, erase: bool) -> Result<BrushStroke> {
+    let points: Vec<Point> = p
+        .get("points")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad(c, "missing points"))?
+        .iter()
+        .filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?, q.get(1)?.as_f64()?)))
+        .filter(|q| q.x.is_finite() && q.y.is_finite())
+        .collect();
+    if points.is_empty() {
+        return Err(bad(c, "the stroke has no points"));
+    }
+    let d = BrushStroke::default();
+    let num = |key: &str, def: f64, lo: f64, hi: f64| {
+        let v = f64_or(p, key, def);
+        if v.is_finite() { v.clamp(lo, hi) } else { def }
+    };
+    Ok(BrushStroke {
+        points,
+        size: num("size", d.size, 1e-4, 1.0),
+        feather: num("feather", d.feather, 0.0, 100.0),
+        flow: num("flow", d.flow, 0.0, 100.0),
+        density: num("density", d.density, 0.0, 100.0),
+        erase,
+        auto_mask: bool_or(p, "autoMask", false),
+        pressure: Vec::new(),
+        tilt: Vec::new(),
+    })
+}
 
 fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut LensBlur) -> Result<()>) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
@@ -120,6 +152,22 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(s.depth_backend_status())
             }
         ),
+        cmd!(
+            query "depth.estimatePicture",
+            "Estimate a Picture's Depth",
+            [],
+            None,
+            "{png: base64 PNG or JPEG}: the depth of a picture that is no photo of the library (a frame of a clip a native frontend reads itself), estimated by the model Lens Blur uses → {w, h, data}: nearness over the whole picture, as `lens_blur.depth` stores it. Fails as lensBlur.apply does when the model isn't downloaded",
+            always,
+            |s, p| {
+                const C: &str = "depth.estimatePicture";
+                use base64::Engine as _;
+                let data = str_param(p, "png").ok_or_else(|| bad(C, "missing `png` (a base64 PNG or JPEG)"))?;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| bad(C, format!("`png` isn't base64: {e}")))?;
+                let depth = s.estimate_picture_depth(&bytes).map_err(|e| bad(C, e))?;
+                serde_json::to_value(depth).map_err(|e| bad(C, e.to_string()))
+            }
+        ),
         cmd!(query "depth.backend", "What Estimates Depth", [], None, "{} → {choice: auto|cpu|gpu, using: cpu|gpu|null (what runs now; null until the model loads), size: small|base|large, sizesInstalled: [small|base|large], cpuInstalled (the chosen size is downloaded), gpuInstalled, gpuAvailable}", always, |s, _| Ok(s.depth_backend_status())),
         cmd!(
             "lensBlur.estimate",
@@ -197,35 +245,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 const C: &str = "lensBlur.brushStroke";
                 let mode = str_param(p, "mode").ok_or_else(|| bad(C, "missing `mode` (focus|blur|erase)"))?.to_string();
-                let points: Vec<Point> = p
-                    .get("points")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| bad(C, "missing points"))?
-                    .iter()
-                    .filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?, q.get(1)?.as_f64()?)))
-                    .filter(|q| q.x.is_finite() && q.y.is_finite())
-                    .collect();
-                if points.is_empty() {
-                    return Err(bad(C, "the stroke has no points"));
-                }
-                let d = BrushStroke::default();
-                // (a value that is not a finite number, as an agent can send, takes the default)
-                let num = |key: &str, def: f64, lo: f64, hi: f64| {
-                    let v = f64_or(p, key, def);
-                    if v.is_finite() { v.clamp(lo, hi) } else { def }
-                };
-                let stroke = BrushStroke {
-                    points,
-                    size: num("size", d.size, 1e-4, 1.0),
-                    feather: num("feather", d.feather, 0.0, 100.0),
-                    flow: num("flow", d.flow, 0.0, 100.0),
-                    density: num("density", d.density, 0.0, 100.0),
-                    erase: mode == "erase",
-                    auto_mask: bool_or(p, "autoMask", false),
-                    // (Lens Blur's Refine brush records no pen pressure)
-                    pressure: Vec::new(),
-                    tilt: Vec::new(),
-                };
+                let stroke = stroke_param(p, C, mode == "erase")?;
                 let label = match mode.as_str() {
                     "focus" => "Focus Brush",
                     "blur" => "Blur Brush",

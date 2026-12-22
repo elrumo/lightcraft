@@ -1072,7 +1072,7 @@ fn the_models_see_the_photo_without_the_camera_matching_look() {
         d.profile.id = if camera { CAMERA } else { "lc.color" }.into();
         s.set_develop(id, d.clone(), "profile").unwrap();
         let job = s.erase_job_with(id, &d, 0, crate::erase::Brush::Net(std::sync::Arc::new(Unused))).unwrap();
-        let canvas = s.expand_canvas(id, 256).unwrap();
+        let canvas = s.expand_canvas(id, 256, false).unwrap();
         seen.push((job.input().image.data.clone(), canvas.png));
     }
     assert!(seen[0].0 == seen[1].0, "AI Remove's model sees the same picture with Camera Matching and without");

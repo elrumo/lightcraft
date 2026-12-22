@@ -332,6 +332,14 @@ pub struct ExpandFill {
     /// The model that painted it: `migan`, `lama` or `classic` (texture synthesized from the
     /// photo, no model).
     pub model: String,
+    /// Whether `fill`'s pixels are stored without the lens's vignetting correction (the gain the resample puts on the
+    /// photo, `Warp::gain`): a render multiplies them by the gain at the photo's nearest edge, so they meet the photo in
+    /// the correction it has then. A raw whose vignetting is measured from its pixels (a CR3) can be measured otherwise
+    /// in another session, and the Vignetting slider can move after Generate: a fill stored in the light it was painted
+    /// in met the photo with a step that grew toward the corners (2026-12-14). `false` (not written): fills made before,
+    /// drawn as they are.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ungained: bool,
 }
 
 /// Largest side of a stored [`DepthMap`] (hostile input caps the allocation; the app stores at

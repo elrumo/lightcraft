@@ -58,11 +58,20 @@ pub(crate) fn decode_with_fallback(bytes: &[u8], opts: &DecodeOptions, fallback:
     let raw = decode_via_craft_codecs(bytes, opts)?;
     // A raw container may carry the colour declaration of an otherwise untagged preview.
     // Apply it before linearization/resizing; existing JPEG metadata always wins.
-    let hint = fallback
-        .filter(|_| m.icc.is_none() && !m.icc_invalid && m.exif.is_none())
-        .map(|space| crate::SourceSpace::named(space, crate::SpaceOrigin::Container));
+    let hint = fallback.filter(|_| untagged(&m)).map(|space| crate::SourceSpace::named(space, crate::SpaceOrigin::Container));
     let meta = Meta { icc: m.icc, icc_invalid: m.icc_invalid, exif: m.exif, xmp: m.xmp, hint, ..Default::default() };
     finish(F, raw, meta, (m.width, m.height), opts)
+}
+
+/// Whether `m` declares no colour space of its own (no ICC profile, valid or not, and no EXIF), so the raw container's
+/// declaration applies to it ([`decode_with_fallback`]).
+fn untagged(m: &Markers) -> bool {
+    m.icc.is_none() && !m.icc_invalid && m.exif.is_none()
+}
+
+/// [`crate::jpeg_takes_container_space`].
+pub(crate) fn takes_container_space(bytes: &[u8]) -> bool {
+    parse_markers(&without_sef_trailer(bytes)).is_some_and(|m| m.components > 0 && untagged(&m))
 }
 
 fn decode_via_craft_codecs(bytes: &[u8], budget: &DecodeOptions) -> Result<Raw> {
@@ -287,6 +296,12 @@ mod tests {
             assert_eq!(with.orientation, expected.orientation);
         }
         assert!(crate::decode_jpeg_with_fallback(b"bad JPEG", DecodeOptions::default(), NamedSpace::AdobeRgb).is_err());
+        // what a frontend decoding the JPEG itself is told: the container's space applies to the untagged one only
+        assert!(crate::jpeg_takes_container_space(&untagged));
+        for bytes in [tagged, encode(Some(&srgb), None), encode(None, Some(&exif)), encode(Some(b"bad ICC"), None)] {
+            assert!(!crate::jpeg_takes_container_space(&bytes));
+        }
+        assert!(!crate::jpeg_takes_container_space(b"bad JPEG"));
     }
 
     fn app2_icc(sequence: u8, total: u8, data: &[u8]) -> Vec<u8> {

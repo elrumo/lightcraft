@@ -1458,7 +1458,8 @@ fn watermark_params_are_validated() {
 }
 
 /// A batch with `lanes` photos in flight into a fake folder `out` (nothing exists there):
-/// results, writes (path, bytes) and progress calls; `progress` returns false at `cancel_at`.
+/// results, writes (path, bytes) and progress calls (with the photos that had failed by then); `progress` returns
+/// false at `cancel_at`.
 #[allow(clippy::type_complexity)]
 fn lanes_batch(
     s: &mut crate::Session,
@@ -1467,7 +1468,7 @@ fn lanes_batch(
     lanes: usize,
     stop_on_error: bool,
     cancel_at: usize,
-) -> (Result<Vec<serde_json::Value>, String>, Vec<(String, Vec<u8>)>, Vec<(usize, String)>) {
+) -> (Result<Vec<serde_json::Value>, String>, Vec<(String, Vec<u8>)>, Vec<(usize, String, Vec<u64>)>) {
     let items = prepare_batch(s, ids, o).unwrap();
     let to = Destination { dir: "out".into(), exact: None };
     let mut written = Vec::new();
@@ -1476,8 +1477,9 @@ fn lanes_batch(
         Ok(())
     };
     let mut seen = Vec::new();
-    let mut progress = |i: usize, name: &str| {
-        seen.push((i, name.to_string()));
+    let mut progress = |i: usize, name: &str, placed: &[serde_json::Value]| {
+        let failed = placed.iter().filter(|f| f.get("error").is_some()).filter_map(|f| f["photo"].as_u64()).collect();
+        seen.push((i, name.to_string(), failed));
         i < cancel_at
     };
     let files = run_batch_with(items, &mut Placer::new(o, &to, &mut write, &|_| false, stop_on_error), &mut progress, lanes);
@@ -1570,7 +1572,7 @@ fn a_panic_in_progress_does_not_hang_the_lanes() {
         let to = Destination { dir: "out".into(), exact: None };
         let mut write = |_: &str, _: &[u8]| Ok(());
         let mut calls = 0;
-        let mut progress = |_: usize, _: &str| {
+        let mut progress = |_: usize, _: &str, _: &[serde_json::Value]| {
             calls += 1;
             assert!(calls < 2, "progress panics on its second call");
             true
@@ -1626,7 +1628,7 @@ fn a_ready_picture_does_not_wait_for_an_earlier_one() {
         written.push((p.to_string(), b.to_vec()));
         Ok(())
     };
-    let files = run_batch_with(items, &mut Placer::new(&o, &to, &mut write, &|_| false, true), &mut |_, _| true, 2).unwrap();
+    let files = run_batch_with(items, &mut Placer::new(&o, &to, &mut write, &|_| false, true), &mut |_, _, _| true, 2).unwrap();
     assert!(host.join().unwrap(), "the later photos were started before the first pictures came");
     assert_eq!(files.len(), 4);
     let paths = |w: &[(String, Vec<u8>)]| w.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
@@ -1648,9 +1650,12 @@ fn side_by_side_batches_report_failures_in_order() {
     s.catalog.apply(Op::AddPhoto { photo: Box::new(gone) }).unwrap();
     ids.insert(1, PhotoId(9_496));
     let o = ExportOptions::from_json(&json!({"format": "jpeg", "width": 40}));
-    let (files, written, _) = lanes_batch(&mut s, &ids, &o, 3, false, usize::MAX);
+    let (files, written, seen) = lanes_batch(&mut s, &ids, &o, 3, false, usize::MAX);
     let files = files.unwrap();
     assert_eq!(files.len(), 4);
+    // (card #660: the failure is known as the batch goes on, from the next photo's turn, not only at its end)
+    let failed: Vec<_> = seen.iter().map(|(i, _, f)| (*i, f.clone())).collect();
+    assert_eq!(failed, [(0, vec![]), (1, vec![]), (2, vec![9_496]), (3, vec![9_496])], "{seen:?}");
     assert_eq!((files[1]["photo"].as_u64(), files[1]["file"].as_str()), (Some(9_496), Some("gone.jpg")), "{files:?}");
     assert!(files[1]["error"].is_string());
     assert!([0, 2, 3].iter().all(|&i| files[i]["path"].is_string()), "{files:?}");
@@ -1700,11 +1705,11 @@ fn a_big_raw_on_a_phone_is_refused_with_advice_that_can_help() {
     // 3000 px: in bands it needs about 1 GB (the original in half floats), binned more, but a smaller size fits: say how big
     s.set_export_limit(Some(900 << 20));
     let e = prepare_export(&mut s, id, &at(3000.0), 1).err().unwrap();
-    assert!(e.contains("Export up to") && e.contains("px on the long edge") && e.contains("sync server"), "{e}");
+    assert!(e.contains("Export at") && e.contains("px or less on the long edge") && e.contains("sync server"), "{e}");
     // 100 MB: even the sensor's samples do not fit, whatever the size: no advice that cannot help
     s.set_export_limit(Some(100 << 20));
     let e = prepare_export(&mut s, id, &at(1024.0), 1).err().unwrap();
-    assert!(e.contains("42 MP") && e.contains("at any size") && !e.contains("Export up to") && e.contains("sync server"), "{e}");
+    assert!(e.contains("42 MP") && e.contains("at any size") && !e.contains("Export at") && e.contains("sync server"), "{e}");
 }
 
 // A photo a frontend draws itself (`hostPixels`) is only encoded by the export: the memory check for this device's own render does not refuse it, and once
@@ -1730,7 +1735,7 @@ fn a_photo_a_frontend_draws_is_not_refused_for_this_devices_render() {
     s.set_export_limit(Some(900 << 20));
     assert!(prepare_batch(&mut s, &[one], &o).is_err(), "the export's own render does not fit");
     let e = prepare_batch_hosted(&mut s, &[one, two], &o, &[one]).err().unwrap();
-    assert!(e.contains("_DSC9467") && e.contains("Export up to"), "the photo the frontend does not draw is still refused: {e}");
+    assert!(e.contains("_DSC9467") && e.contains("Export at"), "the photo the frontend does not draw is still refused: {e}");
     let mut items = prepare_batch_hosted(&mut s, &[one], &o, &[one]).unwrap();
     assert!(!items[0].is_hosted(), "not hosted before the frontend's picture is offered");
     assert!(items[0].weight < 300 << 20, "weighs its encode, not a render ({} MB)", items[0].weight >> 20);
@@ -1742,6 +1747,13 @@ fn a_photo_a_frontend_draws_is_not_refused_for_this_devices_render() {
     );
     assert!(items[0].with_host_pixels(HostPixels { source: PixelSource::File("/nowhere/p.rgba".into()), width: w, height: h, depth: 8, space }));
     assert!(items[0].is_hosted());
+    // its picture does not come (the file is not there): refused for this device's render, with the largest long edge that fits, the one the
+    // refusal of the photo not drawn names (card #672: the app's error offers to export at it)
+    let edge = |e: &str| e.split("Export at ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse::<usize>().ok());
+    let refused = items.pop().unwrap().run().err().unwrap();
+    assert!(refused.contains("the app did not draw it") && refused.contains("px or less on the long edge"), "{refused}");
+    let at = edge(&refused).unwrap();
+    assert!(at > 0 && at < 3000 && Some(at) == edge(&e), "{refused} / {e}");
 }
 
 // `export.plan` tells a frontend with a renderer of its own what the export will write: the colour space and the bit depth the files are written with, and

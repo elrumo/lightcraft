@@ -122,6 +122,10 @@ fn video_frame_returns_the_picture_at_a_time_or_writes_it() {
     let path = dir.join("poster.jpg");
     let r = s.execute("video.frame", &json!({"id": clip.0, "maxEdge": 64, "path": path.to_string_lossy()})).unwrap();
     assert_eq!(r["path"], json!(path.to_string_lossy()), "{r}");
+    // (and says where in the clip it is, so a frontend drawing the clip paused shows the same picture)
+    let at = r["time"].as_f64().unwrap();
+    assert!((0.0..2.0).contains(&at), "{r}");
+    assert_eq!(early["time"], json!(0.0));
     let jpg = lightcraft_codecs::decode(&std::fs::read(&path).unwrap(), Default::default()).unwrap();
     assert!(jpg.width <= 128 && jpg.width >= 64, "{}", jpg.width);
     // bad parameters are errors
@@ -247,9 +251,14 @@ fn a_trim_and_a_poster_frame_survive_a_reopen_and_a_peers_older_data() {
     let mut d = lightcraft_develop::DevelopSettings::default();
     // settings without a clip's edits write nothing for them (so every older settings hash stays)
     assert!(!serde_json::to_string(&d).unwrap().contains("video"));
-    d.video = Some(lightcraft_develop::VideoEdit { trim_start: Some(1.0), trim_end: None, cover: Some(2.5) });
+    d.video = Some(lightcraft_develop::VideoEdit { trim_start: Some(1.0), trim_end: None, cover: Some(2.5), ..Default::default() });
     let json = serde_json::to_string(&d).unwrap();
     assert!(json.contains(r#""video":{"trim_start":1.0,"cover":2.5}"#), "{json}");
+    assert_eq!(serde_json::from_str::<lightcraft_develop::DevelopSettings>(&json).unwrap(), d);
+    // a muted clip says so; an unmuted one writes nothing for it
+    d.video = Some(lightcraft_develop::VideoEdit { muted: true, ..Default::default() });
+    let json = serde_json::to_string(&d).unwrap();
+    assert!(json.contains(r#""video":{"muted":true}"#), "{json}");
     assert_eq!(serde_json::from_str::<lightcraft_develop::DevelopSettings>(&json).unwrap(), d);
     // older data has no such field
     let older = serde_json::to_string(&lightcraft_develop::DevelopSettings::default()).unwrap();
@@ -260,6 +269,123 @@ fn clip_mean_red(path: &std::path::Path, t: f64) -> f32 {
     let c = lightcraft_video::Clip::open_path(path).unwrap();
     let img = c.frame_at(t, 64).unwrap();
     img.data.iter().map(|p| p[0]).sum::<f32>() / img.data.len() as f32
+}
+
+#[test]
+fn a_clip_is_muted_in_one_undo_step_and_exported_without_sound() {
+    let (mut s, clip, still, dir) = with_clip("mute");
+    let muted = |s: &mut Session| s.execute("video.source", &json!({"id": clip.0})).unwrap()["muted"].as_bool();
+    assert_eq!(muted(&mut s), Some(false));
+    let r = s.execute("video.setMuted", &json!({"id": clip.0, "muted": true})).unwrap();
+    assert_eq!((r["muted"].as_bool(), r["changed"].as_bool()), (Some(true), Some(true)), "{r}");
+    assert_eq!(muted(&mut s), Some(true));
+    assert_eq!(s.execute("video.info", &json!({"id": clip.0})).unwrap()["muted"].as_bool(), Some(true));
+    assert!(s.catalog.photo(clip).unwrap().is_edited());
+    assert_eq!(s.catalog.photo(clip).unwrap().history.last().map(|h| h.label.as_str()), Some("Mute Video"));
+    // the same again changes nothing and adds no step
+    let steps = s.undo.len();
+    let r = s.execute("video.setMuted", &json!({"id": clip.0, "muted": true})).unwrap();
+    assert_eq!((r["changed"].as_bool(), s.undo.len()), (Some(false), steps), "{r}");
+    // muted with a trim: both stay, and the export writes no sound
+    s.execute("video.setTrim", &json!({"id": clip.0, "start": 0.5})).unwrap();
+    let out = dir.join("muted.mp4");
+    let r = s.execute("video.export", &json!({"id": clip.0, "path": out.to_string_lossy(), "wait": true})).unwrap();
+    assert_eq!(r["audio"].as_bool(), Some(false), "{r}");
+    // undone, then unmuted: nothing of it is left, so the clip is not edited
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("video.setMuted", &json!({"id": clip.0, "muted": false})).unwrap();
+    assert_eq!(muted(&mut s), Some(false));
+    assert!(s.develop_of(clip).unwrap().video.is_none());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(muted(&mut s), Some(true));
+    // refused: no value, not a clip
+    for bad in [json!({"id": clip.0}), json!({"id": clip.0, "muted": "yes"}), json!({"id": still.0, "muted": true})] {
+        assert!(s.execute("video.setMuted", &bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn speed_volume_and_frame_rate_are_undoable_edits_the_export_honours() {
+    let dir = folder("timing");
+    std::fs::write(dir.join("IMG_1.MP4"), lightcraft_video::testdata::clip_with_sound(20, 10, 2)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let clip = s.catalog.photos().find(|p| p.kind == MediaKind::Video).map(|p| p.id).unwrap();
+    let source = |s: &mut Session| s.execute("video.source", &json!({"id": clip.0})).unwrap();
+    let export = |s: &mut Session, name: &str| {
+        let out = dir.join(name);
+        s.execute("video.export", &json!({"id": clip.0, "path": out.to_string_lossy(), "wait": true})).unwrap()
+    };
+    let r = source(&mut s);
+    assert_eq!(
+        (r["speed"].as_f64(), r["volume"].as_f64(), r["fps"].is_null(), r["smooth"].as_bool(), r["motionBlur"].as_bool()),
+        (Some(1.0), Some(1.0), true, Some(false), Some(false)),
+        "{r}"
+    );
+    let plain = export(&mut s, "plain.mp4");
+    assert_eq!(plain["audio"].as_bool(), Some(true));
+    let whole = plain["seconds"].as_f64().unwrap();
+    // twice as fast: one undo step; half as long, every other picture on the clip's own grid, no sound (it is copied: it can't be retimed)
+    let r = s.execute("video.setSpeed", &json!({"id": clip.0, "speed": 2.0, "smooth": true})).unwrap();
+    assert_eq!((r["speed"].as_f64(), r["smooth"].as_bool(), r["changed"].as_bool()), (Some(2.0), Some(true), Some(true)), "{r}");
+    assert_eq!(s.catalog.photo(clip).unwrap().history.last().map(|h| h.label.as_str()), Some("Video Speed"));
+    let json = serde_json::to_string(&*s.develop_of(clip).unwrap()).unwrap();
+    assert!(json.contains(r#""video":{"speed":2.0,"smooth":true}"#), "{json}");
+    let r = export(&mut s, "fast.mp4");
+    assert_eq!((r["frames"].as_u64(), r["audio"].as_bool()), (Some(10), Some(false)), "{r}");
+    assert!(r["seconds"].as_f64().is_some_and(|d| (d - whole / 2.0).abs() < 1e-9), "{r} {plain}");
+    let info = lightcraft_video::probe_path(&dir.join("fast.mp4")).unwrap();
+    assert!((info.duration - 1.0).abs() < 0.11, "{}", info.duration);
+    // undone: as recorded again, nothing of it left
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(source(&mut s)["speed"].as_f64(), Some(1.0));
+    assert!(s.develop_of(clip).unwrap().video.is_none());
+    // a volume slider's steps are one undo step; the sound is still copied as recorded (this encoder can't level it), and none at 0
+    let steps = s.undo.len();
+    for v in [0.8, 0.6, 0.5] {
+        s.execute("video.setVolume", &json!({"id": clip.0, "volume": v})).unwrap();
+    }
+    assert_eq!((s.undo.len(), source(&mut s)["volume"].as_f64()), (steps + 1, Some(0.5)));
+    assert_eq!(export(&mut s, "half.mp4")["audio"].as_bool(), Some(true));
+    s.execute("video.setVolume", &json!({"id": clip.0, "volume": 0})).unwrap();
+    assert_eq!(export(&mut s, "silent.mp4")["audio"].as_bool(), Some(false));
+    // muted keeps the level it had
+    s.execute("video.setVolume", &json!({"id": clip.0, "volume": 0.5})).unwrap();
+    s.execute("video.setMuted", &json!({"id": clip.0, "muted": true})).unwrap();
+    s.execute("video.setMuted", &json!({"id": clip.0, "muted": false})).unwrap();
+    assert_eq!(source(&mut s)["volume"].as_f64(), Some(0.5));
+    // a film's cadence: 5 pictures a second from the clip's 10, each held twice as long, the sound as it was
+    s.execute("video.setVolume", &json!({"id": clip.0, "volume": null})).unwrap();
+    let r = s.execute("video.setFrameRate", &json!({"id": clip.0, "fps": 5, "motionBlur": true})).unwrap();
+    assert_eq!((r["fps"].as_f64(), r["motionBlur"].as_bool(), r["changed"].as_bool()), (Some(5.0), Some(true), Some(true)), "{r}");
+    let r = export(&mut s, "cadence.mp4");
+    assert_eq!((r["frames"].as_u64(), r["fps"].as_f64(), r["audio"].as_bool()), (Some(10), Some(5.0), Some(true)), "{r}");
+    let info = lightcraft_video::probe_path(&dir.join("cadence.mp4")).unwrap();
+    assert!((info.duration - 2.0).abs() < 0.21, "{}", info.duration);
+    // the same again changes nothing; only `motionBlur` leaves the rate as it is
+    let steps = s.undo.len();
+    assert_eq!(s.execute("video.setFrameRate", &json!({"id": clip.0, "fps": 5})).unwrap()["changed"].as_bool(), Some(false));
+    assert_eq!(s.undo.len(), steps);
+    s.execute("video.setFrameRate", &json!({"id": clip.0, "motionBlur": false})).unwrap();
+    assert_eq!(source(&mut s)["fps"].as_f64(), Some(5.0));
+    s.execute("video.setFrameRate", &json!({"id": clip.0, "fps": null})).unwrap();
+    assert!(s.develop_of(clip).unwrap().video.is_none());
+    // refused: out of range, not a number, nothing asked, no such clip
+    let none = PhotoId(u64::MAX);
+    for (c, bad) in [
+        ("video.setSpeed", json!({"id": clip.0, "speed": 8})),
+        ("video.setSpeed", json!({"id": clip.0, "speed": "fast"})),
+        ("video.setSpeed", json!({"id": clip.0, "smooth": "yes"})),
+        ("video.setSpeed", json!({"id": clip.0})),
+        ("video.setVolume", json!({"id": clip.0, "volume": 2})),
+        ("video.setVolume", json!({"id": clip.0})),
+        ("video.setFrameRate", json!({"id": clip.0, "fps": 0})),
+        ("video.setFrameRate", json!({"id": clip.0, "motionBlur": 1})),
+        ("video.setFrameRate", json!({"id": clip.0})),
+        ("video.setSpeed", json!({"id": none.0, "speed": 2})),
+    ] {
+        assert!(s.execute(c, &bad).is_err(), "{c} {bad}");
+    }
 }
 
 #[test]
@@ -340,4 +466,111 @@ fn a_frame_can_be_asked_for_with_the_edits() {
     s.execute("video.setCover", &json!({"id": clip.0, "time": 1.9})).unwrap();
     let cover = red(&s.execute("video.frame", &json!({"id": clip.0})).unwrap());
     assert!(cover > red(&s.execute("video.frame", &json!({"id": clip.0, "time": 0.0})).unwrap()) + 20.0);
+}
+
+#[test]
+fn stabilize_and_denoise_are_clip_edits_of_one_undo_step_per_drag() {
+    let (mut s, clip, still, _dir) = with_clip("process");
+    let source = |s: &mut Session| s.execute("video.source", &json!({"id": clip.0})).unwrap();
+    let r = source(&mut s);
+    assert_eq!((r["stabilize"].as_f64(), r["denoise"].as_f64()), (Some(0.0), Some(0.0)), "{r}");
+    // a slider's steps are one undo step, kept in the clip's own edits
+    let steps = s.undo.len();
+    for v in [10, 30, 45] {
+        s.execute("video.setStabilize", &json!({"id": clip.0, "strength": v})).unwrap();
+    }
+    let r = s.execute("video.setDenoise", &json!({"id": clip.0, "strength": 60})).unwrap();
+    assert_eq!((r["strength"].as_f64(), r["changed"].as_bool()), (Some(60.0), Some(true)), "{r}");
+    assert_eq!(s.undo.len(), steps + 2);
+    let r = source(&mut s);
+    assert_eq!((r["stabilize"].as_f64(), r["denoise"].as_f64()), (Some(45.0), Some(60.0)), "{r}");
+    let json = serde_json::to_string(&*s.develop_of(clip).unwrap()).unwrap();
+    assert!(json.contains(r#""video":{"stabilize":45.0,"denoise":60.0}"#), "{json}");
+    assert_eq!(s.catalog.photo(clip).unwrap().history.last().map(|h| h.label.as_str()), Some("Video Noise Reduction"));
+    // the same again changes nothing; 0 or null takes it out, and with nothing else the clip has no edits of its own
+    assert_eq!(s.execute("video.setDenoise", &json!({"id": clip.0, "strength": 60})).unwrap()["changed"].as_bool(), Some(false));
+    s.execute("video.setStabilize", &json!({"id": clip.0, "strength": 0})).unwrap();
+    s.execute("video.setDenoise", &json!({"id": clip.0, "strength": null})).unwrap();
+    assert!(s.develop_of(clip).unwrap().video.is_none());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(source(&mut s)["denoise"].as_f64(), Some(60.0));
+    // refused: out of range, not a number, nothing asked, not a clip
+    for (c, bad) in [
+        ("video.setStabilize", json!({"id": clip.0, "strength": 101})),
+        ("video.setStabilize", json!({"id": clip.0, "strength": -1})),
+        ("video.setDenoise", json!({"id": clip.0, "strength": "max"})),
+        ("video.setDenoise", json!({"id": clip.0})),
+        ("video.setStabilize", json!({"id": still.0, "strength": 50})),
+    ] {
+        assert!(s.execute(c, &bad).is_err(), "{c} {bad}");
+    }
+}
+
+// This engine's export can't steady a clip or filter its noise over time (a native frontend's work, which measures the camera's
+// motion): `video.info` and the export's answer say which of the clip's edits it leaves out (HB-809)
+#[test]
+fn the_export_and_video_info_name_the_edits_the_export_leaves_out() {
+    let (mut s, clip, _still, dir) = with_clip("not-applied");
+    let info = |s: &mut Session| s.execute("video.info", &json!({"id": clip.0})).unwrap()["notApplied"].clone();
+    assert_eq!(info(&mut s), json!([]));
+    s.execute("video.setStabilize", &json!({"id": clip.0, "strength": 40})).unwrap();
+    assert_eq!(info(&mut s), json!(["stabilize"]));
+    s.execute("video.setDenoise", &json!({"id": clip.0, "strength": 25})).unwrap();
+    assert_eq!(info(&mut s), json!(["stabilize", "denoise"]));
+    let out = dir.join("steadied.mp4");
+    let r = s.execute("video.export", &json!({"id": clip.0, "path": out.to_string_lossy(), "wait": true})).unwrap();
+    assert_eq!(r["notApplied"], json!(["stabilize", "denoise"]), "{r}");
+    assert!(out.is_file());
+    // written as recorded (no edits asked for): nothing is left out
+    let plain = dir.join("plain.mp4");
+    let r = s.execute("video.export", &json!({"id": clip.0, "path": plain.to_string_lossy(), "edits": false, "wait": true})).unwrap();
+    assert_eq!(r["notApplied"], json!([]), "{r}");
+    // in the background, the answer that starts it says so too
+    let r = s.execute("video.export", &json!({"id": clip.0, "path": dir.join("later.mp4").to_string_lossy()})).unwrap();
+    assert_eq!(r["notApplied"], json!(["stabilize", "denoise"]), "{r}");
+    let t0 = std::time::Instant::now();
+    while s.execute("video.exportStatus", &json!({})).unwrap()["running"].as_bool() == Some(true) {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(60), "the export never ended");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_clip_film_preset_gives_a_clip_its_frame_rate_and_a_photo_only_its_film() {
+    let (mut s, clip, still, _dir) = with_clip("clip-film-preset");
+    s.execute("preset.apply", &json!({"id": "lc.clip-holiday-reel", "ids": [clip.0, still.0]})).unwrap();
+    let (c, p) = (s.develop_of(clip).unwrap(), s.develop_of(still).unwrap());
+    assert_eq!(c.video.and_then(|v| v.fps), Some(18.0), "Super 8 at 18 pictures a second");
+    assert!(p.video.is_none(), "a photo is given no clip edits");
+    for d in [&c, &p] {
+        assert!(d.film.layers.iter().any(|l| l.kind == lightcraft_develop::FilmKind::Gauge8));
+    }
+}
+
+#[test]
+fn a_clips_own_film_kinds_are_drawn_on_its_pictures_and_go_on_clips_only() {
+    use base64::Engine as _;
+    let (mut s, clip, still, dir) = with_clip("clip-kinds");
+    // a clip's kinds go on a clip, never on a photo (where they would draw nothing)
+    s.selection = crate::Selection::single(still);
+    let e = s.execute("film.add", &json!({"kind": "letterbox"})).unwrap_err().to_string();
+    assert!(e.contains("not a clip"), "{e}");
+    s.selection = crate::Selection::single(clip);
+    s.execute("film.add", &json!({"kind": "letterbox"})).unwrap();
+    // a picture as an export shows it: 2.39:1 bars over the 4:3 clip (its top and bottom 22 % each), at any size it is asked
+    let r = s.execute("video.frame", &json!({"id": clip.0, "time": 1.0, "edits": true})).unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(r["png"].as_str().unwrap()).unwrap();
+    let img = lightcraft_codecs::decode(&bytes, Default::default()).unwrap().to_srgb8();
+    let row = |y: usize| (0..img.width).map(|x| f64::from(img.get(x, y)[1])).sum::<f64>() / img.width as f64;
+    let at = |f: usize| img.height * f / 96;
+    assert!(row(at(2)) < 2.0 && row(at(93)) < 2.0 && row(at(48)) > 40.0, "{} {} {}", row(at(2)), row(at(93)), row(at(48)));
+    // and every picture of the export
+    let out = dir.join("boxed.mp4");
+    s.execute("video.export", &json!({"id": clip.0, "path": out.to_string_lossy(), "wait": true})).unwrap();
+    let c = lightcraft_video::Clip::open_path(&out).unwrap();
+    for t in [0.5, 1.4] {
+        let f = c.frame_at(t, 128).unwrap();
+        let row = |y: usize| (0..f.width).map(|x| f.get(x, y)[1]).sum::<f32>() / f.width as f32;
+        assert!(row(3) < 0.003 && row(48) > 0.01, "{t}: {} {}", row(3), row(48));
+    }
 }

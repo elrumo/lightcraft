@@ -598,3 +598,91 @@ fn a_stack_of_groups_from_a_file_is_made_whole() {
     assert_eq!(same, flat);
     assert_eq!(serde_json::to_value(&flat[0]).unwrap().get("group"), None, "a layer outside a group keeps its JSON");
 }
+
+/// Given an album holding two of the photos, when a double exposure is made from them and a third photo outside it with
+/// the album named, then the copy is in the album right after the base, and one undo takes it all away.
+#[test]
+fn a_double_exposure_goes_into_the_album_shown() {
+    let mut s = Session::with_demo();
+    let ids: Vec<u64> = s.visible_cloned().iter().map(|p| p.0).take(3).collect();
+    let album = s.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": [ids[1], ids[2]]})).unwrap();
+    // (the base is outside the album: the copy goes in at its end)
+    let r = s.execute("photo.doubleExposure", &json!({"ids": ids, "base": ids[0], "album": album})).unwrap();
+    let copy = r["id"].as_u64().unwrap();
+    let in_album = |s: &Session| s.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos.iter().map(|p| p.0).collect::<Vec<_>>();
+    assert_eq!(in_album(&s), [ids[1], ids[2], copy]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(PhotoId(copy)).is_none(), "one undo step");
+    assert_eq!(in_album(&s), [ids[1], ids[2]]);
+    // (the base in it: right after the base)
+    let r = s.execute("photo.doubleExposure", &json!({"ids": ids, "base": ids[1], "album": album})).unwrap();
+    let copy = r["id"].as_u64().unwrap();
+    assert_eq!(in_album(&s), [ids[1], copy, ids[2]]);
+    assert!(s.execute("photo.doubleExposure", &json!({"ids": ids, "album": 999_999})).is_err(), "an album that is not there");
+}
+
+/// Given a double exposure, a linked layer follows its photo's edits; once it has edits of its own, an edit of the photo
+/// no longer reaches it, `layer.develop` changes it (and the base with `base`) and never the photo in the library, and
+/// `own: false` links it again.
+#[test]
+fn a_layer_follows_its_photo_or_has_edits_of_its_own() {
+    let mut s = Session::with_demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).take(3).collect();
+    let (base, others) = (ids[0], [ids[1], ids[2]]);
+    let r = s.execute("photo.doubleExposure", &json!({"ids": [base.0, others[0].0, others[1].0], "base": base.0})).unwrap();
+    let copy = PhotoId(r["id"].as_u64().unwrap());
+    let shown = |s: &mut Session| s.render_now(copy, 64, 64).unwrap().image.data;
+    let layer_exposure = |s: &Session, i: usize| s.develop_of(copy).unwrap().exposure_layers[i].edits.as_ref().map(|e| e.light.exposure);
+
+    // linked: an edit of the layer's photo shows in the double exposure
+    let before = shown(&mut s);
+    s.execute("develop.set", &json!({"ids": [others[0].0], "control": "light.exposure", "value": -2.0})).unwrap();
+    let darker = shown(&mut s);
+    assert_ne!(before, darker, "a linked layer follows its photo");
+
+    // its own edits start from the photo's as they are, and the photo's next edit does not reach it
+    s.selection = crate::Selection::single(copy);
+    s.execute("layer.edits", &json!({"layer": 0, "own": true})).unwrap();
+    assert_eq!(layer_exposure(&s, 0), Some(-2.0));
+    s.execute("develop.set", &json!({"ids": [others[0].0], "control": "light.exposure", "value": 1.0})).unwrap();
+    assert_eq!(shown(&mut s), darker, "a layer with its own edits keeps them");
+
+    // one slider for every layer and the base alike; the photos in the library stay as they were
+    s.execute("layer.develop", &json!({"all": true, "base": true, "control": "light.exposure", "value": 0.5})).unwrap();
+    assert_eq!((layer_exposure(&s, 0), layer_exposure(&s, 1)), (Some(0.5), Some(0.5)));
+    assert_eq!(s.develop_of(copy).unwrap().light.exposure, 0.5);
+    assert_eq!(s.develop_of(others[0]).unwrap().light.exposure, 1.0);
+    assert_eq!(s.develop_of(others[1]).unwrap().light.exposure, 0.0);
+    // one at a time
+    s.execute("layer.develop", &json!({"layer": 1, "control": "light.exposure", "value": -1.0})).unwrap();
+    assert_eq!((layer_exposure(&s, 0), layer_exposure(&s, 1)), (Some(0.5), Some(-1.0)));
+    // the base's edits as the layers' own
+    s.execute("layer.develop", &json!({"base": true, "control": "light.contrast", "value": 40})).unwrap();
+    s.execute("layer.edits", &json!({"all": true, "own": true, "from": "base"})).unwrap();
+    assert_eq!(s.develop_of(copy).unwrap().exposure_layers[1].edits.as_ref().map(|e| e.light.contrast), Some(40.0));
+    let listed = s.execute("layer.list", &json!({})).unwrap();
+    assert_eq!(listed["layers"][1]["own"], true);
+    // the sliders of a layer: its own edits; of a linked one, its photo's
+    let value = |s: &mut Session, p: serde_json::Value, id: &str| {
+        let list = s.execute("develop.controls", &p).unwrap();
+        list.as_array().unwrap().iter().find(|c| c["id"] == id).unwrap()["value"].as_f64().unwrap()
+    };
+    assert_eq!(value(&mut s, json!({"layer": 1}), "light.contrast"), 40.0);
+    assert!(s.execute("develop.controls", &json!({"layer": 7})).is_err());
+
+    // linked again: the photo's edits show
+    s.execute("layer.edits", &json!({"all": true, "own": false})).unwrap();
+    assert_eq!(layer_exposure(&s, 0), None);
+    assert!(s.develop_of(copy).unwrap().exposure_layers.iter().all(|l| l.edits.is_none()));
+    assert_eq!(value(&mut s, json!({"layer": 0}), "light.exposure"), 1.0);
+
+    // bad calls are errors, never a panic
+    for bad in [json!({"own": true}), json!({"layer": 9, "own": true}), json!({"layer": 0, "own": 1}), json!({"layer": 0, "own": true, "from": "x"})]
+    {
+        assert!(s.execute("layer.edits", &bad).is_err(), "{bad}");
+    }
+    for bad in [json!({"control": "light.exposure", "value": 1}), json!({"all": true, "control": "nope", "value": 1}), json!({"all": true})] {
+        assert!(s.execute("layer.develop", &bad).is_err(), "{bad}");
+    }
+}

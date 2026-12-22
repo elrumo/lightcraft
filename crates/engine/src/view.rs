@@ -48,7 +48,8 @@ impl LibrarySource {
     pub fn to_filter(&self, f: &Filter, cat: &Catalog) -> Filter {
         let mut f = f.clone();
         match self {
-            LibrarySource::All => {}
+            // (the photos of albums left out of All Photos don't show in it)
+            LibrarySource::All => f.all_photos = true,
             // everything imported in the 30 days up to the latest import (by import, newest first)
             LibrarySource::RecentlyAdded => {
                 let latest = cat.photos().filter(|p| p.in_library()).map(|p| p.imported.clone()).max().unwrap_or_default();
@@ -218,6 +219,9 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
         };
         add(format!("Type: {n}"), json!({"merged": Null}));
     }
+    if let Some(m) = f.made {
+        add(format!("Type: {}", m.label()), json!({"made": Null}));
+    }
     if let Some(e) = f.edited {
         add(if e { "Edited".into() } else { "Unedited".into() }, json!({"edited": Null}));
     }
@@ -226,6 +230,7 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     }
     for (name, key, val) in [
         ("Camera", "camera", &f.camera),
+        ("Film", "filmStock", &f.film_stock),
         ("Lens", "lens", &f.lens),
         ("Keyword", "keyword", &f.keyword),
         ("Person", "person", &f.person),
@@ -236,6 +241,19 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
             let x = if key == "camera" { lightcraft_catalog::camera_name(x) } else { x.clone() };
             add(format!("{name}: {x}"), json!({key: Null}));
         }
+    }
+    // several people (HB-939): a chip each, and one for how many of them a photo must show
+    let people = f.people_named();
+    for (name, key) in &people {
+        let others: Vec<&str> = people.iter().filter(|(_, k)| k != key).map(|(n, _)| *n).collect();
+        // (fewer than two left: no rule about how many of them, and none left behind unseen)
+        let clear = if others.len() < 2 { json!({"people": others, "peopleMatch": "any"}) } else { json!({"people": others}) };
+        add(format!("Person: {name}"), clear);
+    }
+    match (people.len(), f.people_match.needs(people.len())) {
+        (n, need) if n < 2 || f.people_match.is_any() || need < 2 => {}
+        (n, need) if need >= n => add("People: all of them".into(), json!({"peopleMatch": "any"})),
+        (_, need) => add(format!("People: at least {need}"), json!({"peopleMatch": "any"})),
     }
     if let Some(d) = &f.date {
         add(format!("Date: {}", date_label(d)), json!({"date": Null}));

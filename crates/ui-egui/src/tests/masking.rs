@@ -517,17 +517,18 @@ fn mask_overlay_keys_and_pins() {
 }
 
 /// Issue #3049: Show Pins draws a pin for an Object mask (at its first click) and a Describe
-/// mask (on what its segmentation found). Clicking one selects its mask; dragging it leaves the
-/// mask and the History alone, since neither can be moved.
+/// mask (on what its segmentation found). Clicking one selects its mask; dragging it moves the
+/// selection with it (its clicks and what was found), as one History step.
 #[test]
-fn object_and_describe_masks_show_pins_that_select_but_do_not_move() {
+fn object_and_describe_masks_show_pins_that_select_and_move() {
     use lightcraft_develop::SegMask;
     use lightcraft_geom::Point;
     let mut h = detail("panel.masking");
     // a 16 × 16 segmentation found in columns 2..=5, rows 10..=13: centred on (0.25, 0.75)
     let blob: Vec<f32> = (0..16 * 16).map(|i| if (2..=5).contains(&(i % 16)) && (10..=13).contains(&(i / 16)) { 8.0 } else { -8.0 }).collect();
     let seg = SegMask::from_logits(16, &blob);
-    let object = MaskShape::Object { hint: vec![Point::new(0.6, 0.5)], exclude: vec![], seg: Some(seg.clone()), detail: vec![], edge: 0.0 };
+    let object =
+        MaskShape::Object { hint: vec![Point::new(0.6, 0.5)], exclude: vec![], seg: Some(seg.clone()), detail: vec![], edge: 0.0, people: None };
     let prompt = MaskShape::Prompt { text: "the boat".into(), seg: Some(seg), detail: vec![], edge: 0.0 };
     exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.1, "ry": 0.1}));
     exec(&mut h, "mask.update", json!({"id": 1, "shape": object}));
@@ -548,7 +549,7 @@ fn object_and_describe_masks_show_pins_that_select_but_do_not_move() {
     assert_eq!(h.app.session.active_mask, Some(1));
     pointer(&mut h, json!([{"kind": "down", "x": 0.25, "y": 0.75}, {"kind": "up", "x": 0.25, "y": 0.75}]));
     assert_eq!(h.app.session.active_mask, Some(2));
-    // dragging one changes nothing and adds no History step
+    // dragging one moves its selection by as far as the pointer went, as one History step
     let id = h.app.session.active().expect("active photo");
     let before = h.app.session.catalog.photo(id).expect("photo").clone();
     pointer(
@@ -557,7 +558,14 @@ fn object_and_describe_masks_show_pins_that_select_but_do_not_move() {
     );
     assert_eq!(h.app.session.active_mask, Some(1), "the press still selects the mask");
     let after = h.app.session.catalog.photo(id).expect("photo").clone();
-    assert_eq!((after.develop.clone(), after.history.len()), (before.develop.clone(), before.history.len()));
+    assert_eq!(after.history.len(), before.history.len() + 1, "one History step");
+    let MaskShape::Object { hint, seg: Some(seg), .. } = &after.develop.masks[0].components[0].shape else {
+        panic!("an Object part with a selection")
+    };
+    let rect = seg.rect.expect("a moved selection is placed by its rect");
+    assert!((hint[0].x - 0.8).abs() < 0.01 && (hint[0].y - 0.7).abs() < 0.01, "{hint:?}");
+    assert!((rect[0] - 0.2).abs() < 0.01 && (rect[1] - 0.2).abs() < 0.01 && (rect[2] - 1.2).abs() < 0.01 && (rect[3] - 1.2).abs() < 0.01, "{rect:?}");
+    assert_eq!(after.develop.masks[1], before.develop.masks[1], "the other mask stays");
     h.settle(SETTLE);
 }
 
@@ -572,7 +580,7 @@ fn the_object_tool_selects_the_mask_whose_pin_is_clicked() {
     let dir = std::env::temp_dir().join(format!("lc-ui-pin-object-{}", std::process::id()));
     h.app.session.segmenter.dir = Some(dir.clone());
     h.app.session.segmenter.mirrors_file = Some(dir.join("none.txt"));
-    let object = |at: Point| MaskShape::Object { hint: vec![at], exclude: vec![], seg: None, detail: vec![], edge: 0.0 };
+    let object = |at: Point| MaskShape::Object { hint: vec![at], exclude: vec![], seg: None, detail: vec![], edge: 0.0, people: None };
     let radial = json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.1, "ry": 0.1});
     exec(&mut h, "mask.add", radial.clone());
     exec(&mut h, "mask.update", json!({"id": 1, "shape": object(Point::new(0.6, 0.5))}));
@@ -614,7 +622,7 @@ fn the_object_tool_adds_no_click_on_the_selected_masks_own_pin() {
     h.app.session.segmenter.dir = Some(dir.clone());
     h.app.session.segmenter.mirrors_file = Some(dir.join("none.txt"));
     exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.1, "ry": 0.1}));
-    let object = MaskShape::Object { hint: vec![Point::new(0.6, 0.5)], exclude: vec![], seg: None, detail: vec![], edge: 0.0 };
+    let object = MaskShape::Object { hint: vec![Point::new(0.6, 0.5)], exclude: vec![], seg: None, detail: vec![], edge: 0.0, people: None };
     exec(&mut h, "mask.update", json!({"id": 1, "shape": object}));
     assert_eq!(h.app.session.active_mask, Some(1));
     exec(&mut h, "view.toolOverlay", json!({"mode": "always"}));

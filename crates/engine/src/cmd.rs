@@ -17,6 +17,7 @@ pub mod curves;
 pub mod dcp_profiles;
 pub(crate) mod denoise;
 mod develop;
+mod disk_report;
 pub(crate) use develop::{prepare_photo_for_wb_partial, wb_partial_names_one_field};
 mod edit;
 mod enhance;
@@ -29,6 +30,7 @@ pub mod filters;
 mod flash;
 mod focus;
 pub mod geocode;
+mod glow;
 mod hidden;
 pub mod keywords;
 mod layers;
@@ -45,6 +47,7 @@ mod merge;
 pub mod metadata;
 pub mod missing;
 mod models;
+mod negative;
 mod organize;
 pub mod packs;
 mod path;
@@ -57,6 +60,7 @@ mod query;
 pub mod recheck;
 mod relight;
 pub mod reload;
+pub(crate) mod roll;
 mod share;
 pub mod similar;
 mod slideshow;
@@ -179,10 +183,12 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(film::specs());
         v.extend(layers::specs());
         v.extend(lensblur::specs());
+        v.extend(glow::specs());
         v.extend(relight::specs());
         v.extend(share::specs());
         v.extend(flash::specs());
         v.extend(colorize::specs());
+        v.extend(negative::specs());
         v.extend(enhance::specs());
         v.extend(models::specs());
         v.extend(organize::specs());
@@ -202,6 +208,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(map::specs());
         v.extend(track::specs());
         v.extend(trip::specs());
+        v.extend(roll::specs());
+        v.extend(crate::shader_effects::specs());
         v.extend(path::specs());
         v.extend(video::specs());
         v.extend(vision::specs());
@@ -219,6 +227,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(crate::live_photo::specs());
         v.extend(missing::specs());
         v.extend(storage::specs());
+        v.extend(disk_report::specs());
         v.extend(recheck::specs());
         v.extend(lens_refresh::specs());
         v.extend(sync::specs());
@@ -286,6 +295,18 @@ pub(crate) fn photo_id(p: &Value, cmd: &str) -> Result<Option<lightcraft_catalog
     match p.get("id") {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_u64().map(|n| Some(lightcraft_catalog::PhotoId(n))).ok_or_else(|| bad(cmd, "`id` must be a photo id (a whole number)")),
+    }
+}
+
+/// The photo `photo` names, which must exist; the active one when it is missing or null (a command that edits the
+/// active photo by default and another one when told: the AI work a paste makes again on each photo pasted onto).
+pub(crate) fn photo_or_active(s: &Session, p: &Value, cmd: &str) -> Result<lightcraft_catalog::PhotoId> {
+    match p.get("photo") {
+        None | Some(Value::Null) => s.active().ok_or_else(|| bad(cmd, "no active photo")),
+        Some(v) => {
+            let id = v.as_u64().map(lightcraft_catalog::PhotoId).ok_or_else(|| bad(cmd, "`photo` must be a photo id (a whole number)"))?;
+            s.catalog.photo(id).map(|_| id).ok_or_else(|| bad(cmd, "no such photo"))
+        }
     }
 }
 

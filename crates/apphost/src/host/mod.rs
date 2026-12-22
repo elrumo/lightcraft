@@ -19,7 +19,8 @@
 //!   out the film effects' frame, for a screen that maps taps onto the photo),
 //!   `render.prefetch {photos, width, height}`, `render.cancel {slots}`, `render.retain {thumbs, max?}`
 //!   — pictures arrive as `image` events. A thumbnail asked for once stays asked for, every tick, while
-//!   `render.retain` lists its photo and it has no picture (`thumbs_wanted`).
+//!   `render.retain` lists its photo and it has no picture (`thumbs_wanted`). `render.redrawThumb {photos}`: the frontend
+//!   draws those thumbnails differently now (a steadied clip once its motion is measured), each is drawn again unasked.
 //! - `import.scan {paths}` — the files and folders for the import review (answered when the scan
 //!   ends: `{candidates}`, each with `inTrash`); `render.candidate {index, edge?}` — a candidate's
 //!   thumbnail (slot `import:<index>`); `import.start {paths | indexes, …library.import params,
@@ -27,6 +28,7 @@
 //! - `host.admin.signIn | call | search | signOut | session` — the sync server's admin API, on worker threads
 //!   ([`admin`]: a native frontend's Server Administration screens).
 //! - `host.sync.checkLogin` — whether the server takes a sign-in, before a library exists (a worker, as admin's).
+//! - `host.ai.relay` — a route of the server's AI relay with this device's own sign-in (a worker, as admin's).
 //! - `host.libraries {recent?}` — the libraries to offer; `host.library.open {path} | new {name} | delete {path}` —
 //!   another library without a restart, a new one, one deleted ([`libraries`]).
 //! - `ui.reply {id, result | error}` — the frontend's answer to a `uiRequest` (automation).
@@ -79,6 +81,11 @@ const IDLE_TICK: Duration = Duration::from_millis(250);
 /// gets through at once, and puts the thread back on [`IDLE_TICK`].
 const SLEEPY_TICK: Duration = Duration::from_secs(1);
 const SLEEPY_AFTER: u32 = 8;
+/// …and once that has lasted [`DEEP_AFTER`] ticks in all (about 20 s): an app left open on its grid woke the processor
+/// once a second here for as long as it stayed open (card #938). Work that ends on its own thread without waking this
+/// one (no request, no task row) is seen up to this late.
+const DEEP_TICK: Duration = Duration::from_secs(4);
+const DEEP_AFTER: u32 = SLEEPY_AFTER + 20;
 /// The least time between two `activity` events that only move progress (a row that starts or ends goes at once).
 const ACTIVITY_EVERY: Duration = Duration::from_millis(100);
 
@@ -196,11 +203,19 @@ enum Msg {
 fn tick_wait(busy: bool, quiet: u32) -> Duration {
     if busy {
         BUSY_TICK
+    } else if quiet >= DEEP_AFTER && deep_sleep() {
+        DEEP_TICK
     } else if quiet >= SLEEPY_AFTER {
         SLEEPY_TICK
     } else {
         IDLE_TICK
     }
+}
+
+/// [`DEEP_TICK`] is on unless `LIGHTCRAFT_DEEP_IDLE=0` (read once): the switch an energy comparison of the two runs on.
+fn deep_sleep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LIGHTCRAFT_DEEP_IDLE").is_none_or(|v| v != "0"))
 }
 
 /// The event queue: the engine thread pushes, [`Host::poll`] drains.
@@ -836,7 +851,7 @@ impl Engine {
             return self.list_subfolders(id, call, &req.params);
         }
         // the server's admin API (`host.admin.*`): on a worker, answered when the server has
-        if req.method.starts_with("host.admin.") || req.method == "host.sync.checkLogin" {
+        if req.method.starts_with("host.admin.") || req.method == "host.sync.checkLogin" || req.method == "host.ai.relay" {
             return lightcraft_engine::guard::catch(&format!("`{}`", req.method), || self.start_admin(id, call, &req.method, &req.params))
                 .unwrap_or_else(|e| Some(Event::err(id, ErrorBody::new("panic", e))));
         }
@@ -1005,6 +1020,18 @@ impl Engine {
                 self.thumbs_wanted.insert(id, (edge, priority));
                 self.busy = true;
                 Ok(json!({"slot": Slot::Thumb(id).name()}))
+            }
+            // the frontend draws these photos' thumbnails differently now, their settings unchanged (a steadied clip once
+            // its camera's motion is measured): each one drawn before is drawn again, unasked, its old picture shown until
+            // then (`Session::redraw_thumbnails`: its cached thumbnails go and its renders get a new key; `Sched::preview_arrived`
+            // asks again)
+            "render.redrawThumb" => {
+                let photos = p.get("photos").and_then(Value::as_array).ok_or_else(|| bad("missing `photos`"))?;
+                for id in photos.iter().filter_map(Value::as_u64).take(1000) {
+                    self.session.redraw_thumbnails(PhotoId(id));
+                }
+                self.busy = true;
+                Ok(json!({}))
             }
             "render.view" => {
                 let id = photo(p, &self.session).ok_or_else(|| bad("no photo"))?;
@@ -1789,7 +1816,10 @@ impl Engine {
         if (!self.mobile || self.in_front) && self.session.vision_catch_up() {
             self.busy = true;
         }
-        if self.session.vision.busy() || self.session.vision.searching() {
+        // (a run held for Low Power Mode or heat only waits: looked at every BUSY_TICK, it kept the engine thread at a
+        // render's pace for as long as the device saved power or stayed hot, card #938)
+        let vision = &self.session.vision;
+        if (vision.busy() && !vision.held()) || vision.searching() {
             self.busy = true;
         }
     }
@@ -1856,6 +1886,7 @@ impl Engine {
             visible_count: visible.len(),
             library_generation: self.session.library_generation(),
             presets_generation: presets_generation(&self.session),
+            shader_effects_generation: self.session.shader_effects_generation(),
             sensitive_rev: self.session.vision.sensitive_rev(),
             active: self.session.active(),
             selection_count: self.session.selection.ids.len(),
@@ -2040,9 +2071,10 @@ fn merge_options(p: &Value) -> crate::merge::MergeOptions {
     o
 }
 
-/// The state's `presetsGeneration`: the preset list's generation, moved also by the imported (LUT)
-/// profiles, imported here or brought by the sync (the profile browser lists them, and a preset that
-/// uses one looks different once it is here), and by the presets and groups hidden and the groups' order.
+/// The state's `presetsGeneration`: the preset list's generation, moved also by the imported profiles (LUT
+/// profiles imported here or brought by the sync, camera profiles imported or deleted here: the profile browser
+/// lists them, and a preset that uses one looks different once it is here), and by the presets and groups hidden
+/// and the groups' order.
 fn presets_generation(s: &Session) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2052,6 +2084,9 @@ fn presets_generation(s: &Session) -> u64 {
     s.item_order.hash(&mut h);
     for p in &s.lut_profiles {
         (&p.id, &p.name, &p.group, &p.file).hash(&mut h);
+    }
+    for p in &s.dcp_profiles {
+        (&p.id, &p.name, &p.file).hash(&mut h);
     }
     h.finish()
 }

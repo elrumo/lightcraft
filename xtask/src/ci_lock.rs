@@ -145,7 +145,15 @@ mod tests {
         assert_eq!(holders(&dir, 1), ["first"]);
         drop(first);
         assert!(holders(&dir, 1).is_empty());
-        assert!(try_acquire(&dir, 1, "third").unwrap().is_some());
+        // a process another test spawns at that moment shares the lock file's description until its
+        // exec closes it, so the flock can outlive the drop by a moment
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut third = try_acquire(&dir, 1, "third").unwrap();
+        while third.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            third = try_acquire(&dir, 1, "third").unwrap();
+        }
+        assert!(third.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

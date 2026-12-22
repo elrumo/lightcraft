@@ -40,11 +40,14 @@ pub struct Monitor<'a> {
     pub cancelled: &'a (dyn Fn() -> bool + Sync),
     /// Told the fraction done (0..=1).
     pub progress: &'a (dyn Fn(f32) + Sync),
+    /// Told each step a painter that works in steps (a diffusion model's denoising) has finished: (steps done, steps in
+    /// all), so a frontend can say "step 7 of 20".
+    pub step: &'a (dyn Fn(usize, usize) + Sync),
 }
 
 impl Monitor<'_> {
     /// No progress, never cancelled.
-    pub const NONE: Monitor<'static> = Monitor { cancelled: &|| false, progress: &|_| {} };
+    pub const NONE: Monitor<'static> = Monitor { cancelled: &|| false, progress: &|_| {}, step: &|_, _| {} };
 }
 
 /// Where a `w × h` canvas goes in the network's square: `(x, y, cw, ch)`, squeezed by at most
@@ -122,7 +125,7 @@ pub fn outpaint(painter: &dyn Painter, img: &Rgb32f, known: &[bool], mon: &Monit
     let hole: Vec<bool> =
         (0..nw * nh).map(|i| (i % nw, i / nw)).map(|(x, y)| !inside(x, y) || cover.data.get(at(x, y)).is_some_and(|&c| c > 0.01)).collect();
     let net_progress = |p: f32| (mon.progress)(0.9 * p.clamp(0.0, 1.0));
-    let painted = painter.paint_watched(&net, &hole, &Monitor { cancelled: mon.cancelled, progress: &net_progress })?;
+    let painted = painter.paint_watched(&net, &hole, &Monitor { cancelled: mon.cancelled, progress: &net_progress, step: mon.step })?;
     if (painted.width, painted.height) != (nw, nh) {
         return Err(Error::Image(format!("{} answered {} × {}, not {nw} × {nh}", painter.label(), painted.width, painted.height)));
     }
@@ -174,7 +177,7 @@ mod tests {
         let (img, known) = canvas(900, 600, (100, 80, 800, 520));
         let m = Mean(Mutex::new(Vec::new()));
         let done = Mutex::new(Vec::new());
-        let mon = Monitor { cancelled: &|| false, progress: &|f| done.lock().unwrap().push(f) };
+        let mon = Monitor { cancelled: &|| false, progress: &|f| done.lock().unwrap().push(f), step: &|_, _| {} };
         let out = outpaint(&m, &img, &known, &mon).unwrap();
         assert_eq!(m.0.lock().unwrap().len(), 1);
         assert!((done.into_inner().unwrap().last().copied().unwrap() - 1.0).abs() < 1e-6);
@@ -208,7 +211,7 @@ mod tests {
     fn cancel_and_hostile_canvases_are_errors() {
         let (img, known) = canvas(600, 400, (100, 80, 500, 320));
         let m = Mean(Mutex::new(Vec::new()));
-        let mon = Monitor { cancelled: &|| true, progress: &|_| {} };
+        let mon = Monitor { cancelled: &|| true, progress: &|_| {}, step: &|_, _| {} };
         assert!(matches!(outpaint(&m, &img, &known, &mon), Err(Error::Cancelled)));
         assert!(outpaint(&m, &img, &known[1..], &Monitor::NONE).is_err());
         assert!(outpaint(&m, &Rgb32f::new(0, 0), &[], &Monitor::NONE).is_err());

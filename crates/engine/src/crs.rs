@@ -60,6 +60,111 @@ impl Target {
 /// Band names as they appear in `crs:` field names, in our mixer order.
 const CRS_BANDS: [&str; 8] = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"];
 
+/// The `crs:` sliders that are one of our settings as they are (field without `crs:`, settings path): read by
+/// [`to_partial`] and written by [`write::lightroom_preset`], so the two can't drift apart. The colour mixer's are in
+/// [`sliders`].
+const SLIDERS: &[(&str, &str)] = &[
+    // Light (process version 2012+ names)
+    ("Exposure2012", "light.exposure"),
+    ("Contrast2012", "light.contrast"),
+    ("Highlights2012", "light.highlights"),
+    ("Shadows2012", "light.shadows"),
+    ("Whites2012", "light.whites"),
+    ("Blacks2012", "light.blacks"),
+    // Presence
+    ("Texture", "effects.texture"),
+    ("Clarity2012", "effects.clarity"),
+    ("Dehaze", "effects.dehaze"),
+    ("Vibrance", "color.vibrance"),
+    ("Saturation", "color.saturation"),
+    // Tone curve regions
+    ("ParametricShadows", "curve.shadows"),
+    ("ParametricDarks", "curve.darks"),
+    ("ParametricLights", "curve.lights"),
+    ("ParametricHighlights", "curve.highlights"),
+    ("ParametricShadowSplit", "curve.split_shadows"),
+    ("ParametricMidtoneSplit", "curve.split_mid"),
+    ("ParametricHighlightSplit", "curve.split_highlights"),
+    ("CurveRefineSaturation", "curve.refine_saturation"),
+    // Color grading (split toning fields are shared with the older split-toning panel)
+    ("SplitToningShadowHue", "grading.shadows.hue"),
+    ("SplitToningShadowSaturation", "grading.shadows.sat"),
+    ("ColorGradeShadowLum", "grading.shadows.lum"),
+    ("SplitToningHighlightHue", "grading.highlights.hue"),
+    ("SplitToningHighlightSaturation", "grading.highlights.sat"),
+    ("ColorGradeHighlightLum", "grading.highlights.lum"),
+    ("ColorGradeMidtoneHue", "grading.midtones.hue"),
+    ("ColorGradeMidtoneSat", "grading.midtones.sat"),
+    ("ColorGradeMidtoneLum", "grading.midtones.lum"),
+    ("ColorGradeGlobalHue", "grading.global.hue"),
+    ("ColorGradeGlobalSat", "grading.global.sat"),
+    ("ColorGradeGlobalLum", "grading.global.lum"),
+    ("ColorGradeBlending", "grading.blending"),
+    ("SplitToningBalance", "grading.balance"),
+    // Detail
+    ("Sharpness", "detail.sharpen_amount"),
+    ("SharpenRadius", "detail.sharpen_radius"),
+    ("SharpenDetail", "detail.sharpen_detail"),
+    ("SharpenEdgeMasking", "detail.sharpen_masking"),
+    ("LuminanceSmoothing", "detail.nr_luminance"),
+    ("LuminanceNoiseReductionDetail", "detail.nr_detail"),
+    ("LuminanceNoiseReductionContrast", "detail.nr_contrast"),
+    ("ColorNoiseReduction", "detail.nr_color"),
+    ("ColorNoiseReductionDetail", "detail.nr_color_detail"),
+    ("ColorNoiseReductionSmoothness", "detail.nr_color_smoothness"),
+    // Effects: post-crop vignette + grain
+    ("PostCropVignetteAmount", "vignette.amount"),
+    ("PostCropVignetteMidpoint", "vignette.midpoint"),
+    ("PostCropVignetteRoundness", "vignette.roundness"),
+    ("PostCropVignetteFeather", "vignette.feather"),
+    ("PostCropVignetteHighlightContrast", "vignette.highlights"),
+    ("GrainAmount", "grain.amount"),
+    ("GrainSize", "grain.size"),
+    ("GrainFrequency", "grain.roughness"),
+    // Optics (manual corrections)
+    ("LensManualDistortionAmount", "optics.distortion"),
+    ("VignetteAmount", "optics.vignetting"),
+    ("VignetteMidpoint", "optics.vignetting_midpoint"),
+    ("DefringePurpleAmount", "optics.defringe_purple_amount"),
+    ("DefringePurpleHueLo", "optics.defringe_purple_hue_lo"),
+    ("DefringePurpleHueHi", "optics.defringe_purple_hue_hi"),
+    ("DefringeGreenAmount", "optics.defringe_green_amount"),
+    ("DefringeGreenHueLo", "optics.defringe_green_hue_lo"),
+    ("DefringeGreenHueHi", "optics.defringe_green_hue_hi"),
+    // Calibration
+    ("ShadowTint", "calibration.shadows_tint"),
+    ("RedHue", "calibration.red_hue"),
+    ("RedSaturation", "calibration.red_sat"),
+    ("GreenHue", "calibration.green_hue"),
+    ("GreenSaturation", "calibration.green_sat"),
+    ("BlueHue", "calibration.blue_hue"),
+    ("BlueSaturation", "calibration.blue_sat"),
+    // Geometry (the Transform sliders)
+    ("PerspectiveVertical", "geometry.vertical"),
+    ("PerspectiveHorizontal", "geometry.horizontal"),
+    ("PerspectiveRotate", "geometry.rotate"),
+    ("PerspectiveScale", "geometry.scale"),
+    ("PerspectiveAspect", "geometry.aspect"),
+    ("PerspectiveX", "geometry.offset_x"),
+    ("PerspectiveY", "geometry.offset_y"),
+];
+
+/// [`SLIDERS`] and the colour mixer's and B&W mixer's sliders per band.
+fn sliders() -> impl Iterator<Item = (String, String)> {
+    let mixer = MIXER_BANDS.iter().zip(CRS_BANDS).flat_map(|(band, crs)| {
+        [
+            (format!("HueAdjustment{crs}"), format!("mixer.{band}.hue")),
+            (format!("SaturationAdjustment{crs}"), format!("mixer.{band}.sat")),
+            (format!("LuminanceAdjustment{crs}"), format!("mixer.{band}.lum")),
+            (format!("GrayMixer{crs}"), format!("bw_mix.{band}")),
+        ]
+    });
+    SLIDERS.iter().map(|(crs, path)| (crs.to_string(), path.to_string())).chain(mixer)
+}
+
+/// `crs:PostCropVignetteStyle`'s numbers and our vignette styles.
+const VIGNETTE_STYLES: [(i64, &str); 3] = [(1, "highlightPriority"), (2, "colorPriority"), (3, "paintOverlay")];
+
 /// `crs:` fields that describe the packet rather than an adjustment.
 const NON_ADJUSTMENT: &[&str] = &[
     "crs:Version",
@@ -347,13 +452,10 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
             mapped(&k, path);
         }
     };
-    // ---- Light (process version 2012+ names)
-    n(o, "Exposure2012", "light.exposure");
-    n(o, "Contrast2012", "light.contrast");
-    n(o, "Highlights2012", "light.highlights");
-    n(o, "Shadows2012", "light.shadows");
-    n(o, "Whites2012", "light.whites");
-    n(o, "Blacks2012", "light.blacks");
+    // ---- the sliders that are ours as they are (first: the older process versions' fields below defer to them)
+    for (crs, path) in sliders() {
+        n(o, &crs, &path);
+    }
     // Lightroom's Light panel "HDR" button
     if let Some(on) = boolean(props, "crs:HDREditMode") {
         put(o, "hdr.enabled", json!(on));
@@ -382,12 +484,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     old(o, "Shadows", "light.blacks", &|v| -(v - 5.0) * 4.0);
     old(o, "Brightness", "light.whites", &|v| (v - 50.0) * 0.6);
     // ---- Presence
-    n(o, "Texture", "effects.texture");
-    n(o, "Clarity2012", "effects.clarity");
     old(o, "Clarity", "effects.clarity", &|v| v);
-    n(o, "Dehaze", "effects.dehaze");
-    n(o, "Vibrance", "color.vibrance");
-    n(o, "Saturation", "color.saturation");
 
     // ---- White balance
     let mode = first(props, "crs:WhiteBalance").map(|m| match m.to_ascii_lowercase().replace(' ', "").as_str() {
@@ -471,22 +568,8 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         put(o, "treatment", json!(if bw { "bw" } else { "color" }));
         mapped("crs:ConvertToGrayscale", "treatment");
     }
-    for (band, crs) in MIXER_BANDS.iter().zip(CRS_BANDS) {
-        n(o, &format!("HueAdjustment{crs}"), &format!("mixer.{band}.hue"));
-        n(o, &format!("SaturationAdjustment{crs}"), &format!("mixer.{band}.sat"));
-        n(o, &format!("LuminanceAdjustment{crs}"), &format!("mixer.{band}.lum"));
-        n(o, &format!("GrayMixer{crs}"), &format!("bw_mix.{band}"));
-    }
 
     // ---- Tone curve: parametric regions + point curves
-    n(o, "ParametricShadows", "curve.shadows");
-    n(o, "ParametricDarks", "curve.darks");
-    n(o, "ParametricLights", "curve.lights");
-    n(o, "ParametricHighlights", "curve.highlights");
-    n(o, "ParametricShadowSplit", "curve.split_shadows");
-    n(o, "ParametricMidtoneSplit", "curve.split_mid");
-    n(o, "ParametricHighlightSplit", "curve.split_highlights");
-    n(o, "CurveRefineSaturation", "curve.refine_saturation");
     if let Some(c) = curve(props, "crs:ToneCurve").filter(|c| c.as_array().is_some_and(|a| !a.is_empty())) {
         // the older single curve, used when no 2012 curve is present
         if !props.contains_key("crs:ToneCurvePV2012") {
@@ -520,20 +603,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     }
 
     // ---- Color grading (split toning fields are shared with the older split-toning panel)
-    n(o, "SplitToningShadowHue", "grading.shadows.hue");
-    n(o, "SplitToningShadowSaturation", "grading.shadows.sat");
-    n(o, "ColorGradeShadowLum", "grading.shadows.lum");
-    n(o, "SplitToningHighlightHue", "grading.highlights.hue");
-    n(o, "SplitToningHighlightSaturation", "grading.highlights.sat");
-    n(o, "ColorGradeHighlightLum", "grading.highlights.lum");
-    n(o, "ColorGradeMidtoneHue", "grading.midtones.hue");
-    n(o, "ColorGradeMidtoneSat", "grading.midtones.sat");
-    n(o, "ColorGradeMidtoneLum", "grading.midtones.lum");
-    n(o, "ColorGradeGlobalHue", "grading.global.hue");
-    n(o, "ColorGradeGlobalSat", "grading.global.sat");
-    n(o, "ColorGradeGlobalLum", "grading.global.lum");
-    n(o, "ColorGradeBlending", "grading.blending");
-    n(o, "SplitToningBalance", "grading.balance");
     // A file with split toning and no Blending is from the older Split Toning panel, which Lightroom draws as
     // Blending 100: its export of a sidecar with only a shadows tint is pixel for pixel its export of the same sidecar
     // with `ColorGradeBlending="100"` (six cameras). Our own default is Lightroom's for new edits, 50.
@@ -542,36 +611,12 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         put(o, "grading.blending", json!(100.0));
     }
 
-    // ---- Detail
-    n(o, "Sharpness", "detail.sharpen_amount");
-    n(o, "SharpenRadius", "detail.sharpen_radius");
-    n(o, "SharpenDetail", "detail.sharpen_detail");
-    n(o, "SharpenEdgeMasking", "detail.sharpen_masking");
-    n(o, "LuminanceSmoothing", "detail.nr_luminance");
-    n(o, "LuminanceNoiseReductionDetail", "detail.nr_detail");
-    n(o, "LuminanceNoiseReductionContrast", "detail.nr_contrast");
-    n(o, "ColorNoiseReduction", "detail.nr_color");
-    n(o, "ColorNoiseReductionDetail", "detail.nr_color_detail");
-    n(o, "ColorNoiseReductionSmoothness", "detail.nr_color_smoothness");
-
     // ---- Effects: post-crop vignette + grain
-    n(o, "PostCropVignetteAmount", "vignette.amount");
-    n(o, "PostCropVignetteMidpoint", "vignette.midpoint");
-    n(o, "PostCropVignetteRoundness", "vignette.roundness");
-    n(o, "PostCropVignetteFeather", "vignette.feather");
-    n(o, "PostCropVignetteHighlightContrast", "vignette.highlights");
     if let Some(st) = num(props, "crs:PostCropVignetteStyle") {
-        let style = match st as i64 {
-            2 => "colorPriority",
-            3 => "paintOverlay",
-            _ => "highlightPriority",
-        };
+        let style = VIGNETTE_STYLES.iter().find(|(n, _)| *n == st as i64).map_or("highlightPriority", |(_, style)| style);
         put(o, "vignette.style", json!(style));
         mapped("crs:PostCropVignetteStyle", "vignette.style");
     }
-    n(o, "GrainAmount", "grain.amount");
-    n(o, "GrainSize", "grain.size");
-    n(o, "GrainFrequency", "grain.roughness");
 
     // ---- Optics (manual corrections; lens profiles are ours, only the switch carries over).
     // Our profile corrections are the file's own (DNG-embedded) ones, which Lightroom applies
@@ -585,15 +630,6 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         put(o, "optics.remove_ca", json!(b));
         mapped("crs:AutoLateralCA", "optics.remove_ca");
     }
-    n(o, "LensManualDistortionAmount", "optics.distortion");
-    n(o, "VignetteAmount", "optics.vignetting");
-    n(o, "VignetteMidpoint", "optics.vignetting_midpoint");
-    n(o, "DefringePurpleAmount", "optics.defringe_purple_amount");
-    n(o, "DefringePurpleHueLo", "optics.defringe_purple_hue_lo");
-    n(o, "DefringePurpleHueHi", "optics.defringe_purple_hue_hi");
-    n(o, "DefringeGreenAmount", "optics.defringe_green_amount");
-    n(o, "DefringeGreenHueLo", "optics.defringe_green_hue_lo");
-    n(o, "DefringeGreenHueHi", "optics.defringe_green_hue_hi");
 
     // ---- Profile: Apple ProRAW's local tone mapping (`ProfileGainTableMap`, 0..100). Lightroom's "Apple ProRaw" look
     // sets it to 100 (its `Parameters`, scaled by the look's `Amount`); a look without it, or a packet that says 0,
@@ -609,27 +645,13 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     }
 
     // ---- Calibration
-    n(o, "ShadowTint", "calibration.shadows_tint");
     if o.pointer("/calibration/shadows_tint").and_then(Value::as_f64).is_some_and(|t| t != 0.0) {
         // (a marker of the JSON only, as `wb.lightroom`: Lightroom's strength, which [`lightroom_shadow_tint_to_slider`]
         // scales for the photo's body)
         put(o, "calibration.lightroom", json!(true));
     }
-    n(o, "RedHue", "calibration.red_hue");
-    n(o, "RedSaturation", "calibration.red_sat");
-    n(o, "GreenHue", "calibration.green_hue");
-    n(o, "GreenSaturation", "calibration.green_sat");
-    n(o, "BlueHue", "calibration.blue_hue");
-    n(o, "BlueSaturation", "calibration.blue_sat");
 
     // ---- Geometry
-    n(o, "PerspectiveVertical", "geometry.vertical");
-    n(o, "PerspectiveHorizontal", "geometry.horizontal");
-    n(o, "PerspectiveRotate", "geometry.rotate");
-    n(o, "PerspectiveScale", "geometry.scale");
-    n(o, "PerspectiveAspect", "geometry.aspect");
-    n(o, "PerspectiveX", "geometry.offset_x");
-    n(o, "PerspectiveY", "geometry.offset_y");
     if let Some(u) = num(props, "crs:PerspectiveUpright") {
         put(o, "geometry.upright", json!(upright_mode(u).unwrap_or(Upright::Off)));
         mapped("crs:PerspectiveUpright", "geometry.upright");
@@ -1235,6 +1257,8 @@ pub fn preset_from_xmp(xmp: &str, fallback_name: &str) -> Option<Preset> {
     let id = format!("user.xmp.{}", uuid.unwrap_or_else(|| crate::presets::slug(&format!("{group}-{name}"))));
     Some(Preset { id, name, group, settings, favorite: false, builtin: false })
 }
+
+pub mod write;
 
 #[cfg(test)]
 mod tests;

@@ -1,7 +1,7 @@
 //! `lightcraft-server`: the self-hosted LightCraft sync server (see `docs/sync.md`).
 //!
 //! ```text
-//! lightcraft-server serve [--data DIR] [--listen HOST:PORT] [--web DIR] [--scan-interval MINUTES] [--max-requests N] [--threads N] [--cors-origin SITE]...
+//! lightcraft-server serve [--data DIR] [--listen HOST:PORT] [--web DIR] [--scan-interval MINUTES] [--max-requests N] [--threads N] [--cors-origin SITE]... [--name NAME] [--discovery on|off]
 //! lightcraft-server user add NAME [--admin]   (password: typed, stdin, or $LIGHTCRAFT_PASSWORD)
 //! lightcraft-server user passwd NAME
 //! lightcraft-server user admin NAME on|off
@@ -40,11 +40,12 @@ use std::time::Duration;
 
 mod install;
 
-use lightcraft_server::{Config, Server, accounts, brand, folders, gc};
+use lightcraft_server::{Config, Server, accounts, brand, discovery, folders, gc};
 
 /// The commands, `{cmd}` standing for the program's name ([`usage`]).
 const USAGE: &str = "usage:
-  {cmd} serve [--data DIR] [--listen HOST:PORT] [--web DIR] [--scan-interval MINUTES] [--max-requests N] [--threads N] [--cors-origin SITE]...
+  {cmd} serve [--data DIR] [--listen HOST:PORT] [--web DIR] [--scan-interval MINUTES] [--max-requests N] [--threads N] [--cors-origin SITE]... [--name NAME] [--discovery on|off]
+                                   (on a network address the server announces itself as NAME, default this computer's name, so the apps there find it; off: don't)
   {cmd} user add NAME [--admin]   (password: typed, stdin or $LIGHTCRAFT_PASSWORD)
   {cmd} user passwd|remove NAME
   {cmd} user admin NAME on|off    (admins manage the server at /admin)
@@ -126,7 +127,7 @@ fn positional(args: &[String]) -> Vec<&str> {
             skip = false;
         } else if matches!(
             a.as_str(),
-            "--data" | "--listen" | "--web" | "--name" | "--scan-interval" | "--max-requests" | "--cors-origin" | "--vision-dir"
+            "--data" | "--listen" | "--web" | "--name" | "--discovery" | "--scan-interval" | "--max-requests" | "--cors-origin" | "--vision-dir"
         ) {
             skip = true;
         } else if !a.starts_with("--") {
@@ -224,6 +225,13 @@ fn run(args: &[String]) -> Result<(), String> {
             cfg.cors_origins.retain(|o| !o.trim().is_empty());
             cfg.scan_interval = (minutes > 0).then(|| Duration::from_secs(minutes.saturating_mul(60)));
             let s = Server::start(cfg)?;
+            // tell the network the server is here: the apps on it list it, no address to type (it ends with the process)
+            let _announced = discovery::announce(
+                &data,
+                s.addr(),
+                option(args, "--name").or_else(|| env_var("LIGHTCRAFT_NAME")),
+                option(args, "--discovery").or_else(|| env_var("LIGHTCRAFT_DISCOVERY")),
+            );
             log::info!(
                 "serving {} on http://{}{}",
                 data.display(),

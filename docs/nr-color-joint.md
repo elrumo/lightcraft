@@ -49,16 +49,23 @@ of the method, including the square-root and per-channel variants it replaced, i
 
 ## On the GPU
 
-`crates/gpu/src/nrcj.rs` runs the kernels of `nrcj.wgsl` over the whole frame in the order of
+`crates/gpu/src/nrcj.rs` runs the kernels of `nrcj.wgsl` in the order of
 `nrc_joint::denoise_with` (transform, speck brake, guide, then the scales, then the reconstruction); every
 decision's input comes from the CPU module (`scale_plan`, `strength`, `tolerance`, `speck_brake`, and the
 noise model's fit, which takes the samples the `nrcj_samples` kernel writes when the render has no whole-frame
-model). It keeps six planes of three floats a pixel in device buffers at its peak (the input and five of its own: 0.86 GB
-for a 12 MP frame, 1.7 GB for 24 MP), and a buffer the device refuses fails the render over to the CPU like any GPU stage. The CPU stage
+model). The noise is measured on the whole frame; the filter then runs in bands of rows: a picture over 6 MP
+(`BAND_PX`; `LIGHTCRAFT_NR_JOINT_BAND_MP` sets another size, 0 the whole picture in one band) is filtered a band
+at a time, each band with a halo of rows above and below that it filters but does not keep (`halo`: twice the
+scales' steps, plus the largest step, plus 10 rows; 168 rows at Color 25), so a kept row comes out as it would
+from the whole frame. The stage's peak is six planes of three floats a pixel in device buffers (the input and five
+of its own), so it holds a band's planes (about 0.43 GB) and not the picture's (1.7 GB at 24 MP). Measured with
+`lightcraft-cli render --set detail.nrColor=25` on an Apple silicon Mac (HB-574), the render's peak footprint went
+from 4.2 to 2.4 GB at 20 MP (Canon EOS R6) and from 6.3 to 3.8 GB at 30 MP (Canon EOS R), at the same speed, with
+the same output as the whole-frame filter. A buffer the device refuses fails the render over to the CPU like any GPU stage. The CPU stage
 stays the reference and the fallback: for a picture under 3 px a side (no noise to measure), and with
 `LIGHTCRAFT_NR_JOINT_CPU=1` (GPU renders then read the picture back for this stage, as they did before the
 kernels had a driver in this fork). `joint_colour_nr_matches_cpu` (`crates/gpu/src/render.rs`) compares the two on
-the same noisy picture, with the noise model given and measured.
+the same noisy picture, with the noise model given and measured, filtered whole and in the smallest bands.
 
 ## Local checks
 

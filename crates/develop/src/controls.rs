@@ -23,8 +23,12 @@ pub enum Section {
     Grain,
     Glow,
     Blur,
+    /// Smooth over the whole photo (`smooth.*`).
+    Smooth,
     Film,
     FilmLayer,
+    /// A border round the photo (`border.*`).
+    Border,
     /// A double exposure's layer (`exposureLayer.<i>.*`).
     ExposureLayer,
     Detail,
@@ -39,6 +43,7 @@ pub enum Section {
     Flash,
     DepthMap,
     Colorize,
+    Negative,
 }
 
 impl Section {
@@ -55,8 +60,10 @@ impl Section {
             Section::Grain => "Grain",
             Section::Glow => "Glow",
             Section::Blur => "Blur",
+            Section::Smooth => "Smooth",
             Section::Film => "Film",
             Section::FilmLayer => "Film Effect",
+            Section::Border => "Border",
             Section::ExposureLayer => "Layer",
             Section::Detail => "Detail",
             Section::Optics => "Optics",
@@ -70,6 +77,7 @@ impl Section {
             Section::Flash => "Flash",
             Section::DepthMap => "Depth Map",
             Section::Colorize => "Colorize",
+            Section::Negative => "Negative",
         }
     }
 }
@@ -231,6 +239,10 @@ pub const LOCAL: &[ControlSpec] = &[
     local("blur_angle", "Angle", -90.0, 90.0, 1.0, 0, Track::Centered),
     ControlSpec { default: 50.0, ..local("blur_center_x", "Center X", 0.0, 100.0, 1.0, 0, Track::Plain) },
     ControlSpec { default: 50.0, ..local("blur_center_y", "Center Y", 0.0, 100.0, 1.0, 0, Track::Plain) },
+    // (frequency separation: the tone evened out, the fine detail kept or changed, and the size that tells them apart)
+    local("smooth", "Smooth Tone", 0.0, 100.0, 1.0, 0, Track::Plain),
+    local("smooth_detail", "Fine Detail", -100.0, 100.0, 1.0, 0, Track::Centered),
+    ControlSpec { default: 50.0, ..local("smooth_size", "Detail Size", 0.0, 100.0, 1.0, 0, Track::Plain) },
 ];
 
 /// How strongly a mask applies its adjustments (`mask.adjust {amount}`, percent).
@@ -459,12 +471,20 @@ controls! {
     "glow.range" => glow.range, "Range", Glow, 0, 100, 50, 1, 0, Gradient { from: "#f0f0f0", to: "#303030" };
     "glow.spread" => glow.spread, "Spread", Glow, 0, 100, 50, 1, 0, Plain;
     "glow.warmth" => glow.warmth, "Warmth", Glow, -100, 100, 0, 1, 0, Temp;
-    "glow.angle" => glow.angle, "Angle", Glow, -90, 90, 0, 1, 0, Centered;
+    "glow.angle" => glow.angle, "Angle", Glow, -180, 180, 0, 1, 0, Centered;
+    "glow.opacity" => glow.opacity, "Opacity", Glow, 0, 100, 100, 1, 0, Plain;
     "blur.amount" => blur.amount, "Blur", Blur, 0, 100, 0, 1, 0, Plain;
     "blur.angle" => blur.angle, "Angle", Blur, -90, 90, 0, 1, 0, Centered;
     "blur.centerX" => blur.center_x, "Center X", Blur, 0, 100, 50, 1, 0, Plain;
     "blur.centerY" => blur.center_y, "Center Y", Blur, 0, 100, 50, 1, 0, Plain;
+    "smooth.tone" => smooth.tone, "Smooth Tone", Smooth, 0, 100, 0, 1, 0, Plain;
+    "smooth.detail" => smooth.detail, "Fine Detail", Smooth, -100, 100, 0, 1, 0, Centered;
+    "smooth.size" => smooth.size, "Detail Size", Smooth, 0, 100, 50, 1, 0, Plain;
     "film.border" => film.border, "Border", Film, 0, 100, 30, 1, 0, Plain;
+    "border.width" => border.width, "Width", Border, 0, 100, 30, 1, 0, Plain;
+    "border.frame" => border.frame, "Frame", Border, 0, 100, 50, 1, 0, Plain;
+    "border.corners" => border.corners, "Corners", Border, 0, 100, 0, 1, 0, Plain;
+    "border.shadow" => border.shadow, "Shadow", Border, 0, 100, 0, 1, 0, Plain;
     "enhance.denoise" => enhance.denoise, "Amount", Detail, 0, 100, 0, 1, 0, Plain;
     "detail.sharpenAmount" => detail.sharpen_amount, "Sharpening", Detail, 0, 150, 0, 1, 0, Plain;
     "detail.sharpenRadius" => detail.sharpen_radius, "Radius", Detail, 0.5, 3, 1, 0.1, 1, Plain;
@@ -548,6 +568,12 @@ controls! {
     "colorize.amount" => colorize.amount, "Amount", Colorize, 0, 100, 100, 1, 0, Gradient { from: "#7a7a7a", to: "#d08040" };
     "colorize.highlights" => colorize.highlights, "Neutral Highlights", Colorize, 0, 100, 70, 1, 0, Plain;
     "colorize.shadows" => colorize.shadows, "Neutral Shadows", Colorize, 0, 100, 40, 1, 0, Plain;
+    "negative.contrast" => negative.contrast, "Contrast", Negative, -100, 100, 0, 1, 0, Centered;
+    "negative.black" => negative.black, "Shadow Clip", Negative, -100, 100, 0, 1, 0, Gradient { from: "#5a5a5a", to: "#000000" };
+    "negative.white" => negative.white, "Highlight Clip", Negative, -100, 100, 0, 1, 0, Gradient { from: "#a0a0a0", to: "#ffffff" };
+    "negative.cyanRed" => negative.cyan_red, "Cyan / Red", Negative, -50, 50, 0, 1, 0, Gradient { from: "#2fb7c4", to: "#d8463a" };
+    "negative.magentaGreen" => negative.magenta_green, "Magenta / Green", Negative, -50, 50, 0, 1, 0, Gradient { from: "#c44bb0", to: "#3fae4a" };
+    "negative.yellowBlue" => negative.yellow_blue, "Yellow / Blue", Negative, -50, 50, 0, 1, 0, Gradient { from: "#e2c23a", to: "#3c63d8" };
 }
 
 /// Template specs of the indexed controls (`<family>.<field>`; addressed as `<family>.<i>.<field>`).
@@ -938,6 +964,52 @@ pub fn indexed_instances(s: &DevelopSettings) -> Vec<(String, &'static ControlSp
     out
 }
 
+/// How a photo's white balance shows in [`listed`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WbShown {
+    /// On [`WB_TEMP_REL`]'s −100…100 scale (a rendered photo, a video clip, a raw developed from its own look), not in Kelvin.
+    pub relative: bool,
+    /// As Shot on that scale: 0 / 0.
+    pub as_shot_rel: bool,
+    /// A raw's white as it is developed (Kelvin, tint): what As Shot or a preset makes of the stored numbers.
+    pub effective: Option<(f64, f64)>,
+    /// A raw's as-shot white: the sliders' default (a reset goes back to the camera's white, not to 6500 K / 0).
+    pub as_shot: Option<(f64, f64)>,
+}
+
+/// Every slider of `s` (of `section` alone when given) as `develop.controls` lists it: its spec with the current `value`, white
+/// balance as `wb` shows it, and then the indexed controls of the list elements `s` has (`pointColor.0.hueShift`, …).
+pub fn listed(s: &DevelopSettings, section: Option<Section>, wb: WbShown) -> Vec<serde_json::Value> {
+    let fixed = CONTROLS.iter().filter(|c| section.is_none_or(|x| x == c.section)).map(|c| {
+        let (spec, value) = match c.id {
+            "wb.temp" if wb.relative => (&WB_TEMP_REL, if wb.as_shot_rel { 0.0 } else { kelvin_to_relative(s.wb.temp) }),
+            "wb.tint" if wb.relative => (&WB_TINT_REL, if wb.as_shot_rel { 0.0 } else { s.wb.tint.clamp(-100.0, 100.0) }),
+            "wb.temp" => (c, wb.effective.map_or(s.wb.temp, |e| e.0)),
+            "wb.tint" => (c, wb.effective.map_or(s.wb.tint, |e| e.1)),
+            _ => (c, get(s, c.id).unwrap_or(c.default)),
+        };
+        let mut v = serde_json::to_value(spec).unwrap_or_default();
+        v["value"] = serde_json::json!(value);
+        if let Some((temp, tint)) = wb.as_shot {
+            match c.id {
+                "wb.temp" => v["default"] = serde_json::json!(c.clamp(temp)),
+                "wb.tint" => v["default"] = serde_json::json!(c.clamp(tint)),
+                _ => {}
+            }
+        }
+        v
+    });
+    let indexed = indexed_instances(s).into_iter().filter(|(_, c)| section.is_none_or(|x| x == c.section)).map(|(id, c)| {
+        let mut v = serde_json::to_value(c).unwrap_or_default();
+        v["value"] = serde_json::json!(get(s, &id));
+        // (what a reset puts back: a film effect's slider starts where its kind does)
+        v["default"] = serde_json::json!(default_in(s, &id).unwrap_or(c.default));
+        v["id"] = serde_json::json!(id);
+        v
+    });
+    fixed.chain(indexed).collect()
+}
+
 pub fn in_section(section: Section) -> impl Iterator<Item = &'static ControlSpec> {
     CONTROLS.iter().filter(move |c| c.section == section)
 }
@@ -977,11 +1049,17 @@ pub fn prepare_to_show(s: &mut DevelopSettings, id: &str) {
         "vignette.midpoint" | "vignette.roundness" | "vignette.feather" | "vignette.highlights" => put(s, "vignette.amount", -60.0),
         "grain.size" | "grain.roughness" => put(s, "grain.amount", 60.0),
         "film.border" => s.film.frame = crate::settings::FilmFrame::Filed,
-        "glow.range" | "glow.spread" | "glow.warmth" => put(s, "glow.amount", 60.0),
-        // (the angle turns only the styles that spread along a line)
+        // (a border's sliders move only a border that is on: the plain one, which every style starts from)
+        "border.width" | "border.frame" | "border.corners" | "border.shadow" => {
+            if !s.border.is_on() {
+                s.border.style = "plain".into();
+            }
+        }
+        "glow.range" | "glow.spread" | "glow.warmth" | "glow.opacity" => put(s, "glow.amount", 60.0),
+        // (the angle turns only the styles that spread along a line; Motion's light trails one way, so the whole turn shows)
         "glow.angle" => {
             put(s, "glow.amount", 60.0);
-            s.glow.style = crate::settings::GlowStyle::Streak;
+            s.glow.style = crate::settings::GlowStyle::Motion;
         }
         // (the angle turns Motion; the centre moves Spin and Zoom, off the middle)
         "blur.angle" => {
@@ -992,6 +1070,8 @@ pub fn prepare_to_show(s: &mut DevelopSettings, id: &str) {
             put(s, "blur.amount", 60.0);
             s.blur.style = crate::settings::BlurStyle::Zoom;
         }
+        // (Detail Size moves only a smoothing that is on)
+        "smooth.size" => put(s, "smooth.tone", 60.0),
         "detail.sharpenRadius" | "detail.sharpenDetail" | "detail.sharpenMasking" => put(s, "detail.sharpenAmount", 80.0),
         "detail.nrDetail" | "detail.nrContrast" => put(s, "detail.nrLuminance", 50.0),
         "detail.nrColorDetail" | "detail.nrColorSmoothness" => put(s, "detail.nrColor", 50.0),
@@ -1055,6 +1135,10 @@ pub fn prepare_to_show(s: &mut DevelopSettings, id: &str) {
             if id != "flash.shadow" {
                 s.flash.shadow = 100.0;
             }
+        }
+        _ if id.starts_with("negative.") => {
+            // (the sample read as a negative: the conversion is on, so its sliders move every pixel)
+            s.negative.enabled = true;
         }
         _ if id.starts_with("colorize.") => {
             // (a warm colour over the whole photo: the amount moves every pixel, the two tone sliders its whites and blacks)

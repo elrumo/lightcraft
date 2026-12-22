@@ -12,6 +12,10 @@ fn preview_cannot_show(id: &str, has_lens: bool, scale: f64) -> Option<&'static 
     if id == "enhance.denoise" || id.starts_with("lensBlur.") || id.starts_with("hdr.") {
         return Some("needs a model, a depth map or an HDR display");
     }
+    // (a native frontend draws the border; the core keeps its sliders and renders the photo plain, card #1008)
+    if id.starts_with("border.") {
+        return Some("drawn by a native frontend, not by this renderer");
+    }
     if id.starts_with("optics.profile") && !has_lens {
         return Some("the photo has no lens correction to scale");
     }

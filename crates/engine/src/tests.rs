@@ -28,6 +28,7 @@ pub(super) mod face_recognize;
 mod face_tiles;
 mod filesystem_history;
 mod film;
+mod film_stock;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod focus_scan;
 mod folders;
@@ -44,6 +45,7 @@ mod libops;
 mod library;
 mod lightroom_folder;
 mod lightroom_history;
+mod made;
 mod mask_effects;
 mod mask_geometry;
 mod merge;
@@ -926,8 +928,10 @@ fn masks_reorder_and_duplicate_and_invert() {
     let d = active_dev(&s);
     let pos = d.masks.iter().position(|m| m.id == copy).unwrap();
     assert_eq!(d.masks[pos - 1].id, a);
-    assert!(d.masks[pos].invert && !d.masks[pos - 1].invert);
-    assert_eq!(d.masks[pos].components, d.masks[pos - 1].components);
+    // (the copy's one part carries the inversion, so parts added to it later act on what it shows)
+    assert!(d.masks[pos].inverted() && !d.masks[pos - 1].inverted() && !d.masks[pos].invert);
+    assert!(d.masks[pos].components[0].invert && !d.masks[pos - 1].components[0].invert);
+    assert_eq!(d.masks[pos].components[0].shape, d.masks[pos - 1].components[0].shape);
     assert_eq!(s.active_mask, Some(copy));
 }
 
@@ -1211,7 +1215,7 @@ fn auto_sync_carries_only_the_changed_settings() {
     s.execute("develop.set", &json!({"control": "light.contrast", "value": 25})).unwrap();
     s.execute("library.select", &json!({"ids": ids})).unwrap();
     s.selection.active = Some(PhotoId(ids[0]));
-    assert_eq!(s.execute("develop.autoSync", &json!({})).unwrap(), json!({"on": true}));
+    assert_eq!(s.execute("develop.autoSync", &json!({})).unwrap(), json!({"on": true, "relative": false}));
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.7})).unwrap();
     for id in &ids {
         assert_eq!(s.develop_of(PhotoId(*id)).unwrap().light.exposure, 0.7, "photo {id}");
@@ -1238,6 +1242,34 @@ fn auto_sync_carries_only_the_changed_settings() {
     s.execute("develop.autoSync", &json!({"on": false})).unwrap();
     s.execute("develop.set", &json!({"control": "light.exposure", "value": -1})).unwrap();
     assert_eq!(s.develop_of(PhotoId(ids[1])).unwrap().light.exposure, 0.7);
+}
+
+/// A batch edit of photos that differ: relative Auto Sync moves each photo's sliders by as much as the active photo's
+/// moved, kept in range, while other settings are set as on the active photo.
+#[test]
+fn relative_auto_sync_moves_each_photo_by_the_same_amount() {
+    use lightcraft_catalog::PhotoId;
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
+    for (id, ev) in [(ids[1], 1.0), (ids[2], 4.8)] {
+        s.execute("library.select", &json!({"ids": [id]})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": ev})).unwrap();
+    }
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    s.selection.active = Some(PhotoId(ids[0]));
+    let before = s.develop_of(PhotoId(ids[0])).unwrap().light.exposure;
+    assert_eq!(s.execute("develop.autoSync", &json!({"on": true, "relative": true})).unwrap(), json!({"on": true, "relative": true}));
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": before + 0.5})).unwrap();
+    let ev = |s: &Session, i: usize| s.develop_of(PhotoId(ids[i])).unwrap().light.exposure;
+    assert!((ev(&s, 1) - 1.5).abs() < 1e-9, "{}", ev(&s, 1));
+    assert_eq!(ev(&s, 2), 5.0, "kept in the slider's range");
+    // a toggle without `relative` keeps it
+    s.execute("develop.autoSync", &json!({"on": false})).unwrap();
+    assert_eq!(s.execute("develop.autoSync", &json!({"on": true})).unwrap(), json!({"on": true, "relative": true}));
+    // the same value on all, as before
+    s.execute("develop.autoSync", &json!({"relative": false, "on": true})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": -1})).unwrap();
+    assert!((0..3).all(|i| ev(&s, i) == -1.0));
 }
 
 // This fork renders the camera's local tone map by default (`Profile::default` is on and the field
@@ -1789,7 +1821,7 @@ fn ai_masks_without_the_model_explain_themselves() {
     assert!(!e.contains("invalid parameters"), "shown as is: {e}");
     assert!(s.develop_of(id).unwrap().masks.is_empty());
     // an empty Object component (as an older document may hold) still takes clicks
-    let shape = lightcraft_develop::MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0 };
+    let shape = lightcraft_develop::MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0, people: None };
     let mut d = (*s.develop_of(id).unwrap()).clone();
     d.masks.push(lightcraft_develop::Mask {
         id: 1,

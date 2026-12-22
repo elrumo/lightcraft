@@ -4,7 +4,7 @@
 //! the activity stack, issue #345), or inline with `wait` (CLI, MCP, tests).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
@@ -48,13 +48,42 @@ pub struct PreviewBuild {
     pub order: Vec<u64>,
     pub focus: AtomicUsize,
     pub backward: AtomicBool,
+    /// A background build's: why the device's background work waits now (`Vision::device_hold`, Low Power Mode or
+    /// heat, card #516). It waits between photos while it does, as indexing does ([`PreviewBuild::wait_while_held`]).
+    pub hold: Option<Arc<AtomicU8>>,
     /// Test-only: the gate this build's lanes wait at before a photo's first render (see
     /// [`test_gate`]). Captured by `build` on the calling thread; production builds never have one.
     #[cfg(test)]
     pub(crate) gate: Option<Arc<test_gate::PreviewGate>>,
 }
 
+/// How often a held background build looks again whether it may go on (or was stopped).
+const HOLD_LOOK: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl PreviewBuild {
+    /// Waits while the device saves power or cools down ([`PreviewBuild::hold`]), its row saying so; between photos, never
+    /// inside one. `true`: the build was stopped meanwhile.
+    fn wait_while_held(&self, task: Option<&TaskGuard>) -> bool {
+        let Some(hold) = &self.hold else { return false };
+        let mut said = false;
+        while let Some(why) = crate::vision::Hold::from_u8(hold.load(Ordering::Relaxed)) {
+            if self.cancel.load(Ordering::Relaxed) {
+                return true;
+            }
+            if !said {
+                said = true;
+                if let Some(task) = task {
+                    task.detail(why.detail());
+                }
+            }
+            std::thread::sleep(HOLD_LOOK);
+        }
+        if said && let Some(task) = task {
+            task.detail("");
+        }
+        self.cancel.load(Ordering::Relaxed)
+    }
+
     pub fn json(&self) -> Value {
         json!({
             "total": self.total,
@@ -209,9 +238,9 @@ fn row_of(what: &str, background: bool) -> (&'static str, &'static str) {
 }
 
 /// The build's row in the activity stack.
-fn task_for(s: &Session, state: &PreviewBuild) -> TaskGuard {
+fn task_for(activity: &crate::activity::Activity, state: &PreviewBuild) -> TaskGuard {
     let (kind, label) = row_of(state.what, state.background);
-    let task = s.activity.start(kind, label, Cancel::Flag(state.cancel.clone()));
+    let task = activity.start(kind, label, Cancel::Flag(state.cancel.clone()));
     task.progress(0, state.total as u64);
     task
 }
@@ -490,8 +519,9 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
             if state.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            // the background preparation waits while the photo on screen is being made
-            if state.background && crate::prep::wait_for_foreground(&state.cancel) {
+            // the background preparation waits while the photo on screen is being made, and while the device saves power
+            // or cools down
+            if state.background && (crate::prep::wait_for_foreground(&state.cancel) || state.wait_while_held(task)) {
                 break;
             }
             let next = {
@@ -612,7 +642,8 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     let previous = s.preview_build.clone();
     let order = jobs.iter().map(|j| j.0).collect();
     #[cfg_attr(not(test), allow(unused_mut))]
-    let mut build_state = PreviewBuild { total: jobs.len(), background, order, ..Default::default() };
+    let mut build_state =
+        PreviewBuild { total: jobs.len(), background, order, hold: background.then(|| s.vision.device_hold.clone()), ..Default::default() };
     #[cfg(test)]
     {
         build_state.gate = gate;
@@ -622,7 +653,7 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
         state.focus_on(lightcraft_catalog::PhotoId(at), p.get("backward").and_then(Value::as_bool).unwrap_or(false));
     }
     set_current(s, state.clone());
-    let run = Running { task: row.then(|| task_for(s, &state)), state: state.clone() };
+    let run = Running { task: row.then(|| task_for(&s.activity, &state)), state: state.clone() };
     // the background preparation leaves most of the machine to the photo on screen and the user
     let lanes = if background { crate::prep::background_lanes() } else { lanes(jobs.len(), edge.is_none()) };
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false) || cfg!(target_arch = "wasm32");
@@ -766,6 +797,36 @@ fn original_only(source: crate::media::SourceRef) -> Option<crate::media::Source
     }
 }
 
+/// What a frontend's development of `source` takes this engine's facts from ([`crate::smart::host_preview`]): its raw file decoded
+/// at `max_edge` (with no smart preview standing in and no denoised twin), or the picture of it already decoded; `None` for
+/// anything else.
+#[cfg(not(target_arch = "wasm32"))]
+fn raw_file_at(source: &crate::media::SourceRef, max_edge: usize) -> Option<crate::media::SourceRef> {
+    use crate::media::SourceRef;
+    match source {
+        SourceRef::File { path, loader, camera_profile, outliers, catalogued, .. }
+            if std::path::Path::new(path)
+                .extension()
+                .is_some_and(|e| crate::import::RAW_EXTENSIONS.contains(&e.to_string_lossy().to_lowercase().as_str())) =>
+        {
+            Some(SourceRef::File {
+                path: path.clone(),
+                max_edge,
+                loader: loader.clone(),
+                fallback: None,
+                denoise: None,
+                camera_profile: camera_profile.clone(),
+                outliers: *outliers,
+                reduced: None,
+                catalogued: *catalogued,
+                compact: None,
+            })
+        }
+        SourceRef::Loaded(d) if !d.from_proxy => Some(source.clone()),
+        _ => None,
+    }
+}
+
 /// The file-system half of Build / Discard Smart Previews (runs on a worker thread in the app).
 /// `custom`: the folder was chosen (on another drive, perhaps): it must be there, it is never
 /// recreated. With `state`, progress and cancel.
@@ -787,7 +848,10 @@ fn smart_run(
         }
     }
     for (id, path, source, ages, original) in jobs {
-        if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
+        // (a background job also waits while the photo on screen is being made)
+        if state.is_some_and(|(st, task)| {
+            st.cancel.load(Ordering::Relaxed) || (st.background && (crate::prep::wait_for_foreground(&st.cancel) || st.wait_while_held(Some(task))))
+        }) {
             break;
         }
         let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -826,18 +890,31 @@ fn smart_run(
                 let clip = original.as_deref().filter(|o| crate::files::is_video_file(std::path::Path::new(o)) && std::path::Path::new(o).is_file());
                 let r = match clip {
                     Some(o) => crate::smart::encode_pair_video(o, crate::cloud_sync::MINI_EDGE).map(|(smart, _)| smart),
-                    None => source.ok_or_else(|| "nothing to build from".to_string()).and_then(|s| s.load_source()).and_then(|src| {
-                        if src.from_proxy || src.reduced {
-                            return Err("smart previews need the original source".to_string());
-                        }
+                    None => source.ok_or_else(|| "nothing to build from".to_string()).and_then(|s| {
+                        // (a raw read from its original: the frontend's development of it, when it has one, with this engine's facts from
+                        // a decode at thumbnail size; never a picture made from a proxy)
+                        let edge = crate::media::SourceLevel::Preview.max_edge();
+                        let hosted = original.as_deref().and_then(|o| {
+                            crate::smart::host_preview(o, edge, |max_edge| {
+                                let src = raw_file_at(&s, max_edge).ok_or("not a raw file")?.load_source()?;
+                                Ok((std::sync::Arc::unwrap_or_clone(src.image.to_f32()), src.info_or(Default::default())))
+                            })
+                        });
+                        let (image, info) = match hosted {
+                            Some((image, info)) => (Arc::new(image), info),
+                            None => {
+                                let src = s.load_source()?;
+                                if src.from_proxy || src.reduced {
+                                    return Err("smart previews need the original source".to_string());
+                                }
+                                let info = src.info_or(Default::default());
+                                (src.image.to_f32(), info)
+                            }
+                        };
                         if crate::lens_profiles::generation() != generation {
                             return Err("lens database changed while decoding the smart preview; retry the build".to_string());
                         }
-                        let info = src.info_or(Default::default());
-                        let image = src.image.to_f32();
-                        // (a raw decoded from its original: the frontend's development of it, when it has one; never a picture made from a proxy)
-                        let host = original.as_deref().and_then(|o| crate::smart::host_picture(o, &image, &info));
-                        crate::smart::encode_with_lens_key(host.as_ref().unwrap_or(&image), Some(&info), lens_key)
+                        crate::smart::encode_with_lens_key(&image, Some(&info), lens_key)
                     }),
                 }
                 .and_then(|b| {
@@ -932,7 +1009,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         let previous = s.preview_build.clone();
         set_current(s, state.clone());
         // (this build always has its row)
-        let run = Running { task: Some(task_for(s, &state)), state: state.clone() };
+        let run = Running { task: Some(task_for(&s.activity, &state)), state: state.clone() };
         let work = move || {
             if let Err(e) = smart_run(&dir, custom, discard, jobs, run.task.as_ref().map(|task| (&*run.state, task))) {
                 log::warn!("{C}: {e}");
@@ -971,7 +1048,10 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
 /// Every file photo can need an encoding refresh. Vendor raws and DNGs can need a look refresh,
 /// and photos developed from sensor data can need a raw-source refresh. A worker checks the
 /// versions and reads available originals. Offline originals keep their existing proxies.
-/// The folder is never created and no missing proxy is built.
+/// The folder is never created and no missing proxy is built. A fit or encoding bump rebuilds every raw's proxy (half an
+/// hour of CPU for 330 raws on a Mac, card #847): the work shows a row in the activity stack with its progress and a ✕, runs
+/// at the lowest priority and gives way to the photo on screen. Stopped, the folder is not marked: the next opening goes on
+/// with the proxies still stale. Returns the thread, if started.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::thread::JoinHandle<()>> {
     let dir = s.media.smart_dir.clone()?;
@@ -984,16 +1064,45 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
         .iter()
         .map(|p| (p.id, crate::smart::sharded_file_path(&dir, p), Some(s.media.origin_ref_of(p, max_edge)), Ages::of(p), original_path(p)))
         .collect();
+    let activity = s.activity.clone();
+    let hold = s.vision.device_hold.clone();
     std::thread::Builder::new()
         .name("lc-smart-look".into())
-        .spawn(move || refresh_stale(&dir, jobs))
+        .spawn(move || match low_priority_pool() {
+            // (the decodes' and encodes' rayon work stays on the pool's lowered threads, not the global pool's)
+            Some(pool) => pool.install(|| refresh_stale(&dir, jobs, &activity, hold)),
+            None => {
+                lower_priority();
+                refresh_stale(&dir, jobs, &activity, hold);
+            }
+        })
         .map_err(|e| log::warn!("smart previews: could not start the look refresh: {e}"))
+        .ok()
+}
+
+/// The calling thread at the lowest priority (but in tests, where a busy machine would hardly run it).
+#[cfg(not(target_arch = "wasm32"))]
+fn lower_priority() {
+    if !cfg!(test) {
+        lightcraft_sysmem::lower_thread_priority();
+    }
+}
+
+/// Threads of their own for the look refresh, at the lowest priority.
+#[cfg(not(target_arch = "wasm32"))]
+fn low_priority_pool() -> Option<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(crate::prep::background_lanes())
+        .thread_name(|i| format!("lc-smart-look-{i}"))
+        .start_handler(|_| lower_priority())
+        .build()
+        .map_err(|e| log::info!("smart previews: the look refresh has no threads of its own ({e})"))
         .ok()
 }
 
 /// The body of [`refresh_stale_smart_previews`]: rebuild the stale proxies among `jobs`.
 #[cfg(not(target_arch = "wasm32"))]
-fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>) {
+fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>, activity: &crate::activity::Activity, hold: Arc<AtomicU8>) {
     // Wait for any writer that decoded with the previous database before inspecting the files.
     let (generation, lens_key) = {
         let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1005,8 +1114,16 @@ fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>) {
         .filter(|(_, path, _, ages, _)| ages.stale(path))
         .collect();
     if !stale.is_empty() {
+        // (a background build: the activity stack's row and ✕, and it gives way to the photo on screen)
+        let state = PreviewBuild { total: stale.len(), what: "smart previews", background: true, hold: Some(hold), ..Default::default() };
+        let task = task_for(activity, &state);
         // `custom`: the folder is there already, and must not be recreated if it went away since
-        match smart_run(dir, true, false, stale, None) {
+        match smart_run(dir, true, false, stale, Some((&state, &task))) {
+            // not marked: the next opening goes on with those still stale
+            Ok(n) if state.cancel.load(Ordering::Relaxed) => {
+                log::info!("smart previews: look refresh stopped after {} refreshed", n.refreshed);
+                return;
+            }
             Ok(n) => log::info!(
                 "smart previews: {} refreshed to the current camera look and raw decode, {} kept (original offline)",
                 n.refreshed,

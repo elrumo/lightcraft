@@ -3,7 +3,7 @@
 //! "Save as Smart Album…" keeps the current view as a live album; "Clear" resets the filter.
 
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, vec2};
-use lightcraft_catalog::{ColorLabel, Flag, MediaKind, RatingOp};
+use lightcraft_catalog::{ColorLabel, Flag, Made, MediaKind, RatingOp};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -200,14 +200,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         Some("panorama") => "Panoramas",
         Some("hdrPanorama") => "HDR Panoramas",
         Some(_) => "Merged",
-        None => kind_label,
+        None => f.made.map_or(kind_label, Made::label),
     };
     picker(
         app,
         ui,
         "kind",
         kind_label,
-        f.kind.is_some() || f.merged.is_some(),
+        f.kind.is_some() || f.merged.is_some() || f.made.is_some(),
         [
             ("All types", Value::Null, None),
             ("Photos", json!("image"), Some(MediaKind::Image)),
@@ -215,11 +215,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             ("Videos", json!("video"), Some(MediaKind::Video)),
         ]
         .into_iter()
-        .map(|(l, v, k)| (l.to_string(), json!({"kind": v, "merged": null}), f.kind == k && f.merged.is_none()))
+        .map(|(l, v, k)| (l.to_string(), json!({"kind": v, "merged": null, "made": null}), f.kind == k && f.merged.is_none() && f.made.is_none()))
         .chain(
             [("HDR", "hdr"), ("Panoramas", "panorama"), ("HDR Panoramas", "hdrPanorama")]
                 .into_iter()
-                .map(|(l, m)| (l.to_string(), json!({"kind": null, "merged": m}), f.merged.as_deref() == Some(m))),
+                .map(|(l, m)| (l.to_string(), json!({"kind": null, "merged": m, "made": null}), f.merged.as_deref() == Some(m))),
+        )
+        .chain(
+            [Made::Screenshot, Made::NoCamera]
+                .into_iter()
+                .map(|m| (m.label().to_string(), json!({"kind": null, "merged": null, "made": m}), f.made == Some(m))),
         )
         .collect(),
     );

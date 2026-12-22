@@ -51,6 +51,21 @@ pub(crate) struct Indexes {
     search: OnceLock<ByPhoto<PhotoText>>,
     /// Photo → the lower-cased text a smart album's Text rule looks through ([`crate::rules::rule_text`]).
     rule_text: OnceLock<ByPhoto<RuleText>>,
+    /// What hidden and left-out albums keep out of sight; forgotten by every op that adds, removes, moves, fills,
+    /// hides or leaves out an album, and built again when next asked.
+    veils: OnceLock<Veils>,
+}
+
+/// What hidden albums and albums left out of All Photos ([`crate::Album::hidden`], [`crate::Album::left_out`])
+/// keep out of sight, worked out from the albums alone (no photo is looked at).
+#[derive(Debug, Default)]
+pub(crate) struct Veils {
+    /// The albums and folders under Hidden: hidden themselves or inside a hidden folder.
+    pub(crate) hidden_albums: HashSet<AlbumId>,
+    /// The photos of the regular albums among them.
+    pub(crate) hidden: HashSet<PhotoId, BuildHasherDefault<IdHasher>>,
+    /// The photos of regular albums left out of All Photos, themselves or by a folder above them.
+    pub(crate) left_out: HashSet<PhotoId, BuildHasherDefault<IdHasher>>,
 }
 
 /// A copy builds its own when asked (copies are made to be saved, not queried).
@@ -76,6 +91,7 @@ impl std::fmt::Debug for Indexes {
             .field("albums", &self.albums.get().map(HashMap::len))
             .field("folders", &self.folders.get().map(HashMap::len))
             .field("names", &self.names.get().map(HashMap::len))
+            .field("veils", &self.veils.get())
             .finish()
     }
 }
@@ -98,6 +114,11 @@ impl Indexes {
         for p in new {
             m.insert(*p, id);
         }
+    }
+
+    /// An album was added, removed, moved, filled, hidden or left out: what albums veil is worked out again when asked.
+    pub(crate) fn forget_veils(&mut self) {
+        self.veils = OnceLock::new();
     }
 
     /// Album `id` holds `photos` now (`None`: it is gone).
@@ -415,6 +436,46 @@ impl Catalog {
             // in id order, the first stack listing the photo has it
             None => self.stacks.values().find(|s| s.photos.contains(&photo)).map(|s| s.id),
         }
+    }
+
+    /// What hidden and left-out albums keep out of sight, by the index (built on first use: a walk up from each album
+    /// to the top of its folders, and the photos of the albums veiled; nothing at all when no album is).
+    pub(crate) fn veils(&self) -> &Veils {
+        self.index.veils.get_or_init(|| {
+            let mut v = Veils::default();
+            if !self.albums.values().any(|a| a.hidden || a.left_out) {
+                return v;
+            }
+            for a in self.albums.values() {
+                // itself and the folders above it (bounded: a loop in a damaged catalog ends)
+                let (mut hidden, mut left_out) = (false, false);
+                let mut cur = Some(a);
+                let mut steps = 0usize;
+                while let Some(c) = cur {
+                    hidden |= c.hidden;
+                    left_out |= c.left_out;
+                    steps += 1;
+                    if (hidden && left_out) || steps > self.albums.len() {
+                        break;
+                    }
+                    cur = c.parent.and_then(|p| self.albums.get(&p));
+                }
+                if hidden {
+                    v.hidden_albums.insert(a.id);
+                }
+                // (a folder holds no photos, and a smart album's follow its rules: neither veils any)
+                if a.folder || a.smart.is_some() {
+                    continue;
+                }
+                if hidden {
+                    v.hidden.extend(a.photos.iter().copied());
+                }
+                if left_out {
+                    v.left_out.extend(a.photos.iter().copied());
+                }
+            }
+            v
+        })
     }
 
     /// Whether album `album`'s own list holds `photo`, by the index (built on first use).

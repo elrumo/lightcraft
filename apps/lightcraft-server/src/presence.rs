@@ -3,8 +3,14 @@
 //! logged: a device says now and then which photo it shows, and the entry expires by itself.
 //!
 //! ```text
-//! POST /api/presence   {photo: key | null}   → {others: [{device, name}], head, next, off?}
+//! POST /api/presence   {photo: key | null, work?: [..], platform?}   → {others: [{device, name}], head, next, off?}
 //! ```
+//!
+//! A message may also say what the device is working on (`work`: the activity stack's rows cut down to a kind, a label and
+//! how far, [`DeviceWork`]; `platform`: what it runs on). The server keeps it in the device's entry, so it expires with it,
+//! and passes it on to the same user's other devices in `GET /api/activity` (`devices`, [`Presence::peers`]): their sync
+//! sheets show what the Mac is exporting or downloading. Nothing is kept on disk and nothing is logged, and a row never
+//! says more than [`DeviceWork::cleaned`] lets through (no photo names).
 //!
 //! `photo` is the sync key of the photo the device shows (`null`: none). `others` are the user's other devices that
 //! showed the same photo within [`TTL`]. `head` is the sync log's head (`null` when the library was busy: the answer
@@ -25,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use lightcraft_catalog::sync::proto::{DEVICE_WORK_MAX, DeviceActivity, DeviceWork};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -49,8 +56,10 @@ pub const PER_USER: usize = 16;
 pub const TOTAL: usize = 4096;
 /// The longest photo key taken (a sync key is `p` and a number).
 const KEY_MAX: usize = 64;
-/// The biggest request body.
-const BODY_MAX: u64 = 1 << 10;
+/// The biggest request body (a photo key and a few rows of work).
+const BODY_MAX: u64 = 1 << 12;
+/// The longest platform name taken (`macos`, `ios`…).
+const PLATFORM_MAX: usize = 16;
 /// The file in the data folder.
 const FILE: &str = "presence.json";
 /// How often the whole table is swept for expired entries.
@@ -66,6 +75,17 @@ struct Entry {
     name: String,
     photo: Option<String>,
     seen: Instant,
+    /// What it runs on, as it said (empty: it didn't).
+    platform: String,
+    /// The work it last said it has running (empty: none, or a device from before that says nothing of it).
+    work: Vec<DeviceWork>,
+}
+
+/// What a device says about its work in a message: `rows` replace the ones it said before.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Work {
+    pub platform: String,
+    pub rows: Vec<DeviceWork>,
 }
 
 #[derive(Default)]
@@ -171,8 +191,41 @@ impl Presence {
         (showing, t.total())
     }
 
+    /// The user's other devices (not `except`) that have work running and spoke in the last [`TTL`], by device id.
+    pub fn peers(&self, user: &str, except: u64, now: Instant) -> Vec<DeviceActivity> {
+        if !self.enabled() {
+            return Vec::new();
+        }
+        let t = lock(&self.table);
+        let mut out: Vec<DeviceActivity> = t
+            .by_user
+            .get(user)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.device != except && !e.work.is_empty())
+            .filter_map(|e| {
+                let age = now.saturating_duration_since(e.seen);
+                (age < TTL).then(|| DeviceActivity {
+                    device: e.device,
+                    name: e.name.clone(),
+                    platform: e.platform.clone(),
+                    age_secs: age.as_secs(),
+                    work: e.work.clone(),
+                })
+            })
+            .collect();
+        out.sort_by_key(|d| d.device);
+        out
+    }
+
     /// `device` of `user` says it shows `photo` (`None`: none). `name` is asked only for a device not seen before.
     pub fn beat(&self, user: &str, device: u64, name: impl FnOnce() -> String, photo: Option<&str>, now: Instant) -> Beat {
+        self.report(user, device, name, photo, None, now)
+    }
+
+    /// [`Presence::beat`] with what the device works on: `Some` replaces what it said before (none at all when its rows
+    /// are empty), `None` (a device from before) leaves it as it was.
+    pub fn report(&self, user: &str, device: u64, name: impl FnOnce() -> String, photo: Option<&str>, work: Option<Work>, now: Instant) -> Beat {
         if !self.enabled() {
             return Beat::Off;
         }
@@ -206,8 +259,15 @@ impl Presence {
             Some(e) => {
                 e.photo = photo.clone();
                 e.seen = now;
+                if let Some(w) = work {
+                    e.platform = w.platform;
+                    e.work = w.rows;
+                }
             }
-            None => entries.push(Entry { device, name: name(), photo: photo.clone(), seen: now }),
+            None => {
+                let w = work.unwrap_or_default();
+                entries.push(Entry { device, name: name(), photo: photo.clone(), seen: now, platform: w.platform, work: w.rows });
+            }
         }
         let others: Vec<(u64, String)> = match &photo {
             Some(p) => entries.iter().filter(|e| e.device != device && e.photo.as_ref() == Some(p)).map(|e| (e.device, e.name.clone())).collect(),
@@ -222,6 +282,9 @@ impl Presence {
 #[serde(default)]
 struct Body {
     photo: Option<String>,
+    /// What the device works on (absent from a device from before: what it said stays).
+    work: Option<Vec<DeviceWork>>,
+    platform: Option<String>,
 }
 
 /// Presence requests answered at once at most: a share of the requests the server answers, and a few at least.
@@ -262,7 +325,12 @@ pub(crate) fn heartbeat(st: &State, req: &mut Request, l: &Mutex<UserLib>, who: 
         let found = a.devices_of(&who.user).into_iter().find(|d| d.id == who.device).map(|d| d.name);
         found.unwrap_or_else(|| "another device".to_string())
     };
-    match p.beat(&who.user, who.device, name, body.photo.as_deref(), Instant::now()) {
+    // (each row cleaned, and no more of them than a device is meant to say: the server never passes on more than that)
+    let platform = body.platform.as_deref().filter(|p| p.len() <= PLATFORM_MAX && p.bytes().all(|b| b.is_ascii_alphanumeric())).unwrap_or_default();
+    let work = body
+        .work
+        .map(|rows| Work { platform: platform.to_string(), rows: rows.into_iter().filter_map(DeviceWork::cleaned).take(DEVICE_WORK_MAX).collect() });
+    match p.report(&who.user, who.device, name, body.photo.as_deref(), work, Instant::now()) {
         Beat::Off => api::json(200, &json!({"others": [], "head": null, "next": BACK_OFF, "off": true})),
         Beat::TooFast(secs) => retry_after(error(429, "too often: wait a moment"), secs),
         Beat::Full => retry_after(error(503, "too many devices are showing photos: try again later"), BACK_OFF),
@@ -395,5 +463,40 @@ mod tests {
         std::fs::write(dir.join(FILE), b"{damaged").unwrap();
         assert!(Presence::new(&dir).enabled(), "a damaged file means on");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn rows(kinds: &[&str]) -> Work {
+        let rows =
+            kinds.iter().map(|k| DeviceWork { kind: k.to_string(), label: k.to_string(), unit: "count".into(), ..Default::default() }).collect();
+        Work { platform: "macos".into(), rows }
+    }
+
+    #[test]
+    fn a_devices_work_goes_to_the_users_other_devices_while_it_is_fresh_and_stops_when_it_says_none() {
+        let p = Presence::default();
+        let t0 = Instant::now();
+        ok(p.report("ann", 1, name("Mac"), None, Some(rows(&["export"])), t0));
+        ok(p.report("ann", 2, name("iPhone"), None, None, t0));
+        ok(p.report("bob", 9, name("Bob's"), None, Some(rows(&["import"])), t0));
+        // the iPhone sees the Mac's work, not its own and not another user's
+        let seen = p.peers("ann", 2, t0 + Duration::from_secs(3));
+        assert_eq!(seen.len(), 1);
+        assert_eq!((seen[0].device, seen[0].name.as_str(), seen[0].platform.as_str(), seen[0].age_secs), (1, "Mac", "macos", 3));
+        assert_eq!(seen[0].work[0].kind, "export");
+        assert!(p.peers("ann", 1, t0).is_empty(), "the Mac is not told its own work (the iPhone has none)");
+        // a device from before says nothing of work: what it said stays
+        ok(p.report("ann", 1, name("x"), Some("p7"), None, t0 + Duration::from_secs(2)));
+        assert_eq!(p.peers("ann", 2, t0 + Duration::from_secs(3)).len(), 1);
+        // a message with no rows is the work ending
+        ok(p.report("ann", 1, name("x"), None, Some(rows(&[])), t0 + Duration::from_secs(4)));
+        assert!(p.peers("ann", 2, t0 + Duration::from_secs(5)).is_empty());
+        // work that is not said again goes with the entry
+        ok(p.report("ann", 1, name("x"), None, Some(rows(&["download"])), t0 + Duration::from_secs(10)));
+        assert_eq!(p.peers("ann", 2, t0 + Duration::from_secs(11)).len(), 1);
+        assert!(p.peers("ann", 2, t0 + Duration::from_secs(10) + TTL + Duration::from_secs(1)).is_empty(), "the Mac went quiet");
+        // an admin switching presence off forgets it all
+        ok(p.report("ann", 1, name("x"), None, Some(rows(&["download"])), t0 + Duration::from_secs(40)));
+        p.set_enabled(false).unwrap();
+        assert!(p.peers("ann", 2, t0 + Duration::from_secs(41)).is_empty());
     }
 }

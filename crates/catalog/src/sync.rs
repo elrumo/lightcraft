@@ -18,7 +18,7 @@
 //!   reloads the server's state ([`ServerCore::snapshot`]), keeps its device-local state
 //!   ([`carry_local`]) and replays its pending changes on top ([`Outbox::rebase`]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -89,6 +89,8 @@ pub fn key_of(op: &Op) -> Option<String> {
         Op::SetAlbumCover { id, .. } => a(id, "cover"),
         Op::SetAlbumRules { id, .. } => a(id, "rules"),
         Op::SetAlbumOrder { id, .. } => a(id, "order"),
+        Op::SetAlbumHidden { id, .. } => a(id, "hidden"),
+        Op::SetAlbumLeftOut { id, .. } => a(id, "leftOut"),
         Op::AddStack { stack } => Some(format!("s{}.add", stack.id.0)),
         Op::RemoveStack { id } => Some(format!("s{}.remove", id.0)),
         Op::SetStack { id, .. } => Some(format!("s{}.set", id.0)),
@@ -102,6 +104,7 @@ pub fn key_of(op: &Op) -> Option<String> {
         | Op::SetHistoryCursor { .. }
         | Op::SetFile { .. }
         | Op::Relink { .. }
+        | Op::SetStandIn { .. }
         | Op::SetBrowsed { .. }
         | Op::Batch { .. } => None,
     }
@@ -189,6 +192,8 @@ pub fn portable(p: &Photo) -> Photo {
     p.history_cursor = None;
     p.local = false;
     p.local_baseline = None;
+    // (a path on this disk, as the source's was)
+    p.stand_in_for = None;
     p
 }
 
@@ -265,7 +270,7 @@ struct Entry {
 /// A photo added to the library and waiting to go, by its id: what goes is the photo as the
 /// catalog has it when the push is taken ([`Outbox::take_push`]), so a whole library queued at once
 /// costs a few bytes a photo instead of a copy of each (its later changes are queued too, and go
-/// after it). `sync.queue` holds it as `[id, rev]`, or `[id, rev, hidden, sent]`.
+/// after it). The queue's file holds it as `[id, rev]`, or `[id, rev, hidden, sent]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Added {
     id: PhotoId,
@@ -375,6 +380,48 @@ pub struct Outbox {
     /// Where each change is in `slots`. Ordered, so the values of one record (`p7.`) are a range.
     at: BTreeMap<Key, usize>,
     rev: u64,
+    /// What the queue's file lacks ([`Outbox::read_file`]): not part of the queue.
+    unsaved: Unsaved,
+}
+
+/// What a queue's file lacks of the queue.
+#[derive(Clone, Debug)]
+struct Unsaved {
+    /// All of it: the file is written whole next (nothing was written yet, or the gaps were squeezed out of `slots`,
+    /// which moves its changes).
+    all: bool,
+    /// The places in `slots` changed since the file was written.
+    slots: BTreeSet<usize>,
+}
+
+impl Default for Unsaved {
+    // (a queue made here was never written)
+    fn default() -> Unsaved {
+        Unsaved { all: true, slots: BTreeSet::new() }
+    }
+}
+
+impl Unsaved {
+    /// Place `i` of `slots` changed.
+    fn touch(&mut self, i: usize) {
+        if !self.all {
+            self.slots.insert(i);
+        }
+    }
+}
+
+/// A line appended to a queue's file: what one save changed, each place of `slots` it changed with what is there now
+/// (`null`: a change taken out).
+#[derive(Serialize)]
+struct LineOut<'a> {
+    rev: u64,
+    slots: Vec<(usize, Option<&'a Slot>)>,
+}
+
+#[derive(Deserialize)]
+struct Line {
+    rev: u64,
+    slots: Vec<(usize, Option<Slot>)>,
 }
 
 impl PartialEq for Outbox {
@@ -437,22 +484,25 @@ impl Outbox {
     /// Take the change of `key` out.
     fn take(&mut self, key: &Key) -> Option<Slot> {
         let i = self.at.remove(key)?;
+        self.unsaved.touch(i);
         self.slots.get_mut(i)?.take()
     }
 
     /// Queue `slot` last (its key has no change queued).
     fn put(&mut self, slot: Slot) {
+        self.unsaved.touch(self.slots.len());
         self.at.insert(slot.key(), self.slots.len());
         self.slots.push(Some(slot));
     }
 
-    /// Keep the changes `keep` says yes to.
+    /// Keep the changes `keep` says yes to (what it changes in those it keeps is the caller's to note in `unsaved`).
     fn retain(&mut self, mut keep: impl FnMut(&mut Slot) -> bool) {
-        for cell in &mut self.slots {
+        for (i, cell) in self.slots.iter_mut().enumerate() {
             if let Some(s) = cell
                 && !keep(s)
             {
                 self.at.remove(&s.key());
+                self.unsaved.touch(i);
                 *cell = None;
             }
         }
@@ -463,12 +513,20 @@ impl Outbox {
     /// memory back once nothing waits.
     fn tidy(&mut self) {
         if self.at.is_empty() {
-            *self = Outbox { rev: self.rev, ..Outbox::default() };
+            if !self.slots.is_empty() {
+                *self = Outbox { rev: self.rev, ..Outbox::default() };
+            }
             return;
         }
         if self.slots.len() < 64 || self.at.len() * 2 > self.slots.len() {
             return;
         }
+        self.squeeze();
+    }
+
+    /// Squeeze the gaps out of `slots`. Its changes move, so the queue's file is written whole next.
+    fn squeeze(&mut self) {
+        self.unsaved = Unsaved::default();
         let mut moved = Vec::with_capacity(self.slots.len());
         let mut n = 0;
         for s in &self.slots {
@@ -482,6 +540,28 @@ impl Outbox {
         self.slots.shrink_to_fit();
     }
 
+    /// Drops the changes that only move a photo to rendering process `latest` (its develop settings as they were,
+    /// with `latest` for their process): every device moves its own copy, so they are bookkeeping, not edits. Builds
+    /// of 0.8.5 queued one for every photo of a library, a full copy of its settings two or three times over: 669 MB
+    /// for 228,000 photos, read at every launch and written again whole at every save (HB-627, HB-628). Returns how
+    /// many went.
+    pub fn drop_process_moves(&mut self, latest: lightcraft_develop::ProcessVersion) -> usize {
+        let before = self.len();
+        self.retain(|s| match s {
+            Slot::Change(e) => match (&e.base, &e.latest) {
+                (Op::SetDevelop { id: a, settings: was, .. }, Op::SetDevelop { id: b, settings: now, .. }) => {
+                    !(a == b
+                        && now.process == latest
+                        && was.process != latest
+                        && **now == lightcraft_develop::DevelopSettings { process: latest, ..(**was).clone() })
+                }
+                _ => true,
+            },
+            Slot::Added(_) => true,
+        });
+        before - self.len()
+    }
+
     /// A change waiting to go that hides a photo (or adds one hidden): what a server older than the Hidden
     /// album would drop, showing the photo on every other device.
     pub fn carries_hidden(&self) -> bool {
@@ -490,6 +570,19 @@ impl Outbox {
             Slot::Change(e) => match &e.latest {
                 Op::SetHidden { hidden, .. } => *hidden,
                 Op::AddPhoto { photo } => photo.hidden,
+                _ => false,
+            },
+        })
+    }
+
+    /// Whether a pending change hides an album or leaves one out of All Photos (catalog format 22), which a server of
+    /// an older format can't keep: it would show those photos on every other device.
+    pub fn carries_album_veils(&self) -> bool {
+        self.iter().any(|s| match s {
+            Slot::Added(_) => false,
+            Slot::Change(e) => match &e.latest {
+                Op::SetAlbumHidden { .. } | Op::SetAlbumLeftOut { .. } => true,
+                Op::AddAlbum { album } => album.hidden || album.left_out,
                 _ => false,
             },
         })
@@ -569,6 +662,7 @@ impl Outbox {
         let latest = Op::AddPhoto { photo: Box::new(portable(photo)) };
         let key = key_of(&latest).unwrap_or_default();
         let sent = a.sent.then(|| latest.clone());
+        self.unsaved.touch(i);
         *slot = Slot::Change(Box::new(Entry { key, base: Op::RemovePhoto { id: a.id }, latest, rev: a.rev, sent }));
     }
 
@@ -668,6 +762,96 @@ impl Outbox {
         self.tidy();
     }
 
+    /// Whether the queue changed since its file was last written ([`Outbox::saved`]).
+    pub fn unsaved(&self) -> bool {
+        self.unsaved.all || !self.unsaved.slots.is_empty()
+    }
+
+    /// What changed since the queue's file was last written, as the line to append to it ([`Outbox::read_file`]):
+    /// as long as the changes, not the queue. `None`: the file is written whole instead ([`Outbox::write_whole`]).
+    pub fn changed_line(&self) -> Option<Vec<u8>> {
+        if self.unsaved.all {
+            return None;
+        }
+        let slots = self.unsaved.slots.iter().map(|&i| (i, self.slots.get(i).and_then(Option::as_ref))).collect();
+        let mut line = serde_json::to_vec(&LineOut { rev: self.rev, slots }).ok()?;
+        line.push(b'\n');
+        Some(line)
+    }
+
+    /// Write the queue's file whole into `w`: the queue as one line, in the form it (de)serializes as. Its gaps are
+    /// squeezed out first, so the lines appended after it count the changes from there.
+    pub fn write_whole(&mut self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        if self.slots.len() != self.at.len() {
+            self.squeeze();
+        }
+        serde_json::to_writer(&mut *w, &*self)?;
+        w.write_all(b"\n")
+    }
+
+    /// The queue's file holds the queue as it is now.
+    pub fn saved(&mut self) {
+        self.unsaved = Unsaved { all: false, slots: BTreeSet::new() };
+    }
+
+    /// Read a queue's file: its first line the queue written whole ([`Outbox::write_whole`]; a file of the form the
+    /// queue deserializes from is one), each line after it what a save changed ([`Outbox::changed_line`]). A last line
+    /// without its end is a save cut short (a crash, a full disk) and is left out: its changes reached no other file
+    /// either, as the queue is written first. Returns the queue, and its first line's length when lines can be
+    /// appended to the file as it is (`None`: it is written whole first). An error when a line can't be read.
+    pub fn read_file(bytes: &[u8]) -> std::result::Result<(Outbox, Option<u64>), String> {
+        let mut lines = bytes.split_inclusive(|&b| b == b'\n');
+        let first = lines.next().unwrap_or_default();
+        let mut out: Outbox = serde_json::from_slice(first).map_err(|e| e.to_string())?;
+        if out.slots.len() != out.at.len() {
+            return Err("a change in it twice".into());
+        }
+        let mut whole = first.ends_with(b"\n").then_some(first.len() as u64);
+        for line in lines {
+            let Some(line) = line.strip_suffix(b"\n") else {
+                whole = None;
+                break;
+            };
+            let line: Line = serde_json::from_slice(line).map_err(|e| e.to_string())?;
+            out.replay_line(line)?;
+        }
+        out.saved();
+        Ok((out, whole))
+    }
+
+    /// Make a line of the queue's file: each place of `slots` it names holds what it says.
+    fn replay_line(&mut self, line: Line) -> std::result::Result<(), String> {
+        // (a save adds its changes at the end, one place each)
+        let end = self.slots.len().saturating_add(line.slots.len());
+        for (i, s) in line.slots {
+            if i >= end {
+                return Err(format!("change {i} is past the end of the queue"));
+            }
+            if self.slots.len() <= i {
+                self.slots.resize(i + 1, None);
+            }
+            if let Some(old) = self.slots.get_mut(i).and_then(Option::take) {
+                let k = old.key();
+                if self.at.get(&k) == Some(&i) {
+                    self.at.remove(&k);
+                }
+            }
+            if let Some(s) = s {
+                // (a change at two places, which a file written here never has: the later one)
+                if let Some(j) = self.at.insert(s.key(), i).filter(|&j| j != i)
+                    && let Some(cell) = self.slots.get_mut(j)
+                {
+                    *cell = None;
+                }
+                if let Some(cell) = self.slots.get_mut(i) {
+                    *cell = Some(s);
+                }
+            }
+        }
+        self.rev = self.rev.max(line.rev);
+        Ok(())
+    }
+
     /// An op from the server (another device's, or one of ours whose acknowledgement was lost):
     /// what to apply here, if anything. An op setting a value with a pending change here is
     /// merged with it (the merge is pushed later); a removal drops pending changes to what it
@@ -693,7 +877,8 @@ impl Outbox {
             }
             self.tidy();
         }
-        let Some(slot) = self.at.get(&k).and_then(|&i| self.slots.get_mut(i)).and_then(Option::as_mut) else {
+        let Some(&i) = self.at.get(&k) else { return Some(remote.clone()) };
+        let Some(slot) = self.slots.get_mut(i).and_then(Option::as_mut) else {
             return Some(remote.clone());
         };
         let e = match slot {
@@ -713,6 +898,7 @@ impl Outbox {
             self.tidy();
             return None;
         }
+        self.unsaved.touch(i);
         if e.sent.as_ref() == Some(remote) {
             // our earlier push (since changed again here): the server now has it
             e.base = remote.clone();
@@ -733,14 +919,18 @@ impl Outbox {
     /// be added goes as `catalog` has it.
     pub fn take_push(&mut self, limit: usize, catalog: &Catalog) -> (Vec<Op>, Pushed) {
         let (mut ops, mut pushed, mut gone) = (Vec::new(), Vec::new(), Vec::new());
-        for s in self.slots.iter_mut().flatten() {
+        for (i, cell) in self.slots.iter_mut().enumerate() {
+            let Some(s) = cell else { continue };
             if ops.len() >= limit {
                 break;
             }
             match s {
                 Slot::Added(a) => match catalog.photo(a.id) {
                     Some(p) => {
-                        a.sent = true;
+                        if !a.sent {
+                            a.sent = true;
+                            self.unsaved.touch(i);
+                        }
                         ops.push(Op::AddPhoto { photo: Box::new(portable(p)) });
                         pushed.push((Key::Added(a.id), a.rev));
                     }
@@ -748,7 +938,10 @@ impl Outbox {
                     None => gone.push(Key::Added(a.id)),
                 },
                 Slot::Change(e) => {
-                    e.sent = Some(e.latest.clone());
+                    if e.sent.as_ref() != Some(&e.latest) {
+                        e.sent = Some(e.latest.clone());
+                        self.unsaved.touch(i);
+                    }
                     ops.push(e.latest.clone());
                     pushed.push((Key::of(&e.key), e.rev));
                 }
@@ -818,7 +1011,26 @@ impl Outbox {
                 true
             }
         });
+        // (every change it kept changed)
+        self.unsaved = Unsaved::default();
         before.saturating_sub(self.len())
+    }
+
+    /// Make the pending changes again on `catalog`, the library they were made in, in order; returns those that
+    /// changed it (to be logged). The queue is written before the catalog's log, so a catalog read back after a
+    /// crash can lack a change the queue holds; one it holds already changes nothing, and an addition already there
+    /// or a removal already made is refused. A photo waiting to be added is the catalog's own (one that isn't there
+    /// is dropped when the queue is pushed, [`Outbox::take_push`]).
+    pub fn replay(&self, catalog: &mut Catalog) -> Vec<Op> {
+        let mut made = Vec::new();
+        for s in self.slots.iter().flatten() {
+            let Slot::Change(e) = s else { continue };
+            // (applying it hands back the value it replaced: the same one, nothing changed)
+            if catalog.apply(e.latest.clone()).is_ok_and(|before| before != e.latest) {
+                made.push(e.latest.clone());
+            }
+        }
+        made
     }
 }
 
@@ -862,6 +1074,7 @@ fn carry_photo(old: &Arc<Photo>, p: &mut Arc<Photo>) {
     q.history = old.history.clone();
     q.history_cursor = cursor_kept(old, q);
     q.local_baseline = old.local_baseline;
+    q.stand_in_for = old.stand_in_for.clone();
     // (`==` takes `0.0` for `-0.0`: such a photo keeps this device's zero, which renders the same)
     if **p == **old {
         *p = old.clone();
@@ -1510,6 +1723,70 @@ pub mod proto {
         /// Making lighter copies of the user's videos (`None`: the server's admin has the setting off, or there are
         /// no videos). `done` counts the clips that have a copy or need none; the ones that failed are left out of `total`.
         pub video: Option<Progress>,
+        /// What the user's *other* devices are working on, as they last said (`POST /api/presence` `work`): only the
+        /// devices that said something in the last few seconds and have work running. Empty from a server from before.
+        pub devices: Vec<DeviceActivity>,
+    }
+
+    /// The most pieces of work one device reports at once ([`DeviceWork`]); the rest are left out.
+    pub const DEVICE_WORK_MAX: usize = 6;
+
+    /// One piece of background work a device tells the user's other devices about: what kind it is and how far it
+    /// has got, never what it is on (no photo names, no paths). It is the activity stack's row, cut down.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    pub struct DeviceWork {
+        /// The activity stack's stable kind (`export`, `download`, `ai`, `import`, `previews`…): letters and digits only.
+        pub kind: String,
+        /// The row's English label ("Exporting"); the frontend translates it.
+        pub label: String,
+        /// What a model download is (its name), or empty: kept only for `download` rows (never a photo's name).
+        pub detail: String,
+        pub done: u64,
+        /// 0 while the amount of work isn't known yet.
+        pub total: u64,
+        /// How `done` and `total` read: `count`, `bytes` or `percent`.
+        pub unit: String,
+        /// Waiting for its turn (a model download while two others run).
+        pub queued: bool,
+        /// How long it has run, in milliseconds, when it was reported.
+        pub age_ms: u64,
+    }
+
+    impl DeviceWork {
+        /// The most characters of a label, a detail or a unit that are kept.
+        pub const TEXT_MAX: usize = 80;
+
+        /// This row as a server keeps and passes it on (`None`: not one: its kind is empty or not letters and digits).
+        /// Text is cut and stripped of control characters, a unit that isn't one becomes `count`, and `detail` is kept
+        /// for downloads only: a server never passes on more than a device meant to say.
+        pub fn cleaned(mut self) -> Option<DeviceWork> {
+            let text = |s: &str| s.chars().filter(|c| !c.is_control()).take(Self::TEXT_MAX).collect::<String>();
+            if self.kind.is_empty() || self.kind.len() > 32 || !self.kind.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+            self.label = text(&self.label);
+            self.detail = if self.kind == "download" { text(&self.detail) } else { String::new() };
+            if !["count", "bytes", "percent"].contains(&self.unit.as_str()) {
+                self.unit = "count".into();
+            }
+            Some(self)
+        }
+    }
+
+    /// One of the user's other devices and its running work (`GET /api/activity` → `devices`).
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    pub struct DeviceActivity {
+        /// The server's id of the device (the one its sign-in made).
+        pub device: u64,
+        /// The name it signed in with ("Ann's iPhone").
+        pub name: String,
+        /// What it runs on, as it said: `macos`, `ios`, `windows`, `linux`, `android`, `web`, or empty.
+        pub platform: String,
+        /// Seconds since the server last heard from it.
+        pub age_secs: u64,
+        pub work: Vec<DeviceWork>,
     }
 
     impl Activity {
@@ -1519,6 +1796,47 @@ pub mod proto {
                 || self.previews.active()
                 || [self.search, self.text, self.faces, self.video].into_iter().flatten().any(|p| p.active())
         }
+    }
+}
+
+#[cfg(test)]
+mod device_work_tests {
+    use super::proto::{Activity, DeviceWork};
+
+    fn work(kind: &str, label: &str, detail: &str, unit: &str) -> DeviceWork {
+        DeviceWork { kind: kind.into(), label: label.into(), detail: detail.into(), unit: unit.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_row_is_cleaned_before_a_server_passes_it_on() {
+        // names stay only on downloads (a model's), never on other work
+        let d = work("download", "Downloading a model", "LaMa", "bytes").cleaned().unwrap();
+        assert_eq!((d.detail.as_str(), d.unit.as_str()), ("LaMa", "bytes"));
+        let e = work("export", "Exporting", "IMG_0042.CR3", "count").cleaned().unwrap();
+        assert_eq!(e.detail, "", "a file name is not passed on");
+        // text is cut and has no control characters; an unknown unit reads as a count
+        let long = work("ai", &format!("A\nB{}", "x".repeat(200)), "", "furlongs").cleaned().unwrap();
+        assert_eq!(long.label.chars().count(), DeviceWork::TEXT_MAX);
+        assert!(!long.label.contains('\n') && long.unit == "count");
+        // a kind that isn't letters and digits is no row
+        let too_long = "k".repeat(33);
+        for kind in ["", "../x", "a b", too_long.as_str()] {
+            assert!(work(kind, "x", "", "count").cleaned().is_none(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_from_a_server_from_before_has_no_devices_and_a_newer_one_is_read() {
+        let old: Activity = serde_json::from_str(r#"{"previews": {"done": 1, "total": 2}}"#).unwrap();
+        assert!(old.devices.is_empty());
+        let new: Activity = serde_json::from_str(
+            r#"{"devices": [{"device": 7, "name": "Mac", "platform": "macos", "ageSecs": 3, "someday": 1,
+                "work": [{"kind": "export", "label": "Exporting", "done": 3, "total": 9, "unit": "count", "ageMs": 4000, "later": true}]}]}"#,
+        )
+        .unwrap();
+        let d = &new.devices[0];
+        assert_eq!((d.device, d.name.as_str(), d.platform.as_str(), d.age_secs), (7, "Mac", "macos", 3));
+        assert_eq!((d.work[0].done, d.work[0].total, d.work[0].age_ms, d.work[0].queued), (3, 9, 4000, false));
     }
 }
 

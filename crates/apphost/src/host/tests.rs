@@ -125,6 +125,25 @@ fn a_thumbnail_arrives_as_a_leased_image() {
     assert!(h.leases().take_image(token).is_none());
 }
 
+// A frontend that draws a thumbnail itself and now draws it differently, the photo's settings unchanged (a steadied clip once
+// its camera's motion is measured, HB-809), says so: the thumbnail comes again without the cell asking
+#[test]
+fn a_thumbnail_the_frontend_redraws_comes_again_unasked() {
+    let h = demo();
+    let first = h.call(&req(1, "engine.execute", json!({"command": "catalog.query", "params": {"limit": 1}})), Duration::from_secs(30));
+    let photo = first["result"]["photos"][0]["id"].as_u64().unwrap();
+    let slot = format!("thumb:{photo}");
+    h.submit(&req(2, "render.thumb", json!({"photo": photo, "edge": 128}))).unwrap();
+    let img = h.wait_for(|e| e["kind"] == "image" && e["slot"] == slot);
+    h.leases().release(img["token"].as_u64().unwrap());
+    let r = h.call(&req(3, "render.redrawThumb", json!({"photos": [photo]})), Duration::from_secs(30));
+    assert!(r["error"].is_null(), "{r}");
+    let again = h.wait_for(|e| e["kind"] == "image" && e["slot"] == slot);
+    h.leases().release(again["token"].as_u64().unwrap());
+    let r = h.call(&req(4, "render.redrawThumb", json!({})), Duration::from_secs(30));
+    assert_eq!(r["error"]["code"], "badParams", "{r}");
+}
+
 // A frontend that lets thumbnails go says so (`render.retain` with `max`): asked for again, they come again. Without
 // it the host takes them for still shown and sends nothing (a native grid's cells stayed blank zoomed out)
 #[test]
@@ -587,6 +606,48 @@ fn the_state_says_when_the_presets_change() {
     assert_eq!(r["result"]["imported"].as_array().map(Vec::len), Some(1), "{r}");
     assert_ne!(generation(&h, 7), after);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The state's `shaderEffectsGeneration` moves when a native frontend's own shader effects change (added, removed, or brought
+// by the sync), and not otherwise: the frontend reads `shaderEffects.list` again then
+#[test]
+fn the_state_says_when_the_shader_effects_change() {
+    let h = demo();
+    let generation =
+        |h: &Host, id: u64| h.call(&req(id, "host.state", json!({})), Duration::from_secs(30))["result"]["shaderEffectsGeneration"].clone();
+    let before = generation(&h, 1);
+    assert!(before.as_u64().is_some(), "{before}");
+    h.call(&req(2, "engine.execute", json!({"command": "photo.rate", "params": {"rating": 3}})), Duration::from_secs(30));
+    assert_eq!(generation(&h, 3), before, "a rating leaves them alone");
+    let effect = json!({"id": "user_0123456789abcdef", "fx": "@effect user_0123456789abcdef | Mine | Yours | test\nreturn c;\n"});
+    let r = h.call(&req(4, "engine.execute", json!({"command": "shaderEffects.add", "params": {"effects": [effect]}})), Duration::from_secs(30));
+    assert_eq!(r["result"]["added"], json!(["user_0123456789abcdef"]), "{r}");
+    let added = generation(&h, 5);
+    assert_ne!(added, before);
+    let state = h.wait_for(|e| e["kind"] == "state" && e["state"]["shaderEffectsGeneration"] == added);
+    assert_eq!(state["state"]["shaderEffectsGeneration"], added);
+    h.call(
+        &req(6, "engine.execute", json!({"command": "shaderEffects.remove", "params": {"ids": ["user_0123456789abcdef"]}})),
+        Duration::from_secs(30),
+    );
+    assert_ne!(generation(&h, 7), added, "a removal");
+}
+
+// A camera profile (`.dcp`) imported or deleted moves `presetsGeneration` too: the profile browser reads its list again
+#[test]
+fn camera_profiles_move_the_presets_generation() {
+    let mut s = Session::new();
+    let before = presets_generation(&s);
+    s.dcp_profiles.push(lightcraft_engine::cmd::dcp_profiles::DcpEntry {
+        id: "dcp:mine".into(),
+        name: "Mine".into(),
+        camera_model: "Canon EOS R6".into(),
+        file: "Profiles/Mine.dcp".into(),
+    });
+    let imported = presets_generation(&s);
+    assert_ne!(imported, before, "imported");
+    s.dcp_profiles.clear();
+    assert_ne!(presets_generation(&s), imported, "deleted");
 }
 
 // Marking a photo sensitive is no catalog change, so the state's `catalogRevision` stays: its `sensitiveRev` moves instead (a
@@ -1656,6 +1717,9 @@ fn an_engine_left_alone_sleeps_longer_and_still_answers() {
     assert_eq!(tick_wait(false, 0), IDLE_TICK);
     assert_eq!(tick_wait(false, SLEEPY_AFTER - 1), IDLE_TICK);
     assert_eq!(tick_wait(false, SLEEPY_AFTER), SLEEPY_TICK);
+    assert_eq!(tick_wait(false, DEEP_AFTER - 1), SLEEPY_TICK);
+    assert_eq!(tick_wait(false, DEEP_AFTER), DEEP_TICK);
+    assert_eq!(tick_wait(true, DEEP_AFTER), BUSY_TICK);
     let h = demo();
     // (the demo's thumbnails and first state settle, then SLEEPY_AFTER idle ticks pass)
     std::thread::sleep(IDLE_TICK * (SLEEPY_AFTER + 8));

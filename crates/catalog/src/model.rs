@@ -243,6 +243,10 @@ pub struct CameraDetails {
     /// The camera body's serial number.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub serial_number: String,
+    /// The film the photo was shot on (`Kodak Portra 400`), for a scan of film: set by hand or from a roll, read from and
+    /// written to XMP as `AnalogExif:Film`. Here, not in [`Meta`], as few photos have one.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub film_stock: String,
 }
 
 /// [`Meta::details`] as the catalog JSON has them: none at all when the file gave none.
@@ -259,6 +263,7 @@ static NO_DETAILS: CameraDetails = CameraDetails {
     flash: None,
     exposure_bias: None,
     serial_number: String::new(),
+    film_stock: String::new(),
 };
 
 impl Meta {
@@ -271,6 +276,25 @@ impl Meta {
         let mut details = self.details.take().map(|d| *d).unwrap_or_default();
         f(&mut details);
         self.details = (details != CameraDetails::default()).then(|| Box::new(details));
+    }
+    /// The film the photo was shot on (empty: none).
+    pub fn film_stock(&self) -> &str {
+        &self.details().film_stock
+    }
+    /// Set the film stock (trimmed; empty clears it).
+    pub fn set_film_stock(&mut self, stock: &str) {
+        let stock = stock.trim().to_string();
+        self.edit_details(|d| d.film_stock = stock);
+    }
+    /// The camera's Exif make and model: the maker as the file named it when it was read, else split from `camera`
+    /// ([`camera_make_model`], for a photo from before the maker was kept: HB-284).
+    pub fn make_and_model(&self) -> (&str, &str) {
+        let maker = self.details().make.as_str();
+        if maker.is_empty() {
+            camera_make_model(&self.camera)
+        } else {
+            (maker, self.camera.strip_prefix(maker).and_then(|rest| rest.strip_prefix(' ')).unwrap_or(&self.camera))
+        }
     }
     /// Shutter speed in seconds: the exact [`CameraDetails::exposure_time`] while `shutter` still shows it,
     /// otherwise whatever `shutter` says (set by hand, or a catalog from before the exact time was kept).
@@ -373,6 +397,10 @@ pub struct HistoryStep {
     pub label: String,
     #[serde(deserialize_with = "crate::shared::read", serialize_with = "crate::compact::develop_out")]
     pub settings: Arc<DevelopSettings>,
+    /// When the step was made (the session's clock: UTC, no zone, as `Version::created`); `None` for steps made
+    /// before steps kept a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -491,11 +519,11 @@ pub struct Photo {
     pub origin: Option<Origin>,
     /// The file the person keeps, when [`Photo::source`] is a stand-in made from it (`photo.attachDecoded`: a DNG in the library's
     /// `Derived` folder, the host's development of a raw this build cannot decode). What the photo's place in a folder, a Local
-    /// record's identity and "already imported" go by is that file ([`Photo::kept_path`]), not the stand-in. Never saved: a
-    /// serialized field is a new catalog format, which the sync peers' readers have to follow. The engine keeps it in the
-    /// library's `stand-ins.json` and notes it again when the library opens ([`crate::Catalog::note_stand_ins`]).
-    /// (Boxed: the record is held to a small allocation, see the catalog's tests.)
-    #[serde(skip)]
+    /// record's identity, "already imported", a folder move and the photo's XMP sidecar go by is that file
+    /// ([`Photo::kept_path`]), not the stand-in. Set by [`crate::Op::SetStandIn`] (catalog format 24; before, the engine kept it
+    /// in the library's `stand-ins.json`). A path on this device, like [`Photo::source`]'s: never sent to the sync server
+    /// ([`crate::sync::portable`]). (Boxed: the record is held to a small allocation, see the catalog's tests.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stand_in_for: Option<Box<String>>,
 }
 
@@ -874,7 +902,8 @@ impl Photo {
     pub fn in_library(&self) -> bool {
         !self.deleted && !self.local
     }
-    /// In the library and not hidden: what counts and tallies the user sees are made of.
+    /// In the library and not hidden itself. What counts and tallies the user sees are made of is
+    /// [`crate::Catalog::shows`], which also leaves out the photos of hidden albums.
     pub fn visible(&self) -> bool {
         self.in_library() && !self.hidden
     }
@@ -940,12 +969,33 @@ pub struct Album {
     /// hand (see [`crate::Catalog::album_children`]); `None`: listed by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u32>,
+    /// Hidden, with everything in it for a folder: it shows only under Hidden, and the photos of its albums leave
+    /// every other view as hidden photos do ([`crate::Catalog::is_hidden`]). Unhidden, it is back where it was.
+    /// Format version 22.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// Its photos (a folder's: those of every album in it) are left out of All Photos; it stays in the sidebar, and
+    /// they stay in every other view ([`crate::Catalog::left_out`]). Format version 22.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_out: bool,
 }
 
 impl Album {
     /// A regular (manual) album.
     pub fn new(id: AlbumId, name: impl Into<String>) -> Album {
-        Album { id, name: name.into(), parent: None, folder: false, photos: Vec::new(), cover: None, smart: None, quick: false, order: None }
+        Album {
+            id,
+            name: name.into(),
+            parent: None,
+            folder: false,
+            photos: Vec::new(),
+            cover: None,
+            smart: None,
+            quick: false,
+            order: None,
+            hidden: false,
+            left_out: false,
+        }
     }
     pub fn is_smart(&self) -> bool {
         self.smart.is_some()

@@ -118,6 +118,46 @@ fn black_levels() {
     assert_eq!(BlackLevel::uniform(7.0).at(9, 9, 0, 3), 7.0);
 }
 
+// A 16-bit mosaic with no per-row black is normalised row by row, the black levels taken from the pattern's rows
+// (HB-936): bit for bit what the per-sample path gives, which the same raw takes with an all-zero `delta_v`.
+#[test]
+fn the_row_normalisation_matches_the_per_sample_one() {
+    let (w, h) = (37usize, 23usize);
+    for format in [RawFormat::Cr2, RawFormat::Dng] {
+        let raw = RawImage {
+            format,
+            width: w,
+            height: h,
+            cpp: 1,
+            data: RawData::U16((0..w * h).map(|i| [0, 65535, 61, 1023][i % 7 % 4].max((i * 7919 % 1100) as u16)).collect()),
+            cfa: Cfa::bayer("RGGB"),
+            bits: 10,
+            black: BlackLevel {
+                repeat_rows: 2,
+                repeat_cols: 2,
+                values: vec![60.5, 64.0, 63.25, 61.0],
+                delta_h: (0..w - 5).map(|x| (x % 5) as f32 * 0.25 - 0.5).collect(),
+                delta_v: Vec::new(),
+            },
+            white: vec![1023.0],
+            active_area: Rect::new(3, 2, 30, 19),
+            crop: Rect::default(),
+            orientation: Orientation::Normal,
+            color: ColorData::default(),
+            wb_multipliers: None,
+            linearized: false,
+            pixel_aspect: 1.0,
+            opcodes: OpcodeLists::default(),
+            metadata: Metadata::default(),
+            lens_metadata: Default::default(),
+        };
+        let mut per_sample = raw.clone();
+        per_sample.black.delta_v = vec![0.0; h];
+        let bits = |r: &RawImage| r.normalized().unwrap().data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&raw), bits(&per_sample), "{format:?}");
+    }
+}
+
 // --- TIFF shells around a private raw block (thumbnail-only IFD0) ---
 
 use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};

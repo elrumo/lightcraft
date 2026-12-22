@@ -229,14 +229,17 @@ impl Caches {
         }
         let mut c = LibraryCounts::default();
         for p in cat.photos() {
-            if p.visible() {
-                c.total += 1;
+            if cat.shows(p) {
+                // (All Photos leaves out the photos of albums left out of it)
+                if !cat.left_out(p) {
+                    c.total += 1;
+                }
                 if p.flag == lightcraft_catalog::Flag::Pick {
                     c.picks += 1;
                 }
             } else if p.in_library() {
                 c.hidden += 1;
-            } else if p.deleted && !p.local && !p.hidden {
+            } else if p.deleted && !p.local && !cat.is_hidden(p) {
                 c.deleted += 1;
             }
         }
@@ -646,7 +649,7 @@ mod cache_tests {
             let mut s = (*cat.photo(PhotoId(id)).unwrap().develop).clone();
             f(&mut s);
             let settings = std::sync::Arc::new(s);
-            let step = lightcraft_catalog::HistoryStep { label: "Edit".into(), settings: settings.clone() };
+            let step = lightcraft_catalog::HistoryStep { label: "Edit".into(), settings: settings.clone(), at: None };
             let set = Op::SetDevelop { id: PhotoId(id), settings, label: "Edit".into(), edited: Some(now.into()) };
             cat.apply(Op::Batch { ops: vec![set, Op::PushHistory { id: PhotoId(id), step }] }).unwrap();
         };

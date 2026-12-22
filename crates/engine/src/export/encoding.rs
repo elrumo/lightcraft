@@ -405,14 +405,8 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
         out.gps = m.gps.map(|(latitude, longitude)| Gps { latitude, longitude, altitude: None });
     }
     if o.metadata == MetadataPolicy::All {
-        // `camera` is maker and model together ("Canon Canon EOS R6"): Exif keeps them apart. The maker as the file
-        // named it when it was read; for a photo from before that, split from `camera` (HB-284)
-        let maker = m.details().make.as_str();
-        let (make, model) = if maker.is_empty() {
-            lightcraft_catalog::camera_make_model(&m.camera)
-        } else {
-            (maker, m.camera.strip_prefix(maker).and_then(|rest| rest.strip_prefix(' ')).unwrap_or(&m.camera))
-        };
+        // `camera` is maker and model together ("Canon Canon EOS R6"): Exif keeps them apart
+        let (make, model) = m.make_and_model();
         out.make = text(make);
         out.model = text(model);
         out.lens_make = text(&m.details().lens_make);
@@ -421,6 +415,8 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
         out.f_number = m.aperture.map(f64::from);
         out.exposure_time = m.shutter_seconds();
         out.iso = m.iso;
+        // (the film a scan was shot on goes with the camera it was shot with, in XMP: `AnalogExif:Film`)
+        out.film = text(m.film_stock());
     }
     Some(out)
 }

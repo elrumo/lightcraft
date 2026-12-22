@@ -206,9 +206,17 @@ pub struct DevelopSettings {
     /// is the default, so settings without one keep their JSON and `hash64`.
     #[serde(skip_serializing_if = "Blur::is_default")]
     pub blur: Blur,
+    /// Smooth (its own Edit group; card #793): frequency separation over the whole photo, before the masks' own. Not written
+    /// while it is the default, so settings without it keep their JSON and `hash64`.
+    #[serde(skip_serializing_if = "Smooth::is_default")]
+    pub smooth: Smooth,
     /// Film effects: a frame and a stack of film marks over the finished picture. Not written while it is the default.
     #[serde(skip_serializing_if = "Film::is_default")]
     pub film: Film,
+    /// Border (Effects panel; card #1008): a border, mat or picture frame round the photo. Not written while it is the default,
+    /// so settings without one keep their JSON and `hash64`. A native frontend draws it (this core keeps it and draws the photo plain).
+    #[serde(skip_serializing_if = "Border::is_default")]
+    pub border: Border,
     /// Double exposure: other photos of the library drawn over the finished picture, bottom to top, at most
     /// [`MAX_EXPOSURE_LAYERS`]. They belong to this photo (no copyable group carries them: Copy Settings, presets,
     /// sync-settings and Auto Sync leave them). Not written while there are none.
@@ -246,6 +254,9 @@ pub struct DevelopSettings {
     /// (Copy Settings, presets, sync-settings leave it). Not written while it is the default.
     #[serde(skip_serializing_if = "Colorize::is_default")]
     pub colorize: Colorize,
+    /// Negative conversion: film turned into a positive before everything else. Not written while it is the default.
+    #[serde(skip_serializing_if = "Negative::is_default")]
+    pub negative: Negative,
     pub enhance: Enhance,
     /// Camera calibration: shadows tint and primary hue/saturation (applied before tone mapping).
     pub calibration: Calibration,
@@ -274,7 +285,9 @@ impl Default for DevelopSettings {
             grain: Grain::default(),
             glow: Glow::default(),
             blur: Blur::default(),
+            smooth: Smooth::default(),
             film: Film::default(),
+            border: Border::default(),
             exposure_layers: Vec::new(),
             detail: Detail::default(),
             optics: Optics::default(),
@@ -291,6 +304,7 @@ impl Default for DevelopSettings {
             flash: Flash::default(),
             depth_map: DepthLook::default(),
             colorize: Colorize::default(),
+            negative: Negative::default(),
             enhance: Enhance::default(),
             calibration: Calibration::default(),
             disabled_sections: Vec::new(),
@@ -298,7 +312,8 @@ impl Default for DevelopSettings {
     }
 }
 
-/// What a video clip is edited with beyond its pictures: the part of it that is kept, and the frame that stands for it.
+/// What a video clip is edited with beyond its pictures: the part of it that is kept, the frame that stands for it, whether its sound is kept
+/// and how loud, how fast it plays and at what frame rate.
 /// Seconds into the clip as recorded; a missing end or start is the clip's own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -312,12 +327,70 @@ pub struct VideoEdit {
     /// The poster frame (`None`: the one the library picks, a key frame about a tenth in).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover: Option<f64>,
+    /// The clip plays and is exported without its sound. Not written while off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    /// How fast the clip plays and is exported, `VideoEdit::SPEEDS` (`None`: as recorded). The trim stays in the clip's own seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+    /// Pictures that are not in the clip are made between the ones that are, so a slowed clip plays smoothly (a frontend's frame
+    /// interpolation; where there is none the pictures are held). Not written while off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub smooth: bool,
+    /// The level of the clip's sound, 0 to 1 (`None`: as recorded).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f64>,
+    /// Pictures a second the clip plays and is exported at, `VideoEdit::FPS` (`None`: the clip's own): a lower rate holds each picture
+    /// longer, the cadence of film.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    /// Each picture is blurred along its motion (a frontend's motion blur; none where there is none). Not written while off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub motion_blur: bool,
+    /// How much the camera is steadied, 0 to 100 (`None`: not at all; a frontend's stabilisation): the camera's path through the clip is
+    /// measured and smoothed, and each picture is moved onto the smoothed path, zoomed in to hide the edges that uncovers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stabilize: Option<f64>,
+    /// How much noise is taken out of the pictures with the pictures around each one, 0 to 100 (`None`: none; a frontend's temporal
+    /// noise reduction). Apart from the develop settings' noise reduction, which works within each picture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denoise: Option<f64>,
 }
 
 impl VideoEdit {
+    /// The slowest and fastest a clip may play.
+    pub const SPEEDS: std::ops::RangeInclusive<f64> = 0.25..=4.0;
+    /// The lowest and highest frame rate a clip may be given.
+    pub const FPS: std::ops::RangeInclusive<f64> = 1.0..=120.0;
+    /// The range of `stabilize` and `denoise`.
+    pub const STRENGTH: std::ops::RangeInclusive<f64> = 0.0..=100.0;
+
     /// Nothing is edited.
     pub fn is_empty(&self) -> bool {
-        self.trim_start.is_none() && self.trim_end.is_none() && self.cover.is_none()
+        self.trim_start.is_none()
+            && self.trim_end.is_none()
+            && self.cover.is_none()
+            && !self.muted
+            && self.speed.is_none()
+            && !self.smooth
+            && self.volume.is_none()
+            && self.fps.is_none()
+            && !self.motion_blur
+            && self.stabilize.is_none()
+            && self.denoise.is_none()
+    }
+
+    /// How fast the clip plays: its speed, else 1 (a stored value out of range is held to it).
+    pub fn rate(&self) -> f64 {
+        self.speed.filter(|s| s.is_finite()).map_or(1.0, |s| s.clamp(*Self::SPEEDS.start(), *Self::SPEEDS.end()))
+    }
+
+    /// The level of its sound, 0 to 1: none while muted, else its volume, else 1.
+    pub fn level(&self) -> f64 {
+        if self.muted {
+            return 0.0;
+        }
+        self.volume.filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(0.0, 1.0))
     }
 }
 
@@ -824,7 +897,7 @@ impl GlowStyle {
 
 /// Glow (Effects panel): light spread from the photo's bright parts, added in scene-linear light before the tone map, so it
 /// rolls off into the highlights as real scattered light does (`lightcraft_pipeline::glow`).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Glow {
     /// How strong the glow is, 0..100 (0: none).
@@ -838,11 +911,34 @@ pub struct Glow {
     pub warmth: f64,
     /// The direction of Motion and Streak, degrees −90..90 (0: horizontal).
     pub angle: f64,
+    /// Strokes painted where the photo keeps no glow: the picture there is as without it. An erase stroke takes painting
+    /// back. Left out of the JSON while empty, so settings without them keep their JSON (and hash).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<BrushStroke>,
+    /// How much of the glow shows where no stroke is painted, 0..100 (100: all of it); under a stroke it is less again, by
+    /// how much the stroke covers. Left out of the JSON at 100, so settings from before it keep their JSON (and hash).
+    #[serde(skip_serializing_if = "is_hundred")]
+    pub opacity: f64,
+    /// The opacity is how much the strokes take away, not how much glow shows where none is painted: the glow is whole
+    /// where nothing is painted, and under a stroke less by the opacity times how much the stroke covers. Left out of the
+    /// JSON while off.
+    #[serde(rename = "opacityOnStrokes", skip_serializing_if = "std::ops::Not::not")]
+    pub opacity_on_strokes: bool,
 }
 
 impl Default for Glow {
     fn default() -> Self {
-        Self { amount: 0.0, style: GlowStyle::Bloom, range: 50.0, spread: 50.0, warmth: 0.0, angle: 0.0 }
+        Self {
+            amount: 0.0,
+            style: GlowStyle::Bloom,
+            range: 50.0,
+            spread: 50.0,
+            warmth: 0.0,
+            angle: 0.0,
+            exclude: Vec::new(),
+            opacity: 100.0,
+            opacity_on_strokes: false,
+        }
     }
 }
 
@@ -918,6 +1014,90 @@ impl Blur {
     }
 }
 
+/// Smooth (frequency separation) over the whole photo, as a mask's Smooth does where the mask selects
+/// (`lightcraft_pipeline::smooth`, [`LocalAdjustments::smooth`]): Smooth Tone evens out the tone (light and colour) and keeps
+/// the fine detail on top of it, Fine Detail softens or brings out that detail, Detail Size says where one ends and the
+/// other starts, as a fraction of the long edge, so previews and exports match.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Smooth {
+    /// Smooth Tone, 0..100 (0: none).
+    pub tone: f64,
+    /// Fine Detail, -100..100 (0: as it is).
+    pub detail: f64,
+    /// Detail Size, 0..100 (50: about 0.11 % of the long edge, `lightcraft_pipeline::smooth::size_of`).
+    pub size: f64,
+}
+
+impl Default for Smooth {
+    fn default() -> Self {
+        Self { tone: 0.0, detail: 0.0, size: 50.0 }
+    }
+}
+
+impl Smooth {
+    /// Whether these are a fresh photo's Smooth settings (nothing changed).
+    pub fn is_default(&self) -> bool {
+        *self == Smooth::default()
+    }
+}
+
+/// The longest style id a [`Border`] keeps.
+pub const BORDER_STYLE_MAX: usize = 32;
+
+/// A border round the photo (Effects panel; card #1008): a plain border, a mat, a picture frame, with the photo shrunk
+/// inside it so the picture keeps its size. A native frontend draws it; this core keeps it (so it syncs, copies and
+/// goes in presets and sidecars) and renders the photo plain, as it does a layer's [`LayerStyle`]. The style ids are
+/// the frontend's: the core keeps what it is given (letters, digits, `-` and `_`, at most [`BORDER_STYLE_MAX`]), so a
+/// newer frontend's styles survive a round trip through an older one. Lengths are fractions of the photo's short edge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Border {
+    /// Which border: `none` (no border), else an id the frontend draws.
+    pub style: String,
+    /// The border's width, 0..100 (0 to 30 % of the short edge; 30 is about 9 %).
+    pub width: f64,
+    /// A framed style's share of the width that is the frame's moulding, 0..100 (the rest is the mat).
+    pub frame: f64,
+    /// The photo's corner radius, 0..100.
+    pub corners: f64,
+    /// The shadow under the photo, 0..100 (0: none).
+    pub shadow: f64,
+    /// The mat's, or a plain border's, colour: sRGB, 0..1 each. `None`: the style's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<[f64; 3]>,
+}
+
+impl Default for Border {
+    fn default() -> Self {
+        Self { style: "none".into(), width: 30.0, frame: 50.0, corners: 0.0, shadow: 0.0, color: None }
+    }
+}
+
+impl Border {
+    /// Whether these are a fresh photo's border settings (no border, nothing changed).
+    pub fn is_default(&self) -> bool {
+        *self == Border::default()
+    }
+
+    /// Whether a border is on: a style other than `none`.
+    pub fn is_on(&self) -> bool {
+        !self.style.is_empty() && self.style != "none"
+    }
+
+    /// Brought back to what a file or another device may hold: a style id of letters, digits, `-` and `_` (else `none`),
+    /// a colour of finite numbers in 0..1. The sliders are bounded by their controls.
+    pub fn sane(&mut self) {
+        let ok = !self.style.is_empty()
+            && self.style.len() <= BORDER_STYLE_MAX
+            && self.style.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !ok {
+            self.style = "none".into();
+        }
+        self.color = self.color.map(|c| c.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }));
+    }
+}
+
 /// The most marks a photo's film effects stack holds (one pass draws them all, so the work per pixel stays bounded).
 pub const MAX_FILM_LAYERS: usize = 8;
 
@@ -977,6 +1157,33 @@ pub enum FilmKind {
     Scratches,
     /// The picture as a negative: inverted, on a colour negative's orange mask.
     Negative,
+    /// On a clip: the picture wanders in the gate from frame to frame (`amount` how far, `size` how fast, `texture` how jittery).
+    /// This and the kinds down to `Letterbox` are a clip's: drawn on a clip's pictures only, by the picture's time (the core's film
+    /// pass when its render has one, `SourceInfo::clip_time`); a photo draws nothing for them (`docs/film-effects.md` → *On a clip*).
+    Weave,
+    /// On a clip: the exposure flickers (`amount` how much, `size` how fast, `color` how differently each colour does, `texture` how
+    /// jittery).
+    Flicker,
+    /// On a clip: a red glow round bright light, light scattered back through the film (`amount`, `size` its reach, `color` its hue,
+    /// `tone` how bright the light must be).
+    Halation,
+    /// On a clip: a faded print (`amount`, `color` its cast from magenta red to cyan, `tone` lifted blacks, `texture` colour lost).
+    Fade,
+    /// On a clip: bleach bypass, silver left in the print (`amount`, `texture` how much contrast it adds).
+    Bleach,
+    /// On a clip: a vignette that breathes (`amount` how dark, `size` how far in, `texture` how much it moves).
+    Breathe,
+    /// On a clip: Super 8 film round the picture, perforations, frame lines and edge markings (`size` how much film shows, `tone`
+    /// a print's black base −100 .. a negative's orange 100, `fibres` the edge markings, `texture` wear: soft gate corners).
+    Gauge8,
+    /// On a clip: 16 mm film, as `Gauge8`.
+    Gauge16,
+    /// On a clip: 35 mm film, as `Gauge8`.
+    Gauge35,
+    /// On a clip: 65/70 mm film, as `Gauge8`.
+    Gauge70,
+    /// On a clip: black bars to a cinema aspect ratio ([`FilmKind::letterbox_ratio`] of `size`; `amount` the bars' opacity).
+    Letterbox,
     /// A shader effect of a native frontend's gallery: [`FilmLayer::shader`] names it, the numeric fields are its sliders in the
     /// order [`FilmKind::fields`] lists (`amount` is the layer's opacity). A frontend that has the effect draws it, one pass a layer,
     /// in stack order, over the picture the pixel loop made; the core's own renderer draws nothing for it.
@@ -991,6 +1198,33 @@ impl FilmKind {
     /// The film marks the Film panel offers (not the gallery's `Shader`, which has its own panel).
     pub const ALL: [FilmKind; 6] = [FilmKind::Leak, FilmKind::Streak, FilmKind::Burn, FilmKind::Dust, FilmKind::Scratches, FilmKind::Negative];
 
+    /// A clip's kinds, in the order a clip's Film panel offers them (not in [`FilmKind::ALL`]: a photo has no use for them).
+    pub const CLIP: [FilmKind; 11] = [
+        FilmKind::Weave,
+        FilmKind::Flicker,
+        FilmKind::Halation,
+        FilmKind::Fade,
+        FilmKind::Bleach,
+        FilmKind::Breathe,
+        FilmKind::Gauge8,
+        FilmKind::Gauge16,
+        FilmKind::Gauge35,
+        FilmKind::Gauge70,
+        FilmKind::Letterbox,
+    ];
+
+    /// Whether this kind is drawn on a clip's pictures only ([`FilmKind::CLIP`]).
+    pub fn is_clip(self) -> bool {
+        FilmKind::CLIP.contains(&self)
+    }
+
+    /// The width over the height a `Letterbox` layer's `size` (0..100) leaves the picture: 1 + size / 50, so 16.5 is 1.33:1,
+    /// 33 is 1.66:1, 42.5 is 1.85:1 and 69.5 is 2.39:1.
+    pub fn letterbox_ratio(size: f64) -> f64 {
+        let size = if size.is_finite() { size.clamp(0.0, 100.0) } else { 0.0 };
+        1.0 + size / 50.0
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             FilmKind::Leak => "Light Leak",
@@ -999,14 +1233,26 @@ impl FilmKind {
             FilmKind::Dust => "Dust",
             FilmKind::Scratches => "Scratches",
             FilmKind::Negative => "Negative",
+            FilmKind::Weave => "Gate Weave",
+            FilmKind::Flicker => "Flicker",
+            FilmKind::Halation => "Halation",
+            FilmKind::Fade => "Faded Print",
+            FilmKind::Bleach => "Bleach Bypass",
+            FilmKind::Breathe => "Breathing Vignette",
+            FilmKind::Gauge8 => "Super 8 Film",
+            FilmKind::Gauge16 => "16 mm Film",
+            FilmKind::Gauge35 => "35 mm Film",
+            FilmKind::Gauge70 => "65/70 mm Film",
+            FilmKind::Letterbox => "Letterbox",
             FilmKind::Shader => "Effect",
             FilmKind::Unknown => "Unknown",
         }
     }
 
-    /// Whether the core's film pass draws this kind (a `Shader` is the client's, an `Unknown` nobody's).
+    /// Whether the core's film pass draws this kind on a photo (a `Shader` is the client's, a clip's kinds are drawn only by a clip
+    /// picture's time, an `Unknown` by nobody).
     pub fn is_mark(self) -> bool {
-        !matches!(self, FilmKind::Shader | FilmKind::Unknown)
+        !matches!(self, FilmKind::Shader | FilmKind::Unknown) && !self.is_clip()
     }
 
     /// The fields of [`FilmLayer`] this kind uses, in panel order (the others keep their values and draw nothing).
@@ -1018,6 +1264,14 @@ impl FilmKind {
             FilmKind::Dust => &["amount", "size", "fibres", "tone", "texture"],
             FilmKind::Scratches => &["amount", "size", "angle", "tone", "texture"],
             FilmKind::Negative => &["amount", "texture"],
+            FilmKind::Weave => &["amount", "size", "texture"],
+            FilmKind::Flicker => &["amount", "size", "color", "texture"],
+            FilmKind::Halation => &["amount", "size", "color", "tone"],
+            FilmKind::Fade => &["amount", "color", "tone", "texture"],
+            FilmKind::Bleach => &["amount", "texture"],
+            FilmKind::Breathe => &["amount", "size", "texture"],
+            FilmKind::Gauge8 | FilmKind::Gauge16 | FilmKind::Gauge35 | FilmKind::Gauge70 => &["size", "tone", "fibres", "texture"],
+            FilmKind::Letterbox => &["amount", "size"],
             FilmKind::Shader => &["amount", "size", "angle", "offset", "color", "texture", "tone"],
             FilmKind::Unknown => &[],
         }
@@ -1088,6 +1342,16 @@ impl FilmLayer {
             FilmKind::Dust => FilmLayer { amount: 40.0, size: 40.0, tone: 100.0, texture: 30.0, fibres: 25.0, ..base },
             FilmKind::Scratches => FilmLayer { amount: 30.0, size: 20.0, tone: 100.0, ..base },
             FilmKind::Negative => FilmLayer { amount: 100.0, texture: 60.0, ..base },
+            FilmKind::Weave => FilmLayer { amount: 30.0, size: 40.0, texture: 30.0, ..base },
+            FilmKind::Flicker => FilmLayer { amount: 25.0, size: 60.0, texture: 30.0, ..base },
+            FilmKind::Halation => FilmLayer { amount: 40.0, size: 40.0, color: -40.0, ..base },
+            FilmKind::Fade => FilmLayer { amount: 35.0, color: -30.0, tone: 30.0, texture: 30.0, ..base },
+            FilmKind::Bleach => FilmLayer { amount: 50.0, ..base },
+            FilmKind::Breathe => FilmLayer { amount: 40.0, texture: 40.0, ..base },
+            FilmKind::Gauge8 | FilmKind::Gauge16 | FilmKind::Gauge35 | FilmKind::Gauge70 => {
+                FilmLayer { amount: 100.0, tone: -100.0, fibres: 50.0, texture: 30.0, ..base }
+            }
+            FilmKind::Letterbox => FilmLayer { amount: 100.0, size: 69.5, ..base },
             FilmKind::Shader | FilmKind::Unknown => FilmLayer { amount: 100.0, ..base },
         }
     }
@@ -1130,6 +1394,61 @@ impl Film {
     pub fn next_id(&self) -> u32 {
         self.layers.iter().map(|l| l.id).max().map_or(1, |m| m.saturating_add(1))
     }
+}
+
+/// How long a clip keeps one grain and dust pattern: shorter than any frame, so each picture draws its own.
+pub const CLIP_GRAIN_PERIOD: f64 = 1.0 / 240.0;
+/// How long a clip keeps one set of scratches before they move on.
+pub const CLIP_SCRATCH_PERIOD: f64 = 0.5;
+
+/// `seed` mixed with the step of `period` seconds that `seconds` into a clip falls in (a SplitMix64 finaliser), so a clip's grain and
+/// marks change from picture to picture as film's do. A native frontend mixes its seeds the same way.
+pub fn clip_seed(seed: u32, seconds: f64, period: f64) -> u32 {
+    let step = if seconds.is_finite() && period > 0.0 { (seconds.max(0.0) / period).floor().min(f64::from(u32::MAX)) as u64 } else { 0 };
+    let mut x = (u64::from(seed) ^ (step << 32) ^ step).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x ^ (x >> 31)) as u32
+}
+
+impl DevelopSettings {
+    /// The settings a clip's picture `seconds` into the clip is drawn with: the grain and the dust drawn anew for each picture, the
+    /// scratches every [`CLIP_SCRATCH_PERIOD`], and light leaks, streaks and burns pulsing slowly, each from its own seed. A photo is
+    /// drawn with its settings as they are; a native frontend varies its own renderer's the same way.
+    pub fn at_clip_time(&self, seconds: f64) -> DevelopSettings {
+        let mut s = self.clone();
+        s.grain.seed = clip_seed(s.grain.seed, seconds, CLIP_GRAIN_PERIOD);
+        for l in &mut s.film.layers {
+            match l.kind {
+                FilmKind::Dust => l.seed = clip_seed(l.seed, seconds, CLIP_GRAIN_PERIOD),
+                FilmKind::Scratches => l.seed = clip_seed(l.seed, seconds, CLIP_SCRATCH_PERIOD),
+                FilmKind::Leak | FilmKind::Streak | FilmKind::Burn => l.amount *= clip_pulse(l.seed, seconds),
+                _ => {}
+            }
+        }
+        s
+    }
+}
+
+/// A light leak's strength on a clip `seconds` in, 0.55..1 of its own: a slow wave whose length (2.5..5 s) and phase come from its seed.
+pub fn clip_pulse(seed: u32, seconds: f64) -> f64 {
+    let t = if seconds.is_finite() { seconds } else { 0.0 };
+    let period = 2.5 + f64::from(seed % 1000) / 1000.0 * 2.5;
+    let phase = f64::from((seed / 1000) % 1000) / 1000.0;
+    0.55 + 0.45 * (0.5 + 0.5 * (std::f64::consts::TAU * (t / period + phase)).sin())
+}
+
+/// A smooth wander in −1..1 `seconds` into a clip at `rate` turns a second (value noise between steps hashed by [`clip_seed`]), and
+/// a jump each picture at `jitter` (0..1) of it: a gate's weave, a projector's flicker, a vignette's breathing (`FilmKind::CLIP`).
+pub fn clip_wander(seed: u32, seconds: f64, rate: f64, jitter: f64) -> f64 {
+    let t = if seconds.is_finite() && rate.is_finite() { seconds.max(0.0) * rate.max(0.0) } else { 0.0 };
+    let (i, f) = (t.floor(), t - t.floor());
+    let unit = |x: u32| f64::from(x) / f64::from(u32::MAX) * 2.0 - 1.0;
+    let (a, b) = (unit(clip_seed(seed, i, 1.0)), unit(clip_seed(seed, i + 1.0, 1.0)));
+    let smooth = a + (b - a) * (f * f * (3.0 - 2.0 * f));
+    let each = unit(clip_seed(seed ^ 0x5bd1_e995, seconds, CLIP_GRAIN_PERIOD));
+    let j = if jitter.is_finite() { jitter.clamp(0.0, 1.0) } else { 0.0 };
+    smooth * (1.0 - j) + each * j
 }
 
 /// The longest caption an instant frame keeps, in characters (a longer one is cut).
@@ -1626,6 +1945,11 @@ pub struct ExposureLayer {
     /// The group this layer is in (a header's `group`). Groups hold layers, not groups. Not written outside a group.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<u32>,
+    /// A photo layer's edits for this double exposure alone (their own layers are never drawn): its picture changes here
+    /// and nowhere else. `None`: the photo's own edits in the library, followed as they change, as a linked smart object
+    /// is. Not written while linked, so the layers there were keep their JSON and `hash64`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edits: Option<Box<DevelopSettings>>,
     pub visible: bool,
     pub blend: LayerBlend,
     /// 0..100.
@@ -1660,6 +1984,7 @@ impl ExposureLayer {
             name: None,
             group: None,
             parent: None,
+            edits: None,
             visible: true,
             blend: LayerBlend::Screen,
             opacity: 100.0,
@@ -2143,6 +2468,18 @@ pub struct LocalAdjustments {
     pub blur_center_x: f64,
     #[serde(skip_serializing_if = "is_fifty")]
     pub blur_center_y: f64,
+    /// Smooth Tone, 0..100 (frequency separation, `lightcraft_pipeline::smooth`): what the mask selects has its light and
+    /// colour evened out over areas larger than [`Self::smooth_size`], while its fine detail (pores, grain, fabric) is kept.
+    /// Omitted while 0 (and the two below while at their defaults), so masks without it keep their JSON.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub smooth: f64,
+    /// Fine Detail, -100..100: the detail smaller than [`Self::smooth_size`] softened (below 0; -100 leaves only the
+    /// tone) or brought out (above 0), the tone under it left as it is.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub smooth_detail: f64,
+    /// Detail Size, 0..100 (default 50): where fine detail ends and tone starts.
+    #[serde(skip_serializing_if = "is_fifty")]
+    pub smooth_size: f64,
     /// Colour overlay (hue degrees, saturation 0..100); sat 0 = none.
     pub color_hue: f64,
     pub color_sat: f64,
@@ -2180,6 +2517,9 @@ impl Default for LocalAdjustments {
             blur_angle: 0.0,
             blur_center_x: 50.0,
             blur_center_y: 50.0,
+            smooth: 0.0,
+            smooth_detail: 0.0,
+            smooth_size: 50.0,
             color_hue: 0.0,
             color_sat: 0.0,
             amount: 100.0,
@@ -2347,6 +2687,10 @@ pub enum MaskShape {
         /// Edge −100..100: below 0 harder (a steeper transition), above 0 softer (feathered).
         #[serde(default, skip_serializing_if = "is_zero")]
         edge: f64,
+        /// What a native frontend's people models selected (its People: parts of one person, or of everyone), kept
+        /// so a paste can make the selection again on another photo. The core reads only `seg`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        people: Option<PeopleSource>,
     },
     /// Everything a description names ("sky", "the red car": SAM 3 concept prompts); `seg` is
     /// the segmentation computed for it.
@@ -2367,6 +2711,19 @@ pub enum MaskShape {
     Landscape {
         class: String,
     },
+}
+
+/// The people an Object selection was made of ([`MaskShape::Object`]'s `people`): a frontend's own names for the
+/// parts (`hair`, `face`…), at most [`PeopleSource::MAX_PARTS`], and the person, counted from the left (`None`: everyone).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PeopleSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<u32>,
+    pub parts: Vec<String>,
+}
+
+impl PeopleSource {
+    pub const MAX_PARTS: usize = 32;
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2408,6 +2765,11 @@ pub struct Mask {
     /// edit converts an old one (`lightcraft_pipeline::mask_space::attach`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub on_photo: bool,
+    /// On a clip, the mask follows what is under it from frame to frame: a native frontend tracks that area through
+    /// the clip and moves the mask's gradients and strokes with it (an AI selection follows its subject on a clip
+    /// whether or not this is set). Nothing on a photo, and nothing the core's own renderer draws.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub follow: bool,
 }
 
 impl Mask {
@@ -2420,6 +2782,50 @@ impl Mask {
     /// Feather): a pass over the whole plane that only the CPU renderer has.
     pub fn edits_edges(&self) -> bool {
         self.refine > 0.0 || self.shift != 0.0 || self.feather > 0.0
+    }
+
+    /// Whether the mask selects the inverse of its first part (what Invert Mask shows): that part inverted, or, on a
+    /// mask that carries the mask-level flag, not.
+    pub fn inverted(&self) -> bool {
+        self.invert != self.components.first().is_some_and(|c| c.invert)
+    }
+
+    /// Invert Mask: what the mask selects turns inside out in its parts, so a part added or painted later adds to or
+    /// takes from what the photo shows (as in Lightroom), not the area before the inversion. A mask that carries the
+    /// mask-level flag (or has no parts) drops it instead.
+    pub fn invert_visible(&mut self) {
+        if self.invert || self.components.is_empty() {
+            self.invert = !self.invert;
+        } else {
+            self.invert_parts();
+        }
+    }
+
+    /// The mask-level invert flag moved into the parts, the mask showing the same: before a part is added or painted
+    /// into, so the new part acts on what the photo shows.
+    pub fn fold_invert(&mut self) {
+        if self.invert && !self.components.is_empty() {
+            self.invert = false;
+            self.invert_parts();
+        }
+    }
+
+    /// The parts rewritten to select the inverse (De Morgan): the first part inverts, a later Add becomes a Subtract
+    /// and a Subtract an Add, an Intersect an Add of its inverse; exact on hard edges, close where soft parts overlap.
+    /// Shift Edge changes sign (growing the inverse is shrinking the mask); Refine Edges and Feather are symmetric.
+    fn invert_parts(&mut self) {
+        for (k, c) in self.components.iter_mut().enumerate() {
+            match (k, c.op) {
+                (0, _) => c.invert = !c.invert,
+                (_, MaskOp::Add) => c.op = MaskOp::Subtract,
+                (_, MaskOp::Subtract) => c.op = MaskOp::Add,
+                (_, MaskOp::Intersect) => {
+                    c.op = MaskOp::Add;
+                    c.invert = !c.invert;
+                }
+            }
+        }
+        self.shift = -self.shift;
     }
 }
 
@@ -2456,6 +2862,7 @@ impl Default for Mask {
             shift: 0.0,
             feather: 0.0,
             on_photo: true,
+            follow: false,
         }
     }
 }
@@ -3143,6 +3550,78 @@ impl Colorize {
     /// Whether a render colours anything.
     pub fn active(&self) -> bool {
         self.enabled && self.amount > 0.0 && self.map.is_some()
+    }
+}
+
+/// Negative conversion (`docs/negative-conversion.md`): a scan or a camera photo of film turned into a positive, first of
+/// all in the scene-linear picture, so White Balance, Exposure and every tool after it work forwards on the positive.
+/// Each channel is divided by the film base (the clear film's own colour, the orange mask of a colour negative, as the
+/// picture holds it), taken to density above the base, and mapped back to light between the two clip points:
+/// `L = 10^(range · (d - high) / (high - low))`, white at `high`. [`NegativeKind::Slide`] only divides by the light.
+/// The base, the clip points and the range are what the analysis found (`negative.auto`, by frame or by roll); the
+/// sliders move from there. Left out of the JSON while it is the default.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Negative {
+    pub enabled: bool,
+    pub kind: NegativeKind,
+    /// The film base (or a slide's light) per channel, in the picture's own linear light (Rec. 2020).
+    pub base: [f64; 3],
+    /// Per channel, the density above the base drawn as black: the shadows' (a negative is thin where the scene was dark).
+    pub low: [f64; 3],
+    /// Per channel, the density above the base drawn as white: the highlights'.
+    pub high: [f64; 3],
+    /// How many decades of scene light the positive spans between the clip points (the conversion's base contrast).
+    pub range: f64,
+    /// Contrast of the conversion, -100–100: the range times 2^(contrast / 100).
+    pub contrast: f64,
+    /// Shadow clip point, -100–100: positive moves black up the shadows (deeper blacks), negative lifts them.
+    pub black: f64,
+    /// Highlight clip point, -100–100: positive brings white down the highlights (brighter), negative holds them back.
+    pub white: f64,
+    /// Colour filtration as on an enlarger's head, in CC (1 CC = 0.01 density), -50–50, each toward the second
+    /// colour: Cyan to Red, Magenta to Green, Yellow to Blue. Brightness is kept.
+    pub cyan_red: f64,
+    pub magenta_green: f64,
+    pub yellow_blue: f64,
+}
+
+/// What [`Negative`] converts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NegativeKind {
+    /// A colour negative: each channel on its own.
+    #[default]
+    Color,
+    /// A black-and-white negative: one density, from the base-divided luminance; the positive is grey.
+    Bw,
+    /// A slide (positive film): only the light's colour is taken out.
+    Slide,
+}
+
+impl Default for Negative {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            kind: NegativeKind::Color,
+            base: [1.0; 3],
+            low: [0.05; 3],
+            high: [1.2; 3],
+            range: 2.0,
+            contrast: 0.0,
+            black: 0.0,
+            white: 0.0,
+            cyan_red: 0.0,
+            magenta_green: 0.0,
+            yellow_blue: 0.0,
+        }
+    }
+}
+
+impl Negative {
+    /// Whether these are the default settings (off, nothing analysed).
+    pub fn is_default(&self) -> bool {
+        *self == Negative::default()
     }
 }
 
