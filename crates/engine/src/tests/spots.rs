@@ -321,7 +321,7 @@ fn high_quality_ai_remove_paints_with_lama_on_a_worker() {
         s.execute("spot.add", &json!({"points": [[0.4, 0.5], [0.45, 0.52]], "size": 0.03, "ai": true, "quality": "high", "wait": false})).unwrap();
     assert_eq!(r["started"], true);
     assert!(spots(&s)[0].fill.is_none(), "the spot is there at once, the fill follows");
-    assert!(s.activity.list().iter().any(|t| t.kind == "erase"));
+    assert!(s.activity.list().iter().any(|t| t.kind == "erase" && r["row"] == t.id), "the row a cancel names");
     assert!(poll_all(&mut s).is_empty());
     let fill = spots(&s)[0].fill.clone().expect("LaMa's fill");
     assert!(fill.w.max(fill.h) <= 512 && fill.pixels().is_some());
@@ -615,4 +615,237 @@ fn paste_lists_the_model_work_to_make_again() {
     s.execute("develop.copy", &json!({"groups": ["light"]})).unwrap();
     let r = s.execute("develop.paste", &json!({"ids": [ids[1].0]})).unwrap();
     assert_eq!(r["ai"], json!([]));
+}
+
+/// A network held up until it is let go: a big model being read or made ready, a long pass.
+#[derive(Default)]
+struct Held {
+    painting: std::sync::atomic::AtomicBool,
+    go: std::sync::Mutex<bool>,
+    told: std::sync::Condvar,
+}
+
+impl Held {
+    fn let_go(&self) {
+        *self.go.lock().unwrap() = true;
+        self.told.notify_all();
+    }
+
+    /// Waits until a worker is inside.
+    fn wait_painting(&self) {
+        while !self.painting.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+    }
+}
+
+impl lightcraft_erase::Painter for Held {
+    fn paint(&self, img: &lightcraft_raster::Rgb32f, hole: &[bool]) -> lightcraft_erase::Result<lightcraft_raster::Rgb32f> {
+        self.painting.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut go = self.go.lock().unwrap();
+        while !*go {
+            go = self.told.wait(go).unwrap();
+        }
+        Flat.paint(img, hole)
+    }
+
+    fn label(&self) -> &'static str {
+        "held"
+    }
+}
+
+/// A stroke at (`x`, 0.5) of the active photo as `spot.add {ai: true, wait: false}` makes it, painted by `p`.
+fn ai_stroke(s: &mut Session, x: f64, p: std::sync::Arc<dyn lightcraft_erase::Painter>) {
+    let id = s.active().unwrap();
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.spots.push(lightcraft_develop::Spot { points: vec![lightcraft_geom::Point::new(x, 0.5)], size: 0.03, ..Default::default() });
+    let n = d.spots.len() - 1;
+    let mut job = s.erase_job_with(id, &d, n, crate::erase::Brush::Net(p)).unwrap();
+    job.made_for = crate::erase::FillFor::Stroke;
+    s.spawn_erase(job, "test").unwrap();
+    s.set_develop(id, d, "Remove").unwrap();
+    s.active_spot = Some(n);
+}
+
+/// Cancels the newest fill's row, as its ✕ does.
+fn cancel_newest(s: &mut Session) {
+    let row = s.activity.list().into_iter().filter(|t| t.kind == "erase").max_by_key(|t| t.id).expect("a row while it paints");
+    s.execute("activity.cancel", &json!({"id": row.id})).unwrap();
+}
+
+fn erase_rows(s: &Session) -> usize {
+    s.activity.list().iter().filter(|t| t.kind == "erase").count()
+}
+
+/// Everything a cancelled stroke must leave as it was: the active photo's settings, when it was edited, its History, and
+/// the undo steps.
+fn as_it_was(s: &Session) -> String {
+    let p = s.catalog.photo(s.active().unwrap()).unwrap();
+    let undo: Vec<_> = s.undo.iter().map(|e| (&e.label, &e.op)).collect();
+    format!("{:?}", (&p.develop, &p.edited, &p.history, p.history_cursor, undo, s.redo.len(), s.active_spot))
+}
+
+#[test]
+fn a_cancelled_stroke_leaves_the_photo_and_its_undo_steps_as_they_were_in_every_phase() {
+    for edited_before in [false, true] {
+        let mut s = Session::with_demo();
+        if edited_before {
+            s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+        }
+        let before = as_it_was(&s);
+        let turn = s.eraser.turn.clone();
+
+        // waiting for its turn (another network paints)
+        let other = turn.lock().unwrap();
+        ai_stroke(&mut s, 0.3, std::sync::Arc::new(Flat));
+        assert_eq!(spots(&s).len(), 1, "the stroke is there while it waits");
+        cancel_newest(&mut s);
+        assert!(s.poll_erase().is_empty(), "cancelling is not an error");
+        assert_eq!((erase_rows(&s), s.erase_running()), (0, 0), "its row goes at once, not when the turn comes");
+        assert!(as_it_was(&s) == before);
+        drop(other);
+
+        // held up in the network: the row and the stroke go at once, and what it answers later reaches nobody
+        let held = std::sync::Arc::new(Held::default());
+        ai_stroke(&mut s, 0.4, held.clone());
+        held.wait_painting();
+        cancel_newest(&mut s);
+        assert!(s.poll_erase().is_empty());
+        assert_eq!((erase_rows(&s), s.erase_running()), (0, 0));
+        assert!(as_it_was(&s) == before);
+        // a new stroke can be made straight away; it is painted as soon as the network is free
+        ai_stroke(&mut s, 0.6, std::sync::Arc::new(Flat));
+        assert_eq!((erase_rows(&s), spots(&s).len()), (1, 1));
+        held.let_go();
+        assert!(poll_all(&mut s).is_empty());
+        let sp = spots(&s);
+        assert!(sp.len() == 1 && sp[0].points[0].x == 0.6 && sp[0].fill.is_some(), "only the new stroke's fill landed");
+        for _ in 0..2 {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        s.redo.clear();
+        s.active_spot = None;
+        assert!(as_it_was(&s) == before);
+
+        // painted, but not stored yet
+        let held = std::sync::Arc::new(Held::default());
+        ai_stroke(&mut s, 0.4, held.clone());
+        held.wait_painting();
+        held.let_go();
+        // (the worker gives the turn back once its answer is sent)
+        drop(turn.lock().unwrap());
+        cancel_newest(&mut s);
+        assert!(s.poll_erase().is_empty());
+        assert_eq!((erase_rows(&s), s.erase_running()), (0, 0));
+        assert!(as_it_was(&s) == before);
+    }
+}
+
+/// A stroke cancelled after other edits: they stay, and neither Undo, Redo nor the History brings the stroke back.
+#[test]
+fn edits_made_while_a_cancelled_stroke_was_painted_stay_without_it() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let before = as_it_was(&s);
+    let exposure = |s: &Session| s.develop_of(s.active().unwrap()).unwrap().light.exposure;
+    let e0 = exposure(&s);
+    let held = std::sync::Arc::new(Held::default());
+    ai_stroke(&mut s, 0.3, held.clone());
+    held.wait_painting();
+    let first = s.activity.list().into_iter().find(|t| t.kind == "erase").unwrap().id;
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    ai_stroke(&mut s, 0.6, std::sync::Arc::new(Flat));
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("activity.cancel", &json!({"id": first})).unwrap();
+    assert!(s.poll_erase().is_empty());
+    let xs = |s: &Session| spots(s).iter().map(|p| p.points[0].x).collect::<Vec<_>>();
+    assert_eq!((xs(&s), exposure(&s), s.active_spot), (vec![0.6], 0.5, Some(0)), "the other stroke stays, and stays selected");
+    let steps: Vec<_> = s.catalog.photo(id).unwrap().history.iter().map(|h| h.settings.spots.len()).collect();
+    assert_eq!(steps.last(), Some(&1));
+    assert!(steps.iter().all(|n| *n <= 1), "no History step has the cancelled stroke: {steps:?}");
+    assert_eq!(s.undo.iter().filter(|e| e.label == "Remove").count(), 1, "its undo step went");
+    // redo, then all the way back: the stroke never shows again
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!((xs(&s), exposure(&s)), (vec![0.6], 1.0));
+    for (x, e) in [(vec![0.6], 0.5), (vec![], 0.5), (vec![], e0)] {
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((xs(&s), exposure(&s)), (x, e));
+    }
+    s.redo.clear();
+    s.active_spot = None;
+    assert!(as_it_was(&s) == before);
+    held.let_go();
+    poll_all(&mut s);
+}
+
+/// The same for a stroke made while the photo stood on an earlier History step, which drops the later ones: undoing what came
+/// after the cancelled stroke gives them back.
+#[test]
+fn undoing_past_a_cancelled_stroke_gives_back_the_history_steps_it_dropped() {
+    let mut s = Session::with_demo();
+    for v in [0.5, 1.0] {
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": v})).unwrap();
+    }
+    s.execute("history.previous", &json!({})).unwrap();
+    let before = as_it_was(&s);
+    let held = std::sync::Arc::new(Held::default());
+    ai_stroke(&mut s, 0.3, held.clone());
+    held.wait_painting();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.8})).unwrap();
+    cancel_newest(&mut s);
+    assert!(s.poll_erase().is_empty());
+    let id = s.active().unwrap();
+    assert_eq!((spots(&s).len(), s.develop_of(id).unwrap().light.exposure), (0, 0.8));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.redo.clear();
+    s.active_spot = None;
+    assert_eq!(as_it_was(&s), before);
+    held.let_go();
+}
+
+/// Cancelled from the activity stack while another photo is open and edited: only the stroke's photo changes.
+#[test]
+fn a_stroke_cancelled_from_another_photo_goes_from_its_own() {
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    let before = as_it_was(&s);
+    let held = std::sync::Arc::new(Held::default());
+    ai_stroke(&mut s, 0.3, held.clone());
+    held.wait_painting();
+    s.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    cancel_newest(&mut s);
+    assert!(s.poll_erase().is_empty());
+    assert_eq!(s.active(), Some(ids[1]), "it doesn't open the other photo");
+    assert_eq!(s.develop_of(ids[1]).unwrap().light.exposure, 0.5);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.redo.clear();
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    assert!(as_it_was(&s) == before);
+    held.let_go();
+}
+
+/// A slider held while the stroke is cancelled keeps what it shows, and its step goes back to the photo without the stroke.
+#[test]
+fn a_stroke_cancelled_during_a_drag_leaves_the_drag() {
+    let mut s = Session::with_demo();
+    let (before, steps) = (as_it_was(&s), s.undo.len());
+    let held = std::sync::Arc::new(Held::default());
+    ai_stroke(&mut s, 0.3, held.clone());
+    held.wait_painting();
+    s.begin_interaction("Exposure").unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    cancel_newest(&mut s);
+    assert!(s.poll_erase().is_empty());
+    let shown = s.develop_of(s.active().unwrap()).unwrap();
+    assert_eq!((shown.spots.len(), shown.light.exposure), (0, 0.5));
+    s.end_interaction().unwrap();
+    assert_eq!(s.undo.len(), steps + 1, "the drag is the only step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let id = s.active().unwrap();
+    assert_eq!(s.develop_of(id).unwrap().spots.len(), 0);
+    assert!(before.contains(&format!("{:?}", s.develop_of(id).unwrap())), "the photo is as it was");
+    held.let_go();
 }

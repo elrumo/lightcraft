@@ -14,7 +14,7 @@ use candle_core::{Device, Tensor};
 use lightcraft_erase::Painter;
 use lightcraft_erase::expand::Monitor;
 use lightcraft_raster::Rgb32f;
-use lightcraft_vision::host::{Input, Request, Units, run};
+use lightcraft_vision::host::{Input, Request, Units, run_watched};
 
 use crate::models::{MERGES, VOCAB};
 use crate::noise::gaussian;
@@ -58,16 +58,18 @@ impl HostStableDiffusion {
         Ok(HostStableDiffusion { dir: dir.to_path_buf(), tokenizer, recipe })
     }
 
-    /// One network's answer: `output` of `component` (the frontend's package of it) on `inputs`.
-    fn call(&self, component: &str, inputs: &[Input<'_>], output: &str, len: usize) -> Result<Vec<f32>> {
+    /// One network's answer: `output` (its name and length) of `component` (the frontend's package of it) on `inputs`,
+    /// let go of as soon as `mon` says stop (the first call of each network loads it, minutes the first time on a phone).
+    fn call(&self, component: &str, inputs: &[Input<'_>], (output, len): (&str, usize), mon: &Monitor<'_>) -> Result<Vec<f32>> {
         let req = Request { model: ID, dir: &self.dir, function: Some(component), units: Units::NeuralEngine, inputs, output, output_len: len };
-        run(&req).map_err(Error::Model)
+        run_watched(&req, mon.cancelled).map_err(Error::Model)?.ok_or(Error::Cancelled)
     }
 
     /// The text's embedding as the UNet takes it (`[768, 1, 77]`, channels first), from the text encoder.
-    fn text(&self, text: &str) -> Result<Vec<f32>> {
+    fn text(&self, text: &str, mon: &Monitor<'_>) -> Result<Vec<f32>> {
         let ids: Vec<f32> = self.tokenizer.encode(text).into_iter().map(|i| i as f32).collect();
-        let h = self.call("TextEncoder", &[Input { name: "input_ids", shape: vec![1, LENGTH], data: &ids }], "last_hidden_state", LENGTH * WIDTH)?;
+        let input = Input { name: "input_ids", shape: vec![1, LENGTH], data: &ids };
+        let h = self.call("TextEncoder", &[input], ("last_hidden_state", LENGTH * WIDTH), mon)?;
         let mut out = vec![0f32; h.len()];
         for s in 0..LENGTH {
             for c in 0..WIDTH {
@@ -88,7 +90,7 @@ impl HostStableDiffusion {
         stop()?;
         let r = &self.recipe;
         // [negative, prompt]: the batch of two the UNet is fixed to
-        let context = [self.text(r.negative)?, self.text(r.prompt)?].concat();
+        let context = [self.text(r.negative, mon)?, self.text(r.prompt, mon)?].concat();
         (mon.progress)(0.05);
         stop()?;
         // the picture in -1..=1 with the hole grey, as the model was trained, and its latents (the encoder answers a
@@ -102,7 +104,7 @@ impl HostStableDiffusion {
             }
         }
         let l = LAT * LAT;
-        let enc = self.call("VAEEncoder", &[Input { name: "x", shape: vec![1, 3, SIDE, SIDE], data: &px }], "latent", 8 * l)?;
+        let enc = self.call("VAEEncoder", &[Input { name: "x", shape: vec![1, 3, SIDE, SIDE], data: &px }], ("latent", 8 * l), mon)?;
         let masked: Vec<f32> = enc.iter().take(4 * l).map(|v| v * SCALE).collect();
         // the hole at the latents' size: a latent is new when any of its 8 × 8 pixels is
         let mask: Vec<f32> = (0..l)
@@ -123,7 +125,7 @@ impl HostStableDiffusion {
             Some(&t) if first > 0 => {
                 let start = crate::seam::start_picture(img, hole);
                 let px: Vec<f32> = (0..3).flat_map(|c| start.data.iter().map(move |p| p[c].clamp(0.0, 1.0) * 2.0 - 1.0)).collect();
-                let enc = self.call("VAEEncoder", &[Input { name: "x", shape: vec![1, 3, SIDE, SIDE], data: &px }], "latent", 8 * l)?;
+                let enc = self.call("VAEEncoder", &[Input { name: "x", shape: vec![1, 3, SIDE, SIDE], data: &px }], ("latent", 8 * l), mon)?;
                 let x0: Vec<f32> = enc.iter().take(4 * l).map(|v| v * SCALE).collect();
                 sched.add_noise(&Tensor::from_vec(x0, (1, 4, LAT, LAT), &Device::Cpu)?, &noise, t)?
             }
@@ -144,8 +146,8 @@ impl HostStableDiffusion {
                     Input { name: "timestep", shape: vec![2], data: &stamp },
                     Input { name: "encoder_hidden_states", shape: vec![2, WIDTH, 1, LENGTH], data: &context },
                 ],
-                "noise_pred",
-                2 * 4 * l,
+                ("noise_pred", 2 * 4 * l),
+                mon,
             )?;
             let (u, c) = eps.split_at(4 * l);
             let guided: Vec<f32> = u.iter().zip(c).map(|(u, c)| u + guidance * (c - u)).collect();
@@ -156,7 +158,7 @@ impl HostStableDiffusion {
         }
         stop()?;
         let z: Vec<f32> = latents.flatten_all()?.to_vec1::<f32>()?.into_iter().map(|v| v / SCALE).collect();
-        let v = self.call("VAEDecoder", &[Input { name: "z", shape: vec![1, 4, LAT, LAT], data: &z }], "image", 3 * n)?;
+        let v = self.call("VAEDecoder", &[Input { name: "z", shape: vec![1, 4, LAT, LAT], data: &z }], ("image", 3 * n), mon)?;
         let painted = Rgb32f::from_fn(SIDE, SIDE, |x, y| {
             let i = y * SIDE + x;
             [0, 1, 2].map(|c| v.get(c * n + i).copied().map_or(0.5, |u| (u.clamp(-1.0, 1.0) + 1.0) * 0.5))
@@ -251,6 +253,27 @@ mod tests {
         let progress = |_: f32| {};
         let e = sd.paint_watched(&img, &hole, &Monitor { cancelled: &stopped, progress: &progress, step: &|_, _| {} }).unwrap_err();
         assert!(matches!(e, lightcraft_erase::Error::Cancelled), "{e}");
+        // … and a stop while a network runs (or loads, for minutes) is answered before the frontend is done with it
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let (gate, running) = (Mutex::new(gate), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let started = running.clone();
+        lightcraft_vision::host::set_runner(Some(Arc::new(move |r: &Request<'_>| {
+            started.store(true, Ordering::SeqCst);
+            let _ = gate.lock().unwrap().recv();
+            Ok(vec![0.0; r.output_len])
+        })));
+        let e = sd.paint_watched(&img, &hole, &Monitor { cancelled: &|| running.load(Ordering::SeqCst), progress: &progress, step: &|_, _| {} });
+        assert!(matches!(e, Err(lightcraft_erase::Error::Cancelled)));
+        drop(open);
+        let (log, count) = (seen.clone(), unets.clone());
+        lightcraft_vision::host::set_runner(Some(Arc::new(move |r: &Request<'_>| {
+            let f = r.function.ok_or("no component")?;
+            log.lock().unwrap().push((f.to_string(), Vec::new()));
+            if f == "Unet" {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(vec![0.0; r.output_len])
+        })));
         // Expand's recipe starts 0.9 of the way from noise: the start picture is encoded too, the first step is skipped
         // and the steps told are the ones taken
         let expand = HostStableDiffusion::load(&dir, Recipe { steps: 10, ..Recipe::for_kind(crate::sd::Kind::Sd15, true) }).unwrap();

@@ -44,8 +44,15 @@ height, data}, ai?}` with a selection from outside the engine (`mask.inputImage`
 Agents and scripts: `spot.add {points, size?, feather?, opacity?, "ai": true, quality?: "fast" | "high", wait?: bool}`,
 `spot.erase {index?, quality?, wait?}` (paint an existing Remove spot again). `wait` (default true) answers when the fill
 is painted; with `wait: false` the answer is `{index, started: true}` at once and the fill follows on a worker (a row
-`erase` in `activity.list`, ✕ cancels it before it starts; an app's host loop stores it: `Session::poll_erase`), dropped
-if the stroke was moved, resized or deleted meanwhile (moving it starts a new one). The models:
+`erase` in `activity.list`; an app's host loop stores it: `Session::poll_erase`), dropped
+if the stroke was moved, resized or deleted meanwhile (moving it starts a new one).
+
+**Cancelling** (✕ on the row, `activity.cancel`) works at any moment, a model still being read or made ready included. The
+row goes at the next tick; a stroke `spot.add` made goes with it, as if it had never been painted (its undo step and
+History step too; edits made since stay, their steps without it), and a spot painted again with `spot.erase` stays as it
+was. What can't be interrupted (a native frontend's first load of a model is minutes in the system's compiler) is let go
+of, not waited for: its answer is dropped, and the next stroke waits for that same load instead of starting a second one
+(`lightcraft_vision::host::run_watched`; Generative Expand's Stable Diffusion runs through it too). The models:
 `models.download {"id": "migan" | "lama", "acknowledged": true}` (only after the user agreed), `models.list`,
 `models.cancel`, `models.delete`. Without the model the commands fail with "The AI Remove model (MI-GAN) is not
 downloaded…" (or "…(LaMa)…") and add nothing; `quality: "high"` on a device that doesn't run LaMa says so.
