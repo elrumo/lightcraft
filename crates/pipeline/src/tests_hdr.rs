@@ -216,7 +216,10 @@ fn hdr_follows_the_sdr_render_for_every_tone_edit() {
             let (hdr, sdr) = (deep(&src, &hdr_edit, OutputDepth::F32Hdr), deep(&src, &sdr_edit, OutputDepth::F32Linear));
             let (mut n, mut above) = (0, 0);
             for (h, s) in hdr.as_chunks::<3>().0.iter().zip(sdr.as_chunks::<3>().0) {
-                assert!(luma709(h) >= luma709(s) - 1e-3, "{name} at {max_ev} EV: HDR {h:?} darker than SDR {s:?}");
+                // (Whites on the largest and smallest channels, from process V19, lifts the others of a colour SDR clips a
+                // little more than HDR, which keeps the colour)
+                let slack = if s.iter().any(|v| *v >= 1.0) { 6e-3 } else { 1e-3 };
+                assert!(luma709(h) >= luma709(s) - slack, "{name} at {max_ev} EV: HDR {h:?} darker than SDR {s:?}");
                 if luma709(s) < 0.3 {
                     assert!((luma709(h) - luma709(s)).abs() < 2e-3, "{name} at {max_ev} EV: {h:?} vs {s:?}");
                     n += 1;
@@ -252,8 +255,9 @@ fn hdr_edit_of_a_display_referred_source_follows_the_sdr_render() {
         let mut above = 0;
         for (h, s) in hdr.as_chunks::<3>().0.iter().zip(sdr.as_chunks::<3>().0) {
             assert!(luma(h) >= luma(s) - 1e-3, "{name}: HDR {h:?} darker than SDR {s:?}");
+            // (from process V23 a raised Exposure starts to compress at a third of white in SDR, `docs/process-versions.md`)
             if luma(s) < 0.5 {
-                assert!((luma(h) - luma(s)).abs() < 2e-3, "{name}: {h:?} vs {s:?}");
+                assert!((luma(h) - luma(s)).abs() < if exposure > 0.0 && luma(s) > 0.3 { 2e-2 } else { 2e-3 }, "{name}: {h:?} vs {s:?}");
             }
             above += usize::from(h.iter().any(|v| *v > 1.001));
         }

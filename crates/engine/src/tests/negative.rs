@@ -1295,7 +1295,7 @@ mod auto_wb_follows {
             let r = s.execute("develop.resetControl", &json!({"control": "wb.temp"})).unwrap();
             assert!(r.get("autoWbKept").is_none(), "{r}");
             let w = wb(&s, id);
-            assert_eq!((w.mode, w.tint), (WbMode::Auto, 3.0));
+            assert_eq!((w.mode, w.tint), (WbMode::Custom, 3.0));
             assert_ne!(w.temp, 5500.0, "the temperature was reset");
         }
 

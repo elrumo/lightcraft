@@ -870,9 +870,14 @@ mod tests {
         assert!(DevelopSettings::default().to_json()["color"].get("density").is_none());
     }
 
+    /// The mixer here is the one before process V19, whose own runs before the curves ([`crate::mixer_stage`]).
+    fn before_v19() -> DevelopSettings {
+        DevelopSettings { process: lightcraft_develop::Process::V18.version(), ..Default::default() }
+    }
+
     #[test]
     fn mixer_targets_its_band() {
-        let mut s = DevelopSettings::default();
+        let mut s = before_v19();
         s.mixer.blue.sat = -100.0;
         let ops = ColorOps::new(&s);
         let blue = [0.02, 0.05, 0.4];
@@ -892,14 +897,14 @@ mod tests {
         let enc = |c: [f32; 3]| c.map(|v| v.powf(1.0 / MIXER_GAMMA));
         // lowering Saturation moves towards a grey between the brightest channel and the luminance:
         // the sky gets lighter, its blue channel a little darker (Lightroom: V × 0.93, L* + 3.7 at −50)
-        let mut s = DevelopSettings::default();
+        let mut s = before_v19();
         s.mixer.blue.sat = -60.0;
         s.mixer.aqua.sat = -60.0;
         let out = ColorOps::new(&s).apply(sky, 0.0, 0.0);
         assert!(enc(out)[2] < enc(sky)[2] - 0.02 && enc(out)[2] > enc(sky)[2] * 0.85, "{out:?}");
         assert!(y(out) > y(sky) * 1.05, "{} -> {}", y(sky), y(out));
         // Hue towards aqua keeps the value and lowers the OkLCh hue (blue → cyan)
-        let mut s = DevelopSettings::default();
+        let mut s = before_v19();
         s.mixer.blue.hue = -60.0;
         s.mixer.aqua.hue = -60.0;
         let out = ColorOps::new(&s).apply(sky, 0.0, 0.0);
@@ -908,7 +913,7 @@ mod tests {
         let h = |c: [f32; 3]| lab_to_lch(oklab_from_2020(c))[2];
         assert!(h(out) < h(sky) - 0.1, "{} -> {}", h(sky), h(out));
         // Luminance darkens a sky and deepens its blue (Lightroom at Blue −50: V × 0.76, S × 1.9)
-        let mut s = DevelopSettings::default();
+        let mut s = before_v19();
         s.mixer.blue.lum = -50.0;
         s.mixer.aqua.lum = -50.0;
         let out = ColorOps::new(&s).apply(sky, 0.0, 0.0);
@@ -921,7 +926,7 @@ mod tests {
     fn blue_hue_keeps_the_sky_light_orange_lightens() {
         let y = lightcraft_color::luminance_2020;
         let shift = |c: [f32; 3], band: fn(&mut DevelopSettings) -> &mut f64| {
-            let mut s = DevelopSettings::default();
+            let mut s = before_v19();
             *band(&mut s) = 50.0;
             ColorOps::new(&s).apply(c, 0.0, 0.0)
         };
@@ -1512,7 +1517,7 @@ mod tests {
     fn mixer_neutral_targets_the_calibrated_luminance() {
         use lightcraft_develop::Calibration;
         let apply = |m: &lightcraft_develop::ChannelMixer, c: [f64; 3]| Mat3(m.rows().map(|r| r.map(|v| v / 100.0))).apply(c);
-        let calib = calibration_matrix(&Calibration { red_hue: 40.0, red_sat: 30.0, ..Default::default() })
+        let calib = calibration_matrix(&Calibration { red_hue: -40.0, red_sat: 30.0, ..Default::default() })
             .map(|m| m.map(|r| r.map(f64::from)))
             .expect("an invertible calibration");
         let spot = [0.4, 0.2, 0.15];

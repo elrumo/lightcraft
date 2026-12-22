@@ -151,6 +151,9 @@ fn a_log_at_the_cap_is_compacted_whatever_the_snapshot_size() {
 fn an_import_rewrites_the_snapshot_a_bounded_number_of_times() {
     let m = MemStore::new();
     let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
+    // (a photo takes several times less room in this fork's snapshot than in the log, so the default share of a quarter
+    // starts to space compactions out only in larger libraries than a test should build)
+    j.policy.snapshot_share = 1;
     let (mut compactions, mut written) = (0u64, 0u64);
     for _ in 0..80 {
         let ops: Vec<Op> = (0..500).map(|_| add(&mut c)).collect();

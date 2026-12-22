@@ -1036,7 +1036,9 @@ fn mapped_paths_name_every_setting_the_mapping_writes() {
     };
     // (`ProfileGainTableMap`, Apple ProRAW's local tone mapping, is not in the public table the registry follows)
     let full: Props = MAPPED_CRS_FIELDS.iter().chain(&["ProfileGainTableMap"]).map(|&k| (format!("crs:{k}"), value(k))).collect();
-    let old: Props = full.iter().filter(|(k, _)| !k.contains("2012")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut old: Props = full.iter().filter(|(k, _)| !k.contains("2012")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    // (on is the default, which the settings leave out: one of the packets switches it off)
+    old.insert("crs:ProfileGainTableMap".into(), vec!["0".into()]);
     let paths = mapped_paths();
     // the paths a value of `v` sits at: a named path (an object of its own, like crop.geometry) or a leaf
     fn written(v: &Value, at: &str, paths: &BTreeSet<String>, out: &mut Vec<String>) {

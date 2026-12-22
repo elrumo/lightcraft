@@ -96,22 +96,13 @@ impl SettingsGroup {
         SettingsGroup::NegativeMeasurement,
     ];
 
-    /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default; the negative conversion too). Lens Blur is
-    /// left out too: its focus area, brushes and focus mask belong to the photo they were set on.
+    /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default; the negative conversion too).
     pub fn default_copy() -> Vec<SettingsGroup> {
         SettingsGroup::ALL
             .into_iter()
             // (a negative's conversion is of one roll's scans: copied when ticked, never by a look's copy or preset)
             .filter(|g| {
-                !matches!(
-                    g,
-                    SettingsGroup::Crop
-                        | SettingsGroup::Masks
-                        | SettingsGroup::Spots
-                        | SettingsGroup::RedEye
-                        | SettingsGroup::LensBlur
-                        | SettingsGroup::Negative
-                )
+                !matches!(g, SettingsGroup::Crop | SettingsGroup::Masks | SettingsGroup::Spots | SettingsGroup::RedEye | SettingsGroup::Negative)
             })
             .collect()
     }
@@ -1279,7 +1270,7 @@ mod tests {
         a.vignette.amount = -25.0;
         a.lens_blur = crate::LensBlur { enabled: true, amount: 60.0, focal_distance: 30.0, focal_range: 20.0, ..Default::default() };
         a.optics.remove_ca = true;
-        let groups = [SettingsGroup::default_copy(), vec![SettingsGroup::LensBlur]].concat();
+        let groups = SettingsGroup::default_copy();
         let p = Preset::from_settings("p", "P", "User", &a, &groups);
         let mut original = DevelopSettings::default();
         original.curve.master = pts(&[(0.0, 0.1), (0.5, 0.45), (1.0, 1.0)]);

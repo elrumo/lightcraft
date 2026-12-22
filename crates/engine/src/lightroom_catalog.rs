@@ -1893,7 +1893,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 p.develop.orientation,
             ) {
                 Ok(MappedSettings { partial, .. }) if src.untouched => untouched_crop(&mut p, &partial, &now),
-                Ok(MappedSettings { partial, unknown, preserve_crop }) => {
+                Ok(MappedSettings { mut partial, unknown, preserve_crop }) => {
+                    crate::crs::lightroom_white_to_dial(&mut partial, &p.meta.camera);
+                    crate::crs::lightroom_shadow_tint_to_slider(&mut partial, &p.meta.camera);
                     // Parsed develop text is authoritative for its mapped settings. Start those at
                     // camera defaults after applying XMP, which also carries metadata and spots.
                     let base = at_text_defaults(&p, preserve_crop).inspect_err(|e| warnings.push(format!("image {} settings: {e}", src.source_id)));

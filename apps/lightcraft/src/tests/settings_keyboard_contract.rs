@@ -111,6 +111,7 @@ fn real_settings_cancelled_draft_and_applied_changes_round_trip_both_disk_stores
     assert_eq!(h.app.session.import_defaults.per_camera, !original_library);
     assert_eq!(h.app.ui.settings.import_dropped_directly, !original_app);
     show(&mut h);
+    ask(&mut h, "ui.clickWidget", json!({"id": "field:settings.copyright"})); // (scrolls to it: the camera rows are above)
     assert!(h.painted_text().iter().any(|s| s.contains("Committed Disk Contract")), "reopening the real dialog shows the disk value");
     h.app.session.close_library().unwrap();
     drop(h); // Release all handles before the private fixture folder is removed.

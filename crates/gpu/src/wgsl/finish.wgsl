@@ -45,13 +45,25 @@ fn chroma_at(y: f32) -> f32 {
     return a + (b - a) * t;
 }
 
+// The camera look's own chroma scale at display luminance `o` (`ToneMap::chroma_scale`), without an edit's.
+fn chroma_scale(o: f32) -> f32 {
+    let f = clamp(o, 0.0, 1.0) * f32(CHROMA_N - 1u);
+    let i = min(u32(f), CHROMA_N - 2u);
+    let a = pf(F_CHROMA_KNOTS + i);
+    let b = pf(F_CHROMA_KNOTS + i + 1u);
+    if (a == b) {
+        return a;
+    }
+    return a + (b - a) * (f - f32(i));
+}
+
 // `finish::chroma_envelope`: bounds from each node, and from where q' = rise on a rising interval.
 fn chroma_envelope(fit: f32, x: f32, p: f32, rise: f32, fall: f32) -> f32 {
     var q = fit;
     var prev = 0.0;
     for (var j = 0u; j < CHROMA_N; j++) {
         let t = f32(j);
-        let k = aux[TONE_N + j];
+        let k = pf(F_CHROMA_KNOTS + j);
         if (x > t) {
             q = min(q, max(t * k + (x - t) * rise, x * k));
         } else if (t < p) {
@@ -79,7 +91,7 @@ fn monotone_chroma(ray: vec3<f32>, o: f32, peak: f32) -> vec3<f32> {
     // Preserve small endpoint scales, including the constant HDR extension.
     let i = min(u32(min(x, n)), CHROMA_N - 2u);
     let f = min(x, n) - f32(i);
-    var q = x * ((1.0 - f) * aux[TONE_N + i] + f * aux[TONE_N + i + 1u]);
+    var q = x * ((1.0 - f) * pf(F_CHROMA_KNOTS + i) + f * pf(F_CHROMA_KNOTS + i + 1u));
     if (rise < pf(F_CHROMA_NEED) || fall < pf(F_CHROMA_NEED + 1u)) {
         q = chroma_envelope(q, x, peak * n, rise, fall);
     }
@@ -1295,20 +1307,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else {
         let yl = lum2020(c);
         let o = tone_apply(yl);
-        if (pu(F_MONOTONE_CHROMA) != 0u) {
+        // (the scale left to apply, as `finish::luminance_tone`: the edit's beside a bounded look, the curve's alone per
+        // channel, both together otherwise)
+        var k = 1.0;
+        let bounded = pu(F_MONOTONE_CHROMA) != 0u;
+        if (bounded) {
             if (yl > 1e-9) {
                 d = monotone_chroma(c / yl - vec3<f32>(1.0), o, peak);
             }
+            k = chroma_at(yl);
+        } else if (pu(F_RGB_TONE) != 0u) {
+            d = rgb_tone(c);
+            k = chroma_scale(o);
         } else {
-            if (pu(F_RGB_TONE) != 0u) {
-                d = rgb_tone(c);
-            } else if (yl > 1e-9) {
+            if (yl > 1e-9) {
                 d = c * o / yl;
             }
-            let k = chroma_at(yl);
-            if (k != 1.0) {
-                d = vec3<f32>(o) + (d - vec3<f32>(o)) * k;
-            }
+            k = chroma_at(yl);
+        }
+        if (k != 1.0) {
+            d = vec3<f32>(o) + (d - vec3<f32>(o)) * k;
+        }
+        if (!bounded || k != 1.0) {
             let mx = max(d.x, max(d.y, d.z));
             if (mx > peak) {
                 let t = clamp((mx - peak) / max(mx - o, 1e-6), 0.0, 1.0);
@@ -1448,6 +1468,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var held = e;
         if (clips) {
             held = lut_hold(e);
+        }
+        if (clips) {
             let lo = vec3<f32>(pf(F_LUT_MIN), pf(F_LUT_MIN + 1u), pf(F_LUT_MIN + 2u));
             let hi = max(vec3<f32>(pf(F_LUT_MAX), pf(F_LUT_MAX + 1u), pf(F_LUT_MAX + 2u)), lo);
             let lc = clamp(held, lo, hi);

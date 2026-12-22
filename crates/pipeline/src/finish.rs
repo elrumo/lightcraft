@@ -2326,7 +2326,7 @@ mod tests {
         let (y_neutral, y_hi1, y_hi4) = (roll.apply(0.18), roll.apply(1.0), roll.apply(4.0));
         assert!(y_neutral.is_finite() && y_hi1 > y_neutral && y_hi4 > y_hi1 && y_hi4 <= 1.0);
 
-        let st = capture_delta(1.0, 0.1, 0.5, 0.5);
+        let st = capture_delta(1.0, 0.1, 0.5, 0.2);
         assert!(st.is_finite() && st > 0.0);
 
         let (mapped, t) = gamut_map_to([1.6, 0.05, 0.02], [0.2627, 0.6780, 0.0593], 1.0);

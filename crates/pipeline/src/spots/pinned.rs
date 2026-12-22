@@ -417,7 +417,7 @@ mod tests {
     }
 
     /// Given a source half a pixel off the grid, Heal and Clone keep the grain (bilinear reads
-    /// between pixels halved it)
+    /// between pixels halved it): in every process here, so the edge-matched heal is held to it too
     #[test]
     fn sources_are_read_at_whole_pixels() {
         let img = Rgb32f::from_fn(W, W, |x, y| grey(0.3 * (1.0 + 0.2 * noise(x, y, 3))));
@@ -427,8 +427,7 @@ mod tests {
             let spot = Spot { mode, ..heal_spot(c, r, (40.5, 0.5)) };
             let kept = |method| mean_std(&ring(&healed(&img, spot.clone(), method), c, 0.0, 0.8 * r)).1 / grain;
             let (p, a) = (kept(HealMethod::Pinned), kept(HealMethod::Averaged));
-            assert!(p > 0.9, "{mode:?}: whole-pixel source keeps {p} of the grain");
-            assert!(a < 0.6, "{mode:?}: between pixels {a}: the test would not catch a revert");
+            assert!(p > 0.9 && a > 0.9, "{mode:?}: whole-pixel source keeps {p} and {a} of the grain");
         }
     }
 

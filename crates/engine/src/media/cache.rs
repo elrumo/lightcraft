@@ -725,16 +725,19 @@ impl MediaCache {
     /// profile this library no longer has (it renders without it), and for a creative profile made for another camera
     /// than photo `p`'s (it renders without it). A render job reads it while it takes its snapshot of the imported
     /// profiles ([`Self::with_profiles_for`]), so its key and its pixels come from the same content. A LUT
-    /// profile adds its table's stamp (`lut::stamp`: 0 for a table in memory, the file's length and time for an app
+    /// profile not among them (an app pack's look) adds its table's stamp (`lut::stamp`: 0 for a table in memory, the file's length and time for an app
     /// pack's table, so a table replaced under the same look draws its photos again), and one with no table registered
     /// (an app pack's look not fetched yet) a value of its own: the picture drawn without the table is not the one the
     /// profile makes once the table is here.
     pub fn camera_profile_salt(&self, p: &Photo, profile_id: &str) -> u128 {
+        if self.imported_profiles.get(profile_id).is_some() {
+            return self.imported_profiles.fingerprint_for(profile_id, crate::presets::photo_camera(&p.meta));
+        }
         if lightcraft_pipeline::lut::is_lut_profile(profile_id) {
             return u128::from(lightcraft_pipeline::lut::stamp(profile_id).unwrap_or(crate::cmd::packs::NO_TABLE_SALT));
         }
         if !crate::cmd::dcp_profiles::is_dcp_id(profile_id) {
-            return self.imported_profiles.fingerprint_for(profile_id, crate::presets::photo_camera(&p.meta));
+            return 0;
         }
         self.camera_profiles.get(profile_id).map_or(0, |d| u128::from(d.fingerprint))
     }

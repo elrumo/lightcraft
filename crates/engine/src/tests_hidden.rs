@@ -27,7 +27,9 @@ fn a_hidden_photo_leaves_the_library_until_hidden_is_unlocked() {
         let e = s.execute(cmd, &p).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Locked, "{cmd}: {e}");
     }
-    let q = s.execute("catalog.query", &json!({"filter": {"hidden": "include"}, "limit": 10_000})).unwrap();
+    let e = s.execute("catalog.query", &json!({"filter": {"hidden": "include"}, "limit": 10_000})).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::BadParams, "{e}");
+    let q = s.execute("catalog.query", &json!({"filter": {}, "limit": 10_000})).unwrap();
     assert_eq!(q["total"].as_u64(), Some((total - 1) as u64));
     assert_eq!(s.execute("hidden.status", &json!({})).unwrap()["count"], json!(null), "no count while locked");
 

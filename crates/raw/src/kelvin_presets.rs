@@ -851,11 +851,13 @@ mod tests {
         for c in ["SONY ILCA-99M2", "OLYMPUS CORPORATION E-3", "NIKON CORPORATION NIKON Z5_2", "Canon Canon PowerShot G1 X Mark III"] {
             assert_eq!(lightroom_scale(c), Some(PRESET_CURVE), "{c}");
         }
-        for c in ["FUJIFILM X-T20", "DxO X-T2", "NIKON CORPORATION NIKON D200", "Canon Canon EOS 5D Mark III", "SONY ILCE-7M2", "SONY", ""] {
+        for c in ["FUJIFILM X-T20", "DxO X-T2", "NIKON CORPORATION NIKON D200", "Canon Canon EOS 5D Mark III", "SONY DSC-R1", "SONY", ""] {
             assert_eq!(lightroom_scale(c), None, "{c}");
         }
         // bodies covered by their brand: Sony's are curves through presets, the others neutral pairs or DNGs' matrices
-        assert_eq!(lightroom_scale("SONY DSC-RX10M4"), Some(PRESET_CURVE));
+        for c in ["SONY DSC-RX10M4", "SONY ILCE-7M2"] {
+            assert_eq!(lightroom_scale(c), Some(PRESET_CURVE), "{c}");
+        }
         for c in ["Panasonic DC-G9M2", "LEICA CAMERA AG D-LUX 7", "Leica Camera AG LEICA M11", "RICOH PENTAX K-1 Mark II"] {
             assert!(covers_camera(c) && lightroom_scale(c).is_none(), "{c}");
         }
@@ -967,7 +969,7 @@ mod tests {
             "OLYMPUS IMAGING CORP. SP550UZ",
             "OLYMPUS IMAGING CORP. SP350",
             "OLYMPUS IMAGING CORP. C5060WZ",
-            "Panasonic E-1",
+            "Canon E-1",
             "Canon OM-1",
             "OM Digital Solutions E-1",
         ] {

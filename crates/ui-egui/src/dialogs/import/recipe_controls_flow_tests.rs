@@ -86,7 +86,7 @@ impl Review {
         assert!(self.app.scan.is_none());
         if let Some(task) = &self.app.import {
             assert!(!task.listed(), "no import worker/activity tick is allowed in this fixture");
-            assert_eq!(task.status(), json!({"done": 0, "total": 1, "imported": 0, "cancelled": false}));
+            assert_eq!(task.status(), json!({"done": 0, "total": 1, "imported": 0, "pending": 0, "cancelled": false}));
         }
     }
     fn files_unchanged(&self) {

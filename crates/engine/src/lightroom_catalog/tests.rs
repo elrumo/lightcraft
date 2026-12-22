@@ -1490,6 +1490,31 @@ fn custom_white_balance_on_relative_wb_raws_is_not_read_as_kelvin() {
     assert!(!unknown.iter().any(|k| k.starts_with("Temperature")), "{unknown:?}");
 }
 
+/// Lightroom's Kelvin and Shadows Tint go on the scale of the photo's body, as a sidecar's do.
+#[test]
+fn a_catalogs_white_balance_and_shadow_tint_go_on_the_bodys_own_scale() {
+    const CAMERA: &str = "SONY ILCE-6000";
+    let mut wanted =
+        json!({"wb": {"mode": "custom", "temp": 4000.0, "tint": 10.0, "lightroom": true}, "calibration": {"shadows_tint": 50.0, "lightroom": true}});
+    crate::crs::lightroom_white_to_dial(&mut wanted, CAMERA);
+    crate::crs::lightroom_shadow_tint_to_slider(&mut wanted, CAMERA);
+    assert!(wanted["wb"]["temp"] != 4000.0 && wanted["calibration"]["shadows_tint"] != 50.0, "the body has scales of its own: {wanted}");
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+        p.format = "ARW".into();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        p.meta.camera = CAMERA.into();
+    });
+    let mut data = stale_xmp_catalog("s = { WhiteBalance = \"Custom\", Temperature = 4000, Tint = 10, ShadowTint = 50 }");
+    data.photos[0].xmp = String::new();
+    apply(&mut s, data, true).unwrap();
+    let d = s.catalog.photo(id).unwrap().develop.to_json();
+    for at in ["/wb/temp", "/wb/tint", "/calibration/shadows_tint"] {
+        let (got, want) = (d.pointer(at).and_then(Value::as_f64), wanted.pointer(at).and_then(Value::as_f64));
+        assert_eq!(got, want, "{at}: {d}");
+    }
+}
+
 #[test]
 fn catalog_crops_without_has_crop_are_imported() {
     // Lightroom Classic catalogs store crop edges and angle but never `HasCrop`
@@ -4909,7 +4934,8 @@ fn the_text_defaults_cover_everything_the_text_writes() {
     let paths: Vec<&str> = text_paths().collect();
     fn uncovered(v: &Value, at: &str, paths: &[&str], out: &mut Vec<String>) {
         match v {
-            _ if paths.contains(&at) => {}
+            // (the `lightroom` markers say whose scale a value is on; the import removes them)
+            _ if paths.contains(&at) || at.ends_with(".lightroom") => {}
             Value::Object(m) => m.iter().for_each(|(k, v)| uncovered(v, &if at.is_empty() { k.clone() } else { format!("{at}.{k}") }, paths, out)),
             _ => out.push(at.to_string()),
         }

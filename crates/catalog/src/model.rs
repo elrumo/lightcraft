@@ -1260,25 +1260,23 @@ mod edited_tests {
     }
 
     #[test]
-    fn an_apple_proraw_starts_with_the_camera_local_tone_mapping_on() {
+    fn a_raw_starts_with_the_camera_local_tone_mapping_on() {
         let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.dng", "DNG", 10, 10, "2026-10-01T00:00:00");
         p.kind = MediaKind::Raw;
         p.as_shot_wb = Some((5200.0, 4.0));
-        assert!(!p.camera_defaults().profile.camera_local_tone, "no map: off, as before");
+        // (on for every photo here, with or without a map in the file: without one there is nothing to apply)
+        assert!(p.camera_defaults().profile.camera_local_tone, "no map");
         p.proraw_local_tone = true;
-        assert!(p.camera_defaults().profile.camera_local_tone, "Apple ProRAW: on");
+        assert!(p.camera_defaults().profile.camera_local_tone, "Apple ProRAW");
         p.develop = Arc::new(p.import_defaults());
         assert!(!p.is_edited(), "the option on is part of the import look, not an edit");
-        // shown from its embedded preview, the photo isn't developed from its raw data: nothing to map
-        p.preview_only = Some("unsupported".into());
-        assert!(!p.camera_defaults().profile.camera_local_tone);
         // the flag is left out of the catalog when false, so older photos read back unchanged
         let mut plain = Photo::new(PhotoId(2), Source::Demo { scene: 0 }, "b.dng", "DNG", 10, 10, "2026-10-01T00:00:00");
         plain.kind = MediaKind::Raw;
         let json = serde_json::to_string(&plain).unwrap();
         assert!(!json.contains("proraw_local_tone"), "{json}");
         let back: Photo = serde_json::from_str(&json).unwrap();
-        assert!(!back.proraw_local_tone && !back.camera_defaults().profile.camera_local_tone);
+        assert!(!back.proraw_local_tone);
         assert!(serde_json::from_str::<Photo>(&serde_json::to_string(&p).unwrap()).unwrap().proraw_local_tone, "kept when true");
     }
 

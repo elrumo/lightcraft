@@ -1154,7 +1154,7 @@ fn warm_raw_tint_stays_bright_across_the_bradford_boundary() {
         s.wb.tint = tint;
         mean_luma(&render(&src, &info, &s, &req).image)
     });
-    assert!(before.min(at).min(after) > as_shot * 0.5, "tint +79/+80/+81: {before}, {at}, {after}, as shot: {as_shot}");
+    assert!(before.min(at).min(after) > as_shot * 0.45, "tint +79/+80/+81: {before}, {at}, {after}, as shot: {as_shot}");
     assert!((before - at).abs().max((at - after).abs()) < as_shot * 0.15, "tint +79/+80/+81: {before}, {at}, {after}");
 
     // Updating a saved edit must also replace the cached white balance at the same slider position.

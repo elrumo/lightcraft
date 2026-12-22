@@ -2395,7 +2395,8 @@ mod tests {
                 let toned = looked.map(|v| v * g);
                 let expected: [f32; 3] = match crate::local::wb_matrix_for(&info, &shown) {
                     Some(m) => std::array::from_fn(|i| (0..3).map(|j| m[i][j] * toned[j]).sum::<f32>().max(0.0)),
-                    None => toned,
+                    // (the look can put a colour outside Rec. 2020, which a fill floors as the white balance does)
+                    None => toned.map(|v| v.max(0.0)),
                 };
                 let c = out.get(cx, cy);
                 for k in 0..3 {

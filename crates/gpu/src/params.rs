@@ -149,6 +149,8 @@ const FIELDS: &[(&str, usize)] = &[
     // `finish::ChromaBound`: working → linear sRGB, and the slopes the fit needs
     ("CHROMA_REF_M", 9),
     ("CHROMA_NEED", 2),
+    // the camera look's chroma scales by display luminance (`ChromaBound::knots`, `ToneMap::chroma_scale`)
+    ("CHROMA_KNOTS", lightcraft_pipeline::tone::CHROMA_N),
     // Apple ProRAW's tone in Lightroom's chain (`FinishParams::proraw`, `proraw::ProRawMap`): on
     // (its table on greys is the tone LUT), then its stages (`proraw::ToneStages`, Whites / Blacks
     // set): on, the stage tables' offsets in `aux` and the Blacks / Whites luminance-gain share
@@ -385,6 +387,9 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         p.fs("CHROMA_REF_M", bound.reference.as_flattened());
         p.fs("CHROMA_NEED", &bound.need);
     }
+    let last = (lightcraft_pipeline::tone::CHROMA_N - 1) as f32;
+    let knots = fp.chroma_bound.as_ref().map_or_else(|| std::array::from_fn(|i| fp.tone.chroma_scale(i as f32 / last)), |b| b.knots);
+    p.fs("CHROMA_KNOTS", &knots);
     p.u("GRID_GROUPS", grid_groups);
     p.u("W", fp.w as u32);
     p.u("H", fp.h as u32);

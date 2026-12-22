@@ -134,14 +134,15 @@ fn targeted_adjustment_on_curve_and_mixer() {
     let sky_band = top_band(o);
     assert!(s.execute("develop.targeted", &json!({"target": "nope", "x": 0.5, "y": 0.5, "delta": 1})).is_err());
     // a B&W profile's photo: the Luminance targeted adjustment moves its B&W mix, as the panel shows
+    s.execute("develop.merge", &json!({"settings": {"process": lightcraft_develop::Process::V19.version().0}})).unwrap();
     s.execute("develop.profile", &json!({"id": "lc.bw.mono-rich"})).unwrap();
     let r = s.execute("develop.targeted", &json!({"target": "lum", "x": 0.5, "y": 0.1, "delta": 10})).unwrap();
     let o = r.as_object().unwrap();
     assert!(!o.is_empty() && o.keys().all(|k| k.starts_with("bw.")), "{r}");
     // ... the band of the sky's own colour, not of the grey the profile renders
     assert_eq!(top_band(o), sky_band, "{r}");
-    // a B&W photo ignores a colour mixer left over from colour mode: the B&W mix sees the same colours, so the same
-    // drag shares itself out over the bands the same way
+    // a B&W photo ignores a colour mixer left over from colour mode (from V19 on; up to V18 it stays ahead of the B&W
+    // mix): the B&W mix sees the same colours, so the same drag shares itself out over the bands the same way
     let neutral = o.clone();
     let zero: serde_json::Map<String, serde_json::Value> = neutral.keys().map(|k| (k.clone(), json!(0))).collect();
     s.execute("develop.set", &json!({ "values": zero })).unwrap();
@@ -810,7 +811,8 @@ fn point_color_samples_the_input_to_each_successive_point() {
     d.point_colors[0].hue_shift = 60.;
     s.set_develop(s.active().unwrap(), d, "Shift first point").unwrap();
     let second = pick(&mut s);
-    assert!((second - first - 0.3_f64.to_degrees()).abs() < 0.1, "{first} -> {second}");
+    // (60 % of the slider's reach, 0.78 rad)
+    assert!((second - first - (0.6 * 0.78_f64).to_degrees()).abs() < 0.1, "{first} -> {second}");
 }
 
 #[test]

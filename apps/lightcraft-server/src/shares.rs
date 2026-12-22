@@ -31,7 +31,7 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use lightcraft_catalog::sync::proto::{self, Share};
-use lightcraft_catalog::{AlbumId, PhotoId};
+use lightcraft_catalog::{AlbumId, PhotoId, Sort, SortKey};
 use lightcraft_engine::export::{ExportFormat, ExportOptions, MetadataPolicy, Resize, ResizeMode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -455,7 +455,8 @@ pub(crate) struct Item {
     pub date: String,
 }
 
-/// The album's name and its photos, oldest first (the album's own order among photos of the same time).
+/// The album's name and its photos, oldest first (by file name among photos of the same time, as the apps sort them: a
+/// new album keeps the order its photos were shown in, newest first).
 pub(crate) fn album_items(st: &State, user: &str, album: u64) -> Result<(String, Vec<Item>), Resp> {
     let l = lib(st, user).map_err(|e| error(500, e))?;
     let l = l.lock().unwrap_or_else(PoisonError::into_inner);
@@ -463,15 +464,16 @@ pub(crate) fn album_items(st: &State, user: &str, album: u64) -> Result<(String,
     let Some(a) = c.album(AlbumId(album)).filter(|a| !a.is_smart() && !a.folder) else {
         return Err(error(404, "this link's album is gone"));
     };
-    let mut items: Vec<Item> = a
+    let by_name = Sort { key: SortKey::FileName, ascending: true, ..Sort::default() };
+    let mut photos: Vec<_> = a
         .photos
         .iter()
         .filter_map(|id| c.photo(*id))
         // (a hidden photo, or one of a hidden album, is never on a shared album's page)
         .filter(|p| !p.deleted && !p.local && !c.is_hidden(p))
-        .map(|p| Item { id: p.id.0, name: p.file_name.clone(), date: p.date().to_string() })
         .collect();
-    items.sort_by(|a, b| a.date.cmp(&b.date));
+    photos.sort_by(|a, b| a.date().cmp(b.date()).then_with(|| by_name.order(a, b)));
+    let items = photos.into_iter().map(|p| Item { id: p.id.0, name: p.file_name.clone(), date: p.date().to_string() }).collect();
     Ok((a.name.clone(), items))
 }
 

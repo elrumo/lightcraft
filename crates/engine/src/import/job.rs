@@ -754,7 +754,7 @@ pub(crate) fn check_dng_redo(path: String, hash: String, image: &crate::cmd::con
         if raw.format != lightcraft_raw::RawFormat::Dng || crate::cmd::convert::DngImage::of(&raw) != *image {
             return None;
         }
-        lightcraft_preview::hash_bytes(&bytes).to_string()
+        lightcraft_preview::content_hash(&bytes).to_string()
     };
     (copy_path_stamp(&checked.path) == Some(before)).then_some((before, checked, actual))
 }

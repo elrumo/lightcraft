@@ -897,8 +897,8 @@ pub fn specs() -> Vec<CommandSpec> {
             let spec = controls::find(&c).ok_or_else(|| bad("develop.resetControl", "unknown control"))?;
             let id = active(s, "develop.resetControl")?;
             let (dims, info) = (crop_dims(s, id), s.source_info(id));
-            // (a white balance control reset on a photo on Auto sets its number and keeps the mode: the numbers are stored as
-            // they are, not worked out on the photo again)
+            // (a white balance control reset on a photo on Auto sets its number, as Custom: the numbers are stored as they
+            // are, not worked out on the photo again)
             let wb = c.starts_with("wb.");
             edit_naming_wb_as(s, "develop.resetControl", spec.label, wb, wb, |d| {
                 let before = d.crop.geometry;

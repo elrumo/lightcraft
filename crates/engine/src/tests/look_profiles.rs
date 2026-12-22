@@ -1589,13 +1589,13 @@ fn auto_sync_carries_local_tone_mapping_past_another_cameras_profile() {
     s.execute("library.select", &json!({"ids": [s1.0]})).unwrap();
     s.execute("develop.profile", &json!({"id": id, "amount": 70})).unwrap();
     let own = s.develop_of(x2).unwrap().profile.clone();
-    assert!(!own.camera_local_tone);
+    assert!(own.camera_local_tone, "on by default");
     s.auto_sync = true;
     s.execute("library.select", &json!({"ids": [s1.0, x2.0], "active": s1.0})).unwrap();
-    let r = s.execute("develop.merge", &json!({"settings": {"profile": {"camera_local_tone": true}}})).unwrap();
-    assert!(s.develop_of(s1).unwrap().profile.camera_local_tone, "{r}");
+    let r = s.execute("develop.merge", &json!({"settings": {"profile": {"camera_local_tone": false}}})).unwrap();
+    assert!(!s.develop_of(s1).unwrap().profile.camera_local_tone, "{r}");
     let got = s.develop_of(x2).unwrap().profile.clone();
-    assert!(got.camera_local_tone, "the switch is carried: {r}");
+    assert!(!got.camera_local_tone, "the switch is carried: {r}");
     assert_eq!((got.id.as_str(), got.amount), (own.id.as_str(), own.amount), "the profile and Amount stay its own: {r}");
     assert!(r.get("keptOwnProfile").is_none(), "no profile was carried: {r}");
     let _ = std::fs::remove_dir_all(&src);

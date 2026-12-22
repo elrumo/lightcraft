@@ -885,7 +885,7 @@ fn overlapping_source_checks(older_recheck: bool) {
     let reloading = (!older_recheck).then(|| crate::cmd::reload::plan(&mut x.s, &json!({"ids": [x.id.0]})).unwrap());
     let old = recheck::file_probe(&x.s).unwrap()(&x.file.to_string_lossy(), &Default::default()).unwrap();
     replace_checked_orf(&x.file);
-    let replacement = Some(lightcraft_preview::hash_bytes(&std::fs::read(&x.file).unwrap()).to_string());
+    let replacement = Some(lightcraft_preview::content_hash(&std::fs::read(&x.file).unwrap()).to_string());
     assert_ne!(replacement, old.content_hash);
     let command = if older_recheck { "photo.reload" } else { "library.recheckPreviewOnly" };
     let result = x.s.execute(command, &json!({"ids": [x.id.0], "all": true})).unwrap();

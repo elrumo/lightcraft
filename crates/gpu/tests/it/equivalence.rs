@@ -2090,6 +2090,8 @@ fn colour_table_profiles_match() {
             s.hdr.enabled = true;
             s.hdr.max_ev = 3.0;
             s.light.exposure = 1.5;
+            // (this fork's grain comes after the table, so it can lift a pixel at SDR white past it)
+            s.grain.amount = 0.0;
             let over = !id.ends_with("-clip");
             check_hdr(&format!("{id} {amount} HDR"), &src, &info, &s, &req, over);
         }
