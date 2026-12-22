@@ -8,6 +8,8 @@
 //! build fetches it itself, keeps it in the site's storage and hands the bytes over
 //! ([`Session::install_eraser`]). Either way the file must be exactly the pinned one.
 
+mod take_back;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,7 +22,7 @@ use lightcraft_geom::Point;
 use lightcraft_pipeline::spots::EraseInput;
 
 use crate::Session;
-use crate::activity::{Cancel, Unit};
+use crate::activity::{Cancel, TaskGuard, Unit};
 use crate::expand::ExpandModel;
 use crate::media::SourceLevel;
 
@@ -112,13 +114,28 @@ impl SpotKey {
     }
 }
 
+/// What a fill is painted for: what becomes of its spot when it is cancelled, and whose undo step it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillFor {
+    /// A stroke just made (`spot.add`): cancelled, the stroke is taken back too, as if it had never been made.
+    Stroke,
+    /// A spot that was there before (`spot.erase`): cancelled, it stays as it is.
+    Spot,
+    /// As `Spot`, for a fill a paste left to be made again (`develop.paste` → `ai`): its step joins the paste's
+    /// ([`Session::joining`]).
+    Pasted,
+}
+
 /// A fill on its worker thread.
 struct EraseTask {
     photo: PhotoId,
     key: SpotKey,
+    made_for: FillFor,
     rx: Receiver<Result<SpotFill, String>>,
-    /// Its step joins a paste's ([`Session::joining`]).
-    join: bool,
+    cancel: Arc<AtomicBool>,
+    /// Its row in the activity stack. Kept here, not by the worker: a cancelled fill's row goes at the next poll,
+    /// whatever its worker is still held up by (a network's pass, a model being read).
+    row: TaskGuard,
 }
 
 /// What paints a fill: a network that is loaded, or a diffusion model's folder (gigabytes: loaded on the worker for the
@@ -135,8 +152,7 @@ pub struct EraseJob {
     key: SpotKey,
     input: EraseInput,
     brush: Brush,
-    /// The fill a paste left to be made again: its step joins the paste's ([`Session::joining`]).
-    join: bool,
+    pub(crate) made_for: FillFor,
 }
 
 #[cfg(test)]
@@ -350,7 +366,7 @@ impl Session {
             input = lightcraft_pipeline::spots::erase_input(&src, &info, d, index).ok_or("the stroke is outside the photo")?;
         }
         let key = SpotKey::of(d.spots.get(index).ok_or("no such spot")?);
-        Ok(EraseJob { photo: id, key, input, brush, join: false })
+        Ok(EraseJob { photo: id, key, input, brush, made_for: FillFor::Spot })
     }
 
     /// Fill spot `index` of `d` (photo `id`'s settings) with AI Remove here and now (scripts, agents, the browser):
@@ -367,11 +383,10 @@ impl Session {
         self.erase_spot_with(id, d, index, RemoveQuality::Fast)
     }
 
-    /// Paint the fill of spot `index` of `d` on a worker thread, with a row in the activity stack (✕ stops it before
-    /// it starts); [`Session::poll_erase`] stores it. In the browser it runs inline.
-    /// `join`: a fill a paste left to be made again (`develop.paste` → `ai`), whose step joins the paste's.
-    pub fn start_erase(&mut self, id: PhotoId, d: &DevelopSettings, index: usize, quality: RemoveQuality, join: bool) -> Result<(), String> {
-        let job = EraseJob { join, ..self.erase_job(id, d, index, quality)? };
+    /// Paint the fill of spot `index` of `d` on a worker thread, with a row in the activity stack (✕ stops it whatever it
+    /// is doing); [`Session::poll_erase`] stores it. In the browser it runs inline. Answers the row's id.
+    pub fn start_erase(&mut self, id: PhotoId, d: &DevelopSettings, index: usize, quality: RemoveQuality, made_for: FillFor) -> Result<u64, String> {
+        let job = EraseJob { made_for, ..self.erase_job(id, d, index, quality)? };
         let label = match quality {
             RemoveQuality::Fast => "Removing with AI",
             RemoveQuality::High => "Removing with AI (high quality)",
@@ -380,21 +395,21 @@ impl Session {
         self.spawn_erase(job, label)
     }
 
-    pub(crate) fn spawn_erase(&mut self, job: EraseJob, label: &str) -> Result<(), String> {
+    pub(crate) fn spawn_erase(&mut self, job: EraseJob, label: &str) -> Result<u64, String> {
         let cancel = Arc::new(AtomicBool::new(false));
-        let guard = self.activity.start("erase", label, Cancel::Flag(cancel.clone()));
-        guard.set_photo(job.photo.0);
-        guard.set_unit(Unit::Percent);
+        let row = self.activity.start("erase", label, Cancel::Flag(cancel.clone()));
+        row.set_photo(job.photo.0);
+        row.set_unit(Unit::Percent);
         let (tx, rx) = channel();
-        let (photo, key, join) = (job.photo, job.key.clone(), job.join);
+        let (photo, key, made_for) = (job.photo, job.key.clone(), job.made_for);
         let turn = self.eraser.turn.clone();
+        let (h, flag) = (row.handle(), cancel.clone());
         let work = move || {
             let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
-            let h = guard.handle();
-            let r = if cancel.load(Ordering::Relaxed) {
+            let r = if flag.load(Ordering::Relaxed) {
                 Err("cancelled".to_string())
             } else {
-                let run = || job.run(&|| cancel.load(Ordering::Relaxed), &|f| h.progress((f * 100.0).round() as u64, 100));
+                let run = || job.run(&|| flag.load(Ordering::Relaxed), &|f| h.progress((f * 100.0).round() as u64, 100));
                 // a panicking network reports an error instead of leaving the row up forever
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| Err("AI Remove failed unexpectedly".into()))
             };
@@ -403,14 +418,14 @@ impl Session {
             // memory warning)
             drop(job);
             crate::memory::release();
-            drop(guard);
         };
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::Builder::new().name("ai-remove".into()).spawn(work).map_err(|e| e.to_string())?;
         #[cfg(target_arch = "wasm32")]
         work();
-        self.eraser.jobs.lock().unwrap_or_else(PoisonError::into_inner).push(EraseTask { photo, key, rx, join });
-        Ok(())
+        let id = row.id();
+        self.eraser.jobs.lock().unwrap_or_else(PoisonError::into_inner).push(EraseTask { photo, key, made_for, rx, cancel, row });
+        Ok(id)
     }
 
     /// How many fills are being painted or wait their turn.
@@ -419,35 +434,38 @@ impl Session {
     }
 
     /// Store the fills that are done (call every tick), one undo step each. An error for each that failed; a fill
-    /// whose stroke was moved, resized or deleted meanwhile, or that was cancelled, is dropped without one.
+    /// whose stroke was moved, resized or deleted meanwhile is dropped without one. A cancelled fill goes at once, with
+    /// its row and, for a new stroke, the stroke ([`Session::take_back_stroke`]): its worker is let go of, and what it
+    /// still paints reaches nobody.
     pub fn poll_erase(&mut self) -> Vec<String> {
         self.unload_idle_erasers();
-        let done: Vec<(PhotoId, SpotKey, bool, Result<SpotFill, String>)> = {
+        let (mut cancelled, mut done) = (Vec::new(), Vec::new());
+        {
             let mut jobs = self.eraser.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut done = Vec::new();
-            jobs.retain(|t| match t.rx.try_recv() {
-                Err(TryRecvError::Empty) => true,
-                Ok(r) => {
-                    done.push((t.photo, t.key.clone(), t.join, r));
-                    false
+            for t in std::mem::take(&mut *jobs) {
+                let r = t.rx.try_recv();
+                if !matches!(r, Err(TryRecvError::Empty)) {
+                    // (a cancel accepted until here is seen below; a later one is refused, the fill being stored)
+                    t.row.set_cancellable(false);
                 }
-                Err(TryRecvError::Disconnected) => {
-                    done.push((t.photo, t.key.clone(), t.join, Err("AI Remove stopped unexpectedly".into())));
-                    false
+                match r {
+                    _ if t.cancel.load(Ordering::Relaxed) => cancelled.push(t),
+                    Err(TryRecvError::Empty) => jobs.push(t),
+                    Ok(r) => done.push((t, r)),
+                    Err(TryRecvError::Disconnected) => done.push((t, Err("AI Remove stopped unexpectedly".into()))),
                 }
-            });
-            done
-        };
+            }
+        }
         let mut errors = Vec::new();
-        for (photo, key, join, r) in done {
-            match r {
-                Ok(fill) => {
-                    if let Err(e) = self.finish_erase(photo, &key, fill, join) {
-                        errors.push(e);
-                    }
-                }
-                Err(e) if e == "cancelled" => {}
-                Err(e) => errors.push(e),
+        // (the newest stroke first: each is then the last thing done, and goes as an undo takes it)
+        for t in cancelled.into_iter().rev().filter(|t| t.made_for == FillFor::Stroke) {
+            if let Err(e) = self.take_back_stroke(t.photo, &t.key) {
+                errors.push(e.to_string());
+            }
+        }
+        for (t, r) in done {
+            if let Err(e) = r.and_then(|fill| self.finish_erase(t.photo, &t.key, fill, t.made_for == FillFor::Pasted)) {
+                errors.push(e);
             }
         }
         errors

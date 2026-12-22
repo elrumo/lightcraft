@@ -583,8 +583,9 @@ impl Engine {
             let home = config.home.as_deref().map(std::ffi::OsStr::new);
             crate::startup::configure_enhancer(&mut session.enhancer, home, available);
             // (on a phone, what the app may use decides which Generative Expand models it is offered, and whether the
-            // search model runs there)
-            session.set_app_memory(available);
+            // search model runs there; the simulator reports no limit: `LIGHTCRAFT_APP_MEMORY_MB` says one there, to try them)
+            let said = || std::env::var("LIGHTCRAFT_APP_MEMORY_MB").ok()?.trim().parse::<usize>().ok()?.checked_mul(1 << 20);
+            session.set_app_memory(available.or_else(said));
             session.face_models_dir = crate::startup::face_models_dir(home);
             // (a build with the models' code can search, read text, find faces and check photos on the phone)
             session.vision.dir = crate::startup::vision_models_dir(home);

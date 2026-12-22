@@ -11,6 +11,7 @@ use lightcraft_geom::Point;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_active, ok, photo_or_active, point, str_param};
+use crate::erase::FillFor;
 use crate::segment::{Click, INPUT_EDGE, MAX_CLICKS};
 use crate::{Result, Session};
 
@@ -1699,7 +1700,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Remove Spot",
             [],
             None,
-            "{mode?: remove|heal|clone|fill (content-aware), points: [[x,y],…] | bitmap: {width, height, data} (Tap to Remove: a selection of the photo as `mask.inputImage` shows it; the object is the area), size?: fraction of long edge, feather?, opacity?, source?: [dx,dy] (default: the best match nearby), ai?: bool (Remove only: the AI Remove model paints the fill), quality?: `fast` (MI-GAN, default) | `high` (LaMa: larger, slower, better on textures and big areas; needs its model) | `ultra` (experimental: a diffusion model, Stable Diffusion 1.5 Inpainting or what `crop.expandModels` offers here; gigabytes, tens of seconds, and on the tests so far no better than `high`: it can paint objects into the hole), wait?: bool (default true: the fill is painted before the command answers; false: the spot is added at once, filled like a plain Remove, and the fill follows on a worker as its own undo step, `AI Remove`, with a row in the activity stack)} — selects the new spot and returns {index, sourceResolved?} (and started: true with wait: false). For remove, heal and clone, sourceResolved is false when the spot was saved without a fixed source offset. Fill, and Remove with `ai`, omit the field",
+            "{mode?: remove|heal|clone|fill (content-aware), points: [[x,y],…] | bitmap: {width, height, data} (Tap to Remove: a selection of the photo as `mask.inputImage` shows it; the object is the area), size?: fraction of long edge, feather?, opacity?, source?: [dx,dy] (default: the best match nearby), ai?: bool (Remove only: the AI Remove model paints the fill), quality?: `fast` (MI-GAN, default) | `high` (LaMa: larger, slower, better on textures and big areas; needs its model) | `ultra` (experimental: a diffusion model, Stable Diffusion 1.5 Inpainting or what `crop.expandModels` offers here; gigabytes, tens of seconds, and on the tests so far no better than `high`: it can paint objects into the hole), wait?: bool (default true: the fill is painted before the command answers; false: the spot is added at once, filled like a plain Remove, and the fill follows on a worker as its own undo step, `AI Remove`, with a row in the activity stack whose cancel takes the spot back too, as if it had not been added)} — selects the new spot and returns {index, sourceResolved?} (and started: true and row: its id in the activity stack with wait: false). For remove, heal and clone, sourceResolved is false when the spot was saved without a fixed source offset. Fill, and Remove with `ai`, omit the field",
             has_active,
             |s, p| {
                 let mode: SpotMode =
@@ -1754,14 +1755,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.erase_spot_with(id, &mut dd, index, quality).map_err(|e| bad("spot.add", e))?;
                 }
                 // (started before the spot is stored, so a network that isn't there refuses the whole command)
-                let started = ai && !wait;
-                if started {
-                    s.start_erase(id, &dd, index, quality, false).map_err(|e| bad("spot.add", e))?;
-                }
+                let row =
+                    if ai && !wait { Some(s.start_erase(id, &dd, index, quality, FillFor::Stroke).map_err(|e| bad("spot.add", e))?) } else { None };
                 s.set_develop(id, dd, if ai && wait { "AI Remove" } else { "Remove" })?;
                 s.active_spot = Some(index);
-                if started {
+                if let Some(row) = row {
                     result["started"] = json!(true);
+                    result["row"] = json!(row);
                 }
                 Ok(result)
             }
@@ -1847,8 +1847,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let quality = remove_quality(p, c)?;
                 let join = bool_or(p, "join", false);
                 if !bool_or(p, "wait", true) {
-                    s.start_erase(id, &dd, i, quality, join).map_err(|e| bad(c, e))?;
-                    return Ok(json!({"index": i, "started": true}));
+                    let made_for = if join { FillFor::Pasted } else { FillFor::Spot };
+                    let row = s.start_erase(id, &dd, i, quality, made_for).map_err(|e| bad(c, e))?;
+                    return Ok(json!({"index": i, "started": true, "row": row}));
                 }
                 s.erase_spot_with(id, &mut dd, i, quality).map_err(|e| bad(c, e))?;
                 let store = |s: &mut Session| s.set_develop(id, dd, "AI Remove");

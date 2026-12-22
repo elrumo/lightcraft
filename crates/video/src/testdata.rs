@@ -49,6 +49,16 @@ pub fn clip_with_sound(frames: usize, keyint: u32, bframes: u8) -> Vec<u8> {
     build(frames, keyint, bframes, flat(grey), true)
 }
 
+/// `data` (one of these clips) with its H.264 marked as the High 4:2:2 profile, which this crate's decoder doesn't take: a stand-in
+/// for the clips only a frontend's decoder reads (its pictures are what they were).
+pub fn undecodable(mut data: Vec<u8>) -> Vec<u8> {
+    // (`avcC`: a version byte, then the profile)
+    if let Some(profile) = data.windows(4).position(|w| w == b"avcC").and_then(|at| data.get_mut(at + 5)) {
+        *profile = 122;
+    }
+    data
+}
+
 fn build(frames: usize, keyint: u32, bframes: u8, picture: impl Fn(usize) -> (Vec<u8>, Vec<u8>, Vec<u8>), sound: bool) -> Vec<u8> {
     let mut cfg = EncoderConfig::new(W as u32, H as u32, 10, 1);
     cfg.profile = if bframes > 0 { Profile::High } else { Profile::Baseline };

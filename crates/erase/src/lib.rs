@@ -263,7 +263,11 @@ pub struct HostEraser {
 
 impl Painter for HostEraser {
     fn paint(&self, img: &Rgb32f, hole: &[bool]) -> Result<Rgb32f> {
-        use lightcraft_vision::host::{Input, Request, Units, run};
+        self.paint_watched(img, hole, &expand::Monitor::NONE)
+    }
+
+    fn paint_watched(&self, img: &Rgb32f, hole: &[bool], mon: &expand::Monitor<'_>) -> Result<Rgb32f> {
+        use lightcraft_vision::host::{Input, Request, Units, run_watched};
         let (pixels, mask) = inputs(img, hole)?;
         let inputs = [
             Input { name: "image", shape: vec![1, 3, SIDE, SIDE], data: &pixels },
@@ -278,7 +282,7 @@ impl Painter for HostEraser {
             output: "output",
             output_len: 3 * SIDE * SIDE,
         };
-        let out = run(&req).map_err(Error::Model)?;
+        let out = run_watched(&req, mon.cancelled).map_err(Error::Model)?.ok_or(Error::Cancelled)?;
         answer(&out)
     }
 

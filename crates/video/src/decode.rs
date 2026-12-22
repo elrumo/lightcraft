@@ -5,7 +5,7 @@ use lightcraft_raster::Rgb32f;
 
 use crate::info::{VideoInfo, info_of, video_track};
 use crate::yuv::{self, Color, Frame};
-use crate::{Error, Result, guarded, timed};
+use crate::{Error, Result, guarded, host, timed};
 
 /// The largest compressed picture read from a file.
 const MAX_SAMPLE: u32 = 256 << 20;
@@ -13,6 +13,9 @@ const MAX_SAMPLE: u32 = 256 << 20;
 const MAX_FEED: usize = 2000;
 /// A poster frame darker than this (mean luma, black 0 to white 1) is a fade-in or a black leader; try another.
 const DARK: f32 = 0.04;
+/// A frontend's decoder is asked for a picture this long after it appears (seconds), so rounding the time to another clock's ticks
+/// never names the picture before it.
+const INTO: f64 = 0.001;
 
 /// An open clip: its header, and the source its pictures are read from on demand.
 pub struct Clip<S> {
@@ -21,6 +24,8 @@ pub struct Clip<S> {
     track: usize,
     info: VideoInfo,
     color: Color,
+    /// The file it was opened from ([`Clip::open_path`]): what a frontend's decoder is given.
+    path: Option<std::path::PathBuf>,
 }
 
 impl<S: ByteSource> Clip<S> {
@@ -38,7 +43,7 @@ impl<S: ByteSource> Clip<S> {
             }
             _ => Color::UNSPECIFIED,
         };
-        Ok(Clip { src, mp4, track, info, color })
+        Ok(Clip { src, mp4, track, info, color, path: None })
     }
 
     pub fn info(&self) -> &VideoInfo {
@@ -66,20 +71,48 @@ impl<S: ByteSource> Clip<S> {
     /// [`Self::poster`] and where in the clip it is, in seconds of presentation time (what [`Self::frame_at`] takes): a frontend
     /// that decodes clips itself takes the same picture.
     pub fn poster_timed(&self, max_edge: usize) -> Result<(Rgb32f, f64)> {
-        self.supported()?;
+        let why = match self.supported().and_then(|()| self.own_poster(max_edge)) {
+            Err(why) => why,
+            done => return done,
+        };
+        let Some(path) = self.host_path(&why) else { return Err(why) };
+        guarded("asking for a poster", || {
+            let mut best: Option<(f32, (Rgb32f, f64))> = None;
+            for key in self.poster_keys()? {
+                let at = self.shown_from(key)?;
+                let Ok(img) = host::picture(path, at + INTO, self.host_edge(max_edge)) else { continue };
+                let luma = host::mean_luma(&img);
+                if best.as_ref().is_none_or(|(l, _)| luma > *l) {
+                    best = Some((luma, (img, at)));
+                }
+                if luma >= DARK {
+                    break;
+                }
+            }
+            best.map(|(_, poster)| poster).ok_or_else(|| why.clone())
+        })
+    }
+
+    /// The key frames a poster is picked from, best first.
+    fn poster_keys(&self) -> Result<Vec<usize>> {
+        let t = self.t()?;
+        let mut keys: Vec<usize> = Vec::new();
+        for fraction in [0.1, 0.25, 0.5, 0.0] {
+            let at = (t.duration as f64 * fraction) as i64;
+            let Some(i) = t.sample_at_pts(at) else { continue };
+            let key = t.sync_sample_before(i);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        Ok(keys)
+    }
+
+    fn own_poster(&self, max_edge: usize) -> Result<(Rgb32f, f64)> {
         guarded("making a poster", || {
             let t = self.t()?;
-            let ticks = t.duration;
-            let mut tried: Vec<usize> = Vec::new();
             let mut best: Option<(f32, Frame)> = None;
-            for fraction in [0.1, 0.25, 0.5, 0.0] {
-                let at = (ticks as f64 * fraction) as i64;
-                let Some(i) = t.sample_at_pts(at) else { continue };
-                let key = t.sync_sample_before(i);
-                if tried.contains(&key) {
-                    continue;
-                }
-                tried.push(key);
+            for key in self.poster_keys()? {
                 let frame = timed("poster: decode", || self.decode(key, key, None))?;
                 let frame = Frame { color: frame.color.or(self.color), ..frame };
                 let luma = timed("poster: mean luma", || frame.mean_luma());
@@ -100,12 +133,36 @@ impl<S: ByteSource> Clip<S> {
     /// The picture shown `seconds` into the clip (clamped to its length): the key frame before it is decoded, then every
     /// picture up to it. At most about twice `max_edge` on the long side.
     pub fn frame_at(&self, seconds: f64, max_edge: usize) -> Result<Rgb32f> {
-        self.supported()?;
+        let why = match self.supported().and_then(|()| self.own_picture(seconds, max_edge)) {
+            Err(why) => why,
+            done => return done,
+        };
+        let Some(path) = self.host_path(&why) else { return Err(why) };
+        guarded("asking for a picture", || {
+            let at = self.shown_from(self.sample_at(seconds)?)?;
+            host::picture(path, at + INTO, self.host_edge(max_edge)).map_err(|_| why.clone())
+        })
+    }
+
+    /// The sample shown `seconds` into the clip (clamped to its length).
+    fn sample_at(&self, seconds: f64) -> Result<usize> {
+        let t = self.t()?;
+        let secs = if seconds.is_finite() { seconds.clamp(0.0, self.info.duration.max(0.0)) } else { 0.0 };
+        let ticks = (secs * f64::from(t.timescale)).round() as i64;
+        t.sample_at_presentation_time(ticks).ok_or_else(|| Error::Malformed("the clip has no pictures".into()))
+    }
+
+    /// When sample `i` appears, in seconds of presentation time.
+    fn shown_from(&self, i: usize) -> Result<f64> {
+        let t = self.t()?;
+        let s = t.samples.get(i).ok_or_else(|| Error::Malformed("a sample is missing".into()))?;
+        Ok(if t.timescale > 0 { (s.pts.saturating_add(t.edit_offset) as f64 / f64::from(t.timescale)).max(0.0) } else { 0.0 })
+    }
+
+    fn own_picture(&self, seconds: f64, max_edge: usize) -> Result<Rgb32f> {
         guarded("decoding a picture", || {
             let t = self.t()?;
-            let secs = if seconds.is_finite() { seconds.clamp(0.0, self.info.duration.max(0.0)) } else { 0.0 };
-            let ticks = (secs * f64::from(t.timescale)).round() as i64;
-            let i = t.sample_at_presentation_time(ticks).ok_or_else(|| Error::Malformed("the clip has no pictures".into()))?;
+            let i = self.sample_at(seconds)?;
             let want = t.samples.get(i).map(|s| s.pts).ok_or_else(|| Error::Malformed("the clip has no pictures".into()))?;
             let frame = self.decode(t.sync_sample_before(i), i, Some(want))?;
             yuv::to_working(&Frame { color: frame.color.or(self.color), ..frame }, max_edge, self.info.rotation)
@@ -116,7 +173,35 @@ impl<S: ByteSource> Clip<S> {
     /// Rec.2020, at most about twice `max_edge` on the long side) and answers whether to go on. The key frame before `start` is
     /// decoded once and the clip is read forward from it, so a long stretch costs one pass, not a seek a picture.
     pub fn for_each_frame(&self, start: f64, end: f64, max_edge: usize, mut f: impl FnMut(f64, Rgb32f) -> Result<bool>) -> Result<()> {
-        self.supported()?;
+        // (once `f` has had a picture, an error is the call's: it may be `f`'s own, and no picture is given twice)
+        let mut given = false;
+        let own = self.supported().and_then(|()| {
+            self.own_frames(start, end, max_edge, |t, picture| {
+                given = true;
+                f(t, picture)
+            })
+        });
+        let why = match own {
+            Err(why) if !given => why,
+            done => return done,
+        };
+        let Some(path) = self.host_path(&why) else { return Err(why) };
+        guarded("asking for pictures", || {
+            let mut times = (0..self.t()?.samples.len()).map(|i| self.shown_from(i)).collect::<Result<Vec<f64>>>()?;
+            times.sort_by(f64::total_cmp);
+            times.dedup();
+            // ponytail: a seek a picture; a frontend that exports such clips itself reads them in one pass
+            for t in times.into_iter().filter(|t| *t >= start - 0.001 && *t < end) {
+                let picture = host::picture(path, t + INTO, self.host_edge(max_edge)).map_err(|_| why.clone())?;
+                if !f(t, picture)? {
+                    break;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn own_frames(&self, start: f64, end: f64, max_edge: usize, mut f: impl FnMut(f64, Rgb32f) -> Result<bool>) -> Result<()> {
         guarded("decoding pictures", || {
             let t = self.t()?;
             let scale = f64::from(t.timescale);
@@ -164,6 +249,17 @@ impl<S: ByteSource> Clip<S> {
         }
     }
 
+    /// The file to give a frontend's decoder when this crate's own can't give a picture because of `why` (a file that can't be read is
+    /// no question of decoders); `None` without a decoder or a file.
+    fn host_path(&self, why: &Error) -> Option<&std::path::Path> {
+        self.path.as_deref().filter(|_| host::installed() && !matches!(why, Error::Io(_)))
+    }
+
+    /// The long edge asked of a frontend's decoder: `max_edge`, never past the clip's own.
+    fn host_edge(&self, max_edge: usize) -> usize {
+        max_edge.min(self.info.width.max(self.info.height) as usize)
+    }
+
     /// Decode samples `first..=last` in decode order and return the picture
     /// whose pts is `want` (the closest, when no picture has exactly it), or the first picture out when `want` is `None`.
     fn decode(&self, first: usize, last: usize, want: Option<i64>) -> Result<Frame> {
@@ -207,7 +303,7 @@ impl Clip<std::fs::File> {
     /// Open a clip on disk (reads only the box headers and `moov`).
     pub fn open_path(path: &std::path::Path) -> Result<Clip<std::fs::File>> {
         let f = std::fs::File::open(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-        Clip::open(f)
+        Ok(Clip { path: Some(path.to_path_buf()), ..Clip::open(f)? })
     }
 }
 

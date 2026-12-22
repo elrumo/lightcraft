@@ -9,7 +9,8 @@
 //! FilmCraft's clean-room demuxer and decoders do the work ([`filmcraft_isobmff`], `filmcraft-h264`,
 //! `filmcraft-hevc`); this crate adds the colour conversion, the seeking policy and the guard rails: every call runs
 //! under `catch_unwind`, sizes read from the file are capped before anything is allocated, and a clip nobody can decode
-//! (4:2:2, interlaced, a codec not built in) is an [`Error::Unsupported`] with a reason, never a panic.
+//! (4:2:2, interlaced, a codec not built in) is an [`Error::Unsupported`] with a reason, never a panic. A frontend with a
+//! decoder of its own (the system's) is asked for the pictures these decoders don't take ([`set_host_decoder`]).
 //!
 //! Not here yet: audio, playback, AV1 / VP9, the `clap` clean aperture, and exact HDR tone mapping (PQ and HLG
 //! clips get a plain SDR mapping, enough for a poster).
@@ -20,6 +21,7 @@
 mod decode;
 #[cfg(feature = "encode")]
 mod encode;
+mod host;
 mod info;
 #[cfg(all(feature = "encode", not(target_arch = "wasm32")))]
 mod lighter;
@@ -33,6 +35,7 @@ pub use decode::Clip;
 #[cfg(feature = "encode")]
 pub use encode::{EncodeOptions, Mp4Encoder, Tuning};
 pub use filmcraft_isobmff::ByteSource;
+pub use host::{HostDecoder, set_host_decoder};
 #[cfg(not(target_arch = "wasm32"))]
 pub use info::probe_path;
 pub use info::{VideoInfo, is_video, probe};

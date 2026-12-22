@@ -12,7 +12,7 @@ previews a sync server builds. There is no player, trim, edit or export yet (see
 | | Supported | Not yet |
 |---|---|---|
 | Containers | MP4, M4V, MOV (also QuickTime files that start with `moov`) | MKV, WebM, AVI, MPEG-TS |
-| Video | H.264 (Baseline, Main, High: 8-bit 4:2:0, progressive), HEVC (Main, Main 10: 4:2:0) | AV1, VP9, ProRes, 4:2:2 / 4:4:4, 10-bit H.264, interlaced; these clips are catalogued with their length and size but have no picture (`video.info` says why in `unsupported`) |
+| Video | H.264 (Baseline, Main, High: 8-bit 4:2:0, progressive), HEVC (Main, Main 10: 4:2:0). With a frontend that brings the system's decoder, whatever that reads too: [A frontend's decoder](#a-frontends-decoder) | without one: AV1, VP9, ProRes, 4:2:2 / 4:4:4, 10-bit H.264, interlaced; these clips are catalogued with their length and size but have no picture (`video.info` names the format in `format` and says why in `unsupported`) |
 | Colour | BT.601 / 709 / 2020 matrices, limited and full range, sRGB-like SDR curves; PQ and HLG get a plain SDR mapping with a soft shoulder | exact HDR tone mapping, the `clap` clean aperture |
 | Audio | none | decode, playback, export |
 
@@ -49,7 +49,8 @@ enforces it, and refuses `filmcraft-codecs` and `symphonia` (MPL-2.0)). The H.26
 - **Server libraries.** A library folder of phone clips is scanned like photos (`import::EXTENSIONS` now lists `mp4`,
   `m4v`, `mov`): `folders.rs` describes a clip from its header in place, builds its smart and mini previews from the poster,
   and serves the original with Range.
-- **Commands.** `video.info {id?}` (what the file says; `unsupported` names what this version can't decode) and
+- **Commands.** `video.info {id?}` (what the file says; `format` names the picture's format, `unsupported` what this version's
+  own decoders can't read) and
   `video.frame {id?, time?, maxEdge?, path?}` (the picture at `time`, else the poster, and the `time` it is at; PNG base64, or written to `path`).
   Both read the file in place, so they need the file on this computer. Develop settings are not applied to them yet.
   `video.source {id?}` says where a system player can play the clip from (`path`, or `remote` for a synced clip whose
@@ -171,6 +172,44 @@ its clip, the **motion**, is kept with it (`crates/engine/src/live_photo.rs`):
   has not been downloaded (`sync.downloadOriginals {ids: [clip]}`). The tallies of the sidebar still count the clip.
 - **Not yet.** Importing a folder's `IMG_0001.MOV` as the still's own motion (the `Motion/` kept copy, `live: true`),
   syncing the motion, developing it.
+
+## A frontend's decoder
+
+Cameras write clips the core's decoders don't read (a Canon's 4:2:2 10-bit HEVC, ProRes, an AVCHD-style interlaced H.264),
+and the system under a native frontend often does. Such a frontend installs a decoder
+(`files::set_host_clip_decoder`, `lightcraft_video::set_host_decoder`): given a file, a time and the longest edge wanted, it
+answers the picture shown then, upright, in linear Rec. 2020.
+
+- **Asked last.** `Clip::poster_timed`, `frame_at` and `for_each_frame` try the core's decoders first and ask the frontend
+  only when they refuse the clip or fail on it, so a clip the core reads looks as it did. Everything above `Clip` (thumbnails,
+  the loupe's poster, smart and mini previews, `video.frame`, `video.export`) works on the answer with no branch of its own.
+- **No list of codecs.** What a system decodes depends on the device, so the core doesn't guess: `unsupported` keeps meaning
+  "the core's own decoders can't read this", and a frontend asks its system about the file at hand.
+- **A clip nothing decodes** is refused with the core's reason, which names the format as people write it ("10-bit 4:2:2 HEVC
+  video is not supported yet"; a codec it doesn't know by its four letters in quotes). A picture of the wrong size or with
+  values that are not numbers counts as none.
+- **One picture at a time.** `video.export` asks for each picture by its time, which seeks for every one: right, but slow. A
+  native frontend writes such a clip with its own reader and writer and leaves the core's export as the fallback.
+- **Not on a sync server**, which has no such system: its previews of these clips are the ones a device uploads, and its
+  lighter copies list them as failed with the format named.
+
+What AVFoundation read of 3-second test clips made with ffmpeg (640 x 360, macOS 27.3 on Apple silicon, 2026-12-22; an iPhone
+or an older system can differ):
+
+| Clip | Plays | A picture at a time | Trimmed into an MP4 as it is |
+|---|---|---|---|
+| HEVC 4:2:2 10-bit (limited and full range), 4:4:4 8-bit, 4:2:0 12-bit | yes | yes | yes |
+| H.264 4:2:2 10-bit, 4:2:0 10-bit, 4:4:4 8-bit, interlaced | yes | yes | yes |
+| MPEG-4 Part 2 | yes | yes | yes |
+| ProRes 422 HQ, ProRes 4444 | yes | yes | no (written again as H.264 instead) |
+| Motion JPEG | yes | no | yes |
+| AV1, VP9 | no | no | yes |
+| DNxHR | no | no | no |
+
+**Why the core doesn't read 4:2:2 itself.** FilmCraft's HEVC decoder at the pinned revision is written for 4:2:0: the chroma
+block sizes and positions in its slice decoding, inter prediction, deblocking / SAO and picture buffers assume half-height
+chroma, and it refuses the range-extension tools the 4:2:2 profiles use. That is a change through the whole decoder, to be
+made in FilmCraft rather than here.
 
 ## Lighter copies
 
@@ -476,6 +515,7 @@ Photo movies) have not been tried.
 
 | Date | Change |
 |---|---|
+| 2026-12-22 | A frontend's decoder (`files::set_host_clip_decoder`): clips only the system reads (4:2:2 HEVC, ProRes, 10-bit and interlaced H.264) get pictures, previews and the export; `video.info` names the format (`format`), and so does every refusal. |
 | 2026-12-10 | `video.info` and `video.export` name the clip's edits the export leaves out (`notApplied`: `stabilize`, `denoise`); a native frontend's steadied clip thumbnail is drawn again with `render.redrawThumb` once its motion is measured. |
 | 2026-12-09 | The export and `video.frame {edits}` draw a clip's own film kinds by each picture's time, as the app does. |
 | 2026-12-09 | `video.setStabilize` and `video.setDenoise` (`VideoEdit.stabilize`, `VideoEdit.denoise`: a native frontend steadies a clip and filters its noise over time). |

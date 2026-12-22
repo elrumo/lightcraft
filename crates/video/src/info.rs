@@ -1,6 +1,6 @@
 //! What a clip is: read from the `moov` box alone.
 
-use filmcraft_isobmff::{AvcConfig, ByteSource, CodecConfig, ColorInfo, HevcConfig, Mp4File, Track, TrackKind};
+use filmcraft_isobmff::{AvcConfig, ByteSource, CodecConfig, ColorInfo, Mp4File, Track, TrackKind};
 
 use crate::{Error, Result, guarded};
 
@@ -18,6 +18,9 @@ pub struct VideoInfo {
     pub fps: f64,
     /// `h264`, `hevc`, `av1`, `vp9`, `prores`, `mjpeg`, `dnxhd`, `apv` or `unknown`.
     pub codec: &'static str,
+    /// The picture's format as people write it: `H.264`, `10-bit 4:2:2 HEVC`, `ProRes 422 HQ`, or the codec's four letters in quotes
+    /// when it is none of [`Self::codec`]'s.
+    pub format: String,
     /// Bits per sample of the picture (8 when the codec record doesn't say).
     pub bit_depth: u8,
     /// The picture is HDR (PQ or HLG transfer).
@@ -31,7 +34,8 @@ pub struct VideoInfo {
     pub gps: Option<(f64, f64)>,
     pub make: Option<String>,
     pub model: Option<String>,
-    /// Why this build can't decode the picture (a codec or format that is not built in); `None` when it can.
+    /// Why this build's own decoders can't decode the picture (a codec or format that is not built in); `None` when they can. A
+    /// frontend's decoder ([`crate::set_host_decoder`]) may still give its pictures.
     pub unsupported: Option<String>,
 }
 
@@ -95,17 +99,21 @@ pub(crate) fn info_of(mp4: &Mp4File) -> Result<VideoInfo> {
         Some(ColorInfo::Nclx { transfer, .. } | ColorInfo::Nclc { transfer, .. }) => *transfer,
         _ => 2,
     };
-    let (codec, bit_depth, unsupported) = match t.codec() {
-        Some(CodecConfig::Avc(c)) => ("h264", avc_depth(c), avc_unsupported(c)),
-        Some(CodecConfig::Hevc(c)) => ("hevc", c.bit_depth_luma.max(8), hevc_unsupported(c)),
-        Some(CodecConfig::Av1(_)) => ("av1", 8, Some("AV1 video is not supported yet".to_string())),
-        Some(CodecConfig::Vp9(_)) => ("vp9", 8, Some("VP9 video is not supported yet".to_string())),
-        Some(CodecConfig::ProRes { .. }) => ("prores", 10, Some("ProRes video is not supported yet".to_string())),
-        Some(CodecConfig::Jpeg { .. }) => ("mjpeg", 8, Some("Motion JPEG video is not supported yet".to_string())),
-        Some(CodecConfig::Dnx { .. }) => ("dnxhd", 8, Some("DNxHD video is not supported yet".to_string())),
-        Some(CodecConfig::Apv(_)) => ("apv", 10, Some("APV video is not supported yet".to_string())),
-        _ => ("unknown", 8, Some("this video codec is not supported".to_string())),
+    let format = t.codec().map_or_else(|| "unknown".to_string(), format_of);
+    let (codec, bit_depth, own) = match t.codec() {
+        Some(CodecConfig::Avc(c)) => ("h264", avc_depth(c), cfg!(feature = "h264") && matches!(c.profile, 66 | 77 | 88 | 100)),
+        Some(CodecConfig::Hevc(c)) => {
+            ("hevc", c.bit_depth_luma.max(8), cfg!(feature = "hevc") && c.chroma_format_idc == 1 && c.bit_depth_luma.max(c.bit_depth_chroma) <= 10)
+        }
+        Some(CodecConfig::Av1(_)) => ("av1", 8, false),
+        Some(CodecConfig::Vp9(_)) => ("vp9", 8, false),
+        Some(CodecConfig::ProRes { .. }) => ("prores", 10, false),
+        Some(CodecConfig::Jpeg { .. }) => ("mjpeg", 8, false),
+        Some(CodecConfig::Dnx { .. }) => ("dnxhd", 8, false),
+        Some(CodecConfig::Apv(_)) => ("apv", 10, false),
+        _ => ("unknown", 8, false),
     };
+    let unsupported = (!own).then(|| format!("{format} video is not supported yet"));
     let text = |k: &[&str]| k.iter().find_map(|k| meta.get(k)).map(str::to_string);
     Ok(VideoInfo {
         duration,
@@ -114,6 +122,7 @@ pub(crate) fn info_of(mp4: &Mp4File) -> Result<VideoInfo> {
         rotation,
         fps: if fps.is_finite() { fps } else { 0.0 },
         codec,
+        format,
         bit_depth,
         hdr: matches!(transfer, 16 | 18),
         has_audio: mp4.tracks.iter().any(|a| a.kind == TrackKind::Audio && !a.samples.is_empty()),
@@ -134,31 +143,50 @@ fn avc_depth(c: &AvcConfig) -> u8 {
     }
 }
 
-fn avc_unsupported(c: &AvcConfig) -> Option<String> {
-    if !cfg!(feature = "h264") {
-        return Some("H.264 video is not built into this version".into());
+/// What a codec record says the picture is, as people write it ([`VideoInfo::format`]).
+fn format_of(codec: &CodecConfig) -> String {
+    let named = |name: &str, depth: u8, chroma: &str| {
+        let depth = if depth > 8 { format!("{depth}-bit") } else { String::new() };
+        [depth.as_str(), chroma, name].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(" ")
+    };
+    match codec {
+        CodecConfig::Avc(c) => {
+            let chroma = match c.profile {
+                122 => "4:2:2",
+                44 | 244 => "4:4:4",
+                _ => "",
+            };
+            match c.profile {
+                66 | 77 | 88 | 100 | 110 | 122 | 44 | 244 => named("H.264", avc_depth(c), chroma),
+                p => format!("H.264 profile {p}"),
+            }
+        }
+        CodecConfig::Hevc(c) => {
+            let chroma = match c.chroma_format_idc {
+                0 => "monochrome",
+                2 => "4:2:2",
+                3 => "4:4:4",
+                _ => "",
+            };
+            named("HEVC", c.bit_depth_luma.max(c.bit_depth_chroma), chroma)
+        }
+        CodecConfig::Av1(_) => "AV1".into(),
+        CodecConfig::Vp9(_) => "VP9".into(),
+        CodecConfig::ProRes { fourcc } => match &fourcc.0 {
+            b"apch" => "ProRes 422 HQ",
+            b"apcs" => "ProRes 422 LT",
+            b"apco" => "ProRes 422 Proxy",
+            b"ap4h" => "ProRes 4444",
+            b"ap4x" => "ProRes 4444 XQ",
+            _ => "ProRes 422",
+        }
+        .into(),
+        CodecConfig::Jpeg { .. } => "Motion JPEG".into(),
+        CodecConfig::Dnx { .. } => "DNxHD".into(),
+        CodecConfig::Apv(_) => "APV".into(),
+        CodecConfig::Unknown { fourcc, .. } => format!("\"{fourcc}\""),
+        other => other.name().into(),
     }
-    match c.profile {
-        // Baseline, Main, Extended, High: 8-bit 4:2:0
-        66 | 77 | 88 | 100 => None,
-        110 => Some("10-bit H.264 video is not supported yet".into()),
-        122 => Some("4:2:2 H.264 video is not supported yet".into()),
-        244 | 44 => Some("4:4:4 H.264 video is not supported yet".into()),
-        p => Some(format!("H.264 profile {p} is not supported")),
-    }
-}
-
-fn hevc_unsupported(c: &HevcConfig) -> Option<String> {
-    if !cfg!(feature = "hevc") {
-        return Some("HEVC video is not built into this version".into());
-    }
-    if c.chroma_format_idc != 1 {
-        return Some("only 4:2:0 HEVC video is supported".into());
-    }
-    if c.bit_depth_luma > 10 || c.bit_depth_chroma > 10 {
-        return Some("HEVC video above 10 bits is not supported".into());
-    }
-    None
 }
 
 /// `+48.8584+002.2945+010.000/` (ISO 6709, decimal degrees) → (latitude, longitude).
@@ -172,4 +200,26 @@ pub(crate) fn parse_iso6709(s: &str) -> Option<(f64, f64)> {
     };
     let (lat, lon) = (part(0)?, part(1)?);
     (lat.abs() <= 90.0 && lon.abs() <= 180.0).then_some((lat, lon))
+}
+
+#[cfg(test)]
+mod tests {
+    use filmcraft_isobmff::{FourCc, HevcConfig};
+
+    use super::*;
+
+    /// What a refusal says names the format, so a person knows which clip it is about (HB-1004).
+    #[test]
+    fn a_format_is_named_as_people_write_it() {
+        let hevc = |chroma_format_idc, depth| {
+            format_of(&CodecConfig::Hevc(HevcConfig { chroma_format_idc, bit_depth_luma: depth, bit_depth_chroma: depth, ..Default::default() }))
+        };
+        assert_eq!([hevc(1, 8), hevc(1, 10), hevc(2, 10)], ["HEVC", "10-bit HEVC", "10-bit 4:2:2 HEVC"]);
+        assert_eq!([hevc(3, 8), hevc(0, 8), hevc(1, 12)], ["4:4:4 HEVC", "monochrome HEVC", "12-bit HEVC"]);
+        let avc = |profile, ext: &[u8]| format_of(&CodecConfig::Avc(AvcConfig { profile, ext: ext.to_vec(), ..Default::default() }));
+        assert_eq!([avc(100, &[]), avc(110, &[]), avc(122, &[2, 0, 0, 0])], ["H.264", "10-bit H.264", "4:2:2 H.264"]);
+        assert_eq!(avc(118, &[]), "H.264 profile 118");
+        assert_eq!(format_of(&CodecConfig::ProRes { fourcc: FourCc(*b"apch") }), "ProRes 422 HQ");
+        assert_eq!(format_of(&CodecConfig::Unknown { fourcc: FourCc(*b"mp4v"), raw: Vec::new() }), "\"mp4v\"");
+    }
 }
