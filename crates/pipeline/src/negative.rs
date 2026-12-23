@@ -42,6 +42,7 @@ pub fn key(s: &DevelopSettings) -> Option<String> {
     if density_active(s) { Some(format!("{:?}", s.negative)) } else { enabled(s).then(|| format!("{:?}", s.film_negative)) }
 }
 
+#[allow(clippy::large_enum_variant)] // one per render, never in a collection
 enum Model {
     Density(Params),
     Film(film_model::Pixels),
