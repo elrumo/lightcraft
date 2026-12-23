@@ -975,7 +975,7 @@ mod tests {
         ] {
             assert!(!covers_camera(c), "{c}");
         }
-        assert!(covers(Some("OLYMPUS CORPORATION"), "E-1") && covers(None, "E-1") && !covers(Some("SONY"), "E-1"));
+        assert!(covers(Some("OLYMPUS CORPORATION"), "E-1") && covers(None, "E-1") && !covers(Some("Canon"), "E-1"));
         for list in [OLYMPUS_MODELS, OM_MODELS] {
             let mut seen = std::collections::HashSet::new();
             assert!(list.iter().all(|m| !m.is_empty() && m.trim() == *m && seen.insert(*m)), "a blank or repeated model");
