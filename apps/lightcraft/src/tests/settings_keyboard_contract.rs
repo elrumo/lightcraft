@@ -38,6 +38,22 @@ fn ask(h: &mut Headless, method: &str, params: Value) {
     steps(h);
 }
 
+/// Clicks the Settings row `id`, scrolled into view first (this fork's Settings is one scrolling page per section).
+fn click(h: &mut Headless, id: &str) {
+    let at = |h: &Headless, id: &str| h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r);
+    for _ in 0..40 {
+        let (room, row) = (at(h, "settings:pageRoom").expect("a Settings page is open"), at(h, id));
+        if row.is_some_and(|r| r.top() >= room.top() && r.bottom() <= room.bottom()) {
+            break;
+        }
+        let dy = row.map_or(-300.0, |r| (room.center().y - r.center().y).clamp(-500.0, 500.0));
+        ask(h, "ui.hoverWidget", json!({"id": "settings:pageRoom"}));
+        ask(h, "ui.scroll", json!({"dy": dy}));
+        assert!(h.settle(T));
+    }
+    ask(h, "ui.clickWidget", json!({"id": id}));
+}
+
 fn open(library: &Path) -> Headless {
     let mut session = Session::new().with_fs();
     session.open_library(library, false).unwrap();
@@ -54,7 +70,7 @@ fn show(h: &mut Headless) {
 }
 
 fn replace(h: &mut Headless, text: &str) {
-    ask(h, "ui.clickWidget", json!({"id": "field:settings.copyright"}));
+    click(h, "field:settings.copyright");
     ask(h, "ui.key", json!({"key": "A", "cmd": true}));
     ask(h, "ui.text", json!({"text": text}));
     assert!(h.painted_text().iter().any(|s| s.contains(text)), "the draft really reached the field");
@@ -101,9 +117,9 @@ fn real_settings_cancelled_draft_and_applied_changes_round_trip_both_disk_stores
     ask(&mut h, "ui.key", json!({"key": "Enter"}));
     assert!(h.app.ui.dialog.is_some(), "Enter applies a text field, not the whole dialog");
     assert_eq!(h.app.session.import_defaults.copyright, "Committed Disk Contract");
-    ask(&mut h, "ui.clickWidget", json!({"id": "check:settings.perCamera"}));
+    click(&mut h, "check:settings.perCamera");
     assert_eq!(h.app.ui.settings.import_dropped_directly, original_app, "library checkbox does not change app settings");
-    ask(&mut h, "ui.clickWidget", json!({"id": "check:settings.importDropped"}));
+    click(&mut h, "check:settings.importDropped");
     assert_eq!(h.app.session.import_defaults.per_camera, !original_library, "app checkbox does not change the library value");
     ask(&mut h, "ui.clickWidget", json!({"id": "button:dialogOk"}));
     h = reload(h, &library, &ui_file);
@@ -111,7 +127,7 @@ fn real_settings_cancelled_draft_and_applied_changes_round_trip_both_disk_stores
     assert_eq!(h.app.session.import_defaults.per_camera, !original_library);
     assert_eq!(h.app.ui.settings.import_dropped_directly, !original_app);
     show(&mut h);
-    ask(&mut h, "ui.clickWidget", json!({"id": "field:settings.copyright"})); // (scrolls to it: the camera rows are above)
+    click(&mut h, "field:settings.copyright");
     assert!(h.painted_text().iter().any(|s| s.contains("Committed Disk Contract")), "reopening the real dialog shows the disk value");
     h.app.session.close_library().unwrap();
     drop(h); // Release all handles before the private fixture folder is removed.

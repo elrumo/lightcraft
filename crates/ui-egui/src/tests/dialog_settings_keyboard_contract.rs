@@ -13,7 +13,8 @@ use crate::{LightcraftApp, Services};
 const T: Duration = Duration::from_secs(90);
 
 fn steps(h: &mut Headless) {
-    for _ in 0..4 {
+    // (this fork's Settings scrolls its page: a control the focus moves to out of view glides in)
+    for _ in 0..20 {
         h.step();
     }
 }

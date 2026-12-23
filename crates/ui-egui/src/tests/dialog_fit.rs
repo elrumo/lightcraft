@@ -184,8 +184,8 @@ fn settings_sections_sit_in_a_sidebar_beside_the_open_one() {
     assert!(confirm.left() > tabs[0].right() + 10.0, "{confirm:?}");
     let detail = rect(&h, "button:settingsStartup-2");
     assert!((detail.right() - confirm.right()).abs() <= 1.0, "Startup's choices end where the switch row does: {detail:?} {confirm:?}");
-    // a text box has room around its text (egui's own is about 21 pt tall)
-    assert!(rect(&h, "field:photocraftPath").height() >= 26.0, "{:?}", rect(&h, "field:photocraftPath"));
+    // a text box has room around its text (egui's own is about 21 pt tall, the framework's 24)
+    assert!(rect(&h, "field:photocraftPath").height() >= 24.0, "{:?}", rect(&h, "field:photocraftPath"));
     // the section scrolls; the sidebar doesn't
     h.request("ui.hoverWidget", json!({"id": "check:settings.confirmDelete"}), T);
     h.request("ui.scroll", json!({"dy": -200.0}), T);

@@ -145,6 +145,8 @@ fn a_command_that_opens_another_settings_tab_saves_the_text_typed_in_a_box() {
 fn creator_is_saved_when_a_command_opens_another_tab() {
     let mut h = demo();
     show(&mut h, "import");
+    // (this fork's Settings scrolls its page: Creator is below its edge)
+    super::slideshow::reveal(&mut h, "field:settings.creator");
     type_into(&mut h, "field:settings.creator", "Example Creator");
     show(&mut h, "faces");
     assert!(settings_open(&h, "faces"), "{:?}", h.app.ui.dialog);

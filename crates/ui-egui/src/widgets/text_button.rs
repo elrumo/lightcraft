@@ -10,7 +10,7 @@ use std::sync::Arc;
 use craft::behavior::Metrics;
 use craft::theme::{Stateful, States};
 use craft::ui::contract::{Access, Common, Component, Cx, MeasureCx, NoValue, Outcome, PaintUi, Props as _, Role, Show as _};
-use craft::ui::style::{ComponentStyle, FocusLook, StyleCx, SurfaceLook};
+use craft::ui::style::{ComponentStyle, Flags, FocusLook, StyleCx, SurfaceLook};
 use egui::{Color32, CornerRadius, Galley, Response, Stroke, Ui, Vec2, vec2};
 
 use crate::theme::Tokens;
@@ -145,6 +145,11 @@ impl Component for DenseTextButton {
             focus: FocusLook::new(Stroke::new(2.0, p.focus), -2.0),
             metrics: Metrics::new(),
         }
+    }
+
+    fn flags(&self) -> Flags {
+        // (a radio button's state is Checked: it says which choice holds)
+        if self.face == Face::Choice && self.active { Flags::CHECKED } else { Flags::empty() }
     }
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {

@@ -622,7 +622,9 @@ pub(crate) fn cloud_folder_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t
     row(ui, t, "", |ui| {
         for (provider, path) in &folders {
             let id = format!("cloudFolder:{provider}");
-            if action(ui, t, &id, &crate::i18n::tr_format!("Use {provider}", provider = provider), true, false) {
+            // (two accounts of one provider, or Dropbox's two places, share the name: the folder tells their buttons apart)
+            let use_it = crate::i18n::tr_format!("Use {provider}", provider = provider);
+            if ui.push_id(path, |ui| action(ui, t, &id, &use_it, true, false)).inner {
                 sync_cmd(app, ui, "icloud.useFolder", json!({"path": path}));
             }
         }

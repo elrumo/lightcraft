@@ -100,7 +100,9 @@ pub(crate) fn slider(ui: &mut egui::Ui, owner: egui::Id, name: &str, shape: &Sha
             // A composite child may have an SDK arena response rather than an egui read_response.
             // Use that recorded child's real owner and stop bounds; this registers an alias only,
             // never another interactive widget or a guessed target.
-            let mut response = ui.ctx().read_response(element.id).unwrap_or_else(|| {
+            // (the keyboard focus sits on the number field's text part, as in `text_field::register_field`)
+            let text = ui.ctx().read_response(crate::text_field::text_id(element.id));
+            let mut response = text.or_else(|| ui.ctx().read_response(element.id)).unwrap_or_else(|| {
                 let mut response = out.response.clone();
                 response.id = element.id;
                 response.rect = record.stop_rect(index).unwrap_or(element.rect);
