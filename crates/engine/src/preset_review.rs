@@ -121,6 +121,14 @@ fn failures(v: &Value) -> Vec<(String, String)> {
     v["failed"].as_array().into_iter().flatten().map(|f| (text(f.get(0)), text(f.get(1)))).collect()
 }
 
+/// The profile importer's failures without those the preset importer reports too: both read an archive and the XMP
+/// files in it, and the profile importer names a file without its folders and extension.
+fn only_profile_failures(profiles: &Value, presets: &[(String, String)]) -> Vec<(String, String)> {
+    let stem = |f: &str| std::path::Path::new(short(f)).file_stem().map(|s| s.to_string_lossy().into_owned());
+    let said = |file: &str, why: &str| presets.iter().any(|(f, w)| w == why && stem(f).as_deref() == Some(file));
+    failures(profiles).into_iter().filter(|(file, why)| !said(file, why)).collect()
+}
+
 /// A file's name without its folders.
 pub fn short(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or(path)
@@ -165,7 +173,7 @@ pub fn review(s: &mut Session, paths: Vec<String>, files: Vec<Value>, pick_faile
             Ok(v) => {
                 let text = |x: &Value| x.as_str().unwrap_or_default().to_string();
                 profiles = v["imported"].as_array().into_iter().flatten().map(|p| (text(&p["name"]), text(&p["group"]))).collect();
-                profile_failed = failures(&v);
+                profile_failed = only_profile_failures(&v, &failures(&read));
             }
             Err(e) => problems.push(("Profiles".to_string(), e.to_string())),
         }
@@ -205,18 +213,21 @@ pub fn review(s: &mut Session, paths: Vec<String>, files: Vec<Value>, pick_faile
 pub fn run(s: &mut Session, review: &Review) -> Outcome {
     let mut o = Outcome::default();
     let (luts, presets) = (lut_paths(&review.paths), preset_paths(&review.paths));
+    let mut profiles = Value::Null;
     if !luts.is_empty() {
         match s.execute("profile.import", &json!({"paths": luts})) {
             Ok(v) => {
                 o.profiles = v["imported"].as_array().map_or(0, Vec::len);
-                o.problems.extend(failures(&v));
+                profiles = v;
             }
             Err(e) => o.problems.push(("Profiles".to_string(), e.to_string())),
         }
     }
+    let mut preset_failed = Vec::new();
     if !presets.is_empty() || !review.files.is_empty() {
         match s.execute("preset.import", &json!({"paths": presets, "files": *review.files})) {
             Ok(v) => {
+                preset_failed = failures(&v);
                 let mut groups: BTreeMap<String, usize> = BTreeMap::new();
                 let mut left_out: Vec<String> = Vec::new();
                 for i in v["imported"].as_array().into_iter().flatten() {
@@ -229,11 +240,12 @@ pub fn run(s: &mut Session, review: &Review) -> Outcome {
                 o.groups = groups.into_iter().collect();
                 o.not_carried = left_out;
                 o.skipped = v["skipped"].as_u64().unwrap_or(0) as usize;
-                o.problems.extend(without_profile_archives(s, failures(&v)));
+                o.problems.extend(without_profile_archives(s, preset_failed.clone()));
             }
             Err(e) => o.error = Some(e.to_string()),
         }
     }
+    o.problems.extend(only_profile_failures(&profiles, &preset_failed));
     // what the review couldn't read is still not imported
     let unseen: Vec<_> = review.problems.iter().filter(|p| !o.problems.contains(p)).cloned().collect();
     o.problems.extend(unseen);

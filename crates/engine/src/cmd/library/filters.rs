@@ -112,6 +112,10 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
     if rules.album.is_some_and(|a| s.catalog.album(a).is_none()) {
         rules.album = None;
     }
+    // (only the session's own view sets these two, and neither is written to the catalog: an album that kept them would
+    // match other photos until the library is opened again)
+    rules.hidden = Default::default();
+    rules.all_photos = false;
     rules
 }
 
