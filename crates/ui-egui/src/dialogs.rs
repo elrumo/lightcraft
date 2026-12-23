@@ -2296,7 +2296,9 @@ fn new_album_body(app: &mut LightcraftApp, ui: &mut egui::Ui, confirm: &mut bool
     let Dialog::NewAlbum { name, folder, include_selected, ids, .. } = dlg else {
         return;
     };
-    if new_album_name_field(ui, name) {
+    // (a phone's page has the look of its other name fields, and reports the field to the host in the tap that opens it)
+    let named = if crate::is_compact(ui.ctx()) { dialog_field(ui, "field:albumName", name, "Name") } else { new_album_name_field(ui, name) };
+    if named {
         *confirm = true;
     }
     // a pin's photos replace the selection, so the checkbox would do nothing

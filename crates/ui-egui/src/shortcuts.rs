@@ -379,6 +379,16 @@ pub(crate) fn opener_menu_escape(ctx: &egui::Context, opener: egui::Id, menu_lay
         || (craft::ui::runtime::focus::focused_rec(ctx).is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)))
 }
 
+/// This pass's Escape for something the compact layout draws over everything (a menu, an alert, a page): still in egui's
+/// input, or routed to the framework control under it that keeps the keyboard (the button that opened it) and left
+/// untaken there, or, with nothing focused, the window's.
+pub(crate) fn overlay_escape(ctx: &egui::Context) -> bool {
+    use craft::ui::runtime::keys::{Intent, with_window_intents};
+    take_focused_cancel(ctx, |_| true)
+        || with_window_intents(ctx, false, |w| w.take(Intent::Cancel))
+        || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+}
+
 fn panel_tab_id() -> egui::Id {
     egui::Id::unique("lightcraft-shortcuts-panel-tab")
 }

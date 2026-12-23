@@ -105,7 +105,7 @@ pub fn show(ctx: &egui::Context, a: &Alert) -> (bool, bool) {
     let s = 1.0 + 0.1 * (1.0 - p);
     let c = content.center();
     ctx.transform_layer_shapes(shown.response.layer_id, egui::emath::TSTransform::new(c.to_vec2() * (1.0 - s), s));
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if crate::shortcuts::overlay_escape(ctx) {
         cancel = true;
     }
     (cancel, ok)

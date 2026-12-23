@@ -60,8 +60,7 @@ pub(super) fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) 
         close |= tapped.cancel || (tapped.ok && informational);
         confirm |= tapped.ok && !close;
         // (while the shortcuts editor records a key, it takes Esc itself to cancel)
-        let escape = escaped_field(ctx) || (ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !crate::widgets::escape_taken(ctx));
-        close |= escape && !popup_was_open;
+        close |= !popup_was_open && (escaped_field(ctx) || (crate::shortcuts::overlay_escape(ctx) && !crate::widgets::escape_taken(ctx)));
     }
     if confirm {
         close |= confirmed(app, ctx, &mut dlg);
