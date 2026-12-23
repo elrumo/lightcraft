@@ -75,7 +75,7 @@ pub(crate) fn set_mode(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
 /// folder is scanned afresh.
 pub fn open(app: &mut LightcraftApp, path: &str, name: &str, disk: bool) -> Result<(), String> {
     if let Some(other) = app.sync.as_ref().filter(|t| t.background && t.path != path) {
-        return Err(crate::i18n::tr_format!("“{name}” is still being scanned: wait for it, or stop it with ✕ on its row", name = other.name));
+        return Err(crate::i18n::tr_format!("“{name}” is still being scanned: wait for it, or stop it with × on its row", name = other.name));
     }
     if let Some(other) = app.sync_ready.as_ref().filter(|r| r.path != path) {
         return Err(crate::i18n::tr_format!("Look at the changes found in “{name}” first, or dismiss them", name = other.name));

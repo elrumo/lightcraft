@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Focus Point",
             [],
             None,
-            "{id?} → {rect: [x0, y0, x1, y1], center: [x, y], mode?, area?, tracking?} | null — where the camera focused, in the photo as it is shown: the box normalized to the displayed image (y down) after the user's Rotate, flips and crop, `null` when the photo has no focus point or it is cropped away. The box may reach past an edge (clip it when drawing). A frontend draws it over the loupe (View ▸ Focus Point) and centres Toggle Zoom on `center` (View ▸ Zoom to Focus Point)",
+            "{id?} → {rect: [x0, y0, x1, y1], center: [x, y], mode?, area?, tracking?} | null — where the camera focused, in the photo as it is shown: the box normalized to the displayed image (y down) after the user's Rotate, flips and crop, `null` when the photo has no focus point or it is cropped away. The box may reach past an edge (clip it when drawing). A frontend draws it over the loupe (View → Focus Point) and centres Toggle Zoom on `center` (View → Zoom to Focus Point)",
             super::always,
             view_focus
         ),

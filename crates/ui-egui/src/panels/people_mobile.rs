@@ -396,7 +396,7 @@ fn person(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                 crate::i18n::tr("Turn on finding people (People, at the top) to find more of their photos.")
             }
         } else {
-            crate::i18n::tr("Tap ✓ when it is them, ✕ when it isn't.")
+            crate::i18n::tr("Tap ✓ when it is them, × when it isn't.")
         };
         // (it wraps: the screen is narrow)
         let g = ui.painter().layout(note.to_string(), t.font(13.0), t.text_dim, w - 2.0 * PAD);

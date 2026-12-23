@@ -1540,7 +1540,7 @@ fn album_items(app: &mut LightcraftApp, ui: &mut egui::Ui, ids: &[u64]) {
         app.session.catalog.albums().filter(|a| !a.folder && !a.is_smart()).map(|a| (a.id.0, a.name.clone())).collect();
     albums.sort_by_key(|(_, n)| n.to_lowercase());
     if albums.is_empty() {
-        ui.label(crate::i18n::tr("No albums yet (My Photos ▸ Albums ▸ +)"));
+        ui.label(crate::i18n::tr("No albums yet (My Photos → Albums → +)"));
     }
     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
         for (id, name) in albums {

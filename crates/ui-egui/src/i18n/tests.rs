@@ -654,9 +654,12 @@ fn source_strings_use_paintable_symbols() {
     let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
     out.textures_delta.clear();
     let cjk_only = |ch: char| matches!(ch, '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ffef}');
+    // Thai's vowel and tone signs are letters, not symbols (`catalog::made` matches the name Thai systems give a
+    // screenshot by them)
+    let thai = |ch: char| matches!(ch, '\u{e00}'..='\u{e7f}');
     // noncharacters are sentinels (an IndexedDB key range's end), never shown
     let text = |ch: char| u32::from(ch) & 0xfffe != 0xfffe && !matches!(ch, '\u{fdd0}'..='\u{fdef}') && !ch.is_control();
-    let checked = |ch: &char| !ch.is_ascii() && !ch.is_whitespace() && !ch.is_alphanumeric() && !cjk_only(*ch) && text(*ch);
+    let checked = |ch: &char| !ch.is_ascii() && !ch.is_whitespace() && !ch.is_alphanumeric() && !cjk_only(*ch) && !thai(*ch) && text(*ch);
     let root = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
     for group in ["crates", "apps"] {
@@ -682,6 +685,9 @@ fn source_strings_use_paintable_symbols() {
     let mut texts: Vec<(String, String)> = Vec::new();
     for path in &files {
         let src = std::fs::read_to_string(path).unwrap();
+        // the models' purposes are shared with a native (non-Rust) frontend, which translates them by these words in a
+        // font that has ▸: `panels::ai_models` shows them through `whats_new_glyphs`
+        let src = if path.ends_with("enhance/src/models.rs") { crate::dialogs::whats_new_glyphs(&src) } else { src };
         let shown = path.strip_prefix(&root).unwrap_or(path).display().to_string();
         texts.extend(string_literals(&src).into_iter().map(|(line, text)| (format!("{shown}:{line}"), text)));
     }
