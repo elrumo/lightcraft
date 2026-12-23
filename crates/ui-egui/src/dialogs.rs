@@ -1176,6 +1176,7 @@ pub(crate) fn toast_created_folder(app: &mut LightcraftApp, ctx: &egui::Context,
 }
 
 /// The dialog's confirm was pressed: do it. Whether the dialog closes.
+#[allow(clippy::cognitive_complexity)] // one arm per request, this fork's and upstream's together; split it when it is next reworked
 fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> bool {
     let mut closed = false;
     match confirm_dialog(app, dlg) {

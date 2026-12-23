@@ -501,6 +501,7 @@ pub(crate) fn pinned_lens(
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)] // one per job, moved with it
 pub enum SourceRef {
     Loaded(Box<DecodedSource>),
     /// A larger decoded source of the photo, fitted to `max_edge` by the worker: the thumbnail of

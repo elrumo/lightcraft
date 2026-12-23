@@ -778,6 +778,7 @@ fn not_readable_text(task: &ImportTask) -> Option<String> {
 }
 
 /// What an import did, in a sentence.
+#[allow(clippy::cognitive_complexity)] // one branch per count, this fork's and upstream's together; split it when it is next reworked
 fn import_summary(app: &LightcraftApp, task: &ImportTask) -> String {
     let plural = crate::i18n::plural_s;
     let mut msg = if task.cancelled {

@@ -1493,6 +1493,7 @@ fn ui_commands_6(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
 }
 
 /// Part 7 of 12 of the UI commands; `None` means the id is not one of this part's.
+#[allow(clippy::cognitive_complexity)] // one arm per request, this fork's and upstream's together; split it when it is next reworked
 fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match id {
         "local.restoreHidden" => {

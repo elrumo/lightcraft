@@ -883,6 +883,7 @@ pub(crate) fn column_rect(ctx: &egui::Context, panel: Panel) -> Option<egui::Rec
 /// visibility, render the panels and the current view in the canvas, then apply the docking
 /// actions. If the layout changed during the pass, any in-flight dock gesture is cancelled and
 /// the docking actions it produced are not applied.
+#[allow(clippy::cognitive_complexity)] // this fork's panels and upstream's docking together; split it when it is next reworked
 pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let mut workspace = current(app);

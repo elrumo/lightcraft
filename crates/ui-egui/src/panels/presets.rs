@@ -110,6 +110,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     super::compact::note_sheet_content(app, ui.ctx(), out.content_size.y);
 }
 
+#[allow(clippy::cognitive_complexity)] // fork code that predates the lint; split it when it is next reworked
 fn list(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let measuring = craft::ui::runtime::measure::active(ui.ctx());
     let t = Tokens::get(ui.ctx());

@@ -26,6 +26,7 @@ pub(crate) fn records_library(command: &str) -> bool {
     matches!(command, "preset.renameGroup" | "profile.renameGroup" | "profile.renameImported" | "profile.moveImported")
 }
 
+#[allow(clippy::cognitive_complexity)] // one arm per request, this fork's and upstream's together; split it when it is next reworked
 pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Value, String> {
     match dlg {
         Dialog::SuperRes { .. } => crate::superres::confirm(app),
