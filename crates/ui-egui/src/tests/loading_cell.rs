@@ -219,24 +219,23 @@ fn the_smallest_square_cells_still_show_the_loading_cue() {
     }
 }
 
-/// No thumbnail job is ever asked for a video (the image decoders can't read one), so its placeholder is not
-/// "on its way": it stays the plain skeleton it was, in both grids and the filmstrip, before and after the
-/// renders are let through.
+/// This fork draws a video's poster frame, so its placeholder says it is on its way as a photo's does, in both grids
+/// and the filmstrip, and wears the failure mark once the clip turns out unreadable.
 #[test]
-fn a_video_placeholder_never_shows_the_loading_cue() {
+fn a_video_placeholder_says_loading_until_its_clip_is_known_to_be_unreadable() {
     for view in [ViewMode::PhotoGrid, ViewMode::SquareGrid] {
         let (mut h, open) = app_with_held_files(view, "mp4", "MP4");
         first_grid_frame(&mut h);
-        assert!(ids(&h, "badge:loading:").is_empty(), "{view:?}: a video has no thumbnail coming: {:?}", ids(&h, "badge:loading:"));
+        assert!(!ids(&h, "badge:loading:").is_empty(), "{view:?}: the poster frame is on its way");
+        assert!(ids(&h, "badge:failed:").is_empty(), "{view:?}: nothing failed yet");
         open.set(true);
         assert!(h.settle(SETTLE));
         assert!(ids(&h, "badge:loading:").is_empty(), "{view:?}: {:?}", ids(&h, "badge:loading:"));
-        assert!(ids(&h, "badge:failed:").is_empty(), "{view:?}: nothing failed: a video is never read as an image");
+        assert!(!ids(&h, "badge:failed:").is_empty(), "{view:?}: an unreadable clip says so");
     }
     let (mut h, _open) = app_with_held_files(ViewMode::PhotoGrid, "mp4", "MP4");
     let r = h.request("ui.set", serde_json::json!({"view": "detail"}), SETTLE);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
-    assert!(!ids(&h, "film:").is_empty(), "the strip is drawn");
-    assert!(ids(&h, "film:badge:loading:").is_empty(), "the filmstrip's video tiles stay plain: {:?}", ids(&h, "film:badge:loading:"));
+    assert!(!ids(&h, "film:badge:loading:").is_empty(), "the filmstrip's tiles too: {:?}", ids(&h, "film:"));
 }

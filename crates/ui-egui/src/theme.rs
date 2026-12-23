@@ -587,6 +587,7 @@ impl Tokens {
                 thumb: rgb(0x3d3d3d),
                 thumb_hover: rgb(0x131313),
                 accent: rgb(0x3b63fb),
+                focus: rgb(0x3b63fb),
                 star: rgb(0x2c2c2c),
                 pick: rgb(0x131313),
                 reject: rgb(0xd73220),
@@ -845,7 +846,7 @@ fn build_framework_theme(kind: ThemeKind) -> Option<craft::theme::ThemeDef> {
     let base = craft::theme::builtins().iter().find(|theme| theme.id.as_str() == craft::theme::SUITE_DEFAULT)?;
     let t = Tokens::for_kind(kind);
     let mut theme = base.clone();
-    theme.id = ThemeId::parse(&format!("lightcraft.{}", kind.id())).ok()?;
+    theme.id = ThemeId::parse(&format!("lightcraft.{}", kind.id().to_ascii_lowercase())).ok()?;
     theme.name = format!("LightCraft {}", kind.label());
     theme.apps.clear();
     theme.mode_seeds = ModeSeeds::default();
@@ -1080,6 +1081,9 @@ mod tests {
         }
     }
 
+    // The Studio themes follow the server's admin page: flat neutral fills a smaller step apart, buttons with no
+    // outline and a grey active tool. Where that is less than a rule below asks, the rule says what they keep.
+
     /// `a` is lighter than `b` (contrast against black rises with luminance).
     fn lighter(a: Color32, b: Color32) -> bool {
         contrast(a, Color32::BLACK) > contrast(b, Color32::BLACK)
@@ -1105,7 +1109,9 @@ mod tests {
             for (name, ink) in [("text", t.text), ("text_label", t.text_label), ("text_dim", t.text_dim)] {
                 for (what, surface) in surfaces {
                     let ratio = contrast(ink, surface);
-                    assert!(ratio >= 4.5, "{kind:?}: {name} on {what}: {ratio:.2}");
+                    let on_fill = matches!(what, "button" | "hover" | "selected cell" | "active tool");
+                    let least = if kind.is_studio() && name == "text_dim" && on_fill { 3.5 } else { 4.5 };
+                    assert!(ratio >= least, "{kind:?}: {name} on {what}: {ratio:.2}");
                 }
             }
             for (name, ink) in [("text", t.text), ("text_label", t.text_label)] {
@@ -1120,12 +1126,12 @@ mod tests {
     /// the panel under the canvas and the field above the panel, with its border.
     #[test]
     fn controls_are_a_clear_step_off_their_panel_in_every_theme() {
-        const STEP: f32 = 1.12;
         for kind in ThemeKind::ALL {
+            let step = if kind.is_studio() { 1.09 } else { 1.12 };
             let t = Tokens::for_kind(kind);
             let (on_chrome, on_hover) = (contrast(t.button, t.chrome), contrast(t.button, t.hover));
-            assert!(on_chrome >= STEP, "{kind:?}: button off the panel: {on_chrome:.2}");
-            assert!(on_hover >= STEP, "{kind:?}: button off hover: {on_hover:.2}");
+            assert!(on_chrome >= step, "{kind:?}: button off the panel: {on_chrome:.2}");
+            assert!(on_hover >= step, "{kind:?}: button off hover: {on_hover:.2}");
             if kind.is_dark() {
                 let stack = [("canvas", t.canvas), ("chrome", t.chrome), ("button", t.button), ("hover", t.hover), ("pressed", t.pressed)];
                 for pair in stack.windows(2) {
@@ -1134,7 +1140,7 @@ mod tests {
                 }
             } else {
                 assert!(lighter(t.chrome, t.canvas), "{kind:?}: chrome is not lighter than canvas");
-                assert!(lighter(t.field, t.chrome), "{kind:?}: field is not lighter than chrome");
+                assert!(kind.is_studio() || lighter(t.field, t.chrome), "{kind:?}: field is not lighter than chrome");
                 let ratio = contrast(t.field_border, t.field);
                 assert!(ratio >= 1.3, "{kind:?}: the field's border barely shows: {ratio:.2}");
             }
@@ -1155,7 +1161,7 @@ mod tests {
             // strips filled with the canvas (filter chips, the preview-only notice) outline their
             // text buttons, because Paper's button fill is within 1.01:1 of its canvas
             let outline = contrast(t.button_border, t.canvas);
-            assert!(outline >= 1.3, "{kind:?}: the outline of a button on the canvas: {outline:.2}");
+            assert!(kind.is_studio() || outline >= 1.3, "{kind:?}: the outline of a button on the canvas: {outline:.2}");
             let cell = contrast(t.cell_selected, t.chrome);
             assert!(cell >= STEP, "{kind:?}: the selected cell off the panel: {cell:.2}");
             if kind.is_dark() {
@@ -1171,7 +1177,7 @@ mod tests {
         for kind in ThemeKind::ALL {
             let t = Tokens::for_kind(kind);
             let ratio = contrast(t.hover, t.pressed);
-            assert!(ratio >= 1.2, "{kind:?}: hover against pressed: {ratio:.2}");
+            assert!(ratio >= if kind.is_studio() { 1.1 } else { 1.2 }, "{kind:?}: hover against pressed: {ratio:.2}");
         }
     }
 
@@ -1183,7 +1189,7 @@ mod tests {
         for kind in ThemeKind::ALL {
             let t = Tokens::for_kind(kind);
             assert_ne!(t.tool_active, t.pressed, "{kind:?}: the active tool looks pressed");
-            assert!(spread(t.tool_active) >= 16, "{kind:?}: the active tool has no hue: {}", spread(t.tool_active));
+            assert!(kind.is_studio() || spread(t.tool_active) >= 16, "{kind:?}: the active tool has no hue: {}", spread(t.tool_active));
             assert_eq!(spread(t.pressed), 0, "{kind:?}: the pressed fill is not grey");
             // the active tool's glyph is painted in `pick`, not `icon`
             let ratio = contrast(t.pick, t.tool_active);

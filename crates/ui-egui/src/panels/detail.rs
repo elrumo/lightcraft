@@ -2543,8 +2543,11 @@ fn general_interaction(
         app.ui.tool.clear();
         return;
     }
-    if !point_pick::is_picker(&app.ui.tool) {
+    if app.ui.tool.is_empty() {
         point_pick::restore_focus(app, ui);
+    } else if !point_pick::is_picker(&app.ui.tool) {
+        // (ended under another tool, such as Lens Blur's brush: the focus is not the picker's to move)
+        point_pick::forget_focus(ui);
     }
     if point_pick::is_picker(&app.ui.tool) {
         // the keyboard cursor is on the After view, whatever view the pointer hovers; a click picks
