@@ -302,7 +302,8 @@ fn smart_preview_status_checks_files_off_the_ui_thread() {
         std::thread::sleep(Duration::from_millis(1));
     };
     assert_eq!(answer["ok"], true, "{answer}");
-    assert_eq!(answer["result"], json!({"smartPreview": false, "originalOnline": false}));
+    // (`mini` and `path` are this fork's: the photo's small preview and where its smart preview is)
+    assert_eq!(answer["result"], json!({"smartPreview": false, "originalOnline": false, "mini": null, "path": null}));
     assert_eq!(calls.on(ui), 0);
     assert!(h.app.tasks.is_empty());
 }

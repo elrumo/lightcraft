@@ -3678,9 +3678,12 @@ fn empty_recently_deleted_left_open_while_another_library_opens_removes_nothing(
     h.settle(SETTLE);
     h.app.run("app.openLibrary", json!({"path": dir.join("second").to_string_lossy()})).unwrap();
     h.settle(SETTLE);
+    // (this fork takes the question away as the other library opens, so there is nothing left to confirm)
+    assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.dialog);
+    let photos = h.app.session.catalog.photos().count();
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], false, "{r}");
-    assert!(r["error"].as_str().unwrap_or_default().contains("Another library"), "{r}");
+    assert_eq!(h.app.session.catalog.photos().count(), photos, "nothing was removed");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }

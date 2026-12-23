@@ -1170,7 +1170,8 @@ fn an_overlay_that_appears_after_the_press_cancels_the_release() {
     assert_eq!(h.request("ui.key", serde_json::json!({"key": ",", "cmd": true}), t)["ok"], true);
     assert!(h.settle(Duration::from_secs(60)), "the Settings dialog settles (pending slots: {:?})", h.app.renderer.pending_slots());
     let id = "check:settings.confirmDelete";
-    let target = h.app.widgets.iter().rev().find(|(widget, _)| widget == id).map(|(_, rect)| *rect).expect("the checkbox is on screen");
+    // (this fork's Settings scrolls its page: the checkbox starts below its edge)
+    let target = super::slideshow::reveal(&mut h, id);
     let before = h.app.ui.settings.confirm_delete;
     let (tx, rx) = reply_channel();
     h.app.admit_gesture(&h.view.ctx.clone(), "ui.clickWidget".into(), serde_json::json!({"id": id}), tx).expect("the click is admitted");
@@ -1261,7 +1262,8 @@ fn a_nonprompt_overlay_that_appears_after_the_press_cancels_the_release() {
     assert_eq!(h.request("ui.key", serde_json::json!({"key": ",", "cmd": true}), t)["ok"], true);
     assert!(h.settle(Duration::from_secs(60)), "the Settings dialog settles (pending slots: {:?})", h.app.renderer.pending_slots());
     let id = "check:settings.confirmDelete";
-    let target = h.app.widgets.iter().rev().find(|(widget, _)| widget == id).map(|(_, rect)| *rect).expect("the checkbox is on screen");
+    // (this fork's Settings scrolls its page: the checkbox starts below its edge)
+    let target = super::slideshow::reveal(&mut h, id);
     let before = h.app.ui.settings.confirm_delete;
     let (tx, rx) = reply_channel();
     h.app.admit_gesture(&h.view.ctx.clone(), "ui.clickWidget".into(), serde_json::json!({"id": id}), tx).expect("the click is admitted");
@@ -1310,6 +1312,8 @@ fn a_library_problem_overlay_blocks_a_control_click_in_settings() {
     assert!(h.app.run("app.settings", serde_json::json!({})).is_ok(), "Settings opens");
     assert!(h.settle(Duration::from_secs(60)), "Settings settles (pending slots: {:?})", h.app.renderer.pending_slots());
     let id = "check:settings.confirmDelete";
+    // (this fork's Settings scrolls its page: in view, only the window over it can keep the click away)
+    super::slideshow::reveal(&mut h, id);
     let before = h.app.ui.settings.confirm_delete;
     h.app.library_problem = Some(crate::panels::library_problem::LibraryProblem::new("/no/such/library", "test error"));
     assert!(h.settle(Duration::from_secs(60)), "the library problem window settles");
@@ -2018,6 +2022,8 @@ fn a_click_whose_target_vanishes_after_the_press_fails_and_releases_the_pointer(
     let r = h.request("ui.key", serde_json::json!({"key": ",", "cmd": true}), t);
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.settle(Duration::from_secs(60)), "the Settings dialog settles (pending slots: {:?})", h.app.renderer.pending_slots());
+    // (this fork's Settings scrolls its page: the checkbox starts below its edge)
+    super::slideshow::reveal(&mut h, "check:settings.confirmDelete");
     let before = h.app.ui.settings.confirm_delete;
 
     let (tx, rx) = reply_channel();

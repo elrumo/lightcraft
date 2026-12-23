@@ -270,6 +270,8 @@ fn a_map_view_centred_in_a_private_location_asks_before_it_shows_tiles() {
 fn opening_another_library_forgets_the_saved_location_state() {
     let dir = std::env::temp_dir().join(format!("lc-ui-map-switch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    // (this fork refuses a new library in a folder that is not there)
+    std::fs::create_dir_all(&dir).unwrap();
     let (mut h, _) = demo([1200.0, 1000.0]);
     let id = h.app.run("map.location.add", json!({"name": "Home", "lat": 48.86, "lon": 2.33})).unwrap()["id"].as_u64().unwrap();
     let m = &mut h.app.ui.map;
@@ -296,6 +298,8 @@ fn opening_another_library_forgets_the_saved_location_state() {
 fn a_row_carried_into_another_library_moves_nothing_there() {
     let dir = std::env::temp_dir().join(format!("lc-ui-map-row-switch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    // (this fork refuses a new library in a folder that is not there)
+    std::fs::create_dir_all(&dir).unwrap();
     let (mut h, _) = demo([1200.0, 1000.0]);
     let add = |h: &mut Headless| {
         let folder = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();

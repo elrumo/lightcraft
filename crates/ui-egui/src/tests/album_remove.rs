@@ -153,8 +153,13 @@ fn delete_then_right_continues_from_the_filmstrip_selection_in_detail() {
     h.step();
     assert_eq!(h.app.session.active(), Some(visible[1]));
     for (key, expected) in [("delete", visible[2]), ("right", visible[3])] {
-        let r = h.request("ui.key", json!({"key": key}), T);
-        assert_eq!(r["ok"], true, "{r}");
+        if key == "delete" {
+            // (Photo ▸ Remove from Album: this fork's ⌫ takes photos out of the album in its grid only)
+            crate::menubar::run_item(&mut h.app, "album.removePhotos", json!({})).unwrap();
+        } else {
+            let r = h.request("ui.key", json!({"key": key}), T);
+            assert_eq!(r["ok"], true, "{r}");
+        }
         h.step();
         h.step();
         assert_eq!(h.app.session.active(), Some(expected), "{key}");

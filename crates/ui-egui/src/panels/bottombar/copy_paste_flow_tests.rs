@@ -470,7 +470,10 @@ impl Review {
                 Op::Batch {
                     ops: vec![
                         Op::SetDevelop { id: PhotoId(id), settings: settings.clone(), label: "Paste Settings".into(), edited: Some(CLOCK.into()) },
-                        Op::PushHistory { id: PhotoId(id), step: HistoryStep { label: "Paste Settings".into(), settings, at: None, start: false } },
+                        Op::PushHistory {
+                            id: PhotoId(id),
+                            step: HistoryStep { label: "Paste Settings".into(), settings, at: Some(CLOCK.into()), start: false },
+                        },
                     ],
                 }
             })

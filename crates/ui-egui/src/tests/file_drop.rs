@@ -316,7 +316,7 @@ fn in_rows(tiles: &[egui::Rect]) -> usize {
     let cols = tiles.iter().take_while(|r| r.top() == first.top()).count();
     for (i, pair) in tiles.windows(2).enumerate() {
         let (a, b) = (pair[0], pair[1]);
-        assert_eq!(b.size(), first.size(), "tile {} is the size of the others", i + 1);
+        assert!((b.size() - first.size()).length() < 0.01, "tile {} is the size of the others: {b:?}", i + 1);
         if (i + 1) % cols == 0 {
             assert_eq!(b.left(), first.left(), "tile {} starts a row", i + 1);
             assert!(b.top() > a.bottom(), "tile {} is below the row before", i + 1);

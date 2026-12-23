@@ -210,11 +210,19 @@ fn camera_import_at(size: [f32; 2], tag: &str) {
     assert!(crate::import::is_raw(&d.candidates[3]));
     assert!(!has(&h, "label:importCameraStatus"), "done reading");
     assert!(has(&h, "importDay:2026-10-03"), "a heading per day");
-    // (upstream's Backup to row, #4840, takes room above the grid: the older day is scrolled to)
-    if !has(&h, "importDay:2026-08-03") {
-        let first = h.app.widgets.iter().find(|(w, _)| w == "importDay:2026-10-03").map(|(_, r)| *r).expect("the first day's heading");
-        h.request("ui.move", json!({"x": first.center().x, "y": first.bottom() + 40.0}), T);
-        h.request("ui.scroll", json!({"dy": -600.0}), T);
+    // (upstream's Backup to row, #4840, takes room above the grid: the older day is scrolled to, a little at a time, since
+    // the grid is no taller than a row of thumbnails)
+    let in_view = |h: &Headless| {
+        let day = h.app.widgets.iter().find(|(w, _)| w == "importDay:2026-08-03").map(|(_, r)| *r);
+        day.is_some_and(|r| h.app.widget_hits.iter().any(|(w, hit)| w == "importDay:2026-08-03" && hit.interact_rect.contains(r.center())))
+    };
+    let first = h.app.widgets.iter().find(|(w, _)| w == "importDay:2026-10-03").map(|(_, r)| *r).expect("the first day's heading");
+    h.request("ui.move", json!({"x": first.center().x, "y": first.bottom() + 40.0}), T);
+    for _ in 0..30 {
+        if in_view(&h) {
+            break;
+        }
+        h.request("ui.scroll", json!({"dy": -20.0}), T);
         h.settle(SETTLE);
     }
     assert!(has(&h, "importDay:2026-08-03"), "a heading per day");
@@ -276,6 +284,10 @@ fn camera_import_at(size: [f32; 2], tag: &str) {
     shot(&mut h, &format!("camera-{tag}-again.png"));
     let r = h.request("ui.clickWidget", json!({"id": "import:0"}), T);
     assert_eq!(r["ok"], true, "{r}");
+    // (the grid opens where it was left: back up to the first day)
+    h.request("ui.move", json!({"x": first.center().x, "y": first.bottom() + 40.0}), T);
+    h.request("ui.scroll", json!({"dy": 2000.0}), T);
+    h.settle(SETTLE);
     let r = h.request("ui.clickWidget", json!({"id": "importDay:2026-10-03"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);

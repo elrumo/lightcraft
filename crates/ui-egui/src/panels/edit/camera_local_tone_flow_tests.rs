@@ -595,11 +595,11 @@ fn camera_tone_auto_sync_on_and_off_preserve_distinct_selected_profiles_and_unse
             assert_eq!(actual.as_ref(), &wanted, "only the camera-tone field changes on applicable selected targets");
             let changed = index < 2 && before[index] != expected;
             assert_eq!(f.app.session.catalog.photo(*id).unwrap().history.len(), histories[index] + usize::from(changed));
-            if !wanted.profile.camera_local_tone {
-                let stored = actual.to_json();
-                assert!(stored["profile"].get("camera_local_tone").is_none());
-                assert_eq!(DevelopSettings::from_json(&stored).unwrap(), wanted, "persisted Off roundtrips without losing other fields");
-            }
+            // (on is this fork's default: On is the value left out of the settings, Off the one written)
+            let stored = actual.to_json();
+            let written = stored["profile"].get("camera_local_tone").and_then(Value::as_bool);
+            assert_eq!(written, (!wanted.profile.camera_local_tone).then_some(false));
+            assert_eq!(DevelopSettings::from_json(&stored).unwrap(), wanted, "both roundtrip without losing other fields");
         }
         assert_eq!(serde_json::to_value(f.app.session.catalog.photo(f.photos[2]).unwrap()).unwrap(), third);
     }

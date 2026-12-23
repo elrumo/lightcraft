@@ -278,12 +278,13 @@ fn a_single_photo_warning_is_capped_too() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Geometry warnings that read the same are one counted line, whichever unsupported mode each had.
+/// Geometry warnings that read the same are one counted line, whichever unsupported mode each had. (An unknown mode
+/// and Guided: this fork does not warn about Upright Off, which loses nothing.)
 #[test]
 fn upright_lines_that_say_the_same_are_one_counted_line() {
     let (h, dir, text) = import_with(
         "upright-same",
-        &["crs:PerspectiveUpright=\"0\" crs:UprightTransform_1=\"a{i}\"", "crs:PerspectiveUpright=\"5\" crs:UprightTransform_1=\"b{i}\""],
+        &["crs:PerspectiveUpright=\"9\" crs:UprightTransform_1=\"a{i}\"", "crs:PerspectiveUpright=\"5\" crs:UprightTransform_1=\"b{i}\""],
     );
     assert_eq!(h.app.session.catalog.len(), 2, "both photos imported");
     assert!(text.contains("Import warnings (2):"), "{text}");

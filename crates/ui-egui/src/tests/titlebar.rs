@@ -213,7 +213,8 @@ fn shrinking_the_window_moves_the_floating_panel_hit_area_with_it() {
         assert_eq!(r["ok"], true, "{r}");
         play(h);
     };
-    resize(&mut h, 780);
+    // (no narrower: under `COMPACT_BELOW_PT` this fork has the compact layout, without floating panels)
+    resize(&mut h, 920);
     let tools = widget(&h, "panel:right_panel");
     let covered = egui::pos2(tools.left() + 12.0, p.y);
     assert!(tools.left() > p.x && covered.x < 380.0, "Tools should have moved left after resizing: {tools:?}");
