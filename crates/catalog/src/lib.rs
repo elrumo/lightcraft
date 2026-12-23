@@ -456,10 +456,10 @@ fn resolve_grids(settings: &mut Arc<DevelopSettings>, grids: &[Arc<str>], dangli
     if !refers_to_grids(settings) {
         return dangling;
     }
-    Arc::make_mut(settings).visit_seg_masks_mut(&mut |m| {
-        if let Some(i) = m.grid.take() {
-            match (m.data.is_empty(), grids.get(i as usize)) {
-                (true, Some(data)) => m.data = data.clone(),
+    Arc::make_mut(settings).visit_shared_data_mut(&mut |held, grid| {
+        if let Some(i) = grid.take() {
+            match (held.is_empty(), grids.get(i as usize)) {
+                (true, Some(data)) => *held = data.clone(),
                 (true, None) => dangling += 1,
                 (false, _) => {}
             }
@@ -468,10 +468,10 @@ fn resolve_grids(settings: &mut Arc<DevelopSettings>, grids: &[Arc<str>], dangli
     dangling
 }
 
-/// Whether a mask of `settings` refers into a snapshot's shared grid table.
+/// Whether a mask (or a Deblur picture) of `settings` refers into a snapshot's shared grid table.
 fn refers_to_grids(settings: &DevelopSettings) -> bool {
     let mut any = false;
-    settings.visit_seg_masks(&mut |m| any |= m.grid.is_some());
+    settings.visit_shared_data(&mut |_, grid| any |= grid.is_some());
     any
 }
 

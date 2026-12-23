@@ -15,6 +15,7 @@ mod crop_angle;
 mod crop_aspect;
 mod dcp;
 mod dcp_corpus;
+mod deblur;
 mod denoise;
 mod export;
 mod face_models;

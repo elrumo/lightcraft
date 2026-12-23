@@ -229,7 +229,7 @@ fn bitmap_seg(p: &Value, c: &str) -> Result<Option<lightcraft_develop::SegMask>>
 }
 
 /// A `bitmap` as what Tap to Remove stores: the selection cropped to its own box.
-fn bitmap_selection(p: &Value, c: &str) -> Result<Option<lightcraft_develop::segmask::CroppedSelection>> {
+pub(super) fn bitmap_selection(p: &Value, c: &str) -> Result<Option<lightcraft_develop::segmask::CroppedSelection>> {
     let Some((w, h, cov)) = bitmap_param(p, c)? else { return Ok(None) };
     lightcraft_develop::SegMask::from_coverage_cropped(BITMAP_SIDE, w, h, &cov)
         .map(Some)
@@ -404,7 +404,7 @@ pub(super) fn mask_id(p: &Value, active: Option<u32>, c: &str) -> Result<u32> {
     optional_mask_id(p, c)?.or(active).ok_or_else(|| bad(c, "no mask selected (give `id`)"))
 }
 
-fn optional_index(p: &Value, key: &str, c: &str) -> Result<Option<usize>> {
+pub(super) fn optional_index(p: &Value, key: &str, c: &str) -> Result<Option<usize>> {
     p.get(key)
         .filter(|v| !v.is_null())
         .map(|v| {

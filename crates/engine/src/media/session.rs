@@ -1100,6 +1100,16 @@ impl crate::Session {
         Ok(input)
     }
 
+    /// [`Session::plain_source_now`] of the original itself at its own size (Deblur): `None` where it can't be read, also when
+    /// a smart preview would stand in for it.
+    pub(crate) fn plain_original_now(&mut self, id: PhotoId, s: &DevelopSettings) -> Option<(lightcraft_raster::SourcePixels, SourceInfo)> {
+        let p = self.catalog.photo(id)?.clone();
+        let r = self.media.source_ref(&p, SourceLevel::Full).load_source().ok().filter(|r| !r.from_proxy && !r.reduced)?;
+        // (kept, so the call finds it decoded)
+        self.media.insert_source(id, SourceLevel::Full, r);
+        self.plain_source_now(id, s, SourceLevel::Full).ok()
+    }
+
     /// Whether photo `id`'s original can be read whole on this device, for a tool that would read it for a few of its
     /// pixels (AI Remove, Generative Expand): at its decode's peak, 20 bytes a pixel (what the zoom's check counts), within
     /// what an export may take here ([`crate::Session::export_limit`]). Always on a desktop, where memory swaps; on a

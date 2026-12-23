@@ -734,6 +734,7 @@ impl Session {
         self.target_album = None;
         self.active_mask = None;
         self.active_spot = None;
+        self.active_deblur = None;
         self.previous_active = None;
         self.photo_library_return = None;
         self.before.clear();

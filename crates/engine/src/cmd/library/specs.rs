@@ -573,6 +573,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 s.active_mask = None;
                 s.active_spot = None;
+                s.active_deblur = None;
                 Ok(json!({"selected": s.selection.ids.len()}))
             }
         ),

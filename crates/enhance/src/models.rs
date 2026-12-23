@@ -727,6 +727,53 @@ pub const SD15_COREML: ModelSpec = ModelSpec {
     restricted: true,
 };
 
+/// Restormer's single-image defocus weights (Zamir et al., CVPR 2022; L1-trained on DPDD, no generative loss) converted to
+/// Core ML (`tools/coreml/convert_deblur.py` in the native frontend's repository: 512 × 512, fp16, `image` in and `restored`
+/// out): Deblur's "missed focus", which a frontend runs itself, on the GPU and CPU only (with every unit allowed Core ML's
+/// answer is wrong, up to 35 levels of 255; on the GPU it matches the fp32 model). 0.92 s a tile on an M1 Max. It brightens
+/// a tile by a few levels, so its answer needs a tone match. The weights' MIT licence travels with the files on the mirror
+/// (`LICENSE.txt`).
+pub const RESTORMER_DEFOCUS_COREML: ModelSpec = ModelSpec {
+    id: "restormer-defocus-coreml",
+    label: "Restormer defocus (Core ML)",
+    purpose: "Deblur, missed focus: restores a slightly out-of-focus area on this device's graphics processor",
+    files: &[
+        pin("Manifest.json", 617, "1653b990fd2d533e3547def3ee0ba103452bc47248ccd5db3f0a04186b9088f9"),
+        pin("model.mlmodel", 901_411, "af2f0ee695a6ad92fba832e0039c1fe347616732b8380d13ccf51da47d7b77b2"),
+        pin("weight.bin", 52_283_968, "b66f2d95c7b40f5fd38f2d842c533e2681057ed1d1a095539d8cf07ec15ac9b1"),
+    ],
+    mirrors_env: "LIGHTCRAFT_RESTORMER_DEFOCUS_COREML_MIRRORS",
+    default_mirrors: &[],
+    licence: "MIT License",
+    licence_url: "https://github.com/swz30/Restormer/blob/main/LICENSE.md",
+    credit: "Syed Waqas Zamir, Aditya Arora, Salman Khan, Munawar Hayat, Fahad Shahbaz Khan and Ming-Hsuan Yang",
+    home_url: "https://github.com/swz30/Restormer",
+    diffusion: None,
+    restricted: false,
+};
+
+/// MLWNet's RealBlur-J weights, width 32 (Gao et al., CVPR 2024), converted likewise, its box means rewritten to stay in
+/// half precision's range: Deblur's "camera shake", on the GPU and CPU. 0.16 s a tile on an M1 Max, the fp32 model's answer.
+/// The code is MIT with parts of BasicSR (Apache-2.0); both texts travel with the files on the mirror (`LICENSE.txt`).
+pub const MLWNET_REALBLURJ_COREML: ModelSpec = ModelSpec {
+    id: "mlwnet-realblurj-coreml",
+    label: "MLWNet RealBlur-J (Core ML)",
+    purpose: "Deblur, camera shake: restores an area blurred by a small movement on this device's graphics processor",
+    files: &[
+        pin("Manifest.json", 617, "16e9191846afeaaba8b1ad2d925adfe9758a82781780b02790164ce7b011bc59"),
+        pin("model.mlmodel", 1_170_853, "121f8b9e3cef2448e4723fc8a1f473af8b8f1ef2453dab8a89f56710d0ca30b8"),
+        pin("weight.bin", 48_303_360, "fb43b137a1f4e3b93c94cf192732bcbccb6f252743733d5a20fb6d52f5e08098"),
+    ],
+    mirrors_env: "LIGHTCRAFT_MLWNET_REALBLURJ_COREML_MIRRORS",
+    default_mirrors: &[],
+    licence: "MIT License (parts Apache License 2.0)",
+    licence_url: "https://github.com/thqiu0419/MLWNet/blob/master/LICENSE",
+    credit: "Xin Gao, Tianheng Qiu, Xinyu Zhang, Hanlin Bai, Kang Liu, Xuan Huang, Hu Wei, Guoying Zhang and Huaping Liu",
+    home_url: "https://github.com/thqiu0419/MLWNet",
+    diffusion: None,
+    restricted: false,
+};
+
 /// Models the engine downloads but never runs: a frontend runs them (Core ML) and lists them in its open options
 /// (`hostModels`), with where to download them. Elsewhere they are not offered.
 pub const HOST_RUN: &[&str] = &[
@@ -743,6 +790,8 @@ pub const HOST_RUN: &[&str] = &[
     SFACE_COREML.id,
     DMS46_COREML.id,
     SD15_COREML.id,
+    RESTORMER_DEFOCUS_COREML.id,
+    MLWNET_REALBLURJ_COREML.id,
 ];
 
 /// Every enhancement model, for listings (the GPU weights only where there is a GPU to run them: Apple's, as are the
@@ -772,6 +821,8 @@ pub const ALL: &[&ModelSpec] = &[
     &SFACE_COREML,
     &DMS46_COREML,
     &SD15_COREML,
+    &RESTORMER_DEFOCUS_COREML,
+    &MLWNET_REALBLURJ_COREML,
 ];
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub const ALL: &[&ModelSpec] = &[&NOMOS_SPAN_2X, &MIGAN, &LAMA, &DEPTH_SMALL, &DEPTH_BASE, &SURFACE, &SD15, &KANDINSKY, &SDXL];

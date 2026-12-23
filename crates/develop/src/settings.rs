@@ -207,6 +207,11 @@ pub struct DevelopSettings {
     pub orientation: Orientation,
     pub masks: Vec<Mask>,
     pub spots: Vec<Spot>,
+    /// Deblur: areas a model restored detail in, drawn just before the spots; the first [`crate::MAX_DEBLUR`] are read. Pictures
+    /// of this photo, so no copyable group carries them (Copy Settings, presets, sync-settings and Auto Sync leave them).
+    /// Not written while there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::deblur::de_list")]
+    pub deblur: Vec<crate::Deblur>,
     /// Red eye corrections; the first [`MAX_RED_EYES`] render.
     pub red_eye: Vec<RedEye>,
     pub lens_blur: LensBlur,
@@ -267,6 +272,7 @@ impl Default for DevelopSettings {
             orientation: Orientation::Normal,
             masks: Vec::new(),
             spots: Vec::new(),
+            deblur: Vec::new(),
             red_eye: Vec::new(),
             lens_blur: LensBlur::default(),
             relight: Relight::default(),
@@ -2839,6 +2845,35 @@ impl DevelopSettings {
         for mask in &mut self.masks {
             for component in &mut mask.components {
                 visit_shape_mut(&mut component.shape, f);
+            }
+        }
+    }
+}
+
+impl DevelopSettings {
+    /// Calls `f` with every large text a snapshot keeps once however many History steps hold it, and its reference into the
+    /// snapshot's table: the segmentation grids of the masks, and the pictures and shapes of Deblur.
+    pub fn visit_shared_data(&self, f: &mut impl FnMut(&std::sync::Arc<str>, Option<u32>)) {
+        self.visit_seg_masks(&mut |m| f(&m.data, m.grid));
+        for d in &self.deblur {
+            if let Some(m) = &d.shape {
+                f(&m.data, m.grid);
+            }
+            if let Some(p) = &d.fill {
+                f(&p.data, p.grid);
+            }
+        }
+    }
+
+    /// [`DevelopSettings::visit_shared_data`] with mutable access (resolving references into a snapshot's table).
+    pub fn visit_shared_data_mut(&mut self, f: &mut impl FnMut(&mut std::sync::Arc<str>, &mut Option<u32>)) {
+        self.visit_seg_masks_mut(&mut |m| f(&mut m.data, &mut m.grid));
+        for d in &mut self.deblur {
+            if let Some(m) = &mut d.shape {
+                f(&mut m.data, &mut m.grid);
+            }
+            if let Some(p) = &mut d.fill {
+                f(&mut p.data, &mut p.grid);
             }
         }
     }

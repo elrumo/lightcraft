@@ -29,7 +29,7 @@ use lightcraft_raster::{PixelView, Rgb32f};
 use crate::geometry::Frame;
 
 #[inline]
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
+pub(crate) fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     // Zero feather is a hard edge, including when the pixel lies exactly on the radius.
     // Dividing 0 by 0 here would give that pixel a NaN alpha, even at zero opacity.
     if e0 >= e1 {
@@ -46,7 +46,7 @@ const MAX_SPOT_SIZE: f64 = 2.0;
 
 /// A spot's radius in output pixels, `ppl` output pixels to the long edge: at least a pixel (a size that is not a
 /// number too), at most [`MAX_SPOT_SIZE`] long edges.
-fn radius_px(size: f64, ppl: f64) -> f64 {
+pub(crate) fn radius_px(size: f64, ppl: f64) -> f64 {
     let size = if size.is_nan() { 0.0 } else { size.min(MAX_SPOT_SIZE) };
     (size * ppl).max(1.0)
 }
@@ -262,7 +262,7 @@ pub fn pick_source<'a>(
 
 /// Distance from `q` to the stroke through `pts`: to its segments, so that a stroke painted fast
 /// (a finger's samples far apart) heals along its whole length, not in dabs; a lone point is a dab.
-fn dist_to_path(pts: &[(f32, f32)], q: (f32, f32)) -> f32 {
+pub(crate) fn dist_to_path(pts: &[(f32, f32)], q: (f32, f32)) -> f32 {
     let seg = |a: (f32, f32), b: (f32, f32)| {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let len2 = dx * dx + dy * dy;
@@ -1137,6 +1137,8 @@ pub fn erase_input<'a>(src: impl Into<PixelView<'a>>, info: &crate::SourceInfo, 
     area.wb = lightcraft_develop::WhiteBalance::default();
     (area.optics.defringe_purple_amount, area.optics.defringe_green_amount) = (0.0, 0.0);
     area.red_eye.clear();
+    // (nor the lift an HDR render gives the Deblur areas of a photo without HDR data: the picture here is the plain one)
+    area.hdr = lightcraft_develop::Hdr::default();
     // (nor the look a render would put on an earlier fill stored in the plain light: the picture here has none)
     area.profile.id = "lc.color".into();
     area.profile.camera_local_tone = false;
@@ -1206,7 +1208,7 @@ impl EraseInput {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1811,7 +1813,7 @@ mod tests {
     }
 
     /// The user's edits before the retouching stage (white balance, Defringe, red eye): AI Remove's model sees none of them.
-    fn with_light_edits(mut s: DevelopSettings) -> DevelopSettings {
+    pub(crate) fn with_light_edits(mut s: DevelopSettings) -> DevelopSettings {
         s.wb = lightcraft_develop::WhiteBalance { mode: lightcraft_develop::WbMode::Custom, temp: 3400.0, tint: 25.0, ..Default::default() };
         (s.optics.defringe_purple_amount, s.optics.defringe_green_amount) = (12.0, 8.0);
         s.red_eye.push(lightcraft_develop::RedEye {
@@ -1827,7 +1829,7 @@ mod tests {
     }
 
     /// `s` with the Camera Matching profile or not, and the camera's local tone map on or off.
-    fn with_profile(mut s: DevelopSettings, camera: bool, tone: bool) -> DevelopSettings {
+    pub(crate) fn with_profile(mut s: DevelopSettings, camera: bool, tone: bool) -> DevelopSettings {
         s.profile.id = if camera { crate::profiles::CAMERA } else { "lc.color" }.into();
         s.profile.camera_local_tone = tone;
         s
@@ -1835,7 +1837,7 @@ mod tests {
 
     /// A raw's facts with a Camera Matching look (a matrix that mixes the channels and a camera table) and a local tone
     /// map whose gain depends on the colour, so neither is a gain per channel the match along a stroke's edge could undo.
-    fn camera_info() -> crate::SourceInfo {
+    pub(crate) fn camera_info() -> crate::SourceInfo {
         use lightcraft_raw::gaintable::{GainTableMap, SourcePlacement};
         let map = GainTableMap {
             points_v: 1,

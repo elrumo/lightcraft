@@ -8,12 +8,14 @@
 
 pub mod controls;
 pub mod curve_edit;
+pub mod deblur;
 pub mod mask_handles;
 pub mod presets;
 pub mod segmask;
 pub mod settings;
 
 pub use controls::{CONTROLS, ControlSpec, Section, Track};
+pub use deblur::{Deblur, DeblurFill, DeblurKind, MAX_DEBLUR, MAX_DEBLUR_SIDE};
 pub use presets::{AiWork, Preset, SettingsGroup, ai_work, apply_partial, extract_groups};
 pub use segmask::{ChromaMap, DepthMap, ExpandFill, MATERIAL_PLANES, MaterialMap, NormalMap, SegMask, SpotFill, with_grid_interner};
 pub use settings::*;
@@ -136,6 +138,8 @@ impl DevelopSettings {
         self.film.caption = self.film.caption.take().map(|c| c.sane());
         // (a border's style id and colour from a file or another device: bounded)
         self.border.sane();
+        // (Deblur's numbers and pictures from a file or another device: bounded)
+        self.deblur.iter_mut().for_each(Deblur::sane);
         let c = &mut self.curve;
         for p in [&mut c.master, &mut c.red, &mut c.green, &mut c.blue].into_iter().flatten() {
             *p = lightcraft_geom::Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0));
@@ -154,7 +158,15 @@ impl DevelopSettings {
 
     /// Stable 64-bit hash of the settings (FNV-1a over canonical JSON), for preview cache keys.
     pub fn hash64(&self) -> u64 {
-        let s = serde_json::to_string(self).unwrap_or_default();
+        // (a Deblur's picture is megabytes of text: it counts by its digest)
+        let s = if self.deblur.is_empty() {
+            serde_json::to_string(self)
+        } else {
+            let mut d = self.clone();
+            d.deblur.iter_mut().filter_map(|e| e.fill.as_mut()).for_each(|f| f.data = format!("{:016x}", f.digest()).into());
+            serde_json::to_string(&d)
+        };
+        let s = s.unwrap_or_default();
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in s.as_bytes() {
             h ^= *b as u64;

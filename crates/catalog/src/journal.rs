@@ -452,18 +452,18 @@ pub fn write_backup(store: &mut dyn Store, name: &str, catalog: &Catalog) -> std
     write_snapshot_as(store, name, 0, Cow::Borrowed(catalog)).map(|t| t.bytes)
 }
 
-/// The distinct segmentation grids of `catalog`'s photos' settings holders, in first-appearance order, and each
-/// one's position: the snapshot's shared table (issue #2154).
+/// The distinct segmentation grids (and Deblur pictures) of `catalog`'s photos' settings holders, in first-appearance
+/// order, and each one's position: the snapshot's shared table (issue #2154).
 fn shared_grids(catalog: &Catalog) -> (Vec<std::sync::Arc<str>>, HashMap<String, u32>) {
     let mut pool: Vec<std::sync::Arc<str>> = Vec::new();
     let mut index: HashMap<String, u32> = HashMap::new();
     let mut see = |s: &lightcraft_develop::DevelopSettings| {
-        s.visit_seg_masks(&mut |m| {
+        s.visit_shared_data(&mut |data, _| {
             // borrowed lookup: a grid every history step shares is not cloned just to
             // find it already indexed (only a new grid is copied, into pool and table)
-            if !m.data.is_empty() && !index.contains_key(&*m.data) {
-                index.insert(m.data.to_string(), u32::try_from(pool.len()).unwrap_or(u32::MAX));
-                pool.push(m.data.clone());
+            if !data.is_empty() && !index.contains_key(&**data) {
+                index.insert(data.to_string(), u32::try_from(pool.len()).unwrap_or(u32::MAX));
+                pool.push(data.clone());
             }
         });
     };

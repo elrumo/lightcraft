@@ -32,6 +32,7 @@ pub mod config;
 pub mod contact_sheet;
 pub mod crs;
 pub mod crs_masks;
+pub mod deblur;
 pub mod demo;
 pub mod denoise;
 pub mod depth;
@@ -489,6 +490,10 @@ pub struct Session {
     pub vision: vision::Vision,
     /// Selected spot (Remove panel), by index into the active photo's spots.
     pub active_spot: Option<usize>,
+    /// Selected Deblur area, by index into the active photo's.
+    pub active_deblur: Option<usize>,
+    /// The Deblur areas being restored in the background.
+    pub(crate) deblur: deblur::DeblurTasks,
     /// The persistent library this session writes to (`None` = in-memory only).
     pub library: Option<library::Library>,
     /// Identity of current library opening; refreshed only after a successful open.
@@ -733,6 +738,8 @@ impl Session {
             device: hardware::DeviceProfile::detect(),
             vision: vision::Vision::for_device(&hardware::DeviceProfile::detect()),
             active_spot: None,
+            active_deblur: None,
+            deblur: Default::default(),
             library: None,
             library_identity: Arc::new(()),
             xmp: sidecar::XmpPrefs::default(),
@@ -1176,6 +1183,7 @@ impl Session {
         }
         self.active_mask = None;
         self.active_spot = None;
+        self.active_deblur = None;
     }
 
     /// Apply an undo/redo op, first renaming the step's folder and moving the files its renames
@@ -1358,7 +1366,8 @@ impl Session {
         let Some(mut delta) = json_delta(&old_json, &new_json) else { return Vec::new() };
         if let Some(o) = delta.as_object_mut() {
             // (a double exposure's layers are photos of this library drawn over this photo: they stay with it)
-            for k in ["spots", "red_eye", "version", "process", "exposure_layers"] {
+            // (and Deblur's areas hold this photo's own pixels)
+            for k in ["spots", "red_eye", "version", "process", "exposure_layers", "deblur"] {
                 o.remove(k);
             }
             // (an estimated depth, surface or material map is a picture of this photo: each photo has its own, as copies leave them behind)
@@ -1462,6 +1471,12 @@ impl Session {
                 if let (true, Some(t)) = (kept, turn) {
                     lightcraft_pipeline::mask_space::turn(m, t);
                 }
+            }
+        }
+        // (the Deblur areas the edit kept turn with the photo too)
+        if let (Some(t), Some(b)) = (turn, &before) {
+            for d in settings.deblur.iter_mut().filter(|d| b.deblur.contains(d)) {
+                lightcraft_pipeline::mask_space::turn_deblur(d, t);
             }
         }
         let settings = Arc::new(settings);

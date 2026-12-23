@@ -369,7 +369,13 @@ fn scale_profile(base: &Value, patch: &Value, t: f64) -> Option<Value> {
 pub fn apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> DevelopSettings {
     let patch = if (amount - 1.0).abs() < 1e-9 { Cow::Borrowed(partial) } else { Cow::Owned(scale_patch(&s.to_json_full(), partial, amount)) };
     // (a white balance without a scale keeps its old meaning: `DevelopSettings::merged`)
-    s.merged(&patch).unwrap_or_else(|_| s.clone())
+    own_deblur(s.merged(&patch).unwrap_or_else(|_| s.clone()), s)
+}
+
+/// `out` with the Deblur areas of the photo it was made from: they are pictures of that photo, so a partial that names
+/// some (a hand-made preset) neither brings its own nor clears these.
+fn own_deblur(out: DevelopSettings, photo: &DevelopSettings) -> DevelopSettings {
+    DevelopSettings { deblur: photo.deblur.clone(), ..out }
 }
 
 /// Top-level settings keys that hold per-photo pixel repairs: a preset's named repairs compose on
@@ -386,7 +392,7 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
     // At 100 % the preset's own values apply as they are, and `original` is not read. The presets
     // panel calls this for every visible row on every frame, so the scaling base is built below only.
     if (amount - 1.0).abs() < 1e-9 {
-        return current.merged(settings).unwrap_or_else(|_| current.clone());
+        return own_deblur(current.merged(settings).unwrap_or_else(|_| current.clone()), current);
     }
     let cur = current.to_json();
     // every leaf: a group left out while it is the default (Glow, Film...) still scales from its value
@@ -403,7 +409,7 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
         None => Value::Object(Map::new()),
     };
     // `merged` deep-merges: the named settings replace, everything else stays as `current` has it
-    current.merged(&composed).unwrap_or_else(|_| current.clone())
+    own_deblur(current.merged(&composed).unwrap_or_else(|_| current.clone()), current)
 }
 
 /// The leaves of `patch` that apply at `t` (below 100 %), each computed from the same place in

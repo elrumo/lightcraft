@@ -8,7 +8,7 @@
 //! build fetches it itself, keeps it in the site's storage and hands the bytes over
 //! ([`Session::install_eraser`]). Either way the file must be exactly the pinned one.
 
-mod take_back;
+pub(crate) mod take_back;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -111,6 +111,27 @@ impl SpotKey {
 
     fn is(&self, s: &Spot) -> bool {
         s.mode == SpotMode::Remove && s.points == self.points && s.size == self.size && s.shape == self.shape
+    }
+}
+
+impl take_back::Stroke for SpotKey {
+    type Item = Spot;
+    const STEP: &'static str = "Remove";
+
+    fn list(d: &DevelopSettings) -> &Vec<Spot> {
+        &d.spots
+    }
+
+    fn list_mut(d: &mut DevelopSettings) -> &mut Vec<Spot> {
+        &mut d.spots
+    }
+
+    fn active(s: &mut Session) -> &mut Option<usize> {
+        &mut s.active_spot
+    }
+
+    fn waits(&self, spot: &Spot) -> bool {
+        spot.fill.is_none() && self.is(spot)
     }
 }
 

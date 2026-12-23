@@ -33,6 +33,7 @@ pub mod colorops;
 pub mod crystal;
 pub mod cull;
 pub mod curve;
+pub mod deblur;
 pub mod dust;
 pub mod expand;
 pub mod film;
@@ -695,7 +696,8 @@ pub fn plan<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a Dev
     let pre_nr_key = hash_of((
         geo,
         [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
-        format!("{:?}", s.spots),
+        // (with the Deblur areas before them; one element: twelve is the most)
+        (format!("{:?}", s.spots), deblur::key(s)),
         format!("{eyes:?}"),
         // defringe runs in this stage
         format!("{:?}", s.optics),
@@ -827,11 +829,11 @@ pub fn colour_noise<'a>(src: impl Into<PixelView<'a>>, info: &SourceInfo, p: &Pl
     Some(noise)
 }
 
-/// Whether the scene-linear stage needs work only the CPU does (defringe, spot removal, Colorize, a negative's conversion).
+/// Whether the scene-linear stage needs work only the CPU does (defringe, Deblur, spot removal, Colorize, a negative's conversion).
 pub fn lin_needs_cpu(s: &DevelopSettings, info: &SourceInfo) -> bool {
     let o = &s.optics;
     let defringe = s.section_enabled("optics") && (o.defringe_purple_amount > 0.0 || o.defringe_green_amount > 0.0);
-    defringe || !s.spots.is_empty() || local_tone::enabled(info, s) || colorize::active(s) || negative::active(s)
+    defringe || !s.deblur.is_empty() || !s.spots.is_empty() || local_tone::enabled(info, s) || colorize::active(s) || negative::active(s)
 }
 
 /// The white-balanced, defringed, retouched image (before noise reduction): the CPU part of the
@@ -845,6 +847,7 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
 pub fn lin_cpu_around(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, src: Option<PixelView<'_>>) {
     let s = &*p.settings;
     before_spots(img, info, p, p.colorize.as_ref());
+    deblur::apply(img, info, p, p.colorize.as_ref());
     // (an AI fill stored in the plain light is given the per-pixel steps the picture just got, in their order)
     let light = if s.spots.iter().any(|sp| sp.fill.as_ref().is_some_and(|f| f.plain)) {
         spots::FillLight {
@@ -889,7 +892,15 @@ pub(crate) fn around_crop(src: PixelView<'_>, info: &SourceInfo, p: &Plan<'_>, r
         return None;
     }
     let mut img = frame.sample(src, w, h);
-    let part = Plan {
+    let part = part_plan(p, frame, w, h);
+    before_spots(&mut img, info, &part, p.colorize.as_ref());
+    deblur::apply(&mut img, info, &part, p.colorize.as_ref());
+    Some((img, shows))
+}
+
+/// `p` for a `w × h` part of its output, drawn in `frame`: what [`before_spots`] needs of a plan.
+fn part_plan<'a>(p: &'a Plan<'_>, frame: geometry::Frame, w: usize, h: usize) -> Plan<'a> {
+    Plan {
         settings: Cow::Borrowed(&*p.settings),
         frame,
         w,
@@ -910,9 +921,7 @@ pub(crate) fn around_crop(src: PixelView<'_>, info: &SourceInfo, p: &Plan<'_>, r
         origin: [0, 0],
         full_frame: p.full_frame.clone(),
         ..*p
-    };
-    before_spots(&mut img, info, &part, p.colorize.as_ref());
-    Some((img, shows))
+    }
 }
 
 /// What follows noise reduction in the scene-linear stage, in place: Depth Map, Relight, Flash, Lens Blur, Blur, then

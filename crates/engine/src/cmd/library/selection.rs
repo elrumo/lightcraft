@@ -143,6 +143,7 @@ pub(super) fn cull(s: &mut Session, p: &Value, edit: impl FnOnce(&mut Session) -
         select_after_deletion(s, &before);
         s.active_mask = None;
         s.active_spot = None;
+        s.active_deblur = None;
     } else {
         advance_if(s, p);
     }
@@ -174,6 +175,7 @@ pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
     s.selection = Selection::single(vis[next]);
     s.active_mask = None;
     s.active_spot = None;
+    s.active_deblur = None;
     Ok(json!({"active": vis[next].0}))
 }
 

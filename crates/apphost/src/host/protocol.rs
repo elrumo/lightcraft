@@ -145,6 +145,9 @@ pub struct HostState {
     pub active_mask: Option<u32>,
     #[serde(default)]
     pub active_spot: Option<usize>,
+    /// The Deblur tool's selected area.
+    #[serde(default)]
+    pub active_deblur: Option<usize>,
     /// Changes the photo's catalog not on disk yet: the count (0 when everything is saved).
     pub unsaved: usize,
     /// The server sync, for the cloud icon (`None`: a local library, no server):

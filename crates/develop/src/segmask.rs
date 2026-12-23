@@ -171,14 +171,20 @@ pub fn with_grid_interner<T>(map: HashMap<String, u32>, f: impl FnOnce() -> T) -
     })
 }
 
+/// The place of `data` in the grid table of the snapshot being written ([`with_grid_interner`]), when it is in it.
+pub(crate) fn interned(data: &str) -> Option<u32> {
+    if data.is_empty() {
+        return None;
+    }
+    INTERNER.with(|i| i.borrow().as_ref().and_then(|m| m.get(data).copied()))
+}
+
 impl Serialize for SegMask {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         // While a snapshot is being written with a shared grid table, a mask whose exact bytes
         // are in the table refers to it by index instead of repeating the blob (issue #2154).
-        if !self.data.is_empty()
-            && let Some(id) = INTERNER.with(|i| i.borrow().as_ref().and_then(|m| m.get(&*self.data).copied()))
-        {
+        if let Some(id) = interned(&self.data) {
             let len = if self.rect.is_some() { 3 } else { 2 };
             let mut map = serializer.serialize_map(Some(len))?;
             map.serialize_entry("side", &self.side)?;
@@ -209,16 +215,21 @@ pub const MAX_DETAIL: usize = 4;
 /// Deserialize a component's detail patches, keeping at most [`MAX_DETAIL`] (the rest are
 /// skipped without being decoded).
 pub(crate) fn de_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SegMask>, D::Error> {
-    struct Capped;
-    impl<'de> serde::de::Visitor<'de> for Capped {
-        type Value = Vec<SegMask>;
+    de_capped::<D, SegMask, MAX_DETAIL>(d)
+}
+
+/// Deserialize a list, keeping its first `MAX` members (the rest are skipped without being decoded).
+pub(crate) fn de_capped<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>, const MAX: usize>(d: D) -> Result<Vec<T>, D::Error> {
+    struct Capped<T, const MAX: usize>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>, const MAX: usize> serde::de::Visitor<'de> for Capped<T, MAX> {
+        type Value = Vec<T>;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a list of segmentations")
+            f.write_str("a list")
         }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<SegMask>, A::Error> {
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
             let mut out = Vec::new();
-            while out.len() < MAX_DETAIL {
-                match seq.next_element::<SegMask>()? {
+            while out.len() < MAX {
+                match seq.next_element::<T>()? {
                     Some(m) => out.push(m),
                     None => return Ok(out),
                 }
@@ -227,7 +238,7 @@ pub(crate) fn de_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Se
             Ok(out)
         }
     }
-    d.deserialize_seq(Capped)
+    d.deserialize_seq(Capped::<T, MAX>(std::marker::PhantomData))
 }
 
 /// Largest side of a stored [`SpotFill`] (hostile input caps the allocation; the app stores at
@@ -235,6 +246,65 @@ pub(crate) fn de_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Se
 pub const MAX_FILL_SIDE: usize = 1024;
 /// Encoding gamma of [`SpotFill`] pixels.
 const FILL_GAMMA: f32 = 2.2;
+
+/// `w × h` linear pixels as a fill stores them (see [`SpotFill`]): the linear value of code 255 and the codes. `None` for an
+/// empty picture, one with a side over `max`, or pixels that aren't `w × h`.
+pub(crate) fn fill_codes(w: usize, h: usize, max: usize, px: &[[f32; 3]]) -> Option<(f32, Vec<u8>)> {
+    if w == 0 || h == 0 || w > max || h > max || px.len() != w * h {
+        return None;
+    }
+    let scale = px.iter().flatten().copied().filter(|v| v.is_finite()).fold(0.0f32, f32::max).max(1e-6);
+    let code = |v: &f32| (255.0 * (v / scale).clamp(0.0, 1.0).powf(1.0 / FILL_GAMMA)).round() as u8;
+    Some((scale, px.iter().flatten().map(code).collect()))
+}
+
+/// The codes of a fill `w` pixels wide as its `data`: each byte as its difference from the one to its left, deflated, base64.
+pub(crate) fn pack_codes(w: usize, codes: &[u8]) -> std::sync::Arc<str> {
+    let mut q = Vec::with_capacity(codes.len());
+    for row in codes.chunks(w.max(1) * 3) {
+        let mut prev = [0u8; 3];
+        for p in row.chunks(3) {
+            for (code, prev) in p.iter().zip(&mut prev) {
+                q.push(code.wrapping_sub(*prev));
+                *prev = *code;
+            }
+        }
+    }
+    base64_encode(&miniz_oxide::deflate::compress_to_vec(&q, 8)).into()
+}
+
+/// The codes [`pack_codes`] packed; `None` when the data is damaged or claims a side over `max`.
+pub(crate) fn unpack_codes(w: usize, h: usize, max: usize, data: &str) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || w > max || h > max {
+        return None;
+    }
+    let n = w * h * 3;
+    let mut q = miniz_oxide::inflate::decompress_to_vec_with_limit(&base64_decode(data)?, n).ok()?;
+    if q.len() != n {
+        return None;
+    }
+    for row in q.chunks_mut(w * 3) {
+        let mut prev = [0u8; 3];
+        for p in row.chunks_mut(3) {
+            for (code, prev) in p.iter_mut().zip(&mut prev) {
+                *prev = prev.wrapping_add(*code);
+                *code = *prev;
+            }
+        }
+    }
+    Some(q)
+}
+
+/// The linear pixels of a fill's codes; `None` for a scale that isn't one.
+pub(crate) fn linear_of(codes: &[u8], scale: f32) -> Option<Vec<[f32; 3]>> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let lut: [f32; 256] = std::array::from_fn(|c| scale * (c as f32 / 255.0).powf(FILL_GAMMA));
+    let at = |c: u8| lut.get(usize::from(c)).copied().unwrap_or(0.0);
+    let (px, _) = codes.as_chunks::<3>();
+    Some(px.iter().map(|p| p.map(at)).collect())
+}
 
 /// Pixels a model painted for a Remove spot (AI Remove, `lightcraft-erase`), stored with the spot
 /// so rendering never needs the model. `w × h` RGB over the part `rect` of the image (normalized
@@ -265,23 +335,8 @@ pub struct SpotFill {
 impl SpotFill {
     /// From `w × h` linear pixels over `rect`; `None` for an empty or oversized picture.
     pub fn from_linear(w: usize, h: usize, rect: [f64; 4], px: &[[f32; 3]]) -> Option<SpotFill> {
-        if w == 0 || h == 0 || w > MAX_FILL_SIDE || h > MAX_FILL_SIDE || px.len() != w * h {
-            return None;
-        }
-        let scale = px.iter().flatten().copied().filter(|v| v.is_finite()).fold(0.0f32, f32::max).max(1e-6);
-        let mut q = Vec::with_capacity(px.len() * 3);
-        for row in px.chunks(w) {
-            let mut prev = [0u8; 3];
-            for p in row {
-                for (c, v) in p.iter().enumerate() {
-                    let code = (255.0 * (v / scale).clamp(0.0, 1.0).powf(1.0 / FILL_GAMMA)).round() as u8;
-                    q.push(code.wrapping_sub(prev[c]));
-                    prev[c] = code;
-                }
-            }
-        }
-        let data = base64_encode(&miniz_oxide::deflate::compress_to_vec(&q, 8));
-        Some(SpotFill { w: w as u32, h: h as u32, rect, scale, data: data.into(), plain: false })
+        let (scale, codes) = fill_codes(w, h, MAX_FILL_SIDE, px)?;
+        Some(SpotFill { w: w as u32, h: h as u32, rect, scale, data: pack_codes(w, &codes), plain: false })
     }
 
     /// The covered part, normalized; `None` when damaged.
@@ -292,29 +347,7 @@ impl SpotFill {
 
     /// The linear pixels, or `None` when the data is damaged or claims an absurd size.
     pub fn pixels(&self) -> Option<Vec<[f32; 3]>> {
-        let (w, h) = (self.w as usize, self.h as usize);
-        if w == 0 || h == 0 || w > MAX_FILL_SIDE || h > MAX_FILL_SIDE || !self.scale.is_finite() || self.scale <= 0.0 {
-            return None;
-        }
-        let n = w * h * 3;
-        let q = miniz_oxide::inflate::decompress_to_vec_with_limit(&base64_decode(&self.data)?, n).ok()?;
-        if q.len() != n {
-            return None;
-        }
-        let lut: Vec<f32> = (0..=255u8).map(|c| self.scale * (f32::from(c) / 255.0).powf(FILL_GAMMA)).collect();
-        let mut out = Vec::with_capacity(w * h);
-        for row in q.chunks(w * 3) {
-            let mut prev = [0u8; 3];
-            for d in row.chunks(3) {
-                let mut p = [0.0f32; 3];
-                for c in 0..3 {
-                    prev[c] = prev[c].wrapping_add(d.get(c).copied().unwrap_or(0));
-                    p[c] = lut.get(usize::from(prev[c])).copied().unwrap_or(0.0);
-                }
-                out.push(p);
-            }
-        }
-        Some(out)
+        linear_of(&unpack_codes(self.w as usize, self.h as usize, MAX_FILL_SIDE, &self.data)?, self.scale)
     }
 }
 

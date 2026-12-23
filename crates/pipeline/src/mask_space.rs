@@ -3,7 +3,7 @@
 //! [`turn`] follows a quarter turn or flip of the photo (Rotate Left / Right). Gradients, brush
 //! strokes and clicks move point by point; stored AI segmentations are resampled.
 
-use lightcraft_develop::{Mask, MaskShape, SegMask};
+use lightcraft_develop::{Deblur, Mask, MaskShape, SegMask};
 use lightcraft_geom::{Orientation, Point};
 
 use crate::geometry::Frame;
@@ -140,6 +140,24 @@ pub fn turn(m: &mut Mask, turn: Orientation) {
         }
     }
     remap(m, &fwd, &back, delta, true);
+}
+
+/// [`turn`] for a Deblur area: its stroke or shape, and its pixels (moved, not resampled). A picture that can't be read
+/// is dropped.
+pub fn turn_deblur(d: &mut Deblur, turn: Orientation) {
+    if turn == Orientation::Normal {
+        return;
+    }
+    let by = |o: Orientation| {
+        move |p: Point| {
+            let (x, y) = o.map(p.x, p.y, 1.0, 1.0);
+            Point::new(x, y)
+        }
+    };
+    let (fwd, back) = (by(turn), by(turn.inverse()));
+    d.points.iter_mut().for_each(|p| *p = fwd(*p));
+    remap_segs(&mut d.shape, &mut [], &fwd, &back);
+    d.fill = d.fill.as_ref().and_then(|f| f.turned(turn));
 }
 
 /// Move every place `m` stores: `fwd` maps an old point to the new frame, `back` a new point to
@@ -322,6 +340,24 @@ mod tests {
         turn(&mut m, Orientation::Rotate270);
         let MaskShape::Radial { center, angle, .. } = &m.components[0].shape else { panic!() };
         assert!((center.x - p.x).abs() < 1e-9 && (center.y - p.y).abs() < 1e-9 && *angle == 10.0);
+    }
+
+    #[test]
+    fn a_quarter_turn_turns_a_deblur_area_with_its_pixels() {
+        let p = Point::new(0.2, 0.3);
+        let fill =
+            lightcraft_develop::DeblurFill::from_linear(3, 2, [0.1, 0.2, 0.3, 0.4], &[[0.1; 3], [0.2; 3], [0.3; 3], [0.4; 3], [0.5; 3], [0.6; 3]]);
+        let was = Deblur { points: vec![p], shape: Some(seg_at(p)), fill, ..Default::default() };
+        let mut d = was.clone();
+        turn_deblur(&mut d, Orientation::Rotate90);
+        assert!((d.points[0].x - 0.7).abs() < 1e-9 && (d.points[0].y - 0.2).abs() < 1e-9);
+        let c = centre_of(d.shape.as_ref().unwrap());
+        assert!((c.x - 0.7).abs() < 0.04 && (c.y - 0.2).abs() < 0.04, "{c:?}");
+        let f = d.fill.as_ref().unwrap();
+        assert_eq!((f.w, f.h), (2, 3));
+        assert!((f.rect[0] - 0.6).abs() < 1e-9 && (f.rect[1] - 0.1).abs() < 1e-9, "{:?}", f.rect);
+        turn_deblur(&mut d, Orientation::Rotate270);
+        assert_eq!(d.fill.map(|f| f.data), was.fill.map(|f| f.data));
     }
 
     #[test]

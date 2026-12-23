@@ -1338,6 +1338,7 @@ impl Engine {
         self.poll_super_res();
         self.poll_expand();
         self.poll_erase();
+        self.poll_deblur();
         self.poll_merge();
         self.poll_vision();
         self.poll_lightroom();
@@ -1721,6 +1722,16 @@ impl Engine {
         }
     }
 
+    /// Deblur areas restored on a worker (`deblur.add` / `deblur.run` with `wait: false`), as [`Self::poll_erase`].
+    fn poll_deblur(&mut self) {
+        for e in self.session.poll_deblur() {
+            self.events.push(Event::Message { text: e, level: "error".into() }.to_value());
+        }
+        if self.session.deblur_running() > 0 {
+            self.busy = true;
+        }
+    }
+
     fn poll_super_res(&mut self) {
         let Some(outcome) = self.super_res.as_ref().and_then(|p| p.running.poll(&mut self.session)) else { return };
         let Some(p) = self.super_res.take() else { return };
@@ -1896,6 +1907,7 @@ impl Engine {
             interaction: self.session.interaction.as_ref().map(|i| i.label.clone()),
             active_mask: self.session.active_mask,
             active_spot: self.session.active_spot,
+            active_deblur: self.session.active_deblur,
             unsaved: self.session.unsaved().map_or(0, |(n, _)| n),
             sync: crate::sync::summary(&self.session),
             faces: self.faces_scan.clone(),

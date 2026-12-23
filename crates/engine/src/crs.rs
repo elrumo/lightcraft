@@ -853,6 +853,7 @@ pub fn setting_label(path: &str) -> &'static str {
         ("crop.geometry", "Crop"),
         ("masks", "Masks"),
         ("spots", "Remove"),
+        ("deblur", "Deblur"),
     ];
     if let Some((_, label)) = NAMED.iter().find(|(p, _)| *p == path) {
         return label;

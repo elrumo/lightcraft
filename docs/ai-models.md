@@ -147,6 +147,8 @@ settled before LightCraft hosts a mirror.
 | Sky | Sky U²-Net small | MIT / MIT | ~2 MB | training data not stated |
 | Remove (large areas) | MI-GAN | MIT / MIT | 29.5 MB | **in use** (AI Remove, rten; `migan.onnx` from the authors' Hugging Face repo, MIT); separable convs, no FFT; Places2/FFHQ terms unverified |
 | Generative expand, large holes | LaMa (big-lama; fp32 ONNX export `Carve/LaMa-ONNX`) | Apache-2.0 / Apache-2.0 | 208 MB | **in use** (Generative Expand on computers and on phones that may use 2 GB, `crates/erase/src/lama.rs`; `lama_fp32.onnx` at a pinned revision, size and SHA-256; its answers on rten match onnxruntime's to 2e-6, checked 2026-10-13); runs on rten as is (its FFTs are MatMul / Einsum / Cos / Sin), checked 2026-10-12: right on a synthetic hole, 7–11 s per 512 × 512 pass on a busy Apple-silicon CPU (MI-GAN: ~1 s), so desktop only; on a square crop widened back to 3:2 it continued sky, sea, bushes and a film border plausibly but softly, a little cleaner than MI-GAN; Places2 terms unverified |
+| Deblur, missed focus | Restormer, single-image defocus weights (`restormer-defocus-coreml`) | MIT / MIT (the repository's one licence) | 53 MB (Core ML, fp16) | **chosen** (card #998), a native frontend only, on the GPU and CPU: 0.92 s a 512 px tile on an M1 Max, within 0.5 of 255 of fp32; wrong by up to 35 with every compute unit allowed. Trained on DPDD alone with an L1 loss, nothing generative. DPDD's repository is MIT; terms for the images themselves are not stated (below) |
+| Deblur, camera shake | MLWNet, RealBlur-J weights, width 32 (`mlwnet-realblurj-coreml`) | MIT, parts Apache-2.0 / the same (the repository's one licence) | 50 MB (Core ML, fp16) | **chosen** (card #998), likewise: 0.16 s a tile, within 1.0 of 255. The paper and the training options say RealBlur-J alone, from scratch, with a PSNR loss; RealBlur is CC BY 4.0. Its wavelet code says it is modified from `ptwt` (EUPL-1.2), below |
 | Generative expand, new detail | Stable Diffusion 1.5 Inpainting (`stable-diffusion-v1-5/stable-diffusion-inpainting`, the 16-bit diffusers files) | CreativeML OpenRAIL-M (use-based restrictions; not OSI) | 2.1 GB | **in use** (`crates/diffuse/src/sd.rs`, candle; computers with 8 GB, phones with a GPU that may use 4 GB): its text encoder, one UNet step and its VAE match diffusers to 2 × 10⁻³ (checked 2026-10-14); see [generative-expand.md](generative-expand.md) |
 | Generative expand, new detail | Kandinsky 2.2 decoder-inpaint + the prior's image encoder (OpenCLIP ViT-bigG/14) | Apache-2.0 / Apache-2.0 | 9.0 GB | **in use** (`crates/diffuse/src/kandinsky.rs`, re-written from diffusers; computers with 16 GB): conditioned on the photo's own CLIP image embedding, no prompt; image encoder, UNet and MoVQ match diffusers to 5 × 10⁻⁵ (2026-10-14); the only permissively licensed diffusion inpainting model at a size a computer runs |
 | Generative expand, the most detail | SDXL 1.0 Inpainting 0.1 (`diffusers/stable-diffusion-xl-1.0-inpainting-0.1`, 16-bit) | CreativeML Open RAIL++-M (use-based restrictions; not OSI) | 6.9 GB | **in use** (`crates/diffuse/src/sd.rs`, with the added time / text conditioning candle's UNet lacks; computers with a GPU and 16 GB, or 32 GB): its two text encoders, pooled embedding and one UNet step match diffusers to 5 × 10⁻⁴ (checked 2026-10-14) |
@@ -186,6 +188,10 @@ stays out (non-commercial).
   neural auto tone or white balance here; the classical ones stay.
 - **Custom or gated licences:** DINOv3, EdgeSAM (NTU S-Lab), PaliGemma.
 - **ADE20K-trained segmenters** (UperNet, OneFormer…): the dataset is research-only; use SAM 3 prompts instead.
+- **Deblurring, by licence (read 2026-12-22):** CodeFormer (S-Lab 1.0), DeepRFT (Academic Public License) and Stripformer (an
+  MIT text cut to non-commercial use) are non-commercial; DRBNet and IFAN are AGPL-3.
+- **Deblurring, generative (maintainer rule, 2026-12-18: they make up detail the photo never had):** DeblurGAN-v2, GFPGAN,
+  RestoreFormer++, and any other GAN, face prior or diffusion model, whatever its licence.
 
 ## Open questions
 
@@ -195,6 +201,12 @@ stays out (non-commercial).
 - Weights with no stated licence: SCUNet, MobileSAM, U²-Net, SCHP, BiSeNet; and YuNet's WIDER training data.
 - Training-data terms that may restrict redistribution: DIV2K (Real-ESRGAN), Places2 (MI-GAN), MS-Celeb-1M (SFace),
   the Nomos images.
+- Deblur's training data, read at the source 2026-12-22: **RealBlur** (MLWNet) is CC BY 4.0, so commercial use is allowed with credit,
+  which the model's `LICENSE.txt` gives. **DPDD** (Restormer): the authors' repository is MIT, but neither it nor its README
+  says that the licence covers the images, and the project page offered its files for "reasonable academic fair use". Not
+  forbidden, not clearly allowed; the maintainer read this and had both models put on the mirror (2026-12-22). MLWNet's `wavelet_block.py` is
+  "modified from ptwt", which is EUPL-1.2 (copyleft), though MLWNet publishes it as MIT; none of that source is in our
+  repositories, but the converted network computes the same thing.
 - Not verified: SigLIP 2 loading in candle 0.9.2, whether `kitoken` (SentencePiece) is pure Rust, Burn's dependency
   tree, MediaPipe `.task` contents, DA3's architecture.
 - Face recognition is biometric data (GDPR Art. 9, Illinois BIPA; not verified here, not legal advice): keep it off by

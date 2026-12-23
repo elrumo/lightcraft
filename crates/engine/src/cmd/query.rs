@@ -411,6 +411,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "visiblePhotos": photos,
                 "activeMask": s.active_mask,
                 "activeSpot": s.active_spot,
+                "activeDeblur": s.active_deblur,
                 "undo": s.undo.last().map(|u| u.label.clone()),
                 "redo": s.redo.last().map(|u| u.label.clone()),
                 "clipboard": s.clipboard.is_some(),

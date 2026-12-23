@@ -118,6 +118,41 @@ fn snapshot_deduplicates_shared_grid() {
     }
 }
 
+/// A Deblur's picture and shape are kept once too, and come back inline.
+#[test]
+fn snapshot_deduplicates_a_deblur_picture() {
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    c.apply(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 60, 40, "2026-01-01")) })
+        .unwrap();
+    let px: Vec<[f32; 3]> = (0..64).map(|i| [i as f32 / 64.0, 0.3, 0.1]).collect();
+    let area = lightcraft_develop::Deblur {
+        shape: Some(SegMask::from_logits(16, &[0.5f32; 256])),
+        fill: lightcraft_develop::DeblurFill::from_linear(8, 8, [0.1, 0.1, 0.3, 0.4], &px),
+        ..Default::default()
+    };
+    for i in 0..5u32 {
+        let mut s = DevelopSettings { deblur: vec![area.clone()], ..Default::default() };
+        s.light.exposure = f64::from(i) * 0.1;
+        let settings = Arc::new(s);
+        c.apply(Op::SetDevelop { id, settings: settings.clone(), label: "Exposure".into(), edited: None }).unwrap();
+        c.apply(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings, at: None } }).unwrap();
+    }
+    let m = MemStore::new();
+    let (mut j, _, _) = open(&m);
+    j.snapshot(&c).unwrap();
+    drop(j);
+    let snap = m.get(SNAPSHOT).unwrap();
+    let body = std::str::from_utf8(&snap).unwrap();
+    for blob in [&area.fill.as_ref().unwrap().data, &area.shape.as_ref().unwrap().data] {
+        assert_eq!(body.match_indices(&**blob).count(), 1);
+    }
+    let (_, loaded, report) = open(&m);
+    assert_eq!(report.repaired.len(), 0);
+    let p = loaded.photo(id).unwrap();
+    assert!(p.history.len() == 5 && p.history.iter().all(|h| h.settings.deblur == [area.clone()]));
+}
+
 /// A catalog written before the shared table (grids inline everywhere, format v9) loads as it
 /// was and its upgrade rewrite deduplicates.
 #[test]
