@@ -658,6 +658,7 @@ fn the_state_says_when_photos_are_marked_sensitive() {
     let state = |h: &Host, id: u64| h.call(&req(id, "host.state", json!({})), Duration::from_secs(30))["result"].clone();
     let before = state(&h, 1);
     assert!(before["sensitiveRev"].as_u64().is_some(), "{before}");
+    assert!(before["peopleRev"].as_u64().is_some(), "the people's revision is in the state too: {before}");
     h.call(&req(2, "engine.execute", json!({"command": "photo.rate", "params": {"rating": 3}})), Duration::from_secs(30));
     assert_eq!(state(&h, 3)["sensitiveRev"], before["sensitiveRev"], "a rating leaves the flags alone");
     let rows = h.call(&req(4, "engine.execute", json!({"command": "catalog.query", "params": {"limit": 1}})), Duration::from_secs(30));

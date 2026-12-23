@@ -45,7 +45,7 @@ enforces it, and refuses `filmcraft-codecs` and `symphonia` (MPL-2.0)). The H.26
   thumbnails have keys of their own, so one the engine drew before is not shown again. A frontend that steadies a clip
   draws its thumbnail with the steadying's zoom and move at the frame's time, from the camera's motion it measured; when
   that measurement comes after the thumbnail was drawn (the settings unchanged), `render.redrawThumb` (the engine host)
-  draws it again.
+  draws it again, and those of the clip's virtual copies, which show the same file.
 - **Server libraries.** A library folder of phone clips is scanned like photos (`import::EXTENSIONS` now lists `mp4`,
   `m4v`, `mov`): `folders.rs` describes a clip from its header in place, builds its smart and mini previews from the poster,
   and serves the original with Range.
@@ -54,7 +54,9 @@ enforces it, and refuses `filmcraft-codecs` and `symphonia` (MPL-2.0)). The H.26
   `video.frame {id?, time?, maxEdge?, path?}` (the picture at `time`, else the poster, and the `time` it is at; PNG base64, or written to `path`).
   Both read the file in place, so they need the file on this computer. Develop settings are not applied to them yet.
   `video.source {id?}` says where a system player can play the clip from (`path`, or `remote` for a synced clip whose
-  original `sync.downloadOriginals` has yet to bring), and `catalog.query` photos carry `duration`.
+  original `sync.downloadOriginals` has yet to bring), and `catalog.query` photos carry `duration`. `video.stream {id?}` gives a
+  synced clip's `url` on the sync server and the `authorization` header to send with it: a frontend's system player plays
+  the original from there as it comes (the server answers byte ranges), with no wait for the whole download.
 - **Never crash.** Every call into FilmCraft runs under `catch_unwind`; sizes read from the file are capped before they
   allocate (picture size, sample size, how far a seek may decode); damaged clips are errors the import reports like any
   unreadable file. Tests cut files at every eighth and overwrite their middle.
@@ -107,8 +109,9 @@ too: they show on its poster frame like on a photo and are applied to every pict
   own, put on a grid of the clip's rate or the frame rate it was given (`video_export::output_time`): a picture that lands where
   the last one did is dropped, a gap holds the last one longer, and one rounded onto the line at the very end is dropped (it would
   make the clip longer). No picture is made between two (`smooth`) and none is blurred
-  (`motion_blur`): those are a frontend's, as steadying and temporal noise reduction are (the answer's `notApplied` names
-  those two when set). The sound is left out at volume 0 or at another speed, and copied as recorded at any
+  (`motion_blur`): those are a frontend's, as steadying and temporal noise reduction are, and the answer's `notApplied`
+  names them too when set (`motionBlur`, and `smooth` while the clip is slowed: at its own speed or faster there is nothing
+  to make). The sound is left out at volume 0 or at another speed, and copied as recorded at any
   other volume (it is not decoded, so this encoder can neither retime nor level it; a frontend's writer can).
 
 A native (non-Rust) frontend does not have to call `video.export` for every clip. The edit (trim, poster frame, develop
@@ -516,6 +519,9 @@ Photo movies) have not been tried.
 | Date | Change |
 |---|---|
 | 2026-12-22 | A frontend's decoder (`files::set_host_clip_decoder`): clips only the system reads (4:2:2 HEVC, ProRes, 10-bit and interlaced H.264) get pictures, previews and the export; `video.info` names the format (`format`), and so does every refusal. |
+| 2026-12-20 | `video.stream`: where a native frontend's player streams a synced clip's original from the sync server. |
+| 2026-12-10 | `notApplied` also names `motionBlur` and a slowed clip's `smooth`. |
+| 2026-12-10 | `render.redrawThumb` draws a clip's virtual copies' thumbnails again too. |
 | 2026-12-10 | `video.info` and `video.export` name the clip's edits the export leaves out (`notApplied`: `stabilize`, `denoise`); a native frontend's steadied clip thumbnail is drawn again with `render.redrawThumb` once its motion is measured. |
 | 2026-12-09 | The export and `video.frame {edits}` draw a clip's own film kinds by each picture's time, as the app does. |
 | 2026-12-09 | `video.setStabilize` and `video.setDenoise` (`VideoEdit.stabilize`, `VideoEdit.denoise`: a native frontend steadies a clip and filters its noise over time). |

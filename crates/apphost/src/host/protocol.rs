@@ -132,6 +132,11 @@ pub struct HostState {
     /// photos again when this moves, for their `sensitive` flag.
     #[serde(default)]
     pub sensitive_rev: u64,
+    /// Changes whenever the people found in the photos may have (the sync server listed others, this device's finder added
+    /// faces). It is no catalog change, so `catalogRevision` stays: a People view reads `people.list` again when this moves
+    /// (the people somebody named are in the catalog, and move its revision).
+    #[serde(default)]
+    pub people_rev: u64,
     /// The photo the loupe and the edit tools work on.
     pub active: Option<PhotoId>,
     pub selection_count: usize,

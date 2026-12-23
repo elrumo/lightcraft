@@ -452,13 +452,16 @@ impl crate::Session {
     }
 
     /// Draw `id`'s thumbnails again although its settings didn't change: what a frontend draws into them did (a native
-    /// frontend's steadied clip, once it has measured the camera's motion). Its cached thumbnails go, memory and disk, and a
-    /// host asks for them again (`MediaCache::note_rebuilt`).
+    /// frontend's steadied clip, once it has measured the camera's motion). So are those of every photo of its file (its
+    /// virtual copies, or the photo it copies): what the frontend measured is the file's. Their cached thumbnails go, memory
+    /// and disk, and a host asks for them again (`MediaCache::note_rebuilt`).
     pub fn redraw_thumbnails(&mut self, id: PhotoId) {
-        if let Some(p) = self.catalog.photo(id).cloned() {
+        let Some(source) = self.catalog.photo(id).map(|p| p.source.clone()) else { return };
+        let same: Vec<_> = self.catalog.photos().filter(|p| p.source == source).cloned().collect();
+        for p in same {
             self.forget_renders(&p);
+            self.media.note_rebuilt(p.id);
         }
-        self.media.note_rebuilt(id);
     }
 
     /// How a face tile of `p` can come from its embedded preview ([`crate::face_tiles`]): only an

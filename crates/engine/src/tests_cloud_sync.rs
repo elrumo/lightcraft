@@ -87,6 +87,7 @@ mod queue_file;
 mod release;
 mod shader_effects;
 mod sign_out;
+mod stream;
 mod tracks;
 mod trips;
 
@@ -924,12 +925,16 @@ fn the_open_photo_downloads_its_original_after_its_smart_preview() {
         .collect();
     assert_eq!(asked, [format!("smart/{key}")], "the smart preview alone first");
     assert_eq!(b.original_status(ids[0]).unwrap()["state"], "loading", "the photo screen's pill");
+    // any photo's is in photo.inspect, which an export that waits for originals reads (HB-1022)
+    let inspected = |s: &mut Session, id: PhotoId| s.execute("photo.inspect", &json!({"id": id.0})).unwrap()["originalStatus"].clone();
+    assert_eq!(inspected(&mut b, ids[0])["state"], "loading");
     for t in tasks {
         let d = f.handle(&t);
         b.sync_done(d);
     }
     sync(&mut b, &mut f);
     assert!(here(&b, ids[0]), "{:?}", b.catalog.photo(ids[0]).unwrap().source);
+    assert_eq!(inspected(&mut b, ids[0]), json!({"state": "original"}));
     assert!(f.requests.iter().any(|r| r == &format!("GET /api/blobs/original/{key}")), "{:?}", f.requests);
     assert!(is_remote(b.catalog.photo(ids[1]).unwrap()), "only the open photo's");
     assert!(b.sync_state().unwrap().outbox.is_empty(), "the relink stays on this device");
@@ -2735,10 +2740,12 @@ fn the_servers_work_is_reported_and_an_older_server_says_so() {
         scan: Some(proto::Scan { scanning: true, phase: "reading".into(), done: 120, todo: 4000, files: 4120, ..Default::default() }),
         previews: proto::Progress { done: 3, total: 40, eta_secs: Some(90) },
         search: Some(proto::Progress { done: 10, total: 10, eta_secs: None }),
+        moved: vec!["faces".into()],
         ..Default::default()
     };
     a.sync_fetch_activity_with(&mut |t| f.handle(t));
     let r = a.execute("sync.activity", &json!({})).unwrap();
+    assert_eq!((&r["server"]["moved"], r["serverAgeSecs"].is_u64()), (&json!(["faces"]), true), "which of it a device does (HB-1024): {r}");
     assert_eq!(r["server"]["scan"]["phase"], "reading", "{r}");
     assert_eq!((&r["server"]["scan"]["done"], &r["server"]["scan"]["todo"]), (&json!(120), &json!(4000)), "{r}");
     assert_eq!(

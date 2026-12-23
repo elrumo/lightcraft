@@ -1566,6 +1566,14 @@ impl Session {
         Some(RenderTarget { url: st.url("/api/render"), token: st.config.token.clone(), hash: blob_key(p)? })
     }
 
+    /// Where a system player can stream `p`'s original from the sync server (`GET` with a `Range`, which the server answers):
+    /// `url` is the file, `token` goes in `Authorization: Bearer`. `None` when this device isn't signed in or `p` has no hash.
+    pub fn sync_stream_target(&self, p: &Photo) -> Option<RenderTarget> {
+        let st = self.sync.as_ref().filter(|st| !st.config.token.is_empty())?;
+        let hash = blob_key(p)?;
+        Some(RenderTarget { url: st.url(&format!("/api/blobs/original/{hash}")), token: st.config.token.clone(), hash })
+    }
+
     /// Queue an op this device applied for the server (`inverse` as [`Catalog::apply`] returned).
     /// Recorded while signed out too: signing in again sends them.
     pub(crate) fn sync_record(&mut self, op: &Op, inverse: &Op) {

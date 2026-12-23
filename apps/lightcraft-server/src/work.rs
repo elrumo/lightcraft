@@ -113,7 +113,7 @@ impl Work {
     }
 
     /// The work `user` left to their devices, by name.
-    fn moved_names(&self, user: &str) -> Vec<String> {
+    pub(crate) fn moved_names(&self, user: &str) -> Vec<String> {
         self.read(user).0
     }
 

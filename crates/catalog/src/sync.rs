@@ -1724,6 +1724,10 @@ pub mod proto {
         /// What the user's *other* devices are working on, as they last said (`POST /api/presence` `work`): only the
         /// devices that said something in the last few seconds and have work running. Empty from a server from before.
         pub devices: Vec<DeviceActivity>,
+        /// The parts the user left to their own devices (`search`, `text`, `faces`, `sensitive`, `previews`, as in
+        /// `POST /api/work/settings`): the counts above are the server's, but a device does the work, also while none is
+        /// awake to say so in `devices`. Empty from a server from before.
+        pub moved: Vec<String>,
     }
 
     /// The most pieces of work one device reports at once ([`DeviceWork`]); the rest are left out.
@@ -1826,7 +1830,7 @@ mod device_work_tests {
     #[test]
     fn an_answer_from_a_server_from_before_has_no_devices_and_a_newer_one_is_read() {
         let old: Activity = serde_json::from_str(r#"{"previews": {"done": 1, "total": 2}}"#).unwrap();
-        assert!(old.devices.is_empty());
+        assert!(old.devices.is_empty() && old.moved.is_empty());
         let new: Activity = serde_json::from_str(
             r#"{"devices": [{"device": 7, "name": "Mac", "platform": "macos", "ageSecs": 3, "someday": 1,
                 "work": [{"kind": "export", "label": "Exporting", "done": 3, "total": 9, "unit": "count", "ageMs": 4000, "later": true}]}]}"#,

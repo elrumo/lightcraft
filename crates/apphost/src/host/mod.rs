@@ -1900,6 +1900,7 @@ impl Engine {
             presets_generation: presets_generation(&self.session),
             shader_effects_generation: self.session.shader_effects_generation(),
             sensitive_rev: self.session.vision.sensitive_rev(),
+            people_rev: self.session.vision.found_people_rev(),
             active: self.session.active(),
             selection_count: self.session.selection.ids.len(),
             undo: self.session.undo.last().map(|u| u.label.clone()),

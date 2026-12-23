@@ -509,7 +509,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(mattes.map_or_else(|| json!({"depth": null, "mattes": []}), |m| mattes_json(&m)))
             }
         ),
-        cmd!(query "photo.inspect", "Inspect Photo", [], None, "{id?}", always, |s, p| {
+        cmd!(query "photo.inspect", "Inspect Photo", [], None, "{id?} → the photo's record, with its `albums`, `history`, `stack` and, for a photo of a synced library whose file is not this device's own, `originalStatus` {state: original|loading|preview|onRequest, progress?: 0..1 of its bytes} (where its original stands, for an export that waits for it)", always, |s, p| {
             let id = photo_arg(s, p, "photo.inspect")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("photo.inspect", "no such photo"))?;
             let mut v = serde_json::to_value(ph.as_ref()).unwrap_or_default();
@@ -522,6 +522,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "position": st.position(id),
                     "collapsed": st.collapsed,
                 });
+            }
+            if let Some(o) = s.original_status(id) {
+                v["originalStatus"] = o;
             }
             Ok(v)
         }),

@@ -170,11 +170,23 @@ mod tests {
         // (cached: shown again without asking)
         assert!(red(s.thumb_job(id, 128).unwrap()));
         assert_eq!(asked.lock().unwrap().len(), 1);
+        // a virtual copy with edits of its own: a thumbnail of its own
+        let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+        s.execute("library.select", &json!({"ids": [copy.0]})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.contrast", "value": 35.0})).unwrap();
+        assert!(red(s.thumb_job(copy, 128).unwrap()));
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        s.media.take_rebuilt();
         // drawn again when the frontend's picture changed with nothing in the settings (a steadied clip measured): not
-        // the cached one (HB-809)
+        // the cached one, and the copy's too, which shows the same file (HB-809)
         s.redraw_thumbnails(id);
+        let mut again = s.media.take_rebuilt();
+        again.sort();
+        assert_eq!(again, [id, copy], "a host draws both again");
         assert!(red(s.thumb_job(id, 128).unwrap()));
-        assert_eq!(asked.lock().unwrap().len(), 2, "asked again, not taken from the cache");
+        assert!(red(s.thumb_job(copy, 128).unwrap()));
+        assert_eq!(asked.lock().unwrap().len(), 4, "both asked again, not taken from the cache");
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
 
         // a frontend that declines leaves the thumbnail to this engine
         declines.store(true, std::sync::atomic::Ordering::Relaxed);

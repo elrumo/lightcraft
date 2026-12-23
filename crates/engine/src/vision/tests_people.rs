@@ -240,6 +240,27 @@ fn a_person_the_server_listed_is_found_by_any_of_their_faces_too() {
     assert!(named_faces(&thin, "Ada") >= 1);
 }
 
+// The people a server lists, and the faces this device finds, are no catalog change: a frontend that sees only the host's
+// state would keep the People page as it was when it opened (empty, on a phone the server had not answered yet)
+#[test]
+fn the_people_s_revision_moves_when_the_server_answers_and_when_faces_are_found_here() {
+    let mut here = demo();
+    let before = here.vision.found_people_rev();
+    scanned(&mut here);
+    assert!(here.vision.faces_found() > 0);
+    assert_ne!(here.vision.found_people_rev(), before, "faces found on this device");
+    let clusters = here.people_clusters(false).unwrap();
+    let person = clusters.iter().find(|c| c.members.len() > 1).expect("a person with several faces").clone();
+
+    let mut thin = Session::with_demo();
+    thin.vision.remote.set_status(Some(json!({"available": true, "faces": {"enabled": true}})));
+    let (before, catalog) = (thin.vision.found_people_rev(), thin.catalog.revision);
+    let members = person.members.iter().map(|m| server_member(&here, m)).collect();
+    server_says(&mut thin, &person.id, members);
+    assert_ne!(thin.vision.found_people_rev(), before, "the server's answer");
+    assert_eq!(thin.catalog.revision, catalog, "and it is no catalog change");
+}
+
 #[test]
 fn the_server_s_people_stay_while_the_server_can_t_be_reached() {
     let mut s = demo();

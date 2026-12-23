@@ -533,6 +533,12 @@ fn the_export_and_video_info_name_the_edits_the_export_leaves_out() {
         assert!(t0.elapsed() < std::time::Duration::from_secs(60), "the export never ended");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    // a frontend's frame interpolation: motion blur, and smooth slow motion only when the clip is slowed
+    s.execute("video.setFrameRate", &json!({"id": clip.0, "motionBlur": true})).unwrap();
+    s.execute("video.setSpeed", &json!({"id": clip.0, "smooth": true})).unwrap();
+    assert_eq!(info(&mut s), json!(["stabilize", "denoise", "motionBlur"]), "at its own speed nothing is smoothed");
+    s.execute("video.setSpeed", &json!({"id": clip.0, "speed": 0.5})).unwrap();
+    assert_eq!(info(&mut s), json!(["stabilize", "denoise", "motionBlur", "smooth"]));
 }
 
 #[test]

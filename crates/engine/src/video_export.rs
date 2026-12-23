@@ -56,12 +56,22 @@ impl Quality {
 
 #[cfg(not(target_arch = "wasm32"))]
 /// The clip's edits this engine's export leaves out, by their `video.source` names: steadying (`stabilize`) and temporal noise
-/// reduction (`denoise`) need the camera's motion measured (image registration from each picture to the one before), which a native
-/// frontend does with its own and this engine doesn't. `video.info` and `video.export` name them, so a clip written here isn't taken
-/// for the one that plays steadied there.
+/// reduction (`denoise`) need the camera's motion measured (image registration from each picture to the one before), and motion blur
+/// (`motionBlur`) and smooth slow motion (`smooth`, pictures made between a slowed clip's) a frontend's frame interpolation, which a
+/// native frontend does with its own and this engine doesn't (its slowed clip holds each picture). `video.info` and `video.export`
+/// name them, so a clip written here isn't taken for the one that plays steadied or smoothed there.
 pub fn not_applied(edit: &lightcraft_develop::VideoEdit) -> Vec<&'static str> {
     let set = |v: Option<f64>| v.is_some_and(|v| v.is_finite() && v > 0.0);
-    [("stabilize", edit.stabilize), ("denoise", edit.denoise)].into_iter().filter(|(_, v)| set(*v)).map(|(name, _)| name).collect()
+    [
+        ("stabilize", set(edit.stabilize)),
+        ("denoise", set(edit.denoise)),
+        ("motionBlur", edit.motion_blur),
+        // (a clip played at its speed or faster has no pictures to make)
+        ("smooth", edit.smooth && edit.rate() < 1.0),
+    ]
+    .into_iter()
+    .filter_map(|(name, on)| on.then_some(name))
+    .collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
