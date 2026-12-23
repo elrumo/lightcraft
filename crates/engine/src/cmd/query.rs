@@ -945,7 +945,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Preset Groups",
             [],
             None,
-            "{details?: bool} — the preset groups in the order the Presets panel shows them → [name], or with details [{name, hidden (`preset.hideGroup`), builtin (holds built-in or server presets: can't be renamed), user (holds the user's presets)}]",
+            "{details?: bool} — the preset groups in the order the Presets panel shows them → [name], or with details [{name, hidden (`preset.hideGroup`), builtin (holds built-in or server presets: can't be renamed), user (holds the user's presets), favorite (starred, `preset.favoriteGroup`)}]",
             always,
             |s, p| {
                 let groups = s.preset_groups();
@@ -963,7 +963,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         .iter()
                         .map(|g| {
                             let (builtin, user) = kinds.get(g.as_str()).copied().unwrap_or_default();
-                            json!({"name": g, "hidden": s.hidden_presets.groups.contains(g) && !s.is_pack_group(g), "builtin": builtin, "user": user})
+                            json!({"name": g, "hidden": s.hidden_presets.groups.contains(g) && !s.is_pack_group(g), "builtin": builtin, "user": user, "favorite": s.presets.favorite_groups().contains(g)})
                         })
                         .collect(),
                 ))
