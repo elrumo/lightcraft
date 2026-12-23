@@ -1013,6 +1013,28 @@ fn mask_handles_grab_and_drag() {
     assert_eq!(s.execute("mask.grab", &json!({"at": [0.02, 0.02], "reach": 0.01})).unwrap(), json!(null));
 }
 
+/// Handle 6 draws a radial anew: centred where the drag began, or from corner to corner; its feather stays.
+#[test]
+fn a_drag_draws_a_radial_mask() {
+    let mut s = Session::with_demo();
+    s.execute("mask.add", &json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.2, "ry": 0.1})).unwrap();
+    let shape = |s: &mut Session| serde_json::to_value(&s.develop_of(s.active().unwrap()).unwrap().masks[0].components[0].shape).unwrap();
+    let start = shape(&mut s);
+    let long = s.execute("mask.handles", &json!({})).unwrap()["long"].clone();
+    let (lx, ly) = (long[0].as_f64().unwrap(), long[1].as_f64().unwrap());
+    let drag = |s: &mut Session, alt: bool| {
+        let to = [0.3 + 0.2 * lx, 0.4 + 0.1 * ly];
+        s.execute("mask.drag", &json!({"component": 0, "handle": 6, "shape": start, "from": [0.3, 0.4], "to": to, "alt": alt})).unwrap();
+        let d = shape(s);
+        let n = |v: &serde_json::Value| v.as_f64().unwrap();
+        assert_eq!(d["feather"], start["feather"], "{d}");
+        [n(&d["center"]["x"]), n(&d["center"]["y"]), n(&d["rx"]), n(&d["ry"])]
+    };
+    let near = |a: [f64; 4], b: [f64; 4]| assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9), "{a:?} against {b:?}");
+    near(drag(&mut s, false), [0.3, 0.4, 0.2, 0.1]);
+    near(drag(&mut s, true), [0.3 + 0.1 * lx, 0.4 + 0.05 * ly, 0.1, 0.05]);
+}
+
 /// A mask's own controls: Refine Edges, and a luminance range's bounds kept in order.
 #[test]
 fn mask_shape_controls_list_and_set() {

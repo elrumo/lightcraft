@@ -816,7 +816,7 @@ pub(crate) fn gradient_tool(tool: &str) -> Option<(&str, Option<&str>)> {
 fn moved_shape(shape: &MaskShape, handle: u8, from: Point, at: Point, map: &CanvasMap, alt: bool, shift: bool) -> MaskShape {
     match (shape, handle) {
         (MaskShape::Radial { angle, feather, invert, .. }, 6) => {
-            let (center, rx, ry) = drawn_radial(from, at, map, alt, shift);
+            let (center, rx, ry) = mask_handles::drawn_radial(from, at, frame_long_norm(map), alt, shift);
             MaskShape::Radial { center, rx, ry, angle: *angle, feather: *feather, invert: *invert }
         }
         (MaskShape::Linear { .. }, 7) => {
@@ -1572,7 +1572,7 @@ fn photo_press(ui: &egui::Ui, resp: &egui::Response) -> Option<egui::Pos2> {
 
 /// The Linear or Radial Gradient tool, picked and not drawn yet (#2311): over the photo the pointer
 /// is a crosshair, and a drag makes the gradient once the pointer has moved, as [`drawn_linear`] and
-/// [`drawn_radial`] place it, with ⇧ and ⌥ / Alt as in Lightroom Classic. The rest of the drag goes
+/// [`mask_handles::drawn_radial`] place it, with ⇧ and ⌥ / Alt as in Lightroom Classic. The rest of the drag goes
 /// on drawing it, all one undo step, and the tool is put down. `op` makes it a component of the
 /// selected mask. A drag that begins outside `clip` (side by side, on the Before pane) draws nothing.
 /// For the keyboard, a stand-in at the photo's centre: Return places the gradient where `mask.add`
@@ -1660,7 +1660,7 @@ fn draw_gradient(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Respon
         params.insert("end".into(), json!([end.x, end.y]));
         7
     } else {
-        let (center, rx, ry) = drawn_radial(a, b, map, alt, shift);
+        let (center, rx, ry) = mask_handles::drawn_radial(a, b, frame_long_norm(map), alt, shift);
         params.insert("center".into(), json!([center.x, center.y]));
         params.insert("rx".into(), json!(rx));
         params.insert("ry".into(), json!(ry));
@@ -1701,24 +1701,6 @@ fn drawn_linear(a: Point, b: Point, map: &CanvasMap, alt: bool, shift: bool) -> 
     }
     let start = if alt { Point::new(2.0 * a.x - end.x, 2.0 * a.y - end.y) } else { a };
     (start, end)
-}
-
-/// The centre and radii (long-edge units, at least 0.01) of an upright ellipse drawn from `a`, where
-/// the drag began, to the pointer `b`, as Lightroom Classic draws one: centred on `a` with a corner of
-/// its bounding box at `b`. ⌥ / Alt puts `a` and `b` at opposite corners instead, and ⇧ makes it a
-/// circle.
-fn drawn_radial(a: Point, b: Point, map: &CanvasMap, alt: bool, shift: bool) -> (Point, f64, f64) {
-    let l = frame_long_norm(map);
-    let (mut dx, mut dy) = ((b.x - a.x) / l.0, (b.y - a.y) / l.1);
-    if shift {
-        let side = dx.abs().max(dy.abs());
-        (dx, dy) = (side.copysign(dx), side.copysign(dy));
-    }
-    if alt {
-        (Point::new(a.x + dx / 2.0 * l.0, a.y + dy / 2.0 * l.1), (dx / 2.0).abs().max(0.01), (dy / 2.0).abs().max(0.01))
-    } else {
-        (a, dx.abs().max(0.01), dy.abs().max(0.01))
-    }
 }
 
 /// A mask handle's name for screen readers: `handle` 0 is the component's pin, 1..5 a radial

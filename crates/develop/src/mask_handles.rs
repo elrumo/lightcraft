@@ -90,8 +90,26 @@ pub fn body_contains(shape: &MaskShape, at: Point, long: (f64, f64)) -> bool {
     x * x + y * y <= 1.0
 }
 
+/// The centre and radii (long-edge units, at least 0.01) of an upright ellipse drawn from `a`, where
+/// the drag began, to the pointer `b`, as Lightroom Classic draws one: centred on `a` with a corner of
+/// its bounding box at `b`. `corners` puts `a` and `b` at opposite corners instead, and `circle` makes
+/// it a circle.
+pub fn drawn_radial(a: Point, b: Point, long: (f64, f64), corners: bool, circle: bool) -> (Point, f64, f64) {
+    let (mut dx, mut dy) = ((b.x - a.x) / long.0, (b.y - a.y) / long.1);
+    if circle {
+        let side = dx.abs().max(dy.abs());
+        (dx, dy) = (side.copysign(dx), side.copysign(dy));
+    }
+    if corners {
+        (Point::new(a.x + dx / 2.0 * long.0, a.y + dy / 2.0 * long.1), (dx / 2.0).abs().max(0.01), (dy / 2.0).abs().max(0.01))
+    } else {
+        (a, dx.abs().max(0.01), dy.abs().max(0.01))
+    }
+}
+
 /// `shape` dragged from `from` to `at` by `handle` (0 = the whole component, see [`grips`]); `alt`
-/// keeps a radial's proportions while resizing. Radii snap to a circle within 5 %.
+/// keeps a radial's proportions while resizing. Radii snap to a circle within 5 %. A radial's handle 6 draws it
+/// from where the drag began ([`drawn_radial`], `alt` from corner to corner).
 pub fn moved(shape: &MaskShape, handle: u8, from: Point, at: Point, long: (f64, f64), alt: bool) -> MaskShape {
     let mv = |p: Point| Point::new(p.x + at.x - from.x, p.y + at.y - from.y);
     // A handle follows the pointer by how far it moved, not to where it is: a press lands up to the reach
@@ -123,6 +141,10 @@ pub fn moved(shape: &MaskShape, handle: u8, from: Point, at: Point, long: (f64, 
                     MaskShape::Radial { center, rx: new_rx, ry: new_ry, angle, feather, invert }
                 }
                 5 => MaskShape::Radial { center, rx, ry, angle: dy.atan2(dx).to_degrees(), feather, invert },
+                6 => {
+                    let (center, rx, ry) = drawn_radial(from, at, long, alt, false);
+                    MaskShape::Radial { center, rx, ry, angle, feather, invert }
+                }
                 _ => MaskShape::Radial { center: mv(center), rx, ry, angle, feather, invert },
             }
         }

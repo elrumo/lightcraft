@@ -831,7 +831,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Drag Mask",
             [],
             None,
-            "{id, component, handle, from: [x,y], to: [x,y], shape: the component's shape when the drag began (`mask.grab`), alt?: keep a radial's proportions} moves a mask component, or a handle of it, as a drag from `from` to `to` (wrap in develop.beginInteraction / endInteraction for one undo step)",
+            "{id, component, handle, from: [x,y], to: [x,y], shape: the component's shape when the drag began (`mask.grab`), alt?: keep a radial's proportions} moves a mask component, or a handle of it (`mask.handles`; 6 draws a radial anew, centred where the drag began, with alt from corner to corner), as a drag from `from` to `to` (wrap in develop.beginInteraction / endInteraction for one undo step)",
             has_active,
             |s, p| {
                 let c = "mask.drag";
