@@ -804,6 +804,40 @@ fn remove_luts(s: &mut Session, ids: &[String]) -> Result<Vec<Value>> {
     Ok(stayed)
 }
 
+/// `profile.look`: an XMP profile as a frontend that draws photos itself applies it.
+fn look(s: &mut Session, p: &Value) -> Result<Value> {
+    use base64::Engine as _;
+    const C: &str = "profile.look";
+    let id = str_param(p, "id").ok_or_else(|| bad(C, "missing id"))?;
+    let photo = match super::photo_id(&json!({"id": p.get("photo")}), C)? {
+        Some(id) => Some(s.catalog.photo(id).ok_or_else(|| bad(C, format!("no such photo {}", id.0)))?),
+        None => None,
+    };
+    let Some(profile) = s.media.imported_profiles.get(id).filter(|x| x.look.is_some() || x.table.is_some()) else {
+        return Ok(json!({"look": null}));
+    };
+    if photo.is_some_and(|x| !profile.fits_camera(crate::presets::photo_camera(&x.meta))) {
+        return Ok(json!({"look": null}));
+    }
+    // (text: a JSON number can't hold 128 bits)
+    let fingerprint = format!("{:032x}", profile.fingerprint);
+    if str_param(p, "have") == Some(fingerprint.as_str()) {
+        return Ok(json!({"look": {"fingerprint": fingerprint}}));
+    }
+    let to_srgb = lightcraft_color::REC2020.to_space(&lightcraft_color::SRGB).to_f32();
+    let table = profile.table.as_ref().and_then(|t| t.bake(&to_srgb, 1.0, 1.0)).map(|l| {
+        let bytes: Vec<u8> = l.data.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        json!({"size": l.size, "data": base64::engine::general_purpose::STANDARD.encode(bytes)})
+    });
+    Ok(json!({"look": {
+        "fingerprint": fingerprint,
+        "settings": profile.look.as_ref().and_then(|l| serde_json::to_value(l.parts()).ok()),
+        "amount": profile.table.as_ref().map(|t| t.amount),
+        "sdrOnly": profile.sdr_only,
+        "table": table,
+    }}))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -827,6 +861,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 let file = s.lut_profiles.iter().chain(s.pack_profiles()).chain(s.pack_aliases()).find(|x| x.id == id).map(|x| x.file.as_str()).filter(|f| !f.is_empty());
                 Ok(json!({"file": file}))
             }
+        ),
+        cmd!(
+            query "profile.look",
+            "Profile Look",
+            [],
+            None,
+            "{id: lut:…, photo? (its camera decides whether a profile made for one camera applies), have? (the fingerprint a frontend already holds)} → {look: {fingerprint, settings: {deltas: [[slider, difference at 100 %]], bw, curves: [master, red, green, blue: [{x, y}] | null], vignette_style, supports_amount} | null, amount: [least, greatest] | null (the fractions the colour table applies between), sdrOnly, table: {size, data} | null} | null} what a creative profile read from an XMP file renders with, for a frontend that draws it itself: its own develop settings, and its colour table over the sRGB-encoded output at Amount 100 (`data`: base64 of size³ × 3 little-endian floats, red fastest, a `.cube`'s values). With `have` its fingerprint the answer is {look: {fingerprint}} alone. `null` for a `.cube` profile (`profile.lutFile`), an unknown id, or a profile made for another camera. Changes nothing",
+            always,
+            look
         ),
         cmd!(
             "profile.renameImported",

@@ -550,6 +550,33 @@ fn a_profiles_colour_table_renders() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// `profile.look`: a frontend that draws photos itself gets the profile's settings and its table over the sRGB
+/// output, once per fingerprint.
+#[test]
+fn a_frontend_reads_a_look_profiles_settings_and_table() {
+    use base64::Engine as _;
+    let dir = temp_dir("frontend");
+    let mut s = Session::with_demo();
+    s.execute("profile.import", &json!({"paths": [write(&dir, "mb1.xmp", &mb1("Frontend"))]})).unwrap();
+    let id = the_profile(&s).id;
+    let look = s.execute("profile.look", &json!({"id": id})).unwrap()["look"].clone();
+    let deltas = look["settings"]["deltas"].as_array().unwrap();
+    assert!(deltas.contains(&json!(["light.contrast", 30.0])) && deltas.contains(&json!(["color.saturation", -40.0])), "{deltas:?}");
+    assert_eq!((&look["settings"]["supports_amount"], &look["amount"]), (&json!(true), &json!([0.0, 2.0])));
+    let n = look["table"]["size"].as_u64().unwrap() as usize;
+    let data = base64::engine::general_purpose::STANDARD.decode(look["table"]["data"].as_str().unwrap()).unwrap();
+    assert_eq!(data.len(), n * n * n * 12);
+    // the table turns colour into grey: pure red (the last point of the first row) has three equal channels
+    let at = |i: usize| f32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+    let red: [f32; 3] = std::array::from_fn(|c| at((n - 1) * 3 + c));
+    assert!((red[0] - 1.0 / 3.0).abs() < 0.01 && (red[0] - red[1]).abs() < 1e-3 && (red[1] - red[2]).abs() < 1e-3, "{red:?}");
+    let again = s.execute("profile.look", &json!({"id": id, "have": look["fingerprint"]})).unwrap();
+    assert_eq!(again["look"], json!({"fingerprint": look["fingerprint"]}));
+    assert!(s.execute("profile.look", &json!({"id": "lut:nothing"})).unwrap()["look"].is_null());
+    assert!(s.execute("profile.look", &json!({})).is_err() && s.execute("profile.look", &json!({"id": id, "photo": 987654})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `.cube` LUT's text: every colour to `v` (grey), 2 points per axis.
 fn cube(v: f64) -> String {
     let mut t = String::from("LUT_3D_SIZE 2\n");
