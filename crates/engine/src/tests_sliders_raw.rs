@@ -70,8 +70,10 @@ fn every_control_changes_a_real_raw() {
             settings["negative"]["enabled"] = json!(base.negative.enabled);
             s.execute("develop.merge", &json!({"settings": settings})).unwrap();
             let before = render(&mut s);
+            // (a hue is a circle: its 360 is its 0, the default)
+            let circle = (c.id.starts_with("grading.") && c.id.ends_with(".hue")) || (c.id.starts_with("filmNegative.") && c.id.ends_with("Hue"));
             for (name, end) in [("min", c.min), ("max", c.max)] {
-                if end == c.default || (c.id.starts_with("grading.") && c.id.ends_with(".hue") && end == c.max) {
+                if end == c.default || (circle && end == c.max) {
                     continue;
                 }
                 s.execute("develop.set", &json!({"control": c.id, "value": end})).unwrap();
