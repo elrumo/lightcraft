@@ -218,7 +218,7 @@ pub(crate) fn output_time(into: f64, speed: f64, fps: Option<f64>) -> Option<(f6
         None => Some((t, None)),
         Some(fps) => {
             let slot = (t * fps + 0.49).floor();
-            (slot < 1e12).then(|| (slot / fps, Some(slot as i64)))
+            (slot < 1e12).then_some((slot / fps, Some(slot as i64)))
         }
     }
 }

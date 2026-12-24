@@ -174,38 +174,6 @@ fn file_hash(path: &str) -> Option<lightcraft_preview::ContentHasher> {
     lightcraft_preview::read_file_into(Path::new(path), &mut h).ok().map(|()| h)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A scratch folder that goes away with the test, however it ends.
-    struct Scratch(std::path::PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn a_file_hash_is_the_import_hash_and_a_missing_file_has_none() {
-        let dir = Scratch(std::env::temp_dir().join(format!("lc-file-hash-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&dir.0);
-        std::fs::create_dir_all(&dir.0).unwrap();
-        let f = dir.0.join("a.bin");
-        std::fs::write(&f, b"pixels").unwrap();
-        // a photo hashed before HB-532 or after: either hash finds its file
-        let h = file_hash(f.to_str().unwrap()).unwrap();
-        assert!(h.is(&lightcraft_preview::hash_bytes(b"pixels").to_string()));
-        assert!(h.is(&lightcraft_preview::content_hash(b"pixels").to_string()));
-        assert!(!h.is(&lightcraft_preview::content_hash(b"other").to_string()));
-        assert!(file_hash(dir.0.join("nope").to_str().unwrap()).is_none());
-        assert!(file_hash(dir.0.to_str().unwrap()).is_none(), "a folder has no content hash");
-        #[cfg(unix)]
-        assert!(file_hash("/dev/zero").is_none(), "a device never ends");
-    }
-}
-
 /// An in-scope photo ([`checked_path`]) as Find Missing Photos sees it: its file, the size and
 /// content hash the library knows (0 / `None` = unknown).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -483,4 +451,36 @@ pub fn specs() -> Vec<CommandSpec> {
             find_missing
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch folder that goes away with the test, however it ends.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_file_hash_is_the_import_hash_and_a_missing_file_has_none() {
+        let dir = Scratch(std::env::temp_dir().join(format!("lc-file-hash-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let f = dir.0.join("a.bin");
+        std::fs::write(&f, b"pixels").unwrap();
+        // a photo hashed before HB-532 or after: either hash finds its file
+        let h = file_hash(f.to_str().unwrap()).unwrap();
+        assert!(h.is(&lightcraft_preview::hash_bytes(b"pixels").to_string()));
+        assert!(h.is(&lightcraft_preview::content_hash(b"pixels").to_string()));
+        assert!(!h.is(&lightcraft_preview::content_hash(b"other").to_string()));
+        assert!(file_hash(dir.0.join("nope").to_str().unwrap()).is_none());
+        assert!(file_hash(dir.0.to_str().unwrap()).is_none(), "a folder has no content hash");
+        #[cfg(unix)]
+        assert!(file_hash("/dev/zero").is_none(), "a device never ends");
+    }
 }
