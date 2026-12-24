@@ -34,9 +34,9 @@ cited here still exists. Formerly docs/parity.md.
 | F. Edit panel — global adjustments (EDIT) | 42 | 13 | 1 | 1 | 26/28 (93%) | 13/16 (81%) |
 | G. Profiles (PROF) | 7 | 2 | 2 | 0 | 3/4 (75%) | 3/3 (100%) |
 | H. Crop & rotate (CROP) | 10 | 3 | 0 | 0 | 8/8 (100%) | 2/4 (50%) |
-| I. Remove / healing (REM) | 8 | 2 | 2 | 1 | 4/4 (100%) | 2/3 (67%) |
+| I. Remove / healing (REM) | 8 | 3 | 2 | 1 | 4/4 (100%) | 2/3 (67%) |
 | J. Red eye (EYE) | 2 | 0 | 0 | 0 | — | 1/1 (100%) |
-| K. Masking (MASK) | 16 | 6 | 4 | 0 | 7/8 (88%) | 7/7 (100%) |
+| K. Masking (MASK) | 16 | 7 | 4 | 0 | 7/8 (88%) | 7/7 (100%) |
 | L. Presets (PRE) | 6 | 0 | 1 | 1 | 2/2 (100%) | 2/2 (100%) |
 | M. Versions & history (VER) | 5 | 0 | 0 | 0 | 1/1 (100%) | 3/3 (100%) |
 | N. Copy / paste / sync (SYNC) | 5 | 0 | 0 | 0 | 3/3 (100%) | 1/1 (100%) |
@@ -53,9 +53,9 @@ cited here still exists. Formerly docs/parity.md.
 | Y. Menus | 90 | 2 | 3 | 5 | 47/47 (100%) | 25/25 (100%) |
 | Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 40 | 29 | 19 | 8 | — | 22/27 (81%) |
-| **Total** | 430 | 116 | 41 | 27 | 194/203 (96%) | 146/170 (86%) |
+| **Total** | 430 | 118 | 41 | 27 | 194/203 (96%) | 146/170 (86%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.2%** of 586 in-scope rows — P0 97.8% of 203 · P1 92.4% of 170 · P2 62.3% of 195.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.0%** of 589 in-scope rows — P0 97.8% of 203 · P1 92.4% of 170 · P2 62.3% of 195.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
@@ -318,6 +318,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 | LR-MASK-COLORRANGE | Colour range | P1 | ✅ | `cmd:mask.add` (`colorRange`), `cmd:mask.sampleColor`, `cmd:mask.update`, `crates/pipeline/src/lib.rs` (`color_range_sample`) | Color tile → click the photo to sample (⇧-click adds, up to 5; samples taken in the space the mask compares in, respecting section eyes and the requested HDR/SDR rendition), Pick button, Refine slider; at most 64 samples (`MAX_COLOR_RANGE_SAMPLES`, render cost is pixels × samples) however the mask arrives: `mask.add` / `mask.update`, a sidecar's `lc:settings`, a preset, `develop.merge`, `render --settings` or the catalog and history keep the first 64 (issue #2556) |
 | LR-MASK-LUMRANGE | Luminance range | P1 | ✅ | `cmd:mask.add` (`luminanceRange`), `cmd:mask.update`, `crates/ui-egui/src/panels/masking.rs` (`range_controls`) | range bar with two handles (the pressed endpoint stays selected through fast/crossing drags; one undo step per drag), Smoothness, Show Luminance Map (B&W photo with the range tinted) |
 | LR-MASK-DEPTHRANGE | Depth range | P2 | ✅ | `cmd:mask.add` (`kind: depthRange`), `crates/pipeline/src/masks.rs` (`DepthRange`), `crates/develop/src/controls.rs` (`shape_controls`) | Masking ▸ Range ▸ Depth (desktop, phone): Range Near / Range Far / Smoothness over the depth Lens Blur uses (the photo's own, or the estimate once Lens Blur has made one), edges snapped to the photo; selects nothing on a photo without depth |
+| LR-MASK-DEPTHFOLLOW | A drawn part that follows depth (this fork) | — | 🟡 | `cmd:mask.setDepth`, `cmd:mask.add` (`depth`, `kind: line`), `crates/develop/src/depth_follow.rs`, `crates/pipeline/src/depth_follow.rs`, `crates/engine/src/tests_mask_feel.rs`, `docs/depth-masks.md` | a brush, radial, linear or line part keeps to the surface at its depth point (Depth Reach), bends over it (Follow Surface) and leaves out what is turned away from the light (Shading, Light Angle); the plain shape on a photo without depth. Missing: controls in the egui app (it draws such parts), a GPU kernel (the CPU's plane is used) |
 | LR-MASK-COMBINE | Add / subtract / intersect | P0 | ✅ | `cmd:mask.addComponent`, `cmd:tool.brush` | Add/Subtract > Brush creates a component with the chosen operation; Erase removes paint within that brush component; the first part always adds (deleting it makes the next one the first, as an Add; `mask.component` refuses a mode for it); undoing the creation of a mask leaves none selected |
 | LR-MASK-INVERT | Invert | P0 | ✅ | `cmd:mask.invert` | rewrites the parts (the first part's own invert, Add and Subtract swapped, Intersect as an inverted Add), so later parts and brush strokes act on the mask as shown; a mask stored with the old flag is rewritten at its next part or stroke |
 | LR-MASK-AMOUNT | Mask amount | P1 | ✅ | `cmd:mask.adjust` (`amount`), `crates/ui-egui/src/panels/masking.rs` | |
@@ -1235,3 +1236,4 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 | 2026-12-22 | minor | LR-REM-DEBLUR added (this fork, card #998): Deblur, `deblur.*` commands and the `deblur` setting |
 | 2026-12-24 | minor | LR-MASK-RADIAL: Roundness, from the ellipse to a rectangle; status unchanged (✅) |
 | 2026-12-24 | minor | LR-LIB-OFFLINE: offline downloads that never finished do (a transfer gone quiet is given up after 30 s, a preview the server was still making is asked for again, a virtual copy's file is planned); every offline photo is here or has a reason (`cmd:sync.offlineItems`), rows pause, retry and are removed, single photos keep their originals too, and the photo on screen comes before the queue; status unchanged |
+| 2026-12-24 | minor | LR-MASK-DEPTHFOLLOW added (this fork, card #1038): drawn mask parts that follow the photo's depth, `mask.setDepth` |

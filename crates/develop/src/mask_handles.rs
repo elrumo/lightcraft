@@ -204,6 +204,34 @@ pub fn all_grips(masks: &[Mask], active: Option<u32>, long: (f64, f64), pins: bo
     out
 }
 
+/// The handle of a part's depth point ([`depth_grips`]).
+pub const DEPTH_POINT: u8 = 6;
+
+/// The depth points of the selected mask's parts that follow the depth of a point of their own ([`crate::DepthFollow::at`]);
+/// a part that goes by its pin has no other.
+pub fn depth_grips(masks: &[Mask], active: Option<u32>) -> Vec<Grip> {
+    let parts = masks.iter().filter(|m| Some(m.id) == active).flat_map(|m| m.components.iter().enumerate().map(|(i, c)| (m.id, i, c)));
+    parts
+        .filter(|(_, _, c)| crate::depth_follow::can_follow(&c.shape))
+        .filter_map(|(mask, component, c)| Some(Grip { mask, component, handle: DEPTH_POINT, at: c.depth?.at? }))
+        .collect()
+}
+
+/// `part` with its shape dragged to `shape`: a depth point of its own goes along when the whole shape moves (`handle` 0),
+/// so the part goes by the depth of the same place in it.
+pub fn set_moved(part: &mut crate::MaskComponent, shape: MaskShape, handle: u8) {
+    if handle == 0
+        && let (Some(a), Some(b)) = (pin(&part.shape), pin(&shape))
+        && let Some(at) = part.depth.as_mut().and_then(|d| d.at.as_mut())
+    {
+        let p = Point::new(at.x + b.x - a.x, at.y + b.y - a.y);
+        if p.x.is_finite() && p.y.is_finite() {
+            *at = p;
+        }
+    }
+    part.shape = shape;
+}
+
 /// The grip within `reach` (long-edge units) of `at`: the selected mask's first, then the nearest.
 pub fn grip_at(grips: &[Grip], active: Option<u32>, at: Point, reach: f64, long: (f64, f64)) -> Option<Grip> {
     let dist = |g: &Grip| ((g.at.x - at.x) / long.0).hypot((g.at.y - at.y) / long.1);
@@ -352,7 +380,7 @@ mod tests {
             name: String::new(),
             visible: true,
             invert: false,
-            components: vec![crate::MaskComponent { name: None, op: Default::default(), invert: false, shape }],
+            components: vec![crate::MaskComponent { name: None, op: Default::default(), invert: false, shape, depth: None }],
             adjust: Default::default(),
             ..Default::default()
         };
@@ -377,7 +405,8 @@ mod tests {
             erase,
             ..Default::default()
         };
-        let brush = |strokes| crate::MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes } };
+        let brush =
+            |strokes| crate::MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes }, depth: None };
         let m = Mask {
             components: vec![
                 brush(vec![stroke(&[(0.2, 0.5), (0.6, 0.5)], false), stroke(&[(0.5, 0.3), (0.5, 0.7)], false)]),

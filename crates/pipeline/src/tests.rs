@@ -144,6 +144,7 @@ fn mask_brightens_only_inside() {
             op: MaskOp::Add,
             invert: false,
             shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 10.0, invert: false, roundness: 100.0 },
+            depth: None,
         }],
         adjust: lightcraft_develop::LocalAdjustments { exposure: 2.0, ..Default::default() },
         ..Default::default()
@@ -317,7 +318,7 @@ fn drafts_keep_wide_planes_across_a_noise_reduction_change_and_full_renders_do_n
 fn masked_edits() -> DevelopSettings {
     use lightcraft_develop::{BrushStroke, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
     use lightcraft_geom::Point;
-    let comp = |op: MaskOp, shape: MaskShape| MaskComponent { name: None, op, invert: false, shape };
+    let comp = |op: MaskOp, shape: MaskShape| MaskComponent { name: None, op, invert: false, shape, depth: None };
     let mask = |id: u32, components: Vec<MaskComponent>, refine: f64| Mask {
         id,
         components,
@@ -486,7 +487,7 @@ fn stage_cache_bytes_count_mask_alphas_and_the_chroma_plane() {
     let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.3, angle: 0.0, feather: 50.0, invert: false, roundness: 100.0 };
     s.masks.push(Mask {
         id: 1,
-        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None }],
         adjust: LocalAdjustments { noise: 40.0, ..Default::default() },
         ..Default::default()
     });
@@ -542,6 +543,7 @@ fn color_range_sampling_respects_disabled_sections() {
                 op: lightcraft_develop::MaskOp::Add,
                 invert: false,
                 shape: lightcraft_develop::MaskShape::ColorRange { samples: vec![sample], refine: 0.0 },
+                depth: None,
             }],
             ..Default::default()
         });

@@ -132,6 +132,7 @@ pub fn turn(m: &mut Mask, turn: Orientation) {
     let (flip, quarters) = turn.to_parts();
     // a radial's angle is clockwise on screen: a quarter turn clockwise adds 90°; a mirror negates it first
     let delta = 90.0 * quarters as f64;
+    m.components.iter_mut().filter_map(|c| c.depth.as_mut()).for_each(|d| d.turned(flip, quarters as f64));
     if flip {
         for c in &mut m.components {
             if let MaskShape::Radial { angle, .. } = &mut c.shape {
@@ -165,6 +166,10 @@ pub fn turn_deblur(d: &mut Deblur, turn: Orientation) {
 /// `gradients` false, linear and radial gradients are left to the caller.
 fn remap(m: &mut Mask, fwd: &dyn Fn(Point) -> Point, back: &dyn Fn(Point) -> Point, delta: f64, gradients: bool) {
     for c in &mut m.components {
+        // (the way to the light moves with the photo's turns, but not with a lens's small warp)
+        if let Some(at) = c.depth.as_mut().and_then(|d| d.at.as_mut()) {
+            *at = fwd(*at);
+        }
         match &mut c.shape {
             MaskShape::Linear { start, end } if gradients => {
                 *start = fwd(*start);
@@ -275,7 +280,7 @@ mod tests {
     use lightcraft_develop::{BrushStroke, DevelopSettings, MaskComponent, MaskOp};
 
     fn comp(shape: MaskShape) -> MaskComponent {
-        MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }
+        MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None }
     }
 
     fn mask(shape: MaskShape) -> Mask {

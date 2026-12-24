@@ -1293,8 +1293,10 @@ fn masks(
             let f32s = |v: &[f64]| v.iter().map(|x| (*x as f32).to_bits()).collect::<Vec<u32>>();
             let mut aux: Vec<f32> = Vec::new();
             let mut own: Option<Buf> = None;
+            // a part that follows the photo's depth has no kernel here: the CPU's is the reference
+            let follows = comp.follows().is_some() && plan.mattes.as_deref().is_some_and(|m| m.depth().is_some());
             let kind = match &comp.shape {
-                _ if warped => None,
+                _ if warped || follows => None,
                 MaskShape::Linear { start, end } => {
                     let (a, b) = (frame.norm_to_long(*start), frame.norm_to_long(*end));
                     let d = b - a;
@@ -1388,7 +1390,7 @@ fn masks(
                     // no kernel: evaluate on the CPU
                     let img = host.lin.get_or_insert_with(|| Arc::new(cx.read_rgb(lin, w, h))).clone();
                     let l = host.log_l.get_or_insert_with(|| Arc::new(cx.read_plane(&prep.log_l, w, h))).clone();
-                    let mut v = lightcraft_pipeline::masks::shape_alpha(&comp.shape, frame, w, h, &img, &l, ev, plan.mattes.as_deref());
+                    let mut v = lightcraft_pipeline::depth_follow::component_alpha(comp, frame, w, h, &img, &l, ev, plan.mattes.as_deref());
                     if comp.invert {
                         v.data.iter_mut().for_each(|x| *x = 1.0 - *x);
                     }

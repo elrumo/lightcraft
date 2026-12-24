@@ -283,7 +283,12 @@ fn every_control_changes_the_picture_at_both_ends_and_resets_exactly() {
 fn masked(adjust: LocalAdjustments) -> DevelopSettings {
     let shape = MaskShape::Linear { start: Point::new(1.01, 0.5), end: Point::new(1.02, 0.5) };
     let mut s = DevelopSettings::default();
-    s.masks.push(Mask { id: 1, components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], adjust, ..Default::default() });
+    s.masks.push(Mask {
+        id: 1,
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None }],
+        adjust,
+        ..Default::default()
+    });
     s
 }
 
@@ -391,7 +396,7 @@ fn every_mask_shape_control_changes_what_is_selected() {
         s.lens_blur.depth = lightcraft_develop::DepthMap::from_nearness(16, 8, &(0..128).map(|i| (i % 16) as f32 / 15.0).collect::<Vec<_>>());
         s.masks.push(Mask {
             id: 1,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None }],
             adjust,
             refine,
             ..Default::default()

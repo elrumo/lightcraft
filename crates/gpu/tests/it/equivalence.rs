@@ -160,6 +160,7 @@ fn banded_full_size_render_matches() {
             op: MaskOp::Add,
             invert: false,
             shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.9) },
+            depth: None,
         }],
         adjust: lightcraft_develop::LocalAdjustments { exposure: -0.6, ..Default::default() },
         ..Default::default()
@@ -320,6 +321,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
                     op: MaskOp::Add,
                     invert: false,
                     shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.6) },
+                    depth: None,
                 }],
                 adjust: lightcraft_develop::LocalAdjustments { sharpness: 80.0, ..Default::default() },
                 ..Default::default()
@@ -343,6 +345,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
                     op: MaskOp::Add,
                     invert: false,
                     shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.9) },
+                    depth: None,
                 }],
                 adjust: lightcraft_develop::LocalAdjustments { sharpness: 80.0, ..Default::default() },
                 ..Default::default()
@@ -380,6 +383,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
                         op: MaskOp::Add,
                         invert: false,
                         shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.6) },
+                        depth: None,
                     }],
                     adjust: lightcraft_develop::LocalAdjustments { exposure: -0.8, temp: -30.0, saturation: 20.0, ..Default::default() },
                     ..Default::default()
@@ -399,12 +403,14 @@ fn cases() -> Vec<(&'static str, Edit)> {
                                 invert: false,
                                 roundness: 100.0,
                             },
+                            depth: None,
                         },
                         MaskComponent {
                             name: None,
                             op: MaskOp::Intersect,
                             invert: true,
                             shape: MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 1.0) },
+                            depth: None,
                         },
                     ],
                     adjust: lightcraft_develop::LocalAdjustments {
@@ -428,6 +434,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
                     op: MaskOp::Add,
                     invert: false,
                     shape: MaskShape::Radial { center: Point::new(x, 0.5), rx: 0.2, ry: 0.15, angle, feather, invert: false, roundness },
+                    depth: None,
                 }],
                 adjust: lightcraft_develop::LocalAdjustments { exposure, ..Default::default() },
                 ..Default::default()
@@ -449,6 +456,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
                         op: MaskOp::Add,
                         invert: false,
                         shape: MaskShape::Brush { strokes: vec![stroke, erase] },
+                        depth: None,
                     }],
                     adjust: lightcraft_develop::LocalAdjustments { exposure: 0.7, whites: 20.0, blacks: -20.0, dehaze: 30.0, ..Default::default() },
                     ..Default::default()
@@ -459,6 +467,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
                         op: MaskOp::Add,
                         invert: false,
                         shape: MaskShape::LuminanceRange { lo: 0.5, hi: 0.8, lo_feather: 0.1, hi_feather: 0.1 },
+                        depth: None,
                     }],
                     adjust: lightcraft_develop::LocalAdjustments { highlights: -50.0, texture: 30.0, sharpness: 40.0, ..Default::default() },
                     ..Default::default()
@@ -469,6 +478,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
                         op: MaskOp::Add,
                         invert: false,
                         shape: MaskShape::ColorRange { samples: vec![[0.6, -0.05, -0.08]], refine: 50.0 },
+                        depth: None,
                     }],
                     adjust: lightcraft_develop::LocalAdjustments { saturation: 40.0, tint: 20.0, ..Default::default() },
                     invert: true,
@@ -480,7 +490,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.masks = vec![
                 Mask {
                     components: vec![
-                        MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Sky },
+                        MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Sky, depth: None },
                         MaskComponent {
                             name: None,
                             op: MaskOp::Subtract,
@@ -494,18 +504,19 @@ fn cases() -> Vec<(&'static str, Edit)> {
                                 invert: false,
                                 roundness: 100.0,
                             },
+                            depth: None,
                         },
                     ],
                     adjust: lightcraft_develop::LocalAdjustments { exposure: -0.5, dehaze: 40.0, amount: 70.0, ..Default::default() },
                     ..Default::default()
                 },
                 Mask {
-                    components: vec![MaskComponent { name: None, op: MaskOp::Intersect, invert: false, shape: MaskShape::Subject }],
+                    components: vec![MaskComponent { name: None, op: MaskOp::Intersect, invert: false, shape: MaskShape::Subject, depth: None }],
                     adjust: lightcraft_develop::LocalAdjustments { exposure: 0.5, ..Default::default() },
                     ..Default::default()
                 },
                 Mask {
-                    components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: true, shape: MaskShape::Background }],
+                    components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: true, shape: MaskShape::Background, depth: None }],
                     adjust: lightcraft_develop::LocalAdjustments { saturation: -60.0, ..Default::default() },
                     invert: true,
                     ..Default::default()
@@ -517,7 +528,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.3, ry: 0.25, angle: 0.0, feather: 50.0, invert: false, roundness: 100.0 };
             let linear = MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.7) };
             let m = |shape, adjust| Mask {
-                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None }],
                 adjust,
                 ..Default::default()
             };
@@ -543,7 +554,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 st(&[(0.5, 0.58)], true, true),
             ];
             s.masks = vec![Mask {
-                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes } }],
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes }, depth: None }],
                 adjust: lightcraft_develop::LocalAdjustments { exposure: 1.0, saturation: -50.0, ..Default::default() },
                 ..Default::default()
             }];
@@ -567,6 +578,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
                         invert: false,
                         roundness: 100.0,
                     },
+                    depth: None,
                 }],
                 adjust: lightcraft_develop::LocalAdjustments { exposure: 1.2, saturation: -40.0, ..Default::default() },
                 ..Default::default()
@@ -855,7 +867,7 @@ fn cached_renders_with_masks_match_uncached() {
     let info = SourceInfo { raw: true, ..Default::default() };
     let cache = StageCache::default();
     let req = RenderRequest::fit(640, 640);
-    let comp = |shape: MaskShape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let comp = |shape: MaskShape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None };
     let mask = |id: u32, shape: MaskShape| Mask { id, components: vec![comp(shape)], ..Default::default() };
     let mut s = DevelopSettings::default();
     typical(&mut s);
@@ -930,6 +942,7 @@ fn highlights_shadows_base_matches() {
                     op: MaskOp::Add,
                     invert: false,
                     shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.9) },
+                    depth: None,
                 }],
                 adjust: lightcraft_develop::LocalAdjustments { highlights: -70.0, shadows: 40.0, ..Default::default() },
                 ..Default::default()
@@ -1015,12 +1028,19 @@ fn overlays_match() {
                     invert: false,
                     roundness: 100.0,
                 },
+                depth: None,
             }],
             ..Default::default()
         },
         Mask {
             id: 2,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+            components: vec![MaskComponent {
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Brush { strokes: vec![stroke] },
+                depth: None,
+            }],
             ..Default::default()
         },
         Mask {
@@ -1031,6 +1051,7 @@ fn overlays_match() {
                 op: MaskOp::Add,
                 invert: false,
                 shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.6) },
+                depth: None,
             }],
             ..Default::default()
         },
@@ -1470,6 +1491,7 @@ fn refine_edges_match() {
                         invert: false,
                         roundness: 100.0,
                     },
+                    depth: None,
                 }],
                 adjust: lightcraft_develop::LocalAdjustments { exposure: 0.9, saturation: -30.0, ..Default::default() },
                 refine,
@@ -1481,6 +1503,7 @@ fn refine_edges_match() {
                     op: MaskOp::Add,
                     invert: false,
                     shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.5) },
+                    depth: None,
                 }],
                 adjust: lightcraft_develop::LocalAdjustments { exposure: -0.7, amount: 70.0, ..Default::default() },
                 refine: refine / 2.0,

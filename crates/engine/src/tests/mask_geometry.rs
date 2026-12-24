@@ -22,6 +22,7 @@ fn radial_at(p: Point) -> Mask {
             op: MaskOp::Add,
             invert: false,
             shape: MaskShape::Radial { center: p, rx: 0.1, ry: 0.05, angle: 20.0, feather: 50.0, invert: false, roundness: 100.0 },
+            depth: None,
         }],
         ..Default::default()
     }
@@ -156,6 +157,7 @@ fn a_click_on_an_old_object_mask_goes_onto_the_photo_with_it() {
             op: MaskOp::Add,
             invert: false,
             shape: MaskShape::Object { hint: vec![p], exclude: Vec::new(), seg: None, detail: Vec::new(), edge: 0.0, people: None },
+            depth: None,
         }],
         ..Default::default()
     }];
@@ -262,6 +264,7 @@ fn old_object_mask() -> (Session, lightcraft_catalog::PhotoId, DevelopSettings, 
             op: MaskOp::Add,
             invert: false,
             shape: MaskShape::Object { hint: vec![p], exclude: Vec::new(), seg: None, detail: Vec::new(), edge: 0.0, people: None },
+            depth: None,
         }],
         ..Default::default()
     }];

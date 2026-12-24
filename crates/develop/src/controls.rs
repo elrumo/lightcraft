@@ -301,9 +301,54 @@ const FEATHER: ControlSpec = shape("feather", "Feather", 0.0, 100.0, 50.0, Track
 /// A radial gradient's Roundness: 100 is the ellipse, 0 the rectangle around it.
 const ROUNDNESS: ControlSpec = shape("roundness", "Roundness", 0.0, 100.0, 100.0, Track::Plain);
 
-/// A mask part's own controls, with their values: a luminance range's bounds (percent) and
+/// A drawn part that follows the photo's depth: how far in front of and behind its own depth it applies.
+const DEPTH_REACH: ControlSpec = shape("depth_reach", "Depth Reach", 0.0, 100.0, 30.0, Track::Plain);
+/// … how much its shape bends over the surface.
+const DEPTH_WRAP: ControlSpec = shape("depth_wrap", "Follow Surface", 0.0, 100.0, 40.0, Track::Plain);
+/// … how much less what is turned away from the light takes.
+const DEPTH_SHADING: ControlSpec = shape("depth_shading", "Shading", 0.0, 100.0, 75.0, Track::Plain);
+/// … and where that light comes from (degrees clockwise from the top).
+const DEPTH_ANGLE: ControlSpec = shape("depth_angle", "Light Angle", -180.0, 180.0, -60.0, Track::Centered);
+
+/// Everything a mask part has a slider for: its shape's ([`shape_controls`]) and, when it follows the photo's depth
+/// ([`crate::DepthFollow`]), those of that. Every UI shows these (`mask.shapeControls`).
+pub fn component_controls(c: &crate::MaskComponent) -> Vec<(ControlSpec, f64)> {
+    let mut out = shape_controls(&c.shape);
+    if let Some(d) = c.depth.filter(|_| crate::depth_follow::can_follow(&c.shape)) {
+        // (back to what a new part of this shape gets)
+        let new = crate::DepthFollow::for_new(&c.shape);
+        let at = |spec: ControlSpec, default: f64| ControlSpec { default, ..spec };
+        out.extend([
+            (at(DEPTH_REACH, new.reach), d.reach),
+            (at(DEPTH_WRAP, new.wrap), d.wrap),
+            (at(DEPTH_SHADING, new.shading), d.shading),
+            (at(DEPTH_ANGLE, new.angle), d.angle),
+        ]);
+    }
+    out
+}
+
+/// Sets the part's control `id` ([`component_controls`]) to `v`, clamped; `false` when it has no such control or `v` isn't
+/// a number.
+pub fn set_component_control(c: &mut crate::MaskComponent, id: &str, v: f64) -> bool {
+    if let Some(shape) = set_shape_control(&c.shape, id, v) {
+        c.shape = shape;
+        return true;
+    }
+    let Some(d) = c.depth.as_mut().filter(|_| v.is_finite() && crate::depth_follow::can_follow(&c.shape)) else { return false };
+    match id {
+        "depth_reach" => d.reach = v.clamp(0.0, 100.0),
+        "depth_wrap" => d.wrap = v.clamp(0.0, 100.0),
+        "depth_shading" => d.shading = v.clamp(0.0, 100.0),
+        "depth_angle" => d.angle = v.clamp(-180.0, 180.0),
+        _ => return false,
+    }
+    true
+}
+
+/// A mask part's shape's own controls, with their values: a luminance range's bounds (percent) and
 /// smoothness, a colour range's refine, a radial's feather and roundness, an AI selection's edge (−100 harder … 100 softer). Other
-/// shapes have none. Every UI shows these (`mask.shapeControls`).
+/// shapes have none.
 pub fn shape_controls(shape: &MaskShape) -> Vec<(ControlSpec, f64)> {
     match shape {
         MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {

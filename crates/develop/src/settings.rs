@@ -2701,6 +2701,20 @@ pub struct MaskComponent {
     #[serde(default)]
     pub invert: bool,
     pub shape: MaskShape,
+    /// A drawn part that follows the photo's depth ([`crate::depth_follow`]); `None`, and left out of the JSON, for the
+    /// plain shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<crate::DepthFollow>,
+}
+
+impl MaskComponent {
+    /// How it follows the photo's depth and the point it takes that depth at, when it does: a drawn shape with something
+    /// on ([`crate::DepthFollow::active`]).
+    pub fn follows(&self) -> Option<(crate::DepthFollow, Point)> {
+        let d = self.depth.filter(|d| d.active() && crate::depth_follow::can_follow(&self.shape))?;
+        let at = d.at.or_else(|| crate::mask_handles::pin(&self.shape))?;
+        (at.x.is_finite() && at.y.is_finite()).then_some((d, at))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -435,6 +435,7 @@ mod tests {
                 invert: false,
                 roundness: 100.0,
             },
+            depth: None,
         });
         m.adjust.blur = 100.0;
         m.adjust.blur_style = BlurStyle::Gaussian;
@@ -448,7 +449,7 @@ mod tests {
 
     /// A hard-edged mask's alpha: a radial gradient without feather, or a brush without feather (a Subject matte is as sharp).
     fn hard_mask(id: u32, shape: MaskShape, adjust: LocalAdjustments) -> Mask {
-        Mask { id, components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], adjust, ..Default::default() }
+        Mask { id, components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None }], adjust, ..Default::default() }
     }
 
     fn hard_radial() -> MaskShape {

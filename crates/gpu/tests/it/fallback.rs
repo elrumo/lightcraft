@@ -28,6 +28,7 @@ fn masked(s: &mut DevelopSettings, k: usize) {
                 op: MaskOp::Add,
                 invert: false,
                 shape: MaskShape::Radial { center: c, rx: 0.2, ry: 0.15, angle: 0.0, feather: 50.0, invert: false, roundness: 100.0 },
+                depth: None,
             }],
             ..Default::default()
         });
