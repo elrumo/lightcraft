@@ -187,6 +187,12 @@ debug = false
 opt-level = 1
 debug = "line-tables-only"
 
+# The engine is mostly command code, and the crates that do the pixel work keep opt-level 1. Unoptimised, its tests
+# build after an edit in about 19 CPU seconds instead of 325, and the suite runs no slower (measured 2026-12-22).
+# The one render it slows is the CPU HDR loupe (`hdr_view.rs` packs its pixels): 3.5 times as long, debug builds only.
+[profile.dev.package.lightcraft-engine]
+opt-level = 0
+
 [profile.release]
 debug = "line-tables-only"
 
