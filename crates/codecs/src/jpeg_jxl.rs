@@ -3,7 +3,9 @@
 //!
 //! The transcoder (`jixel`) keeps the JPEG's Exif only inside the reconstruction data, where no reader looks, and says nothing
 //! about its orientation, so a photo taken with the camera turned would show lying down. Both are put where the format has a
-//! place for them here: an `Exif` box, and the orientation in the codestream's image header.
+//! place for them here: an `Exif` box, and the orientation in the codestream's image header. The XMP packet has a box already (the
+//! JPEG is put together with it), but after the picture, where a reader that stops at the picture's end never gets: every box
+//! goes before the picture here.
 
 use crate::{Error, Format, Result};
 
@@ -14,24 +16,29 @@ fn bad(what: impl std::fmt::Display) -> Error {
 }
 
 /// `jpeg` as a JPEG XL file holding the same picture, coefficient for coefficient, and everything needed to write the JPEG again.
-/// `exif`: the JPEG's Exif block (TIFF-structured) for the file's `Exif` box, `orientation` its orientation, 1 to 8. The result
-/// has been read back: it gives `jpeg` again, byte for byte.
+/// `exif`: the JPEG's Exif block (TIFF-structured) for the file's `Exif` box, `xmp` a packet for the `xml ` box where the
+/// JPEG has none of its own, `orientation` its orientation, 1 to 8. The result has been read back: it gives `jpeg` again, byte for byte.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn jpeg_to_jxl(jpeg: &[u8], exif: Option<&[u8]>, orientation: u16) -> Result<Vec<u8>> {
+pub fn jpeg_to_jxl(jpeg: &[u8], exif: Option<&[u8]>, xmp: Option<&str>, orientation: u16) -> Result<Vec<u8>> {
     let made = jixel::encode_jpeg_lossless(jpeg).map_err(|e| bad(format!("{e:?}")))?;
     let boxes = boxes(&made).ok_or_else(|| bad("the encoder wrote no JPEG XL file"))?;
     let codestream = boxes.iter().find(|(k, _)| k == b"jxlc").map(|(_, b)| *b).ok_or_else(|| bad("the encoder wrote no picture"))?;
     let turned = if (2..=8).contains(&orientation) { with_orientation(codestream, orientation)? } else { vec![codestream.to_vec()] };
+    let xmp = xmp.filter(|_| !boxes.iter().any(|(k, _)| k == b"xml "));
     let mut failed = bad("nothing was written");
     for picture in turned {
         let mut out = Vec::with_capacity(made.len() + exif.map_or(0, <[u8]>::len) + 64);
-        for (kind, body) in &boxes {
-            push_box(&mut out, kind, if kind == b"jxlc" { &picture } else { body })?;
+        for (kind, body) in boxes.iter().filter(|(k, _)| k != b"jxlc") {
+            push_box(&mut out, kind, body)?;
         }
         if let Some(exif) = exif {
             // (four bytes say where the TIFF header starts after them)
             push_box(&mut out, b"Exif", &[&[0; 4], exif].concat())?;
         }
+        if let Some(xmp) = xmp {
+            push_box(&mut out, b"xml ", xmp.as_bytes())?;
+        }
+        push_box(&mut out, b"jxlc", &picture)?;
         match jxl_to_jpeg(&out) {
             Ok(back) if back == jpeg => return Ok(out),
             Ok(_) => failed = bad("it doesn't give the same JPEG again"),
@@ -43,7 +50,7 @@ pub fn jpeg_to_jxl(jpeg: &[u8], exif: Option<&[u8]>, orientation: u16) -> Result
 
 /// Not built for the web (the encoder isn't).
 #[cfg(target_arch = "wasm32")]
-pub fn jpeg_to_jxl(_: &[u8], _: Option<&[u8]>, _: u16) -> Result<Vec<u8>> {
+pub fn jpeg_to_jxl(_: &[u8], _: Option<&[u8]>, _: Option<&str>, _: u16) -> Result<Vec<u8>> {
     Err(bad("not available in this build"))
 }
 

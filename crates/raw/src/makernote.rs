@@ -104,7 +104,8 @@ mod tests {
             order.put_u32(&mut v, value);
         };
         let data = (head.len() + 2 + 36) as u32;
-        entry(1, 3, 1, 7);
+        // (a SHORT lies in the first two bytes of its field, in either order)
+        entry(1, 3, 1, if order == ByteOrder::Big { 7 << 16 } else { 7 });
         entry(2, 4, 8, base + data);
         entry(3, 2, 40, base + 100_000);
         for n in 0..8 {

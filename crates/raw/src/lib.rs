@@ -30,6 +30,7 @@
 mod binned;
 pub mod color;
 mod convert;
+mod cr3roll;
 pub mod dcp;
 pub mod demosaic;
 pub mod depth;
@@ -62,6 +63,7 @@ pub use craft_raw::{
     bounded_preview, embedded_preview, embedded_preview_color_space, embedded_preview_covering, embedded_preview_dynamic_range_optimized,
     embedded_preview_from_range, ljpeg, probe, semantic_masks, set_max_parallel_tiles, stretched_height,
 };
+pub use cr3roll::cr3_pictures;
 pub use demosaic::{Method, demosaic};
 pub use dngextra::{DngCarry, RewriteError, SmallerDng, verify_rewrite, write_dng_smaller};
 pub use dngwrite::{DngCompression, DngWriteOptions, LinearDngLook, write_dng, write_dng_carrying, write_linear_dng, write_rendered_dng};

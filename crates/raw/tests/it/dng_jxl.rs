@@ -374,9 +374,13 @@ fn a_real_raw_becomes_a_dng_that_says_the_same() {
             assert_eq!((err.max, err.mean), (0.0, 0.0), "{name}");
             let back = lightcraft_raw::decode(&bytes).unwrap();
             let (a, b) = (&raw.metadata, &back.metadata);
-            assert_eq!((&b.make, &b.model, &b.lens_model), (&a.make, &a.model, &a.lens_model), "{name}");
-            assert_eq!((b.capture_time, b.exposure_time, b.f_number, b.iso), (a.capture_time, a.exposure_time, a.f_number, a.iso), "{name}");
+            assert_eq!((&b.make, &b.model), (&a.make, &a.model), "{name}");
+            assert_eq!((b.capture_time, b.exposure_time, b.f_number), (a.capture_time, a.exposure_time, a.f_number), "{name}");
             assert_eq!((b.focal_length, b.gps, back.orientation), (a.focal_length, a.gps, raw.orientation), "{name}");
+            // (what the raw says as a file is more than its decoder reads: a Panasonic's ISO and lens are outside its own Exif)
+            let (file, made) = (lightcraft_meta::extract(&source), lightcraft_meta::extract(&bytes));
+            assert_eq!((made.iso, &made.lens_model, made.gps), (file.iso, &file.lens_model, file.gps), "{name}");
+            assert_eq!((made.capture_time, made.exposure_time, made.f_number), (file.capture_time, file.exposure_time, file.f_number), "{name}");
             assert_eq!(craft_raw::embedded_preview(&bytes), carry.preview, "{name}");
             let kept = note(&bytes);
             if compression == DngCompression::Uncompressed {

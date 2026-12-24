@@ -117,9 +117,8 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         buf: Buf::F32(decoded.pixels),
         bit_depth: decoded.bit_depth,
     };
-    let (source_width, source_height) =
-        if (5..=8).contains(&decoded.source_orientation) { (decoded.height, decoded.width) } else { (decoded.width, decoded.height) };
-    let mut result = finish(F, raw, meta, (source_width, source_height), opts)?;
+    // (a file that says it is turned is decoded upright: its sides are those of the picture, as for a HEIF)
+    let mut result = finish(F, raw, meta, (decoded.width, decoded.height), opts)?;
     result.float = decoded.float_samples;
     Ok(result)
 }

@@ -24,6 +24,7 @@ pub mod depth;
 pub mod display;
 pub mod encode;
 pub mod exif;
+mod extras;
 pub mod gainmap;
 mod heif;
 pub mod icc;
@@ -50,6 +51,7 @@ pub use encode::{
     encode_avif, encode_avif_hdr, encode_avif_pq, encode_jpeg, encode_png, encode_png_pq, encode_psd, encode_tiff, encode_webp_lossless, hlg_signal,
 };
 #[cfg(feature = "jxl")]
+pub use extras::{Extras, exif_with_orientation, extras};
 pub use jpeg_jxl::{jpeg_to_jxl, jxl_to_jpeg};
 pub use jxl_encode::{JxlColour, JxlEffort, JxlOptions, encode_jxl};
 pub use sniff::{Format, sniff};

@@ -119,7 +119,20 @@ impl DngCarry {
             }
         }
         carry.exif_or(metadata);
+        // (what the file says outside its Exif, which decoding may not look for: an RW2's ISO is a tag of the raw's own)
+        carry.exif_or(&lightcraft_meta::extract(source));
         carry
+    }
+
+    /// Say what the file the DNG is made of was called (`OriginalRawFileName`).
+    pub fn original_name(&mut self, name: &str) {
+        self.ifd0.retain(|(tag, _)| *tag != t::ORIGINAL_RAW_FILE_NAME);
+        self.ifd0.push((t::ORIGINAL_RAW_FILE_NAME, Value::Ascii(name.to_string())));
+    }
+
+    /// How to write a DNG with this in it: in the byte order the maker note needs.
+    pub fn options(&self, compression: DngCompression, xmp: Option<String>) -> crate::DngWriteOptions {
+        crate::DngWriteOptions { compression, order: self.order.unwrap_or(ByteOrder::Little), xmp }
     }
 
     /// Read the Exif and GPS IFDs of the TIFF stream `block`, and `tags` and [`DESCRIBING_TAGS`] of its first IFDs. False when it is no TIFF.
