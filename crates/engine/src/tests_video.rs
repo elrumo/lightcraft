@@ -389,6 +389,41 @@ fn speed_volume_and_frame_rate_are_undoable_edits_the_export_honours() {
 }
 
 #[test]
+fn an_export_can_have_a_frame_rate_of_its_own_and_no_sound() {
+    let dir = folder("ownrate");
+    std::fs::write(dir.join("IMG_1.MP4"), lightcraft_video::testdata::clip_with_sound(20, 10, 2)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let clip = s.catalog.photos().find(|p| p.kind == MediaKind::Video).map(|p| p.id).unwrap();
+    let export = |s: &mut Session, name: &str, more: serde_json::Value| {
+        let mut params = json!({"id": clip.0, "path": dir.join(name).to_string_lossy(), "wait": true});
+        for (key, value) in more.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        s.execute("video.export", &params)
+    };
+    // half of the clip's pictures, as long as before, its sound with them
+    let r = export(&mut s, "five.mp4", json!({"fps": 5})).unwrap();
+    assert_eq!((r["frames"].as_u64(), r["fps"].as_f64(), r["audio"].as_bool()), (Some(10), Some(5.0), Some(true)), "{r}");
+    assert!((lightcraft_video::probe_path(&dir.join("five.mp4")).unwrap().duration - 2.0).abs() < 0.21);
+    // it goes before the rate the clip was given, which stays the clip's
+    s.execute("video.setFrameRate", &json!({"id": clip.0, "fps": 2})).unwrap();
+    // (one each half second, the fifth for the 5 ms the sound goes on after the last picture)
+    assert_eq!(export(&mut s, "two.mp4", json!({})).unwrap()["frames"].as_u64(), Some(5));
+    assert_eq!(export(&mut s, "five2.mp4", json!({"fps": 5})).unwrap()["frames"].as_u64(), Some(10));
+    assert_eq!(s.execute("video.source", &json!({"id": clip.0})).unwrap()["fps"].as_f64(), Some(2.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    // without its sound, though the clip isn't muted
+    let r = export(&mut s, "silent.mp4", json!({"sound": false})).unwrap();
+    assert_eq!((r["frames"].as_u64(), r["audio"].as_bool()), (Some(20), Some(false)), "{r}");
+    assert_eq!(export(&mut s, "sound.mp4", json!({"sound": true, "fps": null})).unwrap()["audio"].as_bool(), Some(true));
+    for bad in [json!({"fps": 0}), json!({"fps": 500}), json!({"fps": "fast"}), json!({"sound": "no"})] {
+        assert!(export(&mut s, "bad.mp4", bad.clone()).is_err(), "{bad}");
+    }
+    assert!(!dir.join("bad.mp4").exists());
+}
+
+#[test]
 fn an_edited_trimmed_clip_is_written_again_with_both() {
     let (mut s, clip, still, dir) = with_clip("export");
     s.execute("video.setTrim", &json!({"id": clip.0, "start": 0.5, "end": 1.5})).unwrap();
