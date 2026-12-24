@@ -513,7 +513,7 @@ impl Pace {
 
     fn per_minute_at(&self, now: Instant) -> Option<f64> {
         let elapsed = now.checked_duration_since(self.started?)?.as_secs_f64();
-        (self.done > 0 && elapsed > 0.0).then(|| self.done as f64 * 60.0 / elapsed)
+        (self.done > 0 && elapsed > 0.0).then_some(self.done as f64 * 60.0 / elapsed)
     }
 }
 
