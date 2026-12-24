@@ -21,13 +21,16 @@ use std::time::{Duration, Instant};
 
 use lightcraft_catalog::sync::proto::Progress;
 use lightcraft_catalog::{Catalog, MediaKind, Photo};
+use lightcraft_vision::Key;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use crate::State;
 use crate::accounts;
 use crate::api::{self, Resp, UserLib, error, header_value};
+use crate::counts::{Item, Place, Tally, Wait};
 use crate::http::Request;
+use crate::ledger::{Kind, Standing};
 
 /// The settings file in the data folder.
 pub const FILE: &str = "video.json";
@@ -43,6 +46,8 @@ const LEASE: Duration = Duration::from_secs(600);
 const HELPER_FRESH: u64 = 900;
 /// A user's counts are reused this long (the activity route is asked every few seconds).
 const COUNTS_TTL: Duration = Duration::from_secs(2);
+/// How often the originals that were missing are looked for again (at once when one arrives or a scan ends).
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
 /// Failures listed on the admin page.
 const FAILURES_LISTED: usize = 200;
 /// The most a header describing a copy may be.
@@ -461,8 +466,12 @@ pub struct Counts {
     pub have: usize,
     /// Marked "already efficient": no copy is worth keeping.
     pub efficient: usize,
-    /// Failed, waiting for a retry.
+    /// Failed: not tried again by itself.
     pub failed: usize,
+    /// Failed, and tried again later.
+    pub retry: usize,
+    /// An admin had it skipped.
+    pub skipped: usize,
     /// Whose original this server does not have (a device has not uploaded it).
     pub no_original: usize,
     /// Still to do (clips a re-apply of the settings queued again are among them).
@@ -476,6 +485,8 @@ impl Counts {
             have: self.have + o.have,
             efficient: self.efficient + o.efficient,
             failed: self.failed + o.failed,
+            retry: self.retry + o.retry,
+            skipped: self.skipped + o.skipped,
             no_original: self.no_original + o.no_original,
             left: self.left + o.left,
         }
@@ -491,8 +502,8 @@ struct Lease {
 struct Book {
     marks: HashMap<String, Record>,
     leases: HashMap<String, Lease>,
-    /// Clips whose original is not here, as of this `library_revision` (looked for again when the library changes).
-    unavailable: (u64, HashSet<String>),
+    /// Clips whose original is not here, when that was looked for and the `library_revision` then (`None`: to be looked for).
+    unavailable: Option<(Instant, u64, HashSet<String>)>,
     /// Clips with a copy that the settings were applied to again: they are to do until they are.
     requeued: HashSet<String>,
 }
@@ -531,6 +542,8 @@ struct Queue {
     /// The last time a helper asked for work (seconds since 1970).
     helper_seen: Option<u64>,
     encoding: Vec<Active>,
+    /// When the last clip was finished.
+    last: Option<Instant>,
     counts: HashMap<String, (Instant, Counts)>,
 }
 
@@ -669,29 +682,103 @@ impl Videos {
         {
             return *c;
         }
-        let Ok(lib) = api::lib(st, user) else { return Counts::default() };
+        let c = self.classes(st, user).into_iter().fold(Counts::default(), |mut c, (_, class)| {
+            c.total += 1;
+            match class {
+                Class::Have => c.have += 1,
+                Class::Efficient => c.efficient += 1,
+                Class::Failed => c.failed += 1,
+                Class::Retry => c.retry += 1,
+                Class::Skipped => c.skipped += 1,
+                Class::NoOriginal => c.no_original += 1,
+                Class::Left | Class::Due | Class::Leased => c.left += 1,
+            }
+            c
+        });
+        lock(&self.queue).counts.insert(user.to_string(), (Instant::now(), c));
+        c
+    }
+
+    /// Every clip of `user`'s, and where it stands.
+    fn classes(&self, st: &State, user: &str) -> Vec<(Clip, Class)> {
+        let Ok(lib) = api::lib(st, user) else { return Vec::new() };
         let (found, revision) = {
             let l = lock(&lib);
             (clips(l.catalog()), l.catalog().library_revision)
         };
         let copies = api::copy_names(st, user, &lib);
         let have: HashSet<&str> = copies.iter().map(|(n, _)| n.as_str()).collect();
+        let filed = st.ledger.standings(user, Kind::Video);
+        let standing = |hash: &str| Key::from_hex(hash).and_then(|k| filed.get(&k)).copied();
         let now = Instant::now();
+        // (the originals that aren't here are looked for now and then, without holding the queue)
+        let missing = {
+            let mut q = lock(&self.queue);
+            let book = self.book(&mut q, user);
+            let known = book.unavailable.as_ref().is_some_and(|(at, r, _)| *r == revision && now.duration_since(*at) < LOOK_AGAIN);
+            (!known).then(|| {
+                book.unavailable = None;
+                let left = |c: &&(u64, Clip)| matches!(class(book, &have, standing(&c.1.hash), &c.1.hash, now), Class::Left | Class::Due);
+                found.iter().filter(left).map(|(_, c)| c.hash.clone()).collect::<Vec<_>>()
+            })
+        };
+        let missing: Option<HashSet<String>> = missing.map(|hashes| {
+            let blobs = lock(&lib).dir.join("blobs");
+            hashes.into_iter().filter(|h| crate::counts::original(&lib, &blobs, h).is_none()).collect()
+        });
+        let there: HashSet<Key> = found.iter().filter_map(|(_, c)| Key::from_hex(&c.hash)).collect();
+        st.ledger.prune(user, Kind::Video, |k| there.contains(k));
         let mut q = lock(&self.queue);
         let book = self.book(&mut q, user);
-        let mut c = Counts::default();
-        for (_, clip) in &found {
-            c.total += 1;
-            match class(book, &have, revision, &clip.hash, now) {
-                Class::Have => c.have += 1,
-                Class::Efficient => c.efficient += 1,
-                Class::Failed => c.failed += 1,
-                Class::NoOriginal => c.no_original += 1,
-                Class::Left | Class::Leased => c.left += 1,
-            }
+        if let Some(missing) = missing {
+            book.unavailable = Some((now, revision, missing));
         }
-        q.counts.insert(user.to_string(), (Instant::now(), c));
-        c
+        found
+            .into_iter()
+            .map(|(_, clip)| {
+                let class = class(book, &have, standing(&clip.hash), &clip.hash, now);
+                (clip, class)
+            })
+            .collect()
+    }
+
+    /// `user`'s clips counted like every other kind of work ([`crate::counts`]).
+    pub(crate) fn tally(&self, st: &State, user: &str) -> Tally {
+        let c = self.counts(st, user);
+        let s = self.settings();
+        let (left, device) = if self.server_can(&s) || !s.helper || self.helper_there() { (c.left, 0) } else { (0, c.left) };
+        Tally { done: c.have + c.efficient, left, device, original: c.no_original, retry: c.retry, failed: c.failed, skipped: c.skipped, preview: 0 }
+    }
+
+    /// `user`'s clips that aren't done, for the lists an admin reads.
+    pub(crate) fn items(&self, st: &State, user: &str) -> Vec<Item> {
+        let away = self.tally(st, user).device > 0;
+        let place = |class| match class {
+            Class::Have | Class::Efficient | Class::Leased => None,
+            Class::Left | Class::Due => away.then_some(Place::Waiting(Wait::Device)),
+            Class::NoOriginal => Some(Place::Waiting(Wait::Original)),
+            Class::Retry => Some(Place::Waiting(Wait::Retry)),
+            Class::Failed => Some(Place::Failed { previews: false }),
+            Class::Skipped => Some(Place::Skipped),
+        };
+        let clips = self.classes(st, user);
+        clips.into_iter().filter_map(|(c, class)| Some(Item { key: Key::from_hex(&c.hash)?, name: c.name, place: place(class)? })).collect()
+    }
+
+    /// Whether a helper asked for clips lately.
+    fn helper_there(&self) -> bool {
+        lock(&self.queue).helper_seen.is_some_and(|t| accounts::now().saturating_sub(t) < HELPER_FRESH)
+    }
+
+    /// Look for the originals that were missing again (one arrived, or a scan ended).
+    pub(crate) fn look_again(&self, user: &str) {
+        let mut q = lock(&self.queue);
+        if let Some(book) = q.books.get_mut(user) {
+            book.unavailable = None;
+        }
+        q.counts.remove(user);
+        drop(q);
+        self.wake();
     }
 
     /// The next clip of `user`'s for `who` to encode, when the queue is on, not paused, and `who` may work (a helper only
@@ -711,46 +798,30 @@ impl Videos {
             lock(&self.queue).helper_seen = Some(accounts::now());
         }
         let lib = api::lib(st, user).ok()?;
-        let (found, revision) = {
-            let l = lock(&lib);
-            (clips(l.catalog()), l.catalog().library_revision)
-        };
-        let copies = api::copy_names(st, user, &lib);
-        let have: HashSet<&str> = copies.iter().map(|(n, _)| n.as_str()).collect();
-        loop {
-            // the first few that are left, decided without touching the disk
-            let now = Instant::now();
-            let candidates: Vec<&Clip> = {
-                let mut q = lock(&self.queue);
-                let book = self.book(&mut q, user);
-                found.iter().map(|(_, c)| c).filter(|c| class(book, &have, revision, &c.hash, now) == Class::Left).take(32).collect()
-            };
-            if candidates.is_empty() {
-                return None;
-            }
-            for clip in candidates {
-                if original_path(st, &lib, user, &clip.hash).is_none() {
-                    let mut q = lock(&self.queue);
-                    let book = self.book(&mut q, user);
-                    if book.unavailable.0 != revision {
-                        book.unavailable = (revision, HashSet::new());
-                    }
-                    book.unavailable.1.insert(clip.hash.clone());
-                    continue;
+        let classes = self.classes(st, user);
+        // (what failed before is tried again after the clips that never did)
+        let of = |wanted: Class| classes.iter().filter(move |(_, class)| *class == wanted).map(|(c, _)| c);
+        for clip in of(Class::Left).chain(of(Class::Due)) {
+            let there = original_path(st, &lib, user, &clip.hash).is_some();
+            let mut q = lock(&self.queue);
+            let book = self.book(&mut q, user);
+            if !there {
+                if let Some((_, _, gone)) = &mut book.unavailable {
+                    gone.insert(clip.hash.clone());
                 }
-                let mut q = lock(&self.queue);
-                let book = self.book(&mut q, user);
-                // (another worker may have taken it since)
-                if class(book, &have, revision, &clip.hash, Instant::now()) != Class::Left {
-                    continue;
-                }
-                let until = (who == Worker::Helper).then(|| Instant::now() + LEASE);
-                book.leases.insert(clip.hash.clone(), Lease { until });
-                q.pace.started.get_or_insert_with(Instant::now);
-                q.counts.clear();
-                return Some(Job { user: user.to_string(), clip: clip.clone(), settings });
+                continue;
             }
+            // (another worker may have taken it since)
+            if book.leases.get(&clip.hash).is_some_and(|l| l.until.is_none_or(|u| u > Instant::now())) {
+                continue;
+            }
+            let until = (who == Worker::Helper).then(|| Instant::now() + LEASE);
+            book.leases.insert(clip.hash.clone(), Lease { until });
+            q.pace.started.get_or_insert_with(Instant::now);
+            q.counts.clear();
+            return Some(Job { user: user.to_string(), clip: clip.clone(), settings });
         }
+        None
     }
 
     /// A helper's lease on `hash` is over without an answer (it went away): the clip is offered again.
@@ -775,9 +846,16 @@ impl Videos {
         Ok(state)
     }
 
-    /// A worker could not encode `hash`: it is listed as failed until a retry.
+    /// A worker could not encode `hash`: it is listed as failed, and tried again later (not a clip of a kind the encoder
+    /// can't read: that stays so until an admin has it tried again).
     pub fn fail(&self, st: &State, job: &Job, f: Failure) {
         log::warn!("lighter video of {} ({}) for {}: {}", job.clip.name, job.clip.hash, job.user, f.reason);
+        if let Some(key) = Key::from_hex(&job.clip.hash) {
+            st.ledger.failed(&job.user, Kind::Video, key, &job.clip.name, &f.reason);
+            if f.kind == FailKind::Unsupported {
+                st.ledger.give_up(&job.user, Kind::Video, &key);
+            }
+        }
         let rec = Record {
             state: Mark::Failed,
             name: job.clip.name.clone(),
@@ -787,6 +865,11 @@ impl Videos {
             encoded_at: accounts::now(),
             ..Record::default()
         };
+        // (a copy that was to be made again is still there, with its record)
+        let kept = lock(&self.queue).books.get(&job.user).and_then(|b| b.marks.get(&job.clip.hash)).is_some_and(|r| r.state != Mark::Failed);
+        if kept {
+            return self.release(&job.user, &job.clip.hash);
+        }
         self.settle(st, &job.user, &job.clip.hash, rec);
     }
 
@@ -799,9 +882,13 @@ impl Videos {
         if let Ok(lib) = api::lib(st, user) {
             lock(&lib).forget_stats();
         }
+        if let Some(key) = Key::from_hex(hash).filter(|_| rec.state != Mark::Failed) {
+            st.ledger.done(user, Kind::Video, &key);
+        }
         let mut q = lock(&self.queue);
         if rec.state != Mark::Failed {
             q.pace.done += 1;
+            q.last = Some(Instant::now());
         }
         let book = self.book(&mut q, user);
         book.leases.remove(hash);
@@ -813,21 +900,73 @@ impl Videos {
     /// Clips that failed are tried again; how many.
     pub fn retry_failed(&self, st: &State) -> usize {
         let names: Vec<String> = accounts::read_users(&st.data).map(|f| f.users.into_keys().collect()).unwrap_or_default();
-        let mut n = 0;
+        names.iter().map(|user| self.retry(st, user, None)).sum()
+    }
+
+    /// `user`'s clips that failed (`only` these, or all) are tried again now; how many.
+    pub(crate) fn retry(&self, st: &State, user: &str, only: Option<&[Key]>) -> usize {
+        let n = st.ledger.retry(user, Kind::Video, only);
         let mut q = lock(&self.queue);
-        for user in names {
-            let book = self.book(&mut q, &user);
-            let failed: Vec<String> = book.marks.iter().filter(|(_, r)| r.state == Mark::Failed).map(|(h, _)| h.clone()).collect();
-            for h in failed {
-                book.marks.remove(&h);
-                let _ = std::fs::remove_file(record_path(&st.data, &user, &h));
-                n += 1;
-            }
+        let book = self.book(&mut q, user);
+        // (failures an older server left are only in the clips' records)
+        let wanted = |h: &str| only.is_none_or(|o| Key::from_hex(h).is_some_and(|k| o.contains(&k)));
+        let failed: Vec<String> = book.marks.iter().filter(|(h, r)| r.state == Mark::Failed && wanted(h)).map(|(h, _)| h.clone()).collect();
+        for h in &failed {
+            book.marks.remove(h);
+            let _ = std::fs::remove_file(record_path(&st.data, user, h));
         }
         q.counts.clear();
         drop(q);
         self.wake();
-        n
+        n.max(failed.len())
+    }
+
+    /// Make every copy of `user`'s again (each stays until its new one is there), and try what failed.
+    pub(crate) fn start_over(&self, st: &State, user: &str) {
+        st.ledger.start_over(user, Kind::Video);
+        self.retry(st, user, None);
+        let mut q = lock(&self.queue);
+        let book = self.book(&mut q, user);
+        book.unavailable = None;
+        let done: Vec<String> = book.marks.iter().filter(|(_, r)| r.state != Mark::Failed).map(|(h, _)| h.clone()).collect();
+        book.requeued.extend(done);
+        q.counts.clear();
+        drop(q);
+        self.wake();
+    }
+
+    /// The server makes the copies itself, those a helper has included.
+    pub(crate) fn take_back(&self, st: &State) -> Result<(), String> {
+        let s = self.settings();
+        if !self.encoder.codecs().contains(&s.codec) {
+            return Err("this server can't make copies in this format by itself: choose H.264, or leave them to a Mac".into());
+        }
+        self.set(&json!({"serverFallback": true}))?;
+        let mut q = lock(&self.queue);
+        // (the server's own, which has no end, stays)
+        q.books.values_mut().for_each(|b| b.leases.retain(|_, l| l.until.is_none()));
+        q.counts.clear();
+        drop(q);
+        accounts::read_users(&st.data).map(|f| f.users.into_keys().for_each(|u| st.ledger.touch(&u))).unwrap_or_default();
+        self.wake();
+        Ok(())
+    }
+
+    /// Clips a minute since the work began, the seconds left at that pace for `left` of them, and since the last was finished.
+    pub(crate) fn pace(&self, left: usize) -> (Option<f64>, Option<u64>, Option<u64>) {
+        let q = lock(&self.queue);
+        let now = Instant::now();
+        (q.pace.per_minute_at(now), q.pace.eta_at(now, left), q.last.map(|t| t.elapsed().as_secs()))
+    }
+
+    /// Whether the server's own encoder makes the copies the settings ask for.
+    pub(crate) fn encodes_here(&self) -> bool {
+        self.server_can(&self.settings())
+    }
+
+    /// The clip being encoded here: how far it is.
+    pub(crate) fn encoding(&self) -> Option<(u64, u64)> {
+        lock(&self.queue).encoding.first().map(|a| (a.done.0.load(Ordering::Relaxed), a.done.1.load(Ordering::Relaxed)))
     }
 
     /// Put the settings to use on the clips already done: copies made with other settings are made again, and the
@@ -839,7 +978,7 @@ impl Videos {
         let mut q = lock(&self.queue);
         for user in names {
             let book = self.book(&mut q, &user);
-            book.unavailable = (0, HashSet::new());
+            book.unavailable = None;
             // (a clip judged "already efficient" under settings that keep smaller copies, or other ones, is judged again)
             let stale: Vec<String> = book
                 .marks
@@ -861,13 +1000,27 @@ impl Videos {
     }
 
     /// The failures of everyone's, newest first, for the admin page.
-    fn failures(&self, names: &[String]) -> Vec<Value> {
-        let mut q = lock(&self.queue);
+    fn failures(&self, st: &State, names: &[String]) -> Vec<Value> {
         let mut out: Vec<(u64, Value)> = Vec::new();
         for user in names {
-            for (hash, r) in self.book(&mut q, user).marks.iter().filter(|(_, r)| r.state == Mark::Failed) {
-                let kind = r.kind.and_then(|k| serde_json::to_value(k).ok());
-                out.push((r.encoded_at, json!({"user": user, "hash": hash, "name": r.name, "kind": kind, "reason": r.reason, "at": r.encoded_at})));
+            let filed = st.ledger.entries(user, Kind::Video);
+            let mut q = lock(&self.queue);
+            let marks = &self.book(&mut q, user).marks;
+            let kind_of = |hash: &str| marks.get(hash).and_then(|r| r.kind).and_then(|k| serde_json::to_value(k).ok());
+            for (key, e) in filed.iter().filter(|(_, e)| !e.skipped) {
+                let hash = key.to_hex();
+                out.push((
+                    e.at,
+                    json!({"user": user, "hash": hash, "name": e.name, "kind": kind_of(&hash), "reason": e.reason, "at": e.at, "tries": e.tries, "retryAt": e.retry_at}),
+                ));
+            }
+            // (what an older server left)
+            let known: HashSet<String> = filed.iter().map(|(k, _)| k.to_hex()).collect();
+            for (hash, r) in marks.iter().filter(|(h, r)| r.state == Mark::Failed && !known.contains(*h)) {
+                out.push((
+                    r.encoded_at,
+                    json!({"user": user, "hash": hash, "name": r.name, "kind": kind_of(hash), "reason": r.reason, "at": r.encoded_at}),
+                ));
             }
         }
         out.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
@@ -883,7 +1036,8 @@ impl Videos {
         for name in &names {
             let c = self.counts(st, name);
             all = all.plus(c);
-            users.push(json!({"name": name, "total": c.total, "have": c.have, "efficient": c.efficient, "failed": c.failed, "noOriginal": c.no_original, "left": c.left}));
+            // (`failed`: also the ones that are tried again later)
+            users.push(json!({"name": name, "total": c.total, "have": c.have, "efficient": c.efficient, "failed": c.failed + c.retry, "retry": c.retry, "skipped": c.skipped, "noOriginal": c.no_original, "left": c.left}));
             if let Ok(lib) = api::lib(st, name) {
                 let (_, v) = api::library_stats(st, name, &lib);
                 (originals, encoded, saved) = (originals + v.originals.bytes, encoded + v.encoded.bytes, saved + v.saved);
@@ -911,7 +1065,8 @@ impl Videos {
         json!({
             "settings": s,
             "state": state, "waitingFor": waiting, "paused": self.paused(),
-            "total": all.total, "have": all.have, "efficient": all.efficient, "failed": all.failed, "noOriginal": all.no_original, "left": all.left,
+            "total": all.total, "have": all.have, "efficient": all.efficient, "failed": all.failed + all.retry, "noOriginal": all.no_original, "left": all.left,
+            "retry": all.retry, "skipped": all.skipped,
             "queuedAgain": queued_again,
             "etaSecs": eta, "perMinute": per_minute,
             "bytes": {"originals": originals, "encoded": encoded, "saved": saved},
@@ -919,7 +1074,9 @@ impl Videos {
             "helper": {"seen": seen, "there": helper_there},
             "encoding": encoding,
             "users": users,
-            "failures": self.failures(&names),
+            "failures": self.failures(st, &names),
+            // (the same as every other kind of work: `processing`)
+            "work": crate::processing::one(st, Kind::Video),
         })
     }
 
@@ -944,28 +1101,37 @@ enum Class {
     Have,
     Efficient,
     Failed,
+    /// Failed, and tried again later.
+    Retry,
+    Skipped,
     NoOriginal,
     /// Someone is working on it.
     Leased,
     Left,
+    /// Left, after the others: it failed before.
+    Due,
 }
 
-/// Where a clip stands. Pure: nothing is read from the disk.
-fn class(book: &Book, copies: &HashSet<&str>, revision: u64, hash: &str, now: Instant) -> Class {
+/// Where a clip stands (`filed`: in the [`crate::ledger`]). Pure: nothing is read from the disk.
+fn class(book: &Book, copies: &HashSet<&str>, filed: Option<Standing>, hash: &str, now: Instant) -> Class {
     if book.leases.get(hash).is_some_and(|l| l.until.is_none_or(|u| u > now)) {
         return Class::Leased;
     }
-    if book.requeued.contains(hash) {
-        return Class::Left;
-    }
-    match book.marks.get(hash).map(|r| r.state) {
+    let gone = book.unavailable.as_ref().is_some_and(|(_, _, gone)| gone.contains(hash));
+    let left = if filed.is_some() { Class::Due } else { Class::Left };
+    let blocked = filed.is_some_and(Standing::blocks);
+    let mark = book.marks.get(hash).map(|r| r.state);
+    match (mark, filed) {
+        _ if book.requeued.contains(hash) && !blocked && !gone => left,
         _ if copies.contains(hash) => Class::Have,
         // (the mark is written when the copy is, so it is right before the listing of copies is)
-        Some(Mark::Copy) => Class::Have,
-        Some(Mark::Efficient) => Class::Efficient,
-        Some(Mark::Failed) => Class::Failed,
-        _ if book.unavailable.0 == revision && book.unavailable.1.contains(hash) => Class::NoOriginal,
-        _ => Class::Left,
+        (Some(Mark::Copy), _) => Class::Have,
+        (Some(Mark::Efficient), _) => Class::Efficient,
+        (_, Some(Standing::Skipped)) => Class::Skipped,
+        (_, Some(Standing::Failed)) | (Some(Mark::Failed), None) => Class::Failed,
+        (_, Some(Standing::Later(_))) => Class::Retry,
+        _ if gone => Class::NoOriginal,
+        _ => left,
     }
 }
 
@@ -1035,6 +1201,7 @@ impl Videos {
             lock(&self.queue).encoding.retain(|a| !Arc::ptr_eq(&a.done, &progress));
             return self.release(&job.user, &job.clip.hash);
         }
+        let turn = Key::from_hex(&job.clip.hash).map(|k| st.ledger.begin(&job.user, Kind::Video, &[(k, &job.clip.name)]));
         let result = lightcraft_engine::guard::catch("encoding a video", || {
             let encode = || {
                 self.encoder.encode(&src, &part, &job.settings, &self.cancel, &|done, total| {
@@ -1047,6 +1214,7 @@ impl Videos {
                 None => encode(),
             }
         });
+        drop(turn);
         lock(&self.queue).encoding.retain(|a| !Arc::ptr_eq(&a.done, &progress));
         match result {
             Ok(Ok(made)) => self.file_copy(st, &job, &part, &to, made),

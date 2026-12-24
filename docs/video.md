@@ -236,8 +236,11 @@ downloads at a fraction of the size. The original is never touched. Admins turn 
   `X-LightCraft-Digest` ([sync.md](sync.md#protocol)).
 - **The queue** is every video in a user's library (not in Recently Deleted, not a virtual copy), existing and new,
   with no copy and no mark. The admin page shows how many are done of how many, how many are left, the time that takes
-  at the pace so far, what is failing and why (`unsupported`, `unreadable`, `encoder`), and can pause, resume, try the
-  failed ones again, and make the copies again that were made with other settings (**Encode existing videos now**).
+  at the pace so far, what failed and why (`unsupported`, `unreadable`, `encoder`), and can pause, resume, try the
+  failed ones again or skip them, make the copies again that were made with other settings (**Encode existing videos now**)
+  or all of them, and stop waiting for a Mac (*Processing, what a card says* in [sync.md](sync.md#the-admin-page)). A video
+  that failed is tried twice more, further apart each time and after the others; one of a kind that can't be read here is
+  not. A video that was being made when the server went down counts as tried once.
   Devices see it in `GET /api/activity` (`video`). A video whose original the server does not have yet (a device has not
   uploaded it) waits and is not counted as left.
 - **Who encodes.** A Mac helper claims videos (`video::Videos::next_job`, `fail`, `finish`: the Rust surface; the claim

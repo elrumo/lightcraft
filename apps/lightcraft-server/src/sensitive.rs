@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use lightcraft_catalog::Photo;
 use lightcraft_engine::guard;
 use lightcraft_vision::{Classifier, Error as VisionError, Key, SensitiveIndex};
 use serde_json::json;
@@ -23,8 +22,12 @@ use serde_json::json;
 use crate::State;
 use crate::accounts;
 use crate::api::{self, Resp, UserLib, error};
+use crate::counts;
 use crate::http::Request;
+use crate::ledger::Kind;
+use crate::pass::{self, Look, Stop};
 use crate::switch::Part;
+use crate::vision::Turned;
 
 /// Photos checked in one pass over a user.
 const CHUNK: usize = 25;
@@ -47,8 +50,6 @@ pub struct Sensitive {
     /// The engine the loaded classifier and the opened scores are of (the large model, once installed, is another one).
     engine_seen: Mutex<String>,
     indexes: Mutex<HashMap<String, Arc<Mutex<SensitiveIndex>>>>,
-    /// Photos that could not be checked (not retried until the server restarts).
-    failed: Mutex<HashSet<(String, Key)>>,
 }
 
 impl Sensitive {
@@ -59,7 +60,6 @@ impl Sensitive {
             classifier: Mutex::new(None),
             engine_seen: Mutex::new(String::new()),
             indexes: Mutex::new(HashMap::new()),
-            failed: Mutex::new(HashSet::new()),
         }
     }
 
@@ -160,11 +160,6 @@ impl Sensitive {
         lock(&self.indexes).remove(user);
     }
 
-    /// The photos that could not be checked, by user.
-    pub(crate) fn failed(&self) -> &Mutex<HashSet<(String, Key)>> {
-        &self.failed
-    }
-
     /// Whether the classifier is in memory, and how many users' scores are.
     pub(crate) fn held(&self) -> (bool, usize) {
         (self.injected.is_some() || lock(&self.classifier).is_some(), lock(&self.indexes).len())
@@ -179,77 +174,26 @@ impl Sensitive {
     }
 }
 
-/// Checks up to [`CHUNK`] of a user's photos that have a smart preview and no score yet. True when there
-/// are more.
-pub(crate) fn check_user(st: &Arc<State>, user: &str) -> Result<bool, String> {
-    let v = &st.vision;
-    let s = &v.sensitive;
-    let lib = api::lib(st, user)?;
-    let (photos, blobs) = {
-        let l = lock(&lib);
-        (crate::vision::hashed(&l), l.dir.join("blobs"))
-    };
-    if photos.is_empty() {
-        return Ok(false);
-    }
-    let index = s.index(&st.data, user, true)?.ok_or("the sensitive-content scores are unavailable")?;
-    let failed = lock(&s.failed).clone();
-    let mut work: Vec<(Key, Arc<Photo>, PathBuf)> = Vec::new();
-    let mut waiting = 0;
-    {
-        let ix = lock(&index);
-        for (key, photo) in photos {
-            if ix.contains(&key) || failed.contains(&(user.to_string(), key)) || v.work.leased(user, Part::Sensitive, &key) {
-                continue;
-            }
-            let Some(path) = photo.content_hash.as_deref().and_then(|h| api::blob_path(&blobs, "smart", h)).filter(|p| p.is_file()) else {
-                waiting += 1;
-                continue;
-            };
-            work.push((key, photo, path));
-        }
-    }
-    v.switch.set_waiting(Part::Sensitive, user, waiting);
+/// Checks up to [`CHUNK`] of a user's photos that have a smart preview and no score yet.
+pub(crate) fn check_user(st: &Arc<State>, user: &str) -> Turned {
+    let s = &st.vision.sensitive;
+    let (work, more) = counts::ready(st, user, Kind::Model(Part::Sensitive), CHUNK)?;
     if work.is_empty() {
-        return Ok(false);
+        return Ok((0, false));
     }
-    let more = work.len() > CHUNK;
-    work.truncate(CHUNK);
-    let classifier = s.classifier()?;
+    let index = s.index(&st.data, user, true)?.ok_or_else(|| "the sensitive-content scores are unavailable".to_string())?;
+    let classifier = s.classifier().map_err(Stop::Model)?;
     let started = Instant::now();
-    let (mut done, mut failures) = (0, 0);
-    for (key, photo, path) in &work {
-        if v.stopping() {
-            return Ok(false);
-        }
-        let one = Instant::now();
-        let scored = lightcraft_engine::vision::neutral_from_preview(photo, path, EDGE)
-            .and_then(|img| guard::catch("checking a photo", || classifier.score(&img)).and_then(|t| t.map_err(|e| e.to_string())));
-        match scored {
-            Ok(score) => {
-                failures = 0;
-                if lock(&index).insert(*key, score).is_ok() {
-                    done += 1;
-                    v.switch.record(Part::Sensitive, user, 1, one.elapsed().as_secs_f64());
-                } else {
-                    lock(&s.failed).insert((user.to_string(), *key));
-                }
-            }
-            Err(e) => {
-                log::debug!("{user}: can't check {}: {e}", path.display());
-                lock(&s.failed).insert((user.to_string(), *key));
-                failures += 1;
-                if failures >= 8 {
-                    // a model that fails this often will keep failing
-                    return Err(format!("checking photos keeps failing: {e}"));
-                }
-            }
-        }
-        v.touch();
-    }
+    let look = Look {
+        part: Part::Sensitive,
+        edge: EDGE,
+        look: &|img| guard::catch("checking a photo", || classifier.score(img)).and_then(|t| t.map_err(|e| e.to_string())),
+        keep: &|key, score| lock(&index).insert(key, score),
+    };
+    let done = pass::one_by_one(st, user, &work, &look)?;
     log::info!("{user}: {done} of {} photo(s) checked for sensitive content in {:.1} s", work.len(), started.elapsed().as_secs_f64());
     lightcraft_engine::memory::release();
-    Ok(more)
+    Ok((done, more))
 }
 
 /// `POST /api/index/sensitive`: scores a device computed. Only photos in the user's library are kept; the

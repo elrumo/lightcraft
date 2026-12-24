@@ -100,21 +100,61 @@ struct Slot {
     cancel: Arc<AtomicBool>,
 }
 
+/// How fast one kind of work goes: per user, the batches of photos finished lately (when each ended, how many it had and
+/// the seconds it took; the newest is kept however old), for the admin page.
+#[derive(Default)]
+pub struct Pace(Mutex<HashMap<String, VecDeque<(Instant, usize, f64)>>>);
+
+impl Pace {
+    /// `photos` of `user`'s were finished, in `secs`.
+    pub fn record(&self, user: &str, photos: usize, secs: f64) {
+        if photos == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let mut p = lock(&self.0);
+        let q = p.entry(user.to_string()).or_default();
+        q.push_back((now, photos, secs));
+        while q.len() > 1 && q.front().is_some_and(|b| now.duration_since(b.0) > PACE_WINDOW) {
+            q.pop_front();
+        }
+    }
+
+    /// Photos a minute in the last ten minutes, for `user` or (`None`) everyone, counting the time spent on other work and
+    /// users too; `None` when there were none.
+    pub fn per_minute(&self, user: Option<&str>) -> Option<f64> {
+        let now = Instant::now();
+        let p = lock(&self.0);
+        let (mut photos, mut began) = (0, now);
+        for (_, q) in p.iter().filter(|(u, _)| user.is_none_or(|w| w == u.as_str())) {
+            for &(end, n, secs) in q.iter().filter(|b| now.duration_since(b.0) <= PACE_WINDOW) {
+                photos += n;
+                began = began.min(end.checked_sub(Duration::try_from_secs_f64(secs).unwrap_or_default()).unwrap_or(end));
+            }
+        }
+        let secs = now.duration_since(began).min(PACE_WINDOW).as_secs_f64().max(1.0);
+        (photos > 0).then_some(photos as f64 * 60.0 / secs)
+    }
+
+    /// How long ago the last photo was finished, for `user` or (`None`) anyone.
+    pub fn last(&self, user: Option<&str>) -> Option<Duration> {
+        let p = lock(&self.0);
+        p.iter().filter(|(u, _)| user.is_none_or(|w| w == u.as_str())).filter_map(|(_, q)| q.back()).map(|b| b.0.elapsed()).min()
+    }
+}
+
 /// Whether search and text reading are on, and the model downloads an admin started.
 #[derive(Default)]
 pub struct Switch {
     /// `<data>/search.json` (`None`: no data folder, always on).
     file: Option<PathBuf>,
     slots: [Slot; 4],
-    /// Per part and user, the batches of photos the worker finished lately: when each ended, how
-    /// many it had and the seconds it took (the newest is kept however old), for the admin page.
-    pace: Mutex<[HashMap<String, VecDeque<(Instant, usize, f64)>>; 4]>,
+    /// How fast each part goes.
+    pace: [Pace; 4],
     /// The part an admin put first: the worker does it for everyone before the others' turns.
     first: Mutex<Option<Part>>,
     /// The part and user the worker is on, and since when.
     now: Mutex<Option<(Part, String, Instant)>>,
-    /// Per part and user, the photos still waiting for their previews when the worker last looked.
-    waiting: Mutex<[HashMap<String, usize>; 4]>,
 }
 
 impl Switch {
@@ -148,7 +188,17 @@ impl Switch {
 
     /// Whether an admin paused making `part`'s index of the photos (search itself keeps working).
     pub fn paused(&self, part: Part) -> bool {
-        self.read().get(&format!("paused_{}", part.key())).and_then(Value::as_bool) == Some(true)
+        self.work_paused(part.key())
+    }
+
+    /// Whether an admin paused this kind of work (`previews`, `video` or a part's name). Kept across a restart.
+    pub fn work_paused(&self, kind: &str) -> bool {
+        self.read().get(&format!("paused_{kind}")).and_then(Value::as_bool) == Some(true)
+    }
+
+    /// Pause this kind of work, or let it go on.
+    pub fn pause_work(&self, kind: &str, paused: bool) -> Result<(), String> {
+        self.put(&format!("paused_{kind}"), json!(paused))
     }
 
     /// The daily window making the index is limited to, as minutes of the day in UTC (the admin page
@@ -184,39 +234,14 @@ impl Switch {
         }
     }
 
+    /// How fast `part` goes, and when it last finished a photo.
+    pub fn pace(&self, part: Part) -> &Pace {
+        &self.pace[part.slot()]
+    }
+
     /// Records that the worker finished `photos` of `user`'s photos for `part`, in `secs`.
     pub fn record(&self, part: Part, user: &str, photos: usize, secs: f64) {
-        if photos == 0 {
-            return;
-        }
-        let now = Instant::now();
-        let mut p = lock(&self.pace);
-        let q = p[part.slot()].entry(user.to_string()).or_default();
-        q.push_back((now, photos, secs));
-        while q.len() > 1 && q.front().is_some_and(|b| now.duration_since(b.0) > PACE_WINDOW) {
-            q.pop_front();
-        }
-    }
-
-    /// Photos a minute `part` got through in the last ten minutes, for `user` or (`None`) everyone,
-    /// counting the time spent on other parts and users too; `None` when it did none.
-    pub fn per_minute(&self, part: Part, user: Option<&str>) -> Option<f64> {
-        let now = Instant::now();
-        let p = lock(&self.pace);
-        let (mut photos, mut began) = (0, now);
-        for (_, q) in p[part.slot()].iter().filter(|(u, _)| user.is_none_or(|w| w == u.as_str())) {
-            for &(end, n, secs) in q.iter().filter(|b| now.duration_since(b.0) <= PACE_WINDOW) {
-                photos += n;
-                began = began.min(end.checked_sub(Duration::try_from_secs_f64(secs).unwrap_or_default()).unwrap_or(end));
-            }
-        }
-        let secs = now.duration_since(began).min(PACE_WINDOW).as_secs_f64().max(1.0);
-        (photos > 0).then_some(photos as f64 * 60.0 / secs)
-    }
-
-    /// How long ago the worker last finished a photo for `part`.
-    pub fn last(&self, part: Part) -> Option<Duration> {
-        lock(&self.pace)[part.slot()].values().filter_map(|q| q.back()).map(|b| b.0.elapsed()).min()
+        self.pace(part).record(user, photos, secs);
     }
 
     /// The part an admin put first, until it has nothing left to do.
@@ -236,15 +261,6 @@ impl Switch {
     /// The part and user the worker is on, and for how long.
     pub fn now(&self) -> Option<(Part, String, Duration)> {
         lock(&self.now).as_ref().map(|(part, user, since)| (*part, user.clone(), since.elapsed()))
-    }
-
-    pub fn set_waiting(&self, part: Part, user: &str, photos: usize) {
-        lock(&self.waiting)[part.slot()].insert(user.to_string(), photos);
-    }
-
-    /// `user`'s photos that `part` can't do yet because they have no previews.
-    pub fn waiting(&self, part: Part, user: &str) -> usize {
-        lock(&self.waiting)[part.slot()].get(user).copied().unwrap_or(0)
     }
 
     /// Search by description: on unless an admin turned it off.
@@ -402,35 +418,41 @@ mod tests {
         s.set_schedule(Part::Text, false, None).unwrap();
         assert!(s.window(Part::Text).is_none());
         assert!(s.set_schedule(Part::Text, false, Some((1440, 0))).is_err());
+        // (a pause leaves the window, and any kind of work can be paused)
+        s.set_schedule(Part::Text, false, Some((60, 120))).unwrap();
+        s.pause_work("text", true).unwrap();
+        s.pause_work("previews", true).unwrap();
+        let s = Switch::new(&d);
+        assert!(s.paused(Part::Text) && s.window(Part::Text) == Some((60, 120)) && s.work_paused("previews") && !s.work_paused("video"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn the_pace_is_per_part_and_user_and_counts_the_time_between_batches() {
         let s = Switch::default();
-        assert_eq!(s.per_minute(Part::Search, None), None);
-        assert!(s.last(Part::Search).is_none());
+        let per_minute = |part: Part, user: Option<&str>| s.pace(part).per_minute(user);
+        assert_eq!(per_minute(Part::Search, None), None);
+        assert!(s.pace(Part::Search).last(None).is_none());
         s.record(Part::Search, "ann", 0, 1.0);
-        assert_eq!(s.per_minute(Part::Search, None), None, "nothing done is no pace");
+        assert_eq!(per_minute(Part::Search, None), None, "nothing done is no pace");
         s.record(Part::Search, "ann", 30, 30.0);
         s.record(Part::Search, "bob", 10, 5.0);
-        let all = s.per_minute(Part::Search, None).unwrap();
-        let ann = s.per_minute(Part::Search, Some("ann")).unwrap();
+        let all = per_minute(Part::Search, None).unwrap();
+        let ann = per_minute(Part::Search, Some("ann")).unwrap();
         assert!((all - 80.0).abs() < 2.0, "40 photos since ann's batch began, 30 s ago: {all}");
         assert!((ann - 60.0).abs() < 2.0, "{ann}");
-        assert_eq!(s.per_minute(Part::Text, None), None, "per part");
-        assert_eq!(s.per_minute(Part::Search, Some("cat")), None);
-        assert!(s.last(Part::Search).is_some_and(|d| d < Duration::from_secs(5)));
+        assert_eq!(per_minute(Part::Text, None), None, "per part");
+        assert_eq!(per_minute(Part::Search, Some("cat")), None);
+        assert!(s.pace(Part::Search).last(None).is_some_and(|d| d < Duration::from_secs(5)));
+        assert!(s.pace(Part::Search).last(Some("cat")).is_none());
         // (a batch that ended long ago no longer counts, but says when the last photo was done)
-        lock(&s.pace)[Part::Faces.slot()].insert("ann".into(), VecDeque::from([(Instant::now() - Duration::from_secs(3600), 5, 1.0)]));
-        assert_eq!(s.per_minute(Part::Faces, None), None);
-        assert!(s.last(Part::Faces).is_some_and(|d| d >= Duration::from_secs(3600)));
+        lock(&s.pace(Part::Faces).0).insert("ann".into(), VecDeque::from([(Instant::now() - Duration::from_secs(3600), 5, 1.0)]));
+        assert_eq!(per_minute(Part::Faces, None), None);
+        assert!(s.pace(Part::Faces).last(None).is_some_and(|d| d >= Duration::from_secs(3600)));
         s.working(Some((Part::Text, "ann")));
         assert!(s.now().is_some_and(|(p, u, _)| p == Part::Text && u == "ann"));
         s.working(None);
         assert!(s.now().is_none());
-        s.set_waiting(Part::Text, "ann", 7);
-        assert_eq!((s.waiting(Part::Text, "ann"), s.waiting(Part::Search, "ann")), (7, 0));
     }
 
     #[test]

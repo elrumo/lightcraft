@@ -297,7 +297,7 @@ pub fn upload(st: &State, req: &mut Request, token: &str, user: &str, link: &Lin
     };
     for (hash, dest) in previews {
         if dest.is_file() {
-            st.folders.queue(&blobs, user, hash, dest);
+            st.folders.queue(st, user, hash, dest);
         }
     }
     // (an imports folder takes the new files)
