@@ -1048,7 +1048,15 @@ fn a_photo_the_model_cant_take_does_not_hold_up_the_others() {
     indexed(&f, 3);
     accounts::set_admin(&f.data, "ann", true).unwrap();
     let admin = admin_login(&f.server, "ann", "correct horse");
-    let s = get(&admin, "/api/admin/search").1;
+    // (the worker writes the three down before it tries the red one by itself: at most a minute more, on a busy machine)
+    let mut s = get(&admin, "/api/admin/search").1;
+    for _ in 0..1200 {
+        if s["users"][0]["work"]["search"]["failed"] == json!(1) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        s = get(&admin, "/api/admin/search").1;
+    }
     let w = &s["users"][0]["work"]["search"];
     assert_eq!((&w["failed"], &w["waiting"], &w["problem"]), (&json!(1), &json!(0), &Value::Null), "{s}");
     // (the red one counts as failed only: counted as left too, the page said "1 to go" for ever)
