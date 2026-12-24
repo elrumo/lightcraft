@@ -1643,6 +1643,9 @@ fn rebuild_all_goes_to_the_device_that_builds_the_previews() {
         if last["progress"]["previews"]["done"] == 4 {
             break;
         }
+        // (asking takes what is left, when the device hasn't yet: given back, or the device would wait for it in vain)
+        let back: Vec<Value> = keys_of(&last).iter().map(|k| json!({"part": "previews", "key": k})).collect();
+        post(&f.ann, "/api/work/release", json!({"items": back}).to_string().as_bytes());
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(last["progress"]["previews"], json!({"done": 4, "total": 4}), "{last}");
