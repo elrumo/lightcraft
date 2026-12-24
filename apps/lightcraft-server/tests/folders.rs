@@ -35,7 +35,8 @@ const XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="htt
 fn scanned(server: &Server, after: u64) -> folders::Status {
     for _ in 0..1200 {
         let s = server.folder_status("ann");
-        if s.scans > after && !s.scanning && s.previews == 0 {
+        // (the look for missing previews after the first scan would build again what a test takes away)
+        if s.scans > after && !s.scanning && !s.previews_sweeping && s.previews == 0 {
             return s;
         }
         std::thread::sleep(Duration::from_millis(50));

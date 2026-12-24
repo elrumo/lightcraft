@@ -262,6 +262,8 @@ pub struct Status {
     pub previews_paused: bool,
     /// The batch being built replaces previews that are there ([`Scanner::rebuild_all`]), not only the missing ones.
     pub previews_rebuilding: bool,
+    /// The photos are looked through for missing previews, or will be next ([`Scanner::sweep`]).
+    pub previews_sweeping: bool,
     pub previews_have: Option<usize>,
     pub previews_photos: Option<usize>,
     /// The last batch of previews that finished since the server started: how many, and when (unix seconds).
@@ -1412,15 +1414,19 @@ impl Scanner {
         let failed = st.ledger.standings(user, Kind::Previews);
         let jobs = all_jobs(&lib);
         let total = kept.and_then(|k| k.total).unwrap_or(jobs.len());
-        lock(&self.rebuilds).insert(user.to_string(), total);
         let since = kept.map_or_else(accounts::now, |k| k.since);
         self.keep_rebuild(&st.data, user, since, Some(total));
         let older_than = kept.map(|k| UNIX_EPOCH + Duration::from_secs(k.since));
-        for (hash, file) in jobs {
-            let blocked = lightcraft_vision::Key::from_hex(&hash).and_then(|k| failed.get(&k)).is_some_and(|s| s.blocks());
-            if !blocked && older_than.is_none_or(|t| built(&hash).is_none_or(|at| at < t)) {
-                self.queue_rebuild(user, hash, file);
-            }
+        let to_do = jobs.into_iter().filter(|(hash, _)| {
+            let blocked = lightcraft_vision::Key::from_hex(hash).and_then(|k| failed.get(&k)).is_some_and(|s| s.blocks());
+            !blocked && older_than.is_none_or(|t| built(hash).is_none_or(|at| at < t))
+        });
+        let to_do: Vec<(String, PathBuf)> = to_do.collect();
+        // (all at once: what isn't queued yet would count as built, [`Scanner::again`])
+        let mut j = lock(&self.jobs);
+        lock(&self.rebuilds).insert(user.to_string(), total);
+        for (hash, file) in to_do {
+            self.push_rebuild(&mut j, user, hash, file);
         }
     }
 
@@ -1466,6 +1472,7 @@ impl Scanner {
     pub fn status(&self, user: &str) -> Status {
         let mut s = lock(&self.status).get(user).cloned().unwrap_or_default();
         s.previews_paused = self.paused.load(Ordering::SeqCst);
+        s.previews_sweeping = lock(&self.sweeps).contains(user);
         // (waiting or being built)
         {
             let j = lock(&self.jobs);
@@ -1496,7 +1503,10 @@ impl Scanner {
 
     /// Have a photo file's previews built again soon, though they are there ([`Scanner::rebuild_all`]).
     pub(crate) fn queue_rebuild(&self, user: &str, hash: String, file: PathBuf) {
-        let mut j = lock(&self.jobs);
+        self.push_rebuild(&mut lock(&self.jobs), user, hash, file);
+    }
+
+    fn push_rebuild(&self, j: &mut Jobs, user: &str, hash: String, file: PathBuf) {
         if j.push_forced((user.to_string(), hash, file)) {
             lock(&self.runs).entry(user.to_string()).or_insert_with(|| (Instant::now(), 0, 0, 0)).2 += 1;
             self.jobs_wake.notify_one();
@@ -1623,9 +1633,11 @@ pub(crate) fn run_scanner(st: &Arc<State>) {
         let next = lock(&sc.wanted).pop_first();
         let Some(user) = next else {
             // (after the scans: what they found is queued as it is found)
-            let sweep = lock(&sc.sweeps).pop_first();
+            // (taken off the list once queued: until then [`Status::previews_sweeping`])
+            let sweep = lock(&sc.sweeps).first().cloned();
             if let Some(user) = sweep {
                 sc.queue_missing(st, &user, Some(st.ledger.first_wait()));
+                lock(&sc.sweeps).remove(&user);
                 continue;
             }
             let w = lock(&sc.wanted);

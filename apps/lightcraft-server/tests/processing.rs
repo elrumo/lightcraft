@@ -227,8 +227,9 @@ impl Lab {
 fn a_photo_whose_original_never_came_is_not_left_to_do() {
     let lab = Lab::new("no-original", 3, &[]);
     lab.add_photo(1, "phone.png", &format!("{:032x}", 0xabcdef));
-    let s = lab.until_search("the three photos here", |s| s["users"][0]["indexed"] == 3 && s["schedule"]["left"] == 0);
-    assert_eq!(s["users"][0]["work"]["search"]["waiting"], 1, "{s}");
+    // (the counts may be a moment old: the photo just added is in the next ones)
+    let counted = |s: &Value| s["schedule"]["left"] == 0 && s["users"][0]["work"]["search"]["waiting"] == 1;
+    lab.until_search("the three photos here", |s| s["users"][0]["indexed"] == 3 && counted(s));
     let a = lab.call("GET", "/api/activity", None).1;
     assert_eq!((&a["search"]["done"], &a["search"]["total"]), (&json!(3), &json!(3)), "{a}");
     lab.finish();
