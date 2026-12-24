@@ -41,7 +41,11 @@ use crate::{EngineError, Result, Session};
 
 mod docs;
 mod evict;
+#[cfg(not(target_arch = "wasm32"))]
+mod flow;
 mod leave;
+mod offline;
+mod open;
 mod presence;
 #[cfg(not(target_arch = "wasm32"))]
 mod rebuild;
@@ -50,6 +54,7 @@ mod shares;
 mod watch;
 
 pub(crate) use docs::{shared_doc_key, shared_doc_names};
+pub use offline::{Connection, OfflineItem, OfflineItems, OfflineRemoval, OfflineRow, OfflineScope, OfflineStatus, Stage, Stages};
 pub use shares::{SHARE_PASSWORD_MAX, SHARE_PASSWORD_MIN, ShareOptions};
 
 pub const CONFIG: &str = "sync.json";
@@ -169,6 +174,15 @@ pub struct SyncConfig {
     /// albums of `offline_albums` are listed. (Written only when there are some: every other `sync.json` stays as it was.)
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub offline_originals: Vec<AlbumId>,
+    /// The photos of `offline_photos` whose originals are kept here too. (Written only when there are some, as above.)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub offline_photo_originals: Vec<PhotoId>,
+    /// The offline albums whose downloads wait until the user goes on with them, and whether those of `offline_photos` do.
+    /// (Written only when some are.)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub offline_paused: Vec<AlbumId>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub offline_photos_paused: bool,
     /// Keep the original of every photo on this device too (not just the ones available offline).
     pub store_originals: bool,
     /// The most the originals downloaded from the server may take on this device, in MB: the ones used longest
@@ -510,8 +524,23 @@ pub struct SyncState {
     /// Photo files whose transfer failed: not tried again before then.
     blob_retry: HashMap<String, Instant>,
     /// Previews the server said it is building (answer `previews: "queued"`): not asked for again before
-    /// then. Not a failure: nothing is shown as one, and no plan is made again when the wait is over.
+    /// then. Not a failure: nothing is shown as one. The ones kept offline are planned again when their wait is over
+    /// ([`SyncState::replan_at`]); the grid asks for its own.
     building: HashMap<String, Instant>,
+    /// When to make the plan again: a preview it left out, being built, is due.
+    replan_at: Option<Instant>,
+    /// Why a photo's file didn't come the last time, until it does ([`offline::Failure`]).
+    failures: HashMap<String, offline::Failure>,
+    /// The last request that orders the library got no answer at all: no network, or the server is away.
+    unreachable: bool,
+    /// Downloads told to stop, by request ([`open`]): no longer counted, and no failure when they end.
+    pub(crate) stopping: HashSet<u64>,
+    /// The photo on screen and those beside it, as a frontend says ([`Session::sync_show`]; `None`: it doesn't say),
+    /// and the one that was open at the last step.
+    focus: Option<open::Focus>,
+    opened: Option<PhotoId>,
+    /// What the offline files measured so far take, by path.
+    sizes: HashMap<String, u64>,
     /// Originals the server refused (not the file their hash says): not sent again this session.
     refused: HashSet<String>,
     /// Originals asked for (by content hash).
@@ -717,6 +746,13 @@ impl SyncState {
             reading: None,
             blob_retry: HashMap::new(),
             building: HashMap::new(),
+            replan_at: None,
+            failures: HashMap::new(),
+            unreachable: false,
+            stopping: HashSet::new(),
+            focus: None,
+            opened: None,
+            sizes: HashMap::new(),
             refused: HashSet::new(),
             want_originals: HashSet::new(),
             error: None,
@@ -927,6 +963,7 @@ impl SyncState {
         self.login = None;
         self.control = None;
         self.jobs.clear();
+        self.stopping.clear();
         self.ready.clear();
         self.plan.clear();
         self.planned = None;
@@ -1387,28 +1424,6 @@ pub struct QueueItem {
     pub running: bool,
 }
 
-/// What a device keeps offline and how much is here ([`Session::sync_offline_status`]).
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OfflineStatus {
-    /// The albums kept offline, with their progress.
-    pub albums: Vec<OfflineAlbum>,
-    /// The photos kept offline whose smart preview (or original) is on this device, by id.
-    pub ready: Vec<u64>,
-    /// The photos kept offline that are still to come.
-    pub waiting: Vec<u64>,
-}
-
-/// An album kept offline: the photos it holds and how many of them are here.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OfflineAlbum {
-    pub id: u64,
-    /// The photos kept offline that the album holds (less the ones taken out one by one).
-    pub total: usize,
-    pub done: usize,
-}
-
 /// A synced photo's preview file names ([`Session::proxy_names`]), and which of them are here.
 struct ProxyNames {
     smart: String,
@@ -1691,8 +1706,10 @@ impl Session {
             st.pull_at = None;
             st.lively = Instant::now();
             st.retry_at = None;
-            if !st.blob_retry.is_empty() {
+            if !st.blob_retry.is_empty() || st.replan_at.is_some() {
                 st.blob_retry.clear();
+                st.building.clear();
+                st.replan_at = None;
                 st.plan_gen += 1;
             }
             let failed = std::mem::take(&mut st.minis_failed);
@@ -1713,114 +1730,6 @@ impl Session {
         }
         st.plan_gen += 1;
         n
-    }
-
-    /// Make an album or photos available offline on this device (or not).
-    pub fn sync_offline(&mut self, albums: &[AlbumId], photos: &[PhotoId], on: bool) -> Result<()> {
-        let st = self.sync.as_mut().ok_or_else(|| EngineError::Other("this library isn't synced".into()))?;
-        fn toggle<T: PartialEq + Copy>(list: &mut Vec<T>, items: &[T], on: bool) {
-            for i in items {
-                list.retain(|x| x != i);
-                if on {
-                    list.push(*i);
-                }
-            }
-        }
-        toggle(&mut st.config.offline_albums, albums, on);
-        toggle(&mut st.config.offline_photos, photos, on);
-        let covered: HashSet<PhotoId> = st.config.offline_albums.iter().flat_map(|a| self.catalog.album_photos(*a)).collect();
-        if on {
-            // (what is asked for again is kept again; an album switched on starts afresh)
-            let again: HashSet<PhotoId> = photos.iter().copied().chain(albums.iter().flat_map(|a| self.catalog.album_photos(*a))).collect();
-            st.config.offline_excluded.retain(|id| !again.contains(id));
-        } else {
-            // a photo taken out that an offline album still holds is left out of it
-            for id in photos.iter().filter(|id| covered.contains(*id)) {
-                if !st.config.offline_excluded.contains(id) {
-                    st.config.offline_excluded.push(*id);
-                }
-            }
-        }
-        st.config.offline_excluded.retain(|id| covered.contains(id));
-        // (an album taken out keeps no originals either)
-        let kept = st.config.offline_albums.clone();
-        st.config.offline_originals.retain(|a| kept.contains(a));
-        st.plan_gen += 1;
-        self.persist()
-    }
-
-    /// An offline album keeps its photos' originals on this device too (`on`), or only their smart previews again. The
-    /// originals already here stay until the size limit or the user removes them; the album must be offline already.
-    pub fn sync_offline_originals(&mut self, album: AlbumId, on: bool) -> Result<()> {
-        let st = self.sync.as_mut().ok_or_else(|| EngineError::Other("this library isn't synced".into()))?;
-        st.config.offline_originals.retain(|a| *a != album);
-        if on && st.config.offline_albums.contains(&album) {
-            st.config.offline_originals.push(album);
-        }
-        st.plan_gen += 1;
-        self.persist()
-    }
-
-    /// The photos kept on this device even offline: those asked for and those of the offline albums, less the ones
-    /// taken out of an album one by one.
-    pub(crate) fn offline_set(&self, st: &SyncState) -> HashSet<PhotoId> {
-        let mut set = HashSet::new();
-        for a in &st.config.offline_albums {
-            set.extend(self.catalog.album_photos(*a));
-        }
-        for id in &st.config.offline_excluded {
-            set.remove(id);
-        }
-        set.extend(st.config.offline_photos.iter().copied());
-        set
-    }
-
-    /// The photos whose originals stay on this device because an album that keeps them holds them now (less the ones taken
-    /// out of it one by one).
-    fn offline_originals_set(&self, st: &SyncState) -> HashSet<PhotoId> {
-        let mut set = HashSet::new();
-        for a in &st.config.offline_originals {
-            set.extend(self.catalog.album_photos(*a));
-        }
-        for id in &st.config.offline_excluded {
-            set.remove(id);
-        }
-        set
-    }
-
-    /// What this device keeps offline and how much of it is here: for each offline album the photos it holds and the
-    /// ones whose smart preview (or original) this device has, and the photos kept offline by whether they are here yet.
-    /// Walks every photo kept offline, so a big album costs a while: ask when something changed, not every frame.
-    pub fn sync_offline_status(&self) -> OfflineStatus {
-        let Some(st) = &self.sync else { return OfflineStatus::default() };
-        let none = HashSet::new();
-        let have = st.have.as_ref().unwrap_or(&none);
-        let (mut ready, mut waiting) = (HashSet::new(), HashSet::new());
-        for id in self.offline_set(st) {
-            let Some(p) = self.catalog.photo(id).filter(|p| p.in_library()) else { continue };
-            let here = match self.remote_key(p) {
-                None => true,
-                Some(key) => self.proxy_names(p, &key, have).has_smart,
-            };
-            let into = if here { &mut ready } else { &mut waiting };
-            into.insert(id);
-        }
-        let albums = st
-            .config
-            .offline_albums
-            .iter()
-            .map(|a| {
-                let held = self.catalog.album_photos(*a);
-                let done = held.iter().filter(|id| ready.contains(*id)).count();
-                OfflineAlbum { id: a.0, total: done + held.iter().filter(|id| waiting.contains(*id)).count(), done }
-            })
-            .collect();
-        let sorted = |set: HashSet<PhotoId>| {
-            let mut ids: Vec<u64> = set.into_iter().map(|id| id.0).collect();
-            ids.sort_unstable();
-            ids
-        };
-        OfflineStatus { albums, ready: sorted(ready), waiting: sorted(waiting) }
     }
 
     /// Stop talking to the server for now (or resume).
@@ -1952,13 +1861,6 @@ impl Session {
         self.sync_done(d);
     }
 
-    /// Is photo `id` kept on this device even offline?
-    pub fn sync_is_offline(&self, id: PhotoId) -> bool {
-        let Some(st) = &self.sync else { return false };
-        st.config.offline_photos.contains(&id)
-            || (!st.config.offline_excluded.contains(&id) && st.config.offline_albums.iter().any(|a| self.catalog.album_photos(*a).contains(&id)))
-    }
-
     /// What the host should do next: at most one request that orders the library (sign-in,
     /// reload, pull or push) plus photo file transfers. Cheap when there's nothing to do; call
     /// it once per frame (or after [`Session::sync_done`]).
@@ -1980,6 +1882,7 @@ impl Session {
         self.process_update_step();
         let Some(mut st) = self.sync.take() else { return Vec::new() };
         st.prefer_first_address();
+        self.note_open(&mut st);
         let revision = self.catalog.revision;
         self.media.thumb_tick = self.media.thumb_tick.wrapping_add(1);
         if self.interaction.is_none() {
@@ -2139,8 +2042,9 @@ impl Session {
         }
     }
 
-    /// Plan photo file transfers (when the library or what to keep changed) and start some: the
-    /// active photo's smart preview and the mini previews the grid asks for first.
+    /// Plan photo file transfers (when the library or what to keep changed) and start some: what the photo on screen
+    /// needs whatever else runs ([`open`]), then, [`BLOB_PARALLEL`] at a time, the smart previews of the photos beside it,
+    /// the next steps of uploads under way, the small previews the grid asks for, and the plan.
     fn blob_tasks(&mut self, st: &mut SyncState, now: Instant, tasks: &mut Vec<Task>) {
         // the server's library is being read before it replaces this one's: what is asked for (the photo on
         // screen, the grid's cells) downloads meanwhile, but nothing is planned or sent from a library that is
@@ -2157,13 +2061,37 @@ impl Session {
         if st.have.is_none() {
             st.have = Some(self.read_have());
         }
+        self.plan_transfers(st, reading, now);
+        self.start_open(st, now, tasks);
+        // (its preview has the line to itself but for small things: a phone's may be slow)
+        let alone = self.open_preview_running(st);
+        let near = if alone { Vec::new() } else { self.near_jobs(st, now) };
+        let mut near = self.not_running(st, near).into_iter();
+        let asked = self.asked_jobs(st, now);
+        let mut asked = self.not_running(st, asked).into_iter();
+        while st.running() < BLOB_PARALLEL {
+            let next = near.next().or_else(|| if reading { None } else { st.ready.pop_front() }).or_else(|| asked.next());
+            let next = if reading || alone { next } else { next.or_else(|| st.plan.pop_front()).or_else(|| st.minis.pop_front()) };
+            let Some(job) = next else { break };
+            self.start_job(st, job, tasks);
+        }
+        // (what waits, for the counts shown; asked for again next step)
+        st.urgent = near.chain(asked).collect();
+    }
+
+    /// Make the transfer plan again when what it was made for has changed or a wait is over.
+    fn plan_transfers(&mut self, st: &mut SyncState, reading: bool, now: Instant) {
         // a transfer that failed is tried again once its wait is over
         if st.blob_retry.values().any(|t| now >= *t) {
             st.blob_retry.retain(|_, t| now < *t);
             st.plan_gen += 1;
         }
-        // (the grid asks for these again on its own: no plan to make)
+        // (the grid asks for its own again; what is kept offline is planned again)
         st.building.retain(|_, t| now < *t);
+        if st.replan_at.is_some_and(|t| now >= t) {
+            st.replan_at = None;
+            st.plan_gen += 1;
+        }
         if st.minis_failed.iter().any(|(t, _)| now >= *t) {
             let (waited, waiting) = std::mem::take(&mut st.minis_failed).into_iter().partition::<Vec<_>, _>(|(t, _)| now >= *t);
             st.minis_failed = waiting;
@@ -2172,76 +2100,70 @@ impl Session {
         // (a slider drag changes the catalog every frame, and nothing a plan is made of)
         let key = (self.catalog.revision, st.plan_gen);
         if !reading && st.planned != Some(key) && (self.interaction.is_none() || st.planned.is_none()) {
-            st.plan = self.plan_blobs(st, now).into();
+            let (plan, due) = self.plan_blobs(st, now);
+            st.plan = plan.into();
             st.planned = Some(key);
+            // (at most every few seconds: a plan walks the whole library)
+            st.replan_at = due.map(|t| t.max(now + BUILDING_RETRY));
         }
         let key = (self.catalog.len(), st.minis_gen);
         if !reading && st.config.all_previews && st.minis_planned != Some(key) && self.interaction.is_none() {
             st.minis = self.plan_minis(st, now).into();
             st.minis_planned = Some(key);
         }
-        let mut urgent = self.urgent_jobs(st, now).into_iter();
-        while st.jobs.len() < BLOB_PARALLEL {
-            let next = if reading {
-                urgent.next()
-            } else {
-                st.ready.pop_front().or_else(|| urgent.next()).or_else(|| st.plan.pop_front()).or_else(|| st.minis.pop_front())
-            };
-            let Some(mut job) = next else {
-                break;
-            };
-            // (signing out sends what is left and downloads nothing: the files would go with the library)
-            if st.config.leaving && matches!(job, Job::Get { .. }) {
-                continue;
-            }
-            let target = job.target();
-            if st.jobs.values().any(|j| j.target() == target) {
-                continue;
-            }
-            // (a preview of the lists that came meanwhile, asked for by the grid or the loupe)
-            if let Job::Get { blob: Blob::Mini | Blob::Smart, dest, .. } = &job
-                && let (Some(have), Some(name)) = (&st.have, Path::new(dest).file_name())
-                && have.contains(&*name.to_string_lossy())
-            {
-                continue;
-            }
-            if let Job::Proxies { key, id, .. } = &job {
-                let Some((smart, mini)) = self.proxy_paths(*id) else { continue };
-                // built before (Build Smart Previews, or an earlier try): send them
-                let built = match &self.media.smart_dir {
-                    Some(_) => crate::smart::is_valid(Path::new(&smart)) && crate::smart::is_valid(Path::new(&mini)),
-                    None => st.have.as_ref().is_some_and(|h| {
-                        let (s, m) = store_proxy_names(key);
-                        h.contains(&s) && h.contains(&m)
-                    }),
-                };
-                if built {
-                    job = Job::Put { key: key.clone(), blob: Blob::Smart, path: smart, id: *id, offset: 0 };
-                }
-            }
-            let task = match &job {
-                Job::Head { key, .. } => st.http("HEAD", &format!("/api/blobs/original/{key}"), Body::Empty, None),
-                Job::Put { key, blob, path, offset, id } => {
-                    // (the server builds the previews of an original it is sent this way; one that doesn't know the
-                    // parameter ignores it and the device builds them, see `job_done`. A Panasonic raw's are the device's
-                    // to build: the frame they show is the photo's, which the server, with the file alone, cannot know)
-                    let by_device = self.catalog.photo(*id).is_some_and(|p| p.format.eq_ignore_ascii_case("RW2"));
-                    let ask = if *blob == Blob::Original && st.config.server_builds_previews() && !by_device { "?previews=1" } else { "" };
-                    let body = if *offset > 0 { Body::FileFrom(path.clone(), *offset) } else { Body::File(path.clone()) };
-                    st.http("PUT", &format!("/api/blobs/{}/{key}{ask}", blob.name()), body, None)
-                }
-                Job::Get { key, blob, dest, .. } => st.http("GET", &format!("/api/blobs/{}/{key}", blob.name()), Body::Empty, Some(dest.clone())),
-                Job::Proxies { path, id, .. } => {
-                    let Some((smart, mini)) = self.proxy_paths(*id) else { continue };
-                    let catalogued = self.catalog.photo(*id).map(|p| (p.width, p.height));
-                    Task::Proxies { id: NEXT_TASK.fetch_add(1, Ordering::Relaxed), original: path.clone(), smart, mini, catalogued }
-                }
-            };
-            st.jobs.insert(task.id(), job);
-            tasks.push(task);
+    }
+
+    /// Start one transfer, unless its file is on its way, came meanwhile, or signing out makes it pointless.
+    fn start_job(&mut self, st: &mut SyncState, mut job: Job, tasks: &mut Vec<Task>) {
+        // (signing out sends what is left and downloads nothing: the files would go with the library)
+        if st.config.leaving && matches!(job, Job::Get { .. }) {
+            return;
         }
-        // (what waits, for the counts shown; asked for again next step)
-        st.urgent = urgent.collect();
+        let target = job.target();
+        if st.jobs.values().any(|j| j.target() == target) {
+            return;
+        }
+        // (a preview of the lists that came meanwhile, asked for by the grid or the loupe)
+        if let Job::Get { blob: Blob::Mini | Blob::Smart, dest, .. } = &job
+            && let (Some(have), Some(name)) = (&st.have, Path::new(dest).file_name())
+            && have.contains(&*name.to_string_lossy())
+        {
+            return;
+        }
+        if let Job::Proxies { key, id, .. } = &job {
+            let Some((smart, mini)) = self.proxy_paths(*id) else { return };
+            // built before (Build Smart Previews, or an earlier try): send them
+            let built = match &self.media.smart_dir {
+                Some(_) => crate::smart::is_valid(Path::new(&smart)) && crate::smart::is_valid(Path::new(&mini)),
+                None => st.have.as_ref().is_some_and(|h| {
+                    let (s, m) = store_proxy_names(key);
+                    h.contains(&s) && h.contains(&m)
+                }),
+            };
+            if built {
+                job = Job::Put { key: key.clone(), blob: Blob::Smart, path: smart, id: *id, offset: 0 };
+            }
+        }
+        let task = match &job {
+            Job::Head { key, .. } => st.http("HEAD", &format!("/api/blobs/original/{key}"), Body::Empty, None),
+            Job::Put { key, blob, path, offset, id } => {
+                // (the server builds the previews of an original it is sent this way; one that doesn't know the
+                // parameter ignores it and the device builds them, see `job_done`. A Panasonic raw's are the device's
+                // to build: the frame they show is the photo's, which the server, with the file alone, cannot know)
+                let by_device = self.catalog.photo(*id).is_some_and(|p| p.format.eq_ignore_ascii_case("RW2"));
+                let ask = if *blob == Blob::Original && st.config.server_builds_previews() && !by_device { "?previews=1" } else { "" };
+                let body = if *offset > 0 { Body::FileFrom(path.clone(), *offset) } else { Body::File(path.clone()) };
+                st.http("PUT", &format!("/api/blobs/{}/{key}{ask}", blob.name()), body, None)
+            }
+            Job::Get { key, blob, dest, .. } => st.http("GET", &format!("/api/blobs/{}/{key}", blob.name()), Body::Empty, Some(dest.clone())),
+            Job::Proxies { path, id, .. } => {
+                let Some((smart, mini)) = self.proxy_paths(*id) else { return };
+                let catalogued = self.catalog.photo(*id).map(|p| (p.width, p.height));
+                Task::Proxies { id: NEXT_TASK.fetch_add(1, Ordering::Relaxed), original: path.clone(), smart, mini, catalogued }
+            }
+        };
+        st.jobs.insert(task.id(), job);
+        tasks.push(task);
     }
 
     /// The preview files in the previews folder, or in the host's storage.
@@ -2265,6 +2187,10 @@ impl Session {
     pub(crate) fn sync_end_building_waits(&mut self) {
         if let Some(st) = self.sync.as_mut() {
             st.building.clear();
+            // (time has passed for the plan too, when it waits)
+            if st.replan_at.is_some() {
+                st.replan_at = Some(Instant::now());
+            }
         }
     }
 
@@ -2373,26 +2299,22 @@ impl Session {
         Some(Job::Get { dest: self.proxy_dest(&name), key, blob, id: p.id })
     }
 
-    /// The active photo's smart preview, then the mini previews of the cells the grid asked for in
-    /// its last [`ASK_TICKS`] steps — those on screen before those only in its reach, the most recent
-    /// ask first (within a step, in the order the cells were drawn): the ones not here and not on their
-    /// way. Cells scrolled out of reach are forgotten.
-    fn urgent_jobs(&mut self, st: &SyncState, now: Instant) -> Vec<Job> {
+    /// The mini previews of the cells the grid asked for in its last [`ASK_TICKS`] steps — those on screen before those
+    /// only in its reach, the most recent ask first (within a step, in the order the cells were drawn): the ones not
+    /// here. Cells scrolled out of reach are forgotten.
+    fn asked_jobs(&mut self, st: &SyncState, now: Instant) -> Vec<Job> {
         let tick = self.media.thumb_tick;
         self.media.thumb_asks.retain(|_, a| tick.saturating_sub(a.tick) <= ASK_TICKS);
         let mut asked: Vec<(bool, std::cmp::Reverse<u64>, u64, PhotoId)> =
             self.media.thumb_asks.iter().map(|(id, a)| (!a.shown, std::cmp::Reverse(a.tick), a.seq, *id)).collect();
         asked.sort_unstable();
+        asked.into_iter().filter_map(|(_, _, _, id)| self.preview_get(st, self.catalog.photo(id)?, Blob::Mini, now)).collect()
+    }
+
+    /// The `jobs` whose files aren't on their way.
+    fn not_running(&self, st: &SyncState, jobs: Vec<Job>) -> Vec<Job> {
         let running: HashSet<String> = st.jobs.values().map(Job::target).collect();
-        let active = self.active().and_then(|id| self.catalog.photo(id));
-        let original = active.and_then(|p| self.open_original_get(st, p, now));
-        active
-            .and_then(|p| self.preview_get(st, p, Blob::Smart, now))
-            .into_iter()
-            .chain(original)
-            .chain(asked.into_iter().filter_map(|(_, _, _, id)| self.preview_get(st, self.catalog.photo(id)?, Blob::Mini, now)))
-            .filter(|job| !running.contains(&job.target()))
-            .collect()
+        jobs.into_iter().filter(|job| !running.contains(&job.target())).collect()
     }
 
     /// Where a synced photo's original stands on this device, for the photo screen: `"original"` (downloaded,
@@ -2448,8 +2370,10 @@ impl Session {
         if p.kind == lightcraft_catalog::MediaKind::Video && !st.want_originals.contains(&key) {
             return None;
         }
-        // (waiting for the smart preview also keeps a failed original from holding its download back: they share a key)
-        if st.blob_retry.get(&key).is_some_and(|t| now < *t) || !self.proxy_names(p, &key, st.have.as_ref()?).has_smart {
+        // (waiting for the smart preview also keeps a failed original from holding its download back: they share a key;
+        // one the server can't make is no reason to wait: this device draws the photo from its original)
+        let waits = st.blob_retry.get(&key).is_some_and(|t| now < *t) || !self.proxy_names(p, &key, st.have.as_ref()?).has_smart;
+        if waits && !st.cant_preview(&key) {
             return None;
         }
         let Source::File { path } = &p.source else { return None };
@@ -2465,20 +2389,27 @@ impl Session {
     /// Photo file transfers this device needs besides the previews on screen: uploads of the
     /// originals it has that the server doesn't, the smart previews of what's available offline and
     /// wanted originals. Made again whenever the library changes, so a synced photo that needs
-    /// none of these costs no allocation.
-    fn plan_blobs(&self, st: &SyncState, now: Instant) -> Vec<Job> {
+    /// none of these costs no allocation. With it, when a preview kept offline that the server is building
+    /// is due again (it is left out until then).
+    fn plan_blobs(&self, st: &SyncState, now: Instant) -> (Vec<Job>, Option<Instant>) {
         let retry_ok = |key: &str| st.blob_retry.get(key).is_none_or(|t| now >= *t);
-        let offline = self.offline_set(st);
+        let offline::Kept { smart: offline, originals: offline_originals } = self.offline_kept(&st.config, true);
         let originals_dir = self.originals_dir();
         let store = self.sync_store.as_ref().filter(|_| self.media.smart_dir.is_none());
-        let album_originals = self.offline_originals_set(st);
-        let originals = st.config.store_originals || !st.want_originals.is_empty() || !album_originals.is_empty();
+        let originals = st.config.store_originals || !st.want_originals.is_empty() || !offline_originals.is_empty();
         let (mut ups, mut smart, mut downloads) = (Vec::new(), Vec::new(), Vec::new());
-        for p in self.catalog.photos().filter(|p| !p.local && p.copy_of.is_none()) {
+        let mut due: Option<Instant> = None;
+        // (a virtual copy shares its master's files: only what is kept of a copy alone is fetched for it, once)
+        let mut for_copies = HashSet::new();
+        for p in self.catalog.photos().filter(|p| !p.local) {
             let Source::File { path } = &p.source else { continue };
             let remote = path.starts_with(PATH_PREFIX);
             let pinned = remote && offline.contains(&p.id);
-            let kept = remote && album_originals.contains(&p.id);
+            let kept = remote && offline_originals.contains(&p.id);
+            let copy = p.copy_of.is_some();
+            if copy && (!pinned || p.copy_of.is_some_and(|m| offline.contains(&m) && (!kept || offline_originals.contains(&m)))) {
+                continue;
+            }
             if remote && store.is_none() && !pinned && !originals {
                 continue;
             }
@@ -2490,7 +2421,7 @@ impl Session {
                 (true, false) => None,
             };
             if let Some(file) = here {
-                if !st.uploaded.contains(&key) && !st.refused.contains(&key) && retry_ok(&key) {
+                if !copy && !st.uploaded.contains(&key) && !st.refused.contains(&key) && retry_ok(&key) {
                     match &p.origin {
                         None => ups.push(Job::Head { key, path: file, id: p.id }),
                         // kept where it is: the server gets its previews, never the original (built from the copy
@@ -2502,20 +2433,28 @@ impl Session {
                 continue;
             }
             if pinned && let Some(job) = self.preview_get(st, p, Blob::Smart, now) {
-                smart.push(job);
+                if !copy || for_copies.insert(job.target()) {
+                    smart.push(job);
+                }
+            } else if pinned && let Some(t) = st.building.get(&key) {
+                due = Some(due.map_or(*t, |d| d.min(*t)));
             }
-            if (st.config.store_originals || kept || st.want_originals.contains(&key)) && p.origin.is_none() && retry_ok(&key) {
+            let asked = st.config.store_originals || st.want_originals.contains(&key);
+            let wanted = if copy { kept && !asked } else { kept || asked };
+            if wanted && p.origin.is_none() && (retry_ok(&key) || st.cant_preview(&key)) {
                 let dest = match (&originals_dir, store) {
                     (Some(odir), _) => Some(odir.join(&key).join(file_name_of(path, &p.file_name)).to_string_lossy().to_string()),
                     (None, Some(_)) => Some(BrowserStore::original_key(&key)),
                     (None, None) => None,
                 };
-                if let Some(dest) = dest {
+                if let Some(dest) = dest
+                    && (!copy || for_copies.insert(dest.clone()))
+                {
                     downloads.push(Job::Get { key, blob: Blob::Original, dest, id: p.id });
                 }
             }
         }
-        ups.into_iter().chain(smart).chain(downloads).collect()
+        (ups.into_iter().chain(smart).chain(downloads).collect(), due)
     }
 
     /// With [`SyncConfig::all_previews`]: the mini previews of every synced photo whose original
@@ -2563,6 +2502,7 @@ impl Session {
             if let Some((_, c)) = st.control.take() {
                 step = (c.name(), "");
                 let was_second = st.on_fallback;
+                st.unreachable = done.status == 0;
                 // (no answer from the server: its other address, if it has one, is tried next, without the wait of a failure)
                 if done.status == 0 {
                     st.try_other_address();
@@ -2596,8 +2536,15 @@ impl Session {
         } else if let Some(job) = st.jobs.remove(&done.id) {
             let (sends, what, _) = job.what();
             step = (if sends { "upload: " } else { "download: " }, what);
-            self.job_done(&mut st, job, &done);
+            // (one told to stop didn't fail; one that was whole before it heard of it came)
+            if !st.stopping.remove(&done.id) || done.ok() {
+                self.job_done(&mut st, job, &done);
+            } else {
+                st.plan_gen += 1;
+            }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        flow::ended(done.id);
         self.sync = Some(st);
         self.processes_after_sync(revision);
         if let Err(e) = self.persist() {
@@ -3357,14 +3304,20 @@ impl Session {
                 // a preview the server hasn't built yet and now builds first: not a failure, asked for again soon
                 // (the bulk of "download all previews" walks on, and comes back to it in its own time)
                 if d.status == 404 && blob != Blob::Original && server_is_building(d) {
-                    st.building.insert(key.clone(), Instant::now() + BUILDING_RETRY);
+                    let due = Instant::now() + BUILDING_RETRY;
+                    st.building.insert(key.clone(), due);
+                    st.failures.remove(&key);
+                    if blob == Blob::Smart {
+                        st.replan_at = Some(st.replan_at.map_or(due, |t| t.min(due)));
+                    }
                     if blob == Blob::Mini && st.config.all_previews {
                         st.minis_failed.push((Instant::now() + BLOB_RETRY, Job::Get { key, blob, dest, id }));
                     }
                     return;
                 }
                 if !d.ok() {
-                    retry(st, &key, why(d));
+                    let failure = offline::Failure::of(d, st.failures.get(&key));
+                    self.get_failed(st, id, &key, failure);
                     if blob == Blob::Mini && st.config.all_previews {
                         st.minis_failed.push((Instant::now() + BLOB_RETRY, Job::Get { key, blob, dest, id }));
                     }
@@ -3372,6 +3325,8 @@ impl Session {
                 }
                 st.down_done += 1;
                 st.transfer_error = None;
+                let before = st.arrived(&key, blob);
+                st.sizes.remove(&dest);
                 self.media.availability.forget(&dest);
                 // (a mini preview replaces nothing decoded: the photo had no preview here)
                 let ids: Vec<PhotoId> =
@@ -3407,7 +3362,9 @@ impl Session {
                     // photo it should be: the hash is the key)
                     if !file_has_hash(&dest, &key) {
                         let _ = std::fs::remove_file(&dest);
-                        retry(st, &key, format!("{dest} isn't the original it should be"));
+                        let why = format!("{dest} isn't the original it should be");
+                        let failure = offline::Failure::new(Stage::Damaged, why, false, before.as_ref());
+                        self.get_failed(st, id, &key, failure);
                         return;
                     }
                     // the file is here now: the photo points at it (on this device only); the
@@ -3434,6 +3391,17 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// A photo's file didn't come: why is kept until it does, and it is left alone for a while, longer each time
+    /// ([`offline::Failure::wait`]); never longer than a minute while the photo is on screen or its cell is.
+    fn get_failed(&mut self, st: &mut SyncState, id: PhotoId, key: &str, failure: offline::Failure) {
+        log::warn!("sync: {key}: {}", failure.error);
+        let looked_at = self.open_photo(st) == Some(id) || self.media.thumb_asks.get(&id).is_some_and(|a| a.shown);
+        let wait = if looked_at { failure.wait().min(BLOB_RETRY) } else { failure.wait() };
+        st.transfer_error = Some(failure.error.clone());
+        st.blob_retry.insert(key.to_string(), Instant::now() + wait);
+        st.failures.insert(key.to_string(), failure);
     }
 
     /// This device finished uploading a photo (counted for the progress shown).
@@ -3748,6 +3716,14 @@ pub fn build_proxies(original: &str, smart: &str, mini: &str, catalogued: crate:
     write(mini, m)
 }
 
+/// How fast photo files are arriving on this device now, in bytes a second (0 where the host's own requests bring them).
+fn arriving() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    return flow::speed();
+    #[cfg(target_arch = "wasm32")]
+    0
+}
+
 /// Run a task here (blocking; native hosts call it on a worker thread). Never panics: a panic
 /// in the HTTP or TLS stack is this task's failure.
 #[cfg(not(target_arch = "wasm32"))]
@@ -3758,12 +3734,22 @@ pub fn run(task: &Task) -> Done {
             Ok(()) => Done { id: *id, status: 200, body: String::new() },
             Err(e) => Done::failed(*id, e),
         },
-        Task::Http { id, method, url, token, body, save_to } => match net::http(method, url, token, body, save_to.as_deref()) {
+        Task::Http { id, method, url, token, body, save_to } => match net::http(*id, method, url, token, body, save_to.as_deref()) {
             Ok((status, body)) => Done { id: *id, status, body },
             Err(e) => Done::failed(*id, e),
         },
     })
     .unwrap_or_else(|e| Done::failed(id, e))
+}
+
+/// [`run`] a request over a client that gives up after `quiet` without a byte.
+#[cfg(test)]
+pub(crate) fn run_quiet(task: &Task, quiet: Duration) -> Done {
+    let Task::Http { id, method, url, token, body, save_to } = task else { return run(task) };
+    match net::http_through(&net::agent_with(quiet), (*id, method), url, token, body, save_to.as_deref()) {
+        Ok((status, body)) => Done { id: *id, status, body },
+        Err(e) => Done::failed(*id, e),
+    }
 }
 
 /// How long face tiles are left alone after the server could not be reached for one: each such request waits for a
@@ -3874,7 +3860,7 @@ mod net {
     use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
-    use super::Body;
+    use super::{Body, flow};
 
     /// Responses read into memory are capped (control answers, not photo files). The largest is a
     /// server from before paging sending the whole library at once (~4 KB a photo: 62,000 photos
@@ -3883,21 +3869,24 @@ mod net {
 
     pub(super) fn agent() -> &'static ureq::Agent {
         static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-        AGENT.get_or_init(|| {
-            // pure-Rust TLS (no C crypto), with the Mozilla root certificates
-            let tls = ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::Rustls)
-                .root_certs(ureq::tls::RootCerts::WebPki)
-                .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
-                .build();
-            ureq::Agent::config_builder()
-                .http_status_as_error(false)
-                .timeout_connect(Some(Duration::from_secs(15)))
-                .timeout_recv_response(Some(Duration::from_secs(120)))
-                .tls_config(tls)
-                .build()
-                .into()
-        })
+        AGENT.get_or_init(|| agent_with(flow::QUIET))
+    }
+
+    /// A client whose transfers give up after `quiet` without a byte ([`flow::Quiet`]).
+    pub(super) fn agent_with(quiet: Duration) -> ureq::Agent {
+        // pure-Rust TLS (no C crypto), with the Mozilla root certificates
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .root_certs(ureq::tls::RootCerts::WebPki)
+            .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
+            .build();
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(120)))
+            .tls_config(tls)
+            .build();
+        ureq::Agent::with_parts(config, flow::Quiet::after(quiet), ureq::unversioned::resolver::DefaultResolver::default())
     }
 
     /// Why a render request did not give a picture.
@@ -3982,21 +3971,33 @@ mod net {
         if (200..300).contains(&status) { Ok(body) } else { Err(GetError::Status(status, String::from_utf8_lossy(&body).into_owned())) }
     }
 
-    pub(super) fn http(method: &str, url: &str, token: &str, body: &Body, save_to: Option<&str>) -> Result<(u16, String), String> {
+    /// Run the request of task `id`.
+    pub(super) fn http(id: u64, method: &str, url: &str, token: &str, body: &Body, save_to: Option<&str>) -> Result<(u16, String), String> {
+        http_through(agent(), (id, method), url, token, body, save_to)
+    }
+
+    pub(super) fn http_through(
+        agent: &ureq::Agent,
+        (id, method): (u64, &str),
+        url: &str,
+        token: &str,
+        body: &Body,
+        save_to: Option<&str>,
+    ) -> Result<(u16, String), String> {
         let auth = format!("Bearer {token}");
         // An original that broke on its way down is kept as `<file>.part` and asked for again from
         // there. (Not the previews: the server may have built a new one since.)
         let part = save_to.filter(|_| method == "GET" && url.contains("/api/blobs/original/")).map(|d| format!("{d}.part"));
         let resume = part.as_ref().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
         let r = match (method, body) {
-            ("GET", _) if resume > 0 => agent().get(url).header("Authorization", &auth).header("Range", format!("bytes={resume}-")).call(),
-            ("GET", _) => agent().get(url).header("Authorization", &auth).call(),
-            ("HEAD", _) => agent().head(url).header("Authorization", &auth).call(),
-            ("DELETE", _) => agent().delete(url).header("Authorization", &auth).call(),
+            ("GET", _) if resume > 0 => agent.get(url).header("Authorization", &auth).header("Range", format!("bytes={resume}-")).call(),
+            ("GET", _) => agent.get(url).header("Authorization", &auth).call(),
+            ("HEAD", _) => agent.head(url).header("Authorization", &auth).call(),
+            ("DELETE", _) => agent.delete(url).header("Authorization", &auth).call(),
             (m, b) => {
                 let req = match m {
-                    "PUT" => agent().put(url),
-                    _ => agent().post(url),
+                    "PUT" => agent.put(url),
+                    _ => agent.post(url),
                 };
                 let req = req.header("Authorization", &auth);
                 match b {
@@ -4037,7 +4038,7 @@ mod net {
         {
             // what is kept doesn't fit what the server has now: start again
             let _ = std::fs::remove_file(part);
-            return http(method, url, token, body, save_to);
+            return http_through(agent, (id, method), url, token, body, save_to);
         }
         if let (Some(dest), true) = (save_to, (200..300).contains(&status)) {
             let path = std::path::Path::new(dest);
@@ -4053,7 +4054,7 @@ mod net {
                 .and_then(|v| v.trim().parse::<u64>().ok());
             let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
             let Some(part) = part else {
-                lightcraft_catalog::safe_file::write_atomic_with(path, &mut |w| std::io::copy(&mut reader, w).map(|_| ()))
+                lightcraft_catalog::safe_file::write_atomic_with(path, &mut |w| flow::copy(id, &mut reader, w))
                     .map_err(|e| format!("{dest}: {e}"))?;
                 return Ok((status, String::new()));
             };
@@ -4062,7 +4063,7 @@ mod net {
             let mut f = if carry_on { std::fs::OpenOptions::new().append(true).open(&part) } else { std::fs::File::create(&part) }
                 .map_err(|e| format!("{part}: {e}"))?;
             // (an error half-way leaves what arrived in the .part file)
-            std::io::copy(&mut reader, &mut f).map_err(|e| format!("{dest}: {e}"))?;
+            flow::copy(id, &mut reader, &mut f).map_err(|e| format!("{dest}: {e}"))?;
             f.sync_all().map_err(|e| format!("{part}: {e}"))?;
             drop(f);
             std::fs::rename(&part, path).map_err(|e| format!("{dest}: {e}"))?;

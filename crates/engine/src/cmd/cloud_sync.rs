@@ -6,7 +6,7 @@ use lightcraft_catalog::{AlbumId, PhotoId};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
-use crate::cloud_sync::{QueueKind, Resolution};
+use crate::cloud_sync::{OfflineScope, QueueKind, Resolution};
 use crate::{EngineError, LibrarySource, Result, Session};
 
 /// The library was signed in to a server once (signed in now or not).
@@ -346,12 +346,82 @@ fn photo_offline(s: &mut Session, p: &Value) -> Result<Value> {
         None => !ids.iter().all(|id| s.sync_is_offline(*id)),
     };
     s.sync_offline(&[], &ids, on)?;
-    Ok(json!({"photos": ids.len(), "offline": on}))
+    // (as an album's choice: asking without it goes back to smart previews only)
+    let originals = on && bool_or(p, "originals", false);
+    if on {
+        s.sync_offline_photo_originals(&ids, originals)?;
+    }
+    // (taken out, but an offline album still holds them)
+    let kept = if on { 0 } else { ids.iter().filter(|id| s.sync_is_offline(**id)).count() };
+    let own = s.sync_own_files(&ids);
+    Ok(json!({"photos": ids.len(), "offline": on, "originals": originals, "kept": kept, "own": own}))
+}
+
+/// Which photos kept offline a command is about: `album`, `photos` (those kept by themselves), `ids` or `all`.
+fn offline_scope(s: &Session, c: &'static str, p: &Value) -> Result<OfflineScope> {
+    let mut scopes = Vec::new();
+    match p.get("album") {
+        None | Some(Value::Null) => {}
+        Some(v) => scopes.push(OfflineScope::Album(AlbumId(v.as_u64().ok_or_else(|| bad(c, "`album` is an album's id"))?))),
+    }
+    if bool_or(p, "photos", false) {
+        scopes.push(OfflineScope::Photos);
+    }
+    if bool_or(p, "all", false) {
+        scopes.push(OfflineScope::All);
+    }
+    if p.get("ids").is_some_and(|v| !v.is_null()) {
+        scopes.push(OfflineScope::Ids(s.targets(p)?));
+    }
+    match (scopes.pop(), scopes.is_empty()) {
+        (Some(scope), true) => Ok(scope),
+        _ => Err(bad(c, "say which: `album` (an id), `photos: true` (those kept offline by themselves), `ids` or `all: true`")),
+    }
+}
+
+fn as_value<T: serde::Serialize>(v: &T) -> Result<Value> {
+    serde_json::to_value(v).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// What the device keeps offline and how much of it has arrived.
-fn offline_status(s: &mut Session, _: &Value) -> Result<Value> {
-    serde_json::to_value(s.sync_offline_status()).map_err(|e| EngineError::Other(e.to_string()))
+fn offline_status(s: &mut Session, p: &Value) -> Result<Value> {
+    as_value(&s.sync_offline_status(bool_or(p, "sizes", false)))
+}
+
+fn offline_items(s: &mut Session, p: &Value) -> Result<Value> {
+    let scope = offline_scope(s, "sync.offlineItems", p)?;
+    let count = |key: &str, default: usize| p.get(key).and_then(Value::as_u64).map_or(default, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    as_value(&s.sync_offline_items(&scope, count("offset", 0), count("limit", 100).clamp(1, 500)))
+}
+
+fn offline_pause(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "sync.offlinePause";
+    let scope = offline_scope(s, C, p)?;
+    let on = p.get("on").and_then(Value::as_bool).ok_or_else(|| bad(C, "missing `on` (true: wait, false: go on)"))?;
+    s.sync_offline_pause(&scope, on)?;
+    Ok(json!({"paused": on}))
+}
+
+fn offline_retry(s: &mut Session, p: &Value) -> Result<Value> {
+    let scope = offline_scope(s, "sync.offlineRetry", p)?;
+    Ok(json!({"left": s.sync_offline_retry(&scope)?}))
+}
+
+fn offline_remove(s: &mut Session, p: &Value) -> Result<Value> {
+    let scope = offline_scope(s, "sync.offlineRemove", p)?;
+    as_value(&s.sync_offline_remove(&scope, bool_or(p, "preview", false))?)
+}
+
+/// A frontend's photo screen says which photo it shows (or that it closed).
+fn opened(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "sync.opened";
+    let id = match p.get("id") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(PhotoId(v.as_u64().ok_or_else(|| bad(C, "`id` is a photo's id, or null when no photo is open"))?)),
+    };
+    let near = p.get("near").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(PhotoId).collect()).unwrap_or_default();
+    s.sync_show(id, near);
+    Ok(json!({"open": id.map(|id| id.0)}))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -368,8 +438,23 @@ pub fn specs() -> Vec<CommandSpec> {
             "{kind: \"changes\" | \"uploads\" | \"downloads\", offset?, limit?}: one page (`limit` 100, at most 500) of what `sync.status` counts as `pending`, `uploads` and `downloads`, photo by photo: `total` of them in all, `changes` (the pending ones: a record's several changes are one item), and `items` of {kind (photo, album, stack, label, keyword, other), id, name, what (the values changing: rating, develop, add…; or the file moving: original, smart preview, preview, building previews), running}, the transfers moving now first",
             synced, queue),
         cmd!(query "sync.offline", "Offline Status", [], None,
-            "→ {albums: [{id, total, done}], ready: [photo ids], waiting: [photo ids]}: what this device keeps offline (`album.makeAvailableOffline`, `photo.makeAvailableOffline`) and how much of it is here: per offline album the photos it holds (`total`) and those whose smart preview or original is on this device (`done`); `ready` and `waiting` list every photo kept offline by whether it is here yet. Walks them all: ask when something changed, not every frame",
+            "{sizes?: bool} → {albums: [{id, total, done, originals, paused, downloading, queued, building, notUploaded, cantPreview, noSpace, damaged, failed, error?, leftBytes, bytes?}], photos: the same for the photos kept offline by themselves, as one row (null: none), ready: [photo ids], waiting: [photo ids], originals: [photo ids], connection: \"ok\" | \"signedOut\" | \"paused\" | \"offline\" | \"error\", speed: bytes a second arriving}: what this device keeps offline (`album.makeAvailableOffline`, `photo.makeAvailableOffline`) and how much of it is here: per offline album the photos it holds (`total`), those with all that is kept of them on this device (`done`: the original too where originals are kept) and where the others stand: on their way (`downloading`, `queued`), `building` (the server is making the preview), or not here for a reason (`notUploaded`: the device that has the photo hasn't sent it; `cantPreview`: the server can't make its preview; `noSpace` on this device; `damaged`: the server's file isn't the photo's; `failed`, with `error`). `sizes`: what each takes on this device too (`bytes`). `ready` and `waiting` list every photo kept offline by whether it is here yet, `originals` those whose originals are kept too. Walks them all: ask when something changed, not every frame",
             synced, offline_status),
+        cmd!(query "sync.offlineItems", "Offline Photos Not Here Yet", [], None,
+            "{album?: id, photos?: bool, ids?, all?: bool, offset?, limit?} → {total, items: [{id, name, stage, original, error}]}: one page (`limit` 100, at most 500) of the photos of an offline album (or of those kept offline by themselves, `photos: true`) that aren't here, the ones that need someone first: `stage` as `sync.offline` counts them, `original` when the smart preview is here and the original isn't, `error` what the last try said",
+            synced, offline_items),
+        cmd!(query "sync.offlinePause", "Pause Offline Downloads", [], None,
+            "{album?: id, photos?: bool, all?: bool, on: bool}: have the downloads of an offline album, of the photos kept offline by themselves, or of all of them wait, or go on; saved with the library's sync settings, so they wait after a restart too",
+            synced, offline_pause),
+        cmd!(query "sync.offlineRetry", "Retry Offline Downloads", [], None,
+            "{album?: id, photos?: bool, ids?, all?: bool} → {left}: ask the server again now for what isn't here, instead of when its wait is over",
+            synced, offline_retry),
+        cmd!(query "sync.offlineRemove", "Remove Offline Copies", [], None,
+            "{album?: id, photos?: bool, ids?, all?: bool, preview?: bool} → {photos, files, bytes, kept}: take them out of offline use and delete their smart previews and downloaded originals from this device. Only files the server has, never this device's own originals nor the photo on screen, and not what another offline album (or the photo kept by itself) still keeps (`kept`: those photos). `preview: true` says what would go and changes nothing",
+            synced, offline_remove),
+        cmd!(query "sync.opened", "Photo Opened", [], None,
+            "{id: photo id | null, near?: [photo ids]}: a frontend's photo screen shows this photo (null: it closed) with these beside it, the next page first: its files are downloaded before everything else, then the smart previews of those beside it. A frontend that never says has the active photo's files come first. A library that isn't synced has nothing to download: it changes nothing there",
+            always, opened),
         cmd!(query "sync.activity", "Sync Activity", [], None,
             "{refresh?: bool}: what this device is sending and receiving (changes waiting, photos and files queued and done, the ones moving now) and what the server is doing for this library (scanning library folders, building previews, indexing for search), as the server last said (asked for again every 2 s while someone looks) unless `refresh` asks it now; and `devices`, the account's other devices that have work running (`[{device, name, platform, ageSecs, work: [{kind, label, detail, done, total, unit, queued, ageMs}]}]`: what they tell the server through presence, no photo names), empty when the server is too old or hasn't answered lately",
             synced, activity),
@@ -505,7 +590,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Make Available Offline",
                 ["Photo"],
                 None,
-                "{ids?, on?}: keep these photos' smart previews on this device (toggle without `on`; default: the selection). `on: false` on a photo an offline album holds leaves it out of the album's copy (the album switched off and on brings it back)",
+                "{ids?, on?, originals?} → {photos, offline, originals, kept, own}: keep these photos' smart previews on this device (toggle without `on`; default: the selection); `originals: true` keeps their originals too. A photo kept by itself that an offline album holds too stays until both are off: `on: false` takes it out by itself (`kept`: those an album still keeps), and on a photo only an album keeps it leaves it out of the album's copy (the album switched off and on brings it back). `own`: the photos this device has files of its own of, which it keeps anyway",
                 synced_selection,
                 photo_offline
             )
