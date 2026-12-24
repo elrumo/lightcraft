@@ -656,6 +656,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             if real {
                 shown_layer.set(Some(ui.layer_id()));
             }
+            let focus = if real { None } else { ui.memory(|m| m.focused()) };
             if import {
                 // The review is as large as its window (it can be resized): its body takes the width the dialog gives
                 // it, less the scroll bar's gutter while it scrolls; a width of its own would run under the clip.
@@ -679,6 +680,11 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 content_h = ui.min_rect().height();
             }
             can_now.set(Some(can_confirm_now(app, &ctx, &dlg, informational)));
+            // (the framework measures the body by running it once more, disabled, and a disabled egui widget gives up the
+            // keyboard focus: the measuring run must not move it)
+            if let Some(id) = focus.filter(|id| ui.memory(|m| m.focused()) != Some(*id)) {
+                ui.memory_mut(|m| m.request_focus(id));
+            }
         })
         .output;
     if !withheld.is_empty() {

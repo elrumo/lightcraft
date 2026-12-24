@@ -129,11 +129,6 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
             && craft::ui::runtime::keys::with_window_intents(ui.ctx(), false, |intents| intents.take(craft::ui::runtime::keys::Intent::Cancel)));
     let width = (ui.ctx().content_rect().width() - 80.0).clamp(560.0, 860.0);
     let (outer, _) = ui.allocate_exact_size(vec2(width, desktop_height(max_height)), Sense::hover());
-    // (the framework measures a dialog's body by running it once more, disabled: the size is known, and the egui rows
-    // below would give up the keyboard focus there)
-    if !controls::live(ui) {
-        return;
-    }
     let side = Rect::from_min_size(outer.min, vec2(SIDEBAR_W, outer.height()));
     let typed = ui
         .scope_builder(egui::UiBuilder::new().max_rect(side), |ui| {
