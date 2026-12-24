@@ -4857,6 +4857,7 @@ dependencies = [
  "craft-tiff",
  "craft-video",
  "dhat",
+ "jixel",
  "jpeg-encoder 0.7.1",
  "jxl-oxide",
  "lightcraft-color",

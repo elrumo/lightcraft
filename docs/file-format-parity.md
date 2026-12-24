@@ -21,7 +21,7 @@ import and export formats. Ours come from `crates/codecs/src/sniff.rs`, `crates/
 | PSD / PSB | ✅ (maximized-compatibility composite) | ✅ (Classic: PSD export, edit-in round trip) | ✅ merged composite | ✅ PSD, flat 8/16-bit with ICC (export, Edit In); ⬜ PSB. Edit In round trip: an editor's saves over the file come back, and so does its Save As beside it (e.g. a PSD of the TIFF copy, added to the stack) | `crates/codecs/src/psd.rs`, `crates/engine/src/tests_external_edit.rs` |
 | HEIC / HEIF | ✅ | ⬜ (Classic) / HDR only | ✅ in every release build (`craft-heif` from craft-libs, heic-rs) | ⬜ | `heif` feature on by packaging scripts; EXIF and XMP read from the container in every build (`crates/meta/src/heif.rs`, #693) |
 | AVIF | ✅ | ✅ (HDR) | ⬜ recognised, not decoded (no permissive pure-Rust AV1 decoder) | ✅ 8/10-bit, PQ HDR | EXIF and XMP read from the container (`crates/meta/src/heif.rs`); exported EXIF reads back |
-| JPEG XL | ✅ | ✅ | ✅ (`jxl-oxide`) incl. DNG 1.7 JXL tiles | ✅ lossy / lossless, 8/16-bit, PQ HDR (`jixel`, native only; ⬜ web) | `crates/engine/src/tests/export.rs` |
+| JPEG XL | ✅ | ✅ | ✅ (`jxl-oxide`) incl. DNG 1.7 JXL tiles | ✅ lossy / lossless, 8/16-bit, PQ HDR; a JPEG repacked without loss, given back byte for byte (`jixel`, native only; ⬜ web) | `crates/engine/src/tests/export.rs` |
 | WebP | not in its document types | ⬜ | ✅ | ✅ | beyond target |
 | GIF, BMP | ⬜ | ⬜ | ✅ | ⬜ | beyond target |
 | DNG (from raw) | ✅ | ✅ incl. lossy, embedded original | ✅ | ✅ uncompressed, LJ92, Deflate, JPEG XL lossless or lossy with the mosaic kept as a mosaic (DNG 1.7.1, native only) or lossy (JPEG tiles, optional long edge); a camera raw's Exif, GPS, maker note and preview go along; ⬜ embedded original | `crates/raw/src/dngwrite.rs`, `crates/raw/src/dngjxl.rs`, `crates/raw/src/dngextra.rs` |
@@ -75,7 +75,7 @@ Remaining: **22–39 h** (AVIF decode 8–15 h if a permissive decoder is writte
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-24 | minor | DNG write: JPEG XL tiles take a mosaic (its colour planes stored apart, DNG 1.7.1), lossless or lossy; the DNG versions a file needs are written; a camera raw's Exif, GPS, maker note and preview are carried into its DNG |
+| 2026-12-24 | minor | DNG write: JPEG XL tiles take a mosaic (its colour planes stored apart, DNG 1.7.1), lossless or lossy; the DNG versions a file needs are written; a camera raw's Exif, GPS, maker note and preview are carried into its DNG. JPEG XL write: `jpeg_to_jxl` repacks a JPEG without loss |
 | 2026-11-15 | minor | Upstream v0.21.1 merged: HEIC decode through `craft-heif` and gain map maths through `craft-gainmap` (craft-libs); statuses unchanged |
 | 2026-10-25 | minor | FB-HDR-6: import reads the gain map of an Ultra HDR / ISO 21496-1 JPEG and of an iPhone HEIC (Apple gain map and maker note, ISO `tmap` item); the HDR render starts from the highlights it holds and the SDR render is unchanged (row stays 🟡: no real sample file, no HDR display) |
 | 2026-10-25 | minor | HDR gain map JPEG read 🟡 (the reader and `apply` exist and are tested, import never calls them: a gain map JPEG or iPhone HEIC opens as its SDR base); PQ / HLG HDR read: PNG and HEIF `nclx` (cICP 16 / 18) and lossless PQ JPEG XL decode to linear light, SDR white at 203 cd/m² (they were read as sRGB, or tone mapped down to 255 cd/m²); PQ / HLG write row corrected (HLG AVIF and PQ PNG exist) |
