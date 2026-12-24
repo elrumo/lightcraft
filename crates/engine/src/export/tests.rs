@@ -1555,11 +1555,12 @@ fn a_ready_picture_does_not_wait_for_an_earlier_one() {
         assert!(item.with_host_pixels(HostPixels { source: PixelSource::Memory(key.clone()), width, height, depth: 8, space: o.effective_space() }));
     }
     let picture = |(w, h): (usize, usize)| host_pictures::HostPicture::Pixels(vec![[30, 60, 90, 255]; w * h]);
+    // (these two have come before the export starts: with none there yet, its lanes rightly sit down to wait for the first two)
+    host_pictures::put(&keys[2], picture(sizes[2]));
+    host_pictures::put(&keys[3], host_pictures::HostPicture::Render);
     let host = {
         let (keys, sizes) = (keys.clone(), sizes.clone());
         std::thread::spawn(move || {
-            host_pictures::put(&keys[2], picture(sizes[2]));
-            host_pictures::put(&keys[3], host_pictures::HostPicture::Render);
             let t0 = std::time::Instant::now();
             while host_pictures::has(&keys[2]) || host_pictures::has(&keys[3]) {
                 if t0.elapsed() > std::time::Duration::from_secs(30) {
