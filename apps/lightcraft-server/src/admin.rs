@@ -938,11 +938,15 @@ fn search(st: &State) -> Value {
         .unwrap_or_default()
         .into_iter()
         .map(|(name, faces)| {
-            let (a, b, c) = match busy.then(|| crate::api::lib(st, &name).ok()).flatten() {
-                Some(lib) => crate::vision::progress(st, &lib, &name),
+            let lib = busy.then(|| crate::api::lib(st, &name).ok()).flatten();
+            let (a, b, c) = match &lib {
+                Some(lib) => crate::vision::progress(st, lib, &name),
                 None => (None, None, None),
             };
-            let total = a.as_ref().or(b.as_ref()).or(c.as_ref()).map(|p| p.total);
+            // (every photo, also those a part couldn't do: `progress` leaves them out of its totals, but here and on
+            // the page `failed` is taken off what is left)
+            let any = a.is_some() || b.is_some() || c.is_some();
+            let total = lib.as_ref().filter(|_| any).map(|l| crate::vision::hashed(&l.lock().unwrap_or_else(PoisonError::into_inner)).len());
             let checked = v.sensitive_installed().then(|| v.sensitive.index(&st.data, &name, false).ok().flatten().map_or(0, |ix| ix.lock().unwrap_or_else(PoisonError::into_inner).len()));
             // (how the worker gets on with this user's photos: its pace, what waits for previews, what it couldn't do and why)
             let work = |part: Part| {

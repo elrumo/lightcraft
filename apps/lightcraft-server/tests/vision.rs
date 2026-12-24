@@ -1052,6 +1052,7 @@ fn a_photo_the_model_cant_take_does_not_hold_up_the_others() {
     let w = &s["users"][0]["work"]["search"];
     assert_eq!((&w["failed"], &w["waiting"], &w["problem"]), (&json!(1), &json!(0), &Value::Null), "{s}");
     assert_eq!((&s["schedule"]["left"], &s["schedule"]["ready"]), (&json!(1), &json!(0)), "the one left can't be done: {s}");
+    assert_eq!((&s["users"][0]["indexed"], &s["users"][0]["total"]), (&json!(3), &json!(4)), "the page counts it: {s}");
     // the devices are told it is done, not that one photo is still being worked on (HB-1024)
     let (_, a) = get(&f.ann, "/api/activity");
     assert_eq!((&a["search"]["done"], &a["search"]["total"], &a["moved"]), (&json!(3), &json!(3), &json!([])), "{a}");
