@@ -298,9 +298,11 @@ const COLOR_REFINE: ControlSpec = shape("refine", "Refine", 0.0, 100.0, 50.0, Tr
 const EDGE: ControlSpec = shape("edge", "Edge", -100.0, 100.0, 0.0, Track::Centered);
 /// A radial gradient's Feather: 0 is a hard edge at its outline, 100 fades from its centre.
 const FEATHER: ControlSpec = shape("feather", "Feather", 0.0, 100.0, 50.0, Track::Plain);
+/// A radial gradient's Roundness: 100 is the ellipse, 0 the rectangle around it.
+const ROUNDNESS: ControlSpec = shape("roundness", "Roundness", 0.0, 100.0, 100.0, Track::Plain);
 
 /// A mask part's own controls, with their values: a luminance range's bounds (percent) and
-/// smoothness, a colour range's refine, an AI selection's edge (−100 harder … 100 softer). Other
+/// smoothness, a colour range's refine, a radial's feather and roundness, an AI selection's edge (−100 harder … 100 softer). Other
 /// shapes have none. Every UI shows these (`mask.shapeControls`).
 pub fn shape_controls(shape: &MaskShape) -> Vec<(ControlSpec, f64)> {
     match shape {
@@ -312,7 +314,7 @@ pub fn shape_controls(shape: &MaskShape) -> Vec<(ControlSpec, f64)> {
         }
         MaskShape::ColorRange { refine, .. } => vec![(COLOR_REFINE, *refine)],
         MaskShape::Object { edge, .. } | MaskShape::Prompt { edge, .. } => vec![(EDGE, *edge)],
-        MaskShape::Radial { feather, .. } => vec![(FEATHER, *feather)],
+        MaskShape::Radial { feather, roundness, .. } => vec![(FEATHER, *feather), (ROUNDNESS, *roundness)],
         _ => Vec::new(),
     }
 }
@@ -337,6 +339,7 @@ pub fn set_shape_control(shape: &MaskShape, id: &str, v: f64) -> Option<MaskShap
         (MaskShape::ColorRange { refine, .. }, "refine") => *refine = v.clamp(0.0, 100.0),
         (MaskShape::Object { edge, .. } | MaskShape::Prompt { edge, .. }, "edge") => *edge = v.clamp(-100.0, 100.0),
         (MaskShape::Radial { feather, .. }, "feather") => *feather = v.clamp(0.0, 100.0),
+        (MaskShape::Radial { roundness, .. }, "roundness") => *roundness = v.clamp(0.0, 100.0),
         _ => return None,
     }
     Some(s)
@@ -1321,6 +1324,20 @@ mod tests {
         assert_eq!(feather, 0.5);
         let bad = MaskShape::DepthRange { lo: f64::NAN, hi: f64::NAN, feather: f64::NAN };
         assert!(set_shape_control(&bad, "lo", 50.0).is_some() && set_shape_control(&bad, "hi", 50.0).is_some());
+    }
+
+    /// A radial's Roundness (HB-1028) beside its Feather; what is stored at 100 is what was stored before there was one.
+    #[test]
+    fn a_radials_roundness_is_a_control_and_not_written_at_a_hundred() {
+        let old = serde_json::json!({"kind": "radial", "center": {"x": 0.5, "y": 0.5}, "rx": 0.2, "ry": 0.1, "angle": 0.0, "feather": 50.0, "invert": false});
+        let r: MaskShape = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(shape_controls(&r).iter().map(|(s, v)| (s.id, *v)).collect::<Vec<_>>(), [("feather", 50.0), ("roundness", 100.0)]);
+        assert_eq!(serde_json::to_value(&r).unwrap(), old);
+        let square = set_shape_control(&r, "roundness", -20.0).unwrap();
+        assert_eq!(serde_json::to_value(&square).unwrap()["roundness"], 0.0);
+        assert_eq!(serde_json::from_value::<MaskShape>(serde_json::to_value(&square).unwrap()).unwrap(), square);
+        assert_eq!(set_shape_control(&square, "roundness", 400.0), Some(r));
+        assert!(set_shape_control(&MaskShape::Sky, "roundness", 10.0).is_none());
     }
 
     /// The Kelvin temperature's track follows Lightroom's (positions measured in Lightroom Classic against

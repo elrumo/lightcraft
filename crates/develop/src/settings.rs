@@ -2607,6 +2607,10 @@ pub enum MaskShape {
         angle: f64,
         feather: f64,
         invert: bool,
+        /// Roundness 0..100: 100, the ellipse, down to 0, the rectangle around it ([`crate::radial`]). Left out of the
+        /// JSON at 100, so an ellipse's settings (and the keys hashed from them) are as before there was one.
+        #[serde(default = "hundred", skip_serializing_if = "is_hundred")]
+        roundness: f64,
     },
     /// Colour range: sampled OkLab colours (at most [`MAX_COLOR_RANGE_SAMPLES`]) with a refine amount 0..100.
     ColorRange {
@@ -2788,6 +2792,10 @@ impl Mask {
         }
         self.shift = -self.shift;
     }
+}
+
+fn hundred() -> f64 {
+    100.0
 }
 
 fn is_fifty(v: &f64) -> bool {

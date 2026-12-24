@@ -1301,11 +1301,14 @@ fn masks(
                     p.extend(f32s(&[a.x, a.y, d.x, d.y, d.dot(d).max(1e-12)]));
                     Some(0)
                 }
-                MaskShape::Radial { center, rx, ry, angle, feather, invert } => {
+                MaskShape::Radial { center, rx, ry, angle, feather, invert, roundness } => {
                     let c = frame.norm_to_long(*center);
                     let (sn, co) = (-angle.to_radians()).sin_cos();
                     p.extend(f32s(&[c.x, c.y, co, sn, rx.max(1e-6), ry.max(1e-6), (*feather / 100.0).clamp(0.0, 1.0)]));
                     p.push(*invert as u32);
+                    // Roundness below 100: core, scale (0: the ellipse), mu and where the fade starts
+                    let q = lightcraft_develop::radial::RadialFade::new(*roundness, *feather);
+                    p.extend(f32s(&q.map_or([0.0; 4], |q| [q.core, q.scale, q.mu, q.start])));
                     Some(1)
                 }
                 MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {

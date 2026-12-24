@@ -73,6 +73,7 @@ fn shape_from(kind: &str, p: &Value, c: &str, shown: Option<&Shown>) -> Result<M
             angle: f64_or(p, "angle", 0.0),
             feather: f64_or(p, "feather", 50.0),
             invert: bool_or(p, "invert", false),
+            roundness: f64_or(p, "roundness", 100.0).clamp(0.0, 100.0),
         },
         "sky" => MaskShape::Sky,
         "subject" => MaskShape::Subject,
@@ -439,7 +440,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create New Mask",
             [],
             None,
-            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|depthRange|colorRange|object|prompt, invert?: bool (the part is taken inverted: Select Background from an object selection), ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; depthRange: lo/hi 0 near … 1 far, feather, needs the photo's depth (its own or Lens Blur's estimate); object: points/exclude [[x,y],…]; prompt: text; object/prompt: seg? a stored segmentation, or bitmap? {width, height, data} a system segmenter's coverage picture, no model needed; object: people? {person?, parts: [name, …]}, what a native frontend's people models selected, kept so a paste can make it again), name?} — AI kinds need the SAM 3 model; in the app a prompt returns {pending} and the mask appears when found",
+            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|depthRange|colorRange|object|prompt, invert?: bool (the part is taken inverted: Select Background from an object selection), ...shape params (start/end, center/rx/ry/angle/feather/roundness (0 a rectangle … 100 an ellipse), lo/hi…; depthRange: lo/hi 0 near … 1 far, feather, needs the photo's depth (its own or Lens Blur's estimate); object: points/exclude [[x,y],…]; prompt: text; object/prompt: seg? a stored segmentation, or bitmap? {width, height, data} a system segmenter's coverage picture, no model needed; object: people? {person?, parts: [name, …]}, what a native frontend's people models selected, kept so a paste can make it again), name?} — AI kinds need the SAM 3 model; in the app a prompt returns {pending} and the mask appears when found",
             has_active,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("radial").to_string();

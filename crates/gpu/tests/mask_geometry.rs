@@ -52,7 +52,18 @@ fn shapes() -> Vec<(&'static str, MaskShape)> {
         })
         .collect();
     vec![
-        ("radial", MaskShape::Radial { center: Point::new(MARK.0, MARK.1), rx: 12.0 / l, ry: 12.0 / l, angle: 0.0, feather: 40.0, invert: false }),
+        (
+            "radial",
+            MaskShape::Radial {
+                center: Point::new(MARK.0, MARK.1),
+                rx: 12.0 / l,
+                ry: 12.0 / l,
+                angle: 0.0,
+                feather: 40.0,
+                invert: false,
+                roundness: 100.0,
+            },
+        ),
         (
             "brush",
             MaskShape::Brush {

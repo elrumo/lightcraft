@@ -11,6 +11,7 @@ pub mod curve_edit;
 pub mod deblur;
 pub mod mask_handles;
 pub mod presets;
+pub mod radial;
 pub mod segmask;
 pub mod settings;
 
@@ -379,6 +380,7 @@ mod tests {
                     angle: 10.0,
                     feather: 50.0,
                     invert: false,
+                    roundness: 100.0,
                 },
             }],
             ..Default::default()

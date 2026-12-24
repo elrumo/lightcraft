@@ -38,7 +38,7 @@ fn with_mask(shape: MaskShape) -> DevelopSettings {
 fn radial() -> MaskShape {
     let l = W.max(H) as f64;
     // (radii in long-edge units)
-    MaskShape::Radial { center: Point::new(MARK.0, MARK.1), rx: 12.0 / l, ry: 12.0 / l, angle: 0.0, feather: 40.0, invert: false }
+    MaskShape::Radial { center: Point::new(MARK.0, MARK.1), rx: 12.0 / l, ry: 12.0 / l, angle: 0.0, feather: 40.0, invert: false, roundness: 100.0 }
 }
 
 /// An AI object selection (a stored segmentation) covering the mark.

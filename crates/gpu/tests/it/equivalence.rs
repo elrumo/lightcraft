@@ -390,7 +390,15 @@ fn cases() -> Vec<(&'static str, Edit)> {
                             name: None,
                             op: MaskOp::Add,
                             invert: false,
-                            shape: MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.25, ry: 0.15, angle: 20.0, feather: 60.0, invert: false },
+                            shape: MaskShape::Radial {
+                                center: Point::new(0.4, 0.6),
+                                rx: 0.25,
+                                ry: 0.15,
+                                angle: 20.0,
+                                feather: 60.0,
+                                invert: false,
+                                roundness: 100.0,
+                            },
                         },
                         MaskComponent {
                             name: None,
@@ -411,6 +419,20 @@ fn cases() -> Vec<(&'static str, Edit)> {
                     ..Default::default()
                 },
             ];
+        }),
+        // (HB-1028: a radial between the ellipse and the rectangle around it, hard and soft)
+        ("masks (radial roundness)", |s| {
+            let m = |roundness, feather, angle, x, exposure| Mask {
+                components: vec![MaskComponent {
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Radial { center: Point::new(x, 0.5), rx: 0.2, ry: 0.15, angle, feather, invert: false, roundness },
+                }],
+                adjust: lightcraft_develop::LocalAdjustments { exposure, ..Default::default() },
+                ..Default::default()
+            };
+            s.masks = vec![m(0.0, 100.0, 20.0, 0.3, 1.2), m(0.0, 0.0, 0.0, 0.7, -1.0), m(45.0, 40.0, -35.0, 0.5, 0.6)];
         }),
         ("masks (brush + ranges)", |s| {
             let stroke = BrushStroke {
@@ -463,7 +485,15 @@ fn cases() -> Vec<(&'static str, Edit)> {
                             name: None,
                             op: MaskOp::Subtract,
                             invert: false,
-                            shape: MaskShape::Radial { center: Point::new(0.7, 0.2), rx: 0.1, ry: 0.1, angle: 0.0, feather: 30.0, invert: false },
+                            shape: MaskShape::Radial {
+                                center: Point::new(0.7, 0.2),
+                                rx: 0.1,
+                                ry: 0.1,
+                                angle: 0.0,
+                                feather: 30.0,
+                                invert: false,
+                                roundness: 100.0,
+                            },
                         },
                     ],
                     adjust: lightcraft_develop::LocalAdjustments { exposure: -0.5, dehaze: 40.0, amount: 70.0, ..Default::default() },
@@ -483,7 +513,8 @@ fn cases() -> Vec<(&'static str, Edit)> {
             ];
         }),
         ("masks (local noise, moiré, defringe)", |s| {
-            let radial = MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.3, ry: 0.25, angle: 0.0, feather: 50.0, invert: false };
+            let radial =
+                MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.3, ry: 0.25, angle: 0.0, feather: 50.0, invert: false, roundness: 100.0 };
             let linear = MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.7) };
             let m = |shape, adjust| Mask {
                 components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
@@ -527,7 +558,15 @@ fn cases() -> Vec<(&'static str, Edit)> {
                     name: None,
                     op: MaskOp::Add,
                     invert: false,
-                    shape: MaskShape::Radial { center: Point::new(0.4, 0.5), rx: 0.2, ry: 0.3, angle: 0.0, feather: 0.0, invert: false },
+                    shape: MaskShape::Radial {
+                        center: Point::new(0.4, 0.5),
+                        rx: 0.2,
+                        ry: 0.3,
+                        angle: 0.0,
+                        feather: 0.0,
+                        invert: false,
+                        roundness: 100.0,
+                    },
                 }],
                 adjust: lightcraft_develop::LocalAdjustments { exposure: 1.2, saturation: -40.0, ..Default::default() },
                 ..Default::default()
@@ -822,7 +861,7 @@ fn cached_renders_with_masks_match_uncached() {
     typical(&mut s);
     let stroke = BrushStroke { points: (0..10).map(|k| Point::new(0.1 + 0.07 * k as f64, 0.6)).collect(), size: 0.04, ..Default::default() };
     s.masks = vec![
-        mask(1, MaskShape::Radial { center: Point::new(0.4, 0.5), rx: 0.3, ry: 0.2, angle: 0.0, feather: 50.0, invert: false }),
+        mask(1, MaskShape::Radial { center: Point::new(0.4, 0.5), rx: 0.3, ry: 0.2, angle: 0.0, feather: 50.0, invert: false, roundness: 100.0 }),
         mask(2, MaskShape::Brush { strokes: vec![stroke] }),
         mask(3, MaskShape::LuminanceRange { lo: 0.3, hi: 0.7, lo_feather: 0.1, hi_feather: 0.1 }),
         // no kernel: evaluated on the CPU and uploaded
@@ -839,7 +878,7 @@ fn cached_renders_with_masks_match_uncached() {
         Box::new(|s| s.masks[3].adjust.amount = 50.0),
         Box::new(|s| {
             s.masks[0].components[0].shape =
-                MaskShape::Radial { center: Point::new(0.6, 0.4), rx: 0.2, ry: 0.2, angle: 0.0, feather: 30.0, invert: false }
+                MaskShape::Radial { center: Point::new(0.6, 0.4), rx: 0.2, ry: 0.2, angle: 0.0, feather: 30.0, invert: false, roundness: 100.0 }
         }),
         Box::new(|s| s.masks.swap(1, 2)),
         Box::new(|s| {
@@ -967,7 +1006,15 @@ fn overlays_match() {
                 name: None,
                 op: MaskOp::Add,
                 invert: false,
-                shape: MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.25, ry: 0.15, angle: 20.0, feather: 60.0, invert: false },
+                shape: MaskShape::Radial {
+                    center: Point::new(0.4, 0.6),
+                    rx: 0.25,
+                    ry: 0.15,
+                    angle: 20.0,
+                    feather: 60.0,
+                    invert: false,
+                    roundness: 100.0,
+                },
             }],
             ..Default::default()
         },
@@ -1414,7 +1461,15 @@ fn refine_edges_match() {
                     name: None,
                     op: MaskOp::Add,
                     invert: false,
-                    shape: MaskShape::Radial { center: Point::new(0.45, 0.55), rx: 0.3, ry: 0.2, angle: 10.0, feather: 30.0, invert: false },
+                    shape: MaskShape::Radial {
+                        center: Point::new(0.45, 0.55),
+                        rx: 0.3,
+                        ry: 0.2,
+                        angle: 10.0,
+                        feather: 30.0,
+                        invert: false,
+                        roundness: 100.0,
+                    },
                 }],
                 adjust: lightcraft_develop::LocalAdjustments { exposure: 0.9, saturation: -30.0, ..Default::default() },
                 refine,

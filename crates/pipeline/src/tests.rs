@@ -143,7 +143,7 @@ fn mask_brightens_only_inside() {
             name: None,
             op: MaskOp::Add,
             invert: false,
-            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 10.0, invert: false },
+            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 10.0, invert: false, roundness: 100.0 },
         }],
         adjust: lightcraft_develop::LocalAdjustments { exposure: 2.0, ..Default::default() },
         ..Default::default()
@@ -336,7 +336,10 @@ fn masked_edits() -> DevelopSettings {
         mask(
             1,
             vec![
-                comp(MaskOp::Add, MaskShape::Radial { center: Point::new(0.4, 0.5), rx: 0.3, ry: 0.2, angle: 10.0, feather: 50.0, invert: false }),
+                comp(
+                    MaskOp::Add,
+                    MaskShape::Radial { center: Point::new(0.4, 0.5), rx: 0.3, ry: 0.2, angle: 10.0, feather: 50.0, invert: false, roundness: 100.0 },
+                ),
                 comp(MaskOp::Subtract, MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(0.0, 0.4) }),
             ],
             0.0,
@@ -456,7 +459,8 @@ fn mask_alphas_are_reused_until_what_they_read_changes() {
     s.wb.temp = 4000.0;
     assert_eq!(step(&s), [true, false, false]);
     // a shape moves: that mask only
-    s.masks[0].components[0].shape = MaskShape::Radial { center: Point::new(0.6, 0.5), rx: 0.3, ry: 0.2, angle: 10.0, feather: 50.0, invert: false };
+    s.masks[0].components[0].shape =
+        MaskShape::Radial { center: Point::new(0.6, 0.5), rx: 0.3, ry: 0.2, angle: 10.0, feather: 50.0, invert: false, roundness: 100.0 };
     assert_eq!(step(&s), [false, true, true]);
     // the frame changes (a flip: same size): all of them
     s.crop.flip_h = true;
@@ -479,7 +483,7 @@ fn stage_cache_bytes_count_mask_alphas_and_the_chroma_plane() {
     let info = SourceInfo { raw: true, ..Default::default() };
     let cache = StageCache::default();
     let mut s = DevelopSettings::default();
-    let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.3, angle: 0.0, feather: 50.0, invert: false };
+    let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.3, angle: 0.0, feather: 50.0, invert: false, roundness: 100.0 };
     s.masks.push(Mask {
         id: 1,
         components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],

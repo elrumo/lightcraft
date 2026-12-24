@@ -321,7 +321,7 @@ mod tests {
     #[test]
     fn a_quarter_turn_turns_every_place_a_mask_keeps() {
         let p = Point::new(0.2, 0.3);
-        let mut m = mask(MaskShape::Radial { center: p, rx: 0.1, ry: 0.05, angle: 10.0, feather: 50.0, invert: false });
+        let mut m = mask(MaskShape::Radial { center: p, rx: 0.1, ry: 0.05, angle: 10.0, feather: 50.0, invert: false, roundness: 100.0 });
         m.components.push(comp(MaskShape::Brush { strokes: vec![BrushStroke { points: vec![p], ..Default::default() }] }));
         m.components.push(comp(object_at(p)));
         turn(&mut m, Orientation::Rotate90);
@@ -387,8 +387,15 @@ mod tests {
 
     #[test]
     fn damaged_or_hostile_masks_move_without_a_panic() {
-        let mut m =
-            mask(MaskShape::Radial { center: Point::new(f64::NAN, f64::INFINITY), rx: 0.1, ry: 0.1, angle: f64::NAN, feather: 0.0, invert: false });
+        let mut m = mask(MaskShape::Radial {
+            center: Point::new(f64::NAN, f64::INFINITY),
+            rx: 0.1,
+            ry: 0.1,
+            angle: f64::NAN,
+            feather: 0.0,
+            invert: false,
+            roundness: 100.0,
+        });
         m.components.push(comp(MaskShape::Object {
             hint: vec![Point::new(1e300, -1e300)],
             exclude: Vec::new(),
@@ -437,7 +444,7 @@ mod tests {
         let s = warped();
         let frame = Frame::new(300, 200, &s, false);
         for shape in [
-            MaskShape::Radial { center: Point::new(0.3, 0.35), rx: 0.18, ry: 0.07, angle: 30.0, feather: 30.0, invert: false },
+            MaskShape::Radial { center: Point::new(0.3, 0.35), rx: 0.18, ry: 0.07, angle: 30.0, feather: 30.0, invert: false, roundness: 100.0 },
             MaskShape::Linear { start: Point::new(0.2, 0.25), end: Point::new(0.45, 0.6) },
         ] {
             let mut old = mask(shape.clone());

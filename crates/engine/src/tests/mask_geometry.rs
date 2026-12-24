@@ -21,7 +21,7 @@ fn radial_at(p: Point) -> Mask {
             name: None,
             op: MaskOp::Add,
             invert: false,
-            shape: MaskShape::Radial { center: p, rx: 0.1, ry: 0.05, angle: 20.0, feather: 50.0, invert: false },
+            shape: MaskShape::Radial { center: p, rx: 0.1, ry: 0.05, angle: 20.0, feather: 50.0, invert: false, roundness: 100.0 },
         }],
         ..Default::default()
     }

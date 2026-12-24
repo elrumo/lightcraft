@@ -121,6 +121,39 @@ fn a_radial_gradient_has_a_feather_control() {
     assert_eq!(feather, 100.0, "clamped");
 }
 
+/// HB-1028: a radial's Roundness, made with it, set on it, dragged with it, and kept by the sidecar's settings; the outline
+/// `mask.handles` gives is the shape's.
+#[test]
+fn a_radial_gradient_has_a_roundness() {
+    let mut s = Session::with_demo();
+    s.execute("mask.add", &json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.2, "ry": 0.1})).unwrap();
+    let stored = |s: &Session| s.develop_of(s.active().unwrap()).unwrap().to_json()["masks"][0]["components"][0]["shape"].clone();
+    assert!(stored(&s).get("roundness").is_none(), "an ellipse is stored as it always was");
+    let c = s.execute("mask.shapeControls", &json!({})).unwrap();
+    let ctl = &c["components"][0]["controls"][1];
+    assert_eq!((ctl["id"].as_str(), ctl["value"].as_f64(), ctl["default"].as_f64()), (Some("roundness"), Some(100.0), Some(100.0)), "{c}");
+    let ellipse = s.execute("mask.handles", &json!({})).unwrap();
+    s.execute("mask.setShapeControl", &json!({"component": 0, "control": "roundness", "value": 0})).unwrap();
+    assert_eq!(stored(&s)["roundness"], 0.0);
+    let square = s.execute("mask.handles", &json!({})).unwrap();
+    assert_eq!(square["grips"], ellipse["grips"], "the handles stay where they are");
+    assert_ne!(square["outlines"], ellipse["outlines"]);
+    // a press in its corner takes it, as one in the ellipse does
+    let long: Vec<f64> = serde_json::from_value(square["long"].clone()).unwrap();
+    let corner = json!({"at": [0.5 + 0.19 * long[0], 0.5 + 0.095 * long[1]], "reach": 0.001, "pins": false});
+    let grab = s.execute("mask.grab", &corner).unwrap();
+    assert_eq!(grab["handle"], 0, "{grab}");
+    s.execute("mask.drag", &json!({"id": grab["mask"], "component": 0, "handle": 0, "from": [0.5, 0.5], "to": [0.55, 0.5], "shape": grab["shape"]}))
+        .unwrap();
+    assert_eq!(stored(&s)["roundness"], 0.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.execute("mask.grab", &corner).unwrap().is_null());
+    // made with one
+    s.execute("mask.addComponent", &json!({"kind": "radial", "op": "add", "roundness": -3})).unwrap();
+    assert!(matches!(masks(&s)[0].components[1].shape, MaskShape::Radial { roundness, .. } if roundness == 0.0));
+}
+
 #[test]
 fn a_whole_mask_has_refine_shift_edge_and_feather() {
     let mut s = Session::with_demo();

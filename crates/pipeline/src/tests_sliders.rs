@@ -426,7 +426,7 @@ fn every_mask_shape_control_changes_what_is_selected() {
         }
     }
     // Refine Edges: the edges of a feathered radial mask snap to the picture's
-    let radial = MaskShape::Radial { center: Point::new(0.5, 0.6), rx: 0.35, ry: 0.3, angle: 0.0, feather: 60.0, invert: false };
+    let radial = MaskShape::Radial { center: Point::new(0.5, 0.6), rx: 0.35, ry: 0.3, angle: 0.0, feather: 60.0, invert: false, roundness: 100.0 };
     if changed(&with(radial.clone(), 0.0), &with(radial, 100.0)) == 0 {
         failures.push("Refine Edges 100 selects the same as 0".into());
     }

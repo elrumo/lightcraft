@@ -506,17 +506,24 @@ pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &R
                 1.0 - smooth(0.0, 1.0, t)
             });
         }
-        MaskShape::Radial { center, rx, ry, angle, feather, invert } => {
+        MaskShape::Radial { center, rx, ry, angle, feather, invert, roundness } => {
             let c = to_long(*center);
             let (s, co) = (-angle.to_radians()).sin_cos();
             let f = (*feather / 100.0).clamp(0.0, 1.0) as f32;
             let (rx, ry) = (rx.max(1e-6), ry.max(1e-6));
             let inv = *invert;
+            // (none at full roundness: the ellipse)
+            let fade = lightcraft_develop::radial::RadialFade::new(*roundness, *feather);
             for_each_pos(frame, w, h, &mut out, |p, _| {
                 let d = p - c;
                 let (x, y) = (d.x * co - d.y * s, d.x * s + d.y * co);
-                let r = ((x / rx).powi(2) + (y / ry).powi(2)).sqrt() as f32;
-                let a = 1.0 - smooth(1.0 - f.max(0.01), 1.0, r);
+                let a = match &fade {
+                    None => {
+                        let r = ((x / rx).powi(2) + (y / ry).powi(2)).sqrt() as f32;
+                        1.0 - smooth(1.0 - f.max(0.01), 1.0, r)
+                    }
+                    Some(q) => 1.0 - smooth(q.start as f32, 1.0, q.r(x / rx, y / ry) as f32),
+                };
                 if inv { 1.0 - a } else { a }
             });
         }

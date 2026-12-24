@@ -195,7 +195,15 @@ fn focus_with(img: &Rgb32f, s: &DevelopSettings, frame: &Frame, mattes: Option<&
         // a fixed shape: where it was moved to, else the middle of the crop (in photo
         // coordinates, so it stays put in a zoomed view)
         (None, Some(area)) => {
-            let shape = MaskShape::Radial { center: area.center, rx: area.rx, ry: area.ry, angle: 0.0, feather: SHAPE_FEATHER, invert: false };
+            let shape = MaskShape::Radial {
+                center: area.center,
+                rx: area.rx,
+                ry: area.ry,
+                angle: 0.0,
+                feather: SHAPE_FEATHER,
+                invert: false,
+                roundness: 100.0,
+            };
             masks::shape_alpha(&shape, frame, w, h, img, &log_l, 0.0, mattes)
         }
         (None, None) if let Some(est) = subject => est.sample(frame, w, h),
@@ -672,7 +680,7 @@ mod tests {
             name: None,
             op: MaskOp::Add,
             invert: false,
-            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: r, ry: r, angle: 0.0, feather: 0.0, invert: false },
+            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: r, ry: r, angle: 0.0, feather: 0.0, invert: false, roundness: 100.0 },
         });
         m
     }

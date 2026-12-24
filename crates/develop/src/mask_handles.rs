@@ -19,8 +19,12 @@ const ROTATE_ARM: f64 = 0.08;
 
 /// A radial's point at `a` (radians, in its own frame) `r` long-edge units out along `rx`/`ry`.
 fn radial_at(center: Point, rx: f64, ry: f64, angle: f64, a: f64, long: (f64, f64)) -> Point {
+    radial_point(center, rx * a.cos(), ry * a.sin(), angle, long)
+}
+
+/// The point (`x`, `y`) long-edge units from a radial's centre, in its own (turned) frame.
+fn radial_point(center: Point, x: f64, y: f64, angle: f64, long: (f64, f64)) -> Point {
     let (s, co) = angle.to_radians().sin_cos();
-    let (x, y) = (rx * a.cos(), ry * a.sin());
     Point::new(center.x + (x * co - y * s) * long.0, center.y + (x * s + y * co) * long.1)
 }
 
@@ -40,10 +44,21 @@ pub fn grips(shape: &MaskShape, long: (f64, f64)) -> Vec<(u8, Point)> {
     }
 }
 
-/// A radial's ellipse as `n` points (empty for other shapes).
+/// A radial's outline as `n` points (empty for other shapes): its ellipse, or what its Roundness makes of it. A
+/// closed line through them has the straight sides too: they run between two corners' points.
 pub fn outline(shape: &MaskShape, long: (f64, f64), n: usize) -> Vec<Point> {
-    let MaskShape::Radial { center, rx, ry, angle, .. } = shape else { return Vec::new() };
-    (0..n).map(|i| radial_at(*center, *rx, *ry, *angle, i as f64 / n as f64 * std::f64::consts::TAU, long)).collect()
+    let MaskShape::Radial { center, rx, ry, angle, roundness, .. } = shape else { return Vec::new() };
+    let full = crate::radial::unit_roundness(*roundness) >= 1.0;
+    (0..n)
+        .map(|i| {
+            let a = i as f64 / n as f64 * std::f64::consts::TAU;
+            if full {
+                return radial_at(*center, *rx, *ry, *angle, a, long);
+            }
+            let (x, y) = crate::radial::outline_at(*roundness, a);
+            radial_point(*center, rx * x, ry * y, *angle, long)
+        })
+        .collect()
 }
 
 /// Where a component's pin sits, for shapes that have a place on the photo.
@@ -76,9 +91,9 @@ fn seg_center(seg: &crate::SegMask) -> Option<Point> {
     Some(Point::new(x0 + u * (x1 - x0), y0 + v * (y1 - y0)))
 }
 
-/// Whether `at` is inside a radial's ellipse (whatever its feather or inversion).
+/// Whether `at` is inside a radial's outline (whatever its feather or inversion).
 pub fn body_contains(shape: &MaskShape, at: Point, long: (f64, f64)) -> bool {
-    let MaskShape::Radial { center, rx, ry, angle, .. } = shape else { return false };
+    let MaskShape::Radial { center, rx, ry, angle, roundness, .. } = shape else { return false };
     if !rx.is_finite() || !ry.is_finite() || *rx <= 0.0 || *ry <= 0.0 {
         return false;
     }
@@ -87,7 +102,7 @@ pub fn body_contains(shape: &MaskShape, at: Point, long: (f64, f64)) -> bool {
     let (s, co) = angle.to_radians().sin_cos();
     let x = (dx * co + dy * s) / rx;
     let y = (-dx * s + dy * co) / ry;
-    x * x + y * y <= 1.0
+    crate::radial::inside(*roundness, x, y)
 }
 
 /// `shape` dragged from `from` to `at` by `handle` (0 = the whole component, see [`grips`]); `alt`
@@ -101,7 +116,7 @@ pub fn moved(shape: &MaskShape, handle: u8, from: Point, at: Point, long: (f64, 
         None => at,
     };
     match shape.clone() {
-        MaskShape::Radial { center, rx, ry, angle, feather, invert } => {
+        MaskShape::Radial { center, rx, ry, angle, feather, invert, roundness } => {
             let dx = (at.x - center.x) / long.0;
             let dy = (at.y - center.y) / long.1;
             let (s, co) = angle.to_radians().sin_cos();
@@ -112,7 +127,7 @@ pub fn moved(shape: &MaskShape, handle: u8, from: Point, at: Point, long: (f64, 
                     if (new_rx - new_ry).abs() / new_rx.max(new_ry) < 0.05 {
                         new_ry = new_rx;
                     }
-                    MaskShape::Radial { center, rx: new_rx, ry: new_ry, angle, feather, invert }
+                    MaskShape::Radial { center, rx: new_rx, ry: new_ry, angle, feather, invert, roundness }
                 }
                 2 | 4 => {
                     let new_ry = (-dx * s + dy * co).abs().max(0.01);
@@ -120,10 +135,10 @@ pub fn moved(shape: &MaskShape, handle: u8, from: Point, at: Point, long: (f64, 
                     if (new_rx - new_ry).abs() / new_rx.max(new_ry) < 0.05 {
                         new_rx = new_ry;
                     }
-                    MaskShape::Radial { center, rx: new_rx, ry: new_ry, angle, feather, invert }
+                    MaskShape::Radial { center, rx: new_rx, ry: new_ry, angle, feather, invert, roundness }
                 }
-                5 => MaskShape::Radial { center, rx, ry, angle: dy.atan2(dx).to_degrees(), feather, invert },
-                _ => MaskShape::Radial { center: mv(center), rx, ry, angle, feather, invert },
+                5 => MaskShape::Radial { center, rx, ry, angle: dy.atan2(dx).to_degrees(), feather, invert, roundness },
+                _ => MaskShape::Radial { center: mv(center), rx, ry, angle, feather, invert, roundness },
             }
         }
         MaskShape::Linear { start, end } => match handle {
@@ -237,7 +252,7 @@ mod tests {
     use super::*;
 
     fn radial() -> MaskShape {
-        MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.1, angle: 0.0, feather: 50.0, invert: false }
+        MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.1, angle: 0.0, feather: 50.0, invert: false, roundness: 100.0 }
     }
 
     #[test]
@@ -256,6 +271,33 @@ mod tests {
         assert!(matches!(moved_c, MaskShape::Radial { center, .. } if (center.x - 0.6).abs() < 1e-9 && (center.y - 0.4).abs() < 1e-9));
         assert!(body_contains(&radial(), Point::new(0.65, 0.5), long));
         assert!(!body_contains(&radial(), Point::new(0.5, 0.7), long), "ry 0.1 long = 0.15 normalized");
+    }
+
+    /// A radial of less roundness (HB-1028): its outline is the shape drawn, its corners can be grabbed, and its handles are
+    /// where the ellipse's are, on the middles of the sides. A drag keeps the roundness.
+    #[test]
+    fn a_square_radial_is_outlined_and_grabbed_as_one() {
+        let long = long_units(3000.0, 2000.0);
+        let mut square = radial();
+        if let MaskShape::Radial { roundness, .. } = &mut square {
+            *roundness = 0.0;
+        }
+        let corner = Point::new(0.69, 0.5 + 0.095 * 1.5);
+        assert!(body_contains(&square, corner, long) && !body_contains(&radial(), corner, long));
+        assert!(!body_contains(&square, Point::new(0.71, 0.5), long));
+        assert_eq!(grips(&square, long), grips(&radial(), long));
+        let line = outline(&square, long, 64);
+        assert_eq!(line.len(), 64);
+        for g in grips(&square, long).iter().take(4) {
+            assert!(line.iter().any(|p| (p.x - g.1.x).abs() < 1e-9 && (p.y - g.1.y).abs() < 1e-9), "{g:?}");
+        }
+        // every point on the rectangle's border, and its corner among them
+        assert!(line.iter().all(|p| ((p.x - 0.5).abs() - 0.2).abs() < 1e-9 || ((p.y - 0.5).abs() - 0.15).abs() < 1e-9));
+        assert!(line.iter().any(|p| (p.x - 0.7).abs() < 1e-9 && (p.y - 0.65).abs() < 1e-9));
+        for handle in 0..=5 {
+            let m = moved(&square, handle, Point::new(0.5, 0.5), Point::new(0.52, 0.53), long, false);
+            assert!(matches!(m, MaskShape::Radial { roundness, .. } if roundness == 0.0), "{handle}");
+        }
     }
 
     /// A press off the handle's centre (a finger) moves the handle by the drag's length: it does not jump to the finger.

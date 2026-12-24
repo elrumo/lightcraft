@@ -92,7 +92,7 @@ fn with_masks(refine: bool) -> DevelopSettings {
         refine,
         ..Default::default()
     };
-    let radial = MaskShape::Radial { center: Point::new(0.45, 0.5), rx: 0.3, ry: 0.2, angle: 15.0, feather: 60.0, invert: false };
+    let radial = MaskShape::Radial { center: Point::new(0.45, 0.5), rx: 0.3, ry: 0.2, angle: 15.0, feather: 60.0, invert: false, roundness: 100.0 };
     let strokes = (0..3)
         .map(|i| BrushStroke {
             points: (0..40).map(|k| Point::new(0.1 + k as f64 * 0.02, 0.2 + i as f64 * 0.25 + (k as f64 * 0.3).sin() * 0.05)).collect(),

@@ -236,7 +236,7 @@ fn radial_body_drag_moves_rotated_components_and_undoes_once() {
         {"kind": "drag", "x": 0.61, "y": 0.66}, {"kind": "up", "x": 0.61, "y": 0.66}]),
     );
     let after = develop(&h);
-    let MaskShape::Radial { center, rx, ry, angle, feather, invert } = &after.masks[0].components[1].shape else { panic!("radial") };
+    let MaskShape::Radial { center, rx, ry, angle, feather, invert, .. } = &after.masks[0].components[1].shape else { panic!("radial") };
     assert!((center.x - 0.55).abs() < 0.005 && (center.y - 0.6).abs() < 0.005, "{center:?}");
     let MaskShape::Radial { rx: old_rx, ry: old_ry, angle: old_angle, feather: old_feather, invert: old_invert, .. } =
         &before.masks[0].components[1].shape

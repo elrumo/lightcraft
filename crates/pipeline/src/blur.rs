@@ -426,7 +426,15 @@ mod tests {
             name: None,
             op: MaskOp::Add,
             invert: false,
-            shape: MaskShape::Radial { center: lightcraft_geom::Point::new(0.25, 0.5), rx: 0.12, ry: 0.4, angle: 0.0, feather: 10.0, invert: false },
+            shape: MaskShape::Radial {
+                center: lightcraft_geom::Point::new(0.25, 0.5),
+                rx: 0.12,
+                ry: 0.4,
+                angle: 0.0,
+                feather: 10.0,
+                invert: false,
+                roundness: 100.0,
+            },
         });
         m.adjust.blur = 100.0;
         m.adjust.blur_style = BlurStyle::Gaussian;
@@ -444,7 +452,15 @@ mod tests {
     }
 
     fn hard_radial() -> MaskShape {
-        MaskShape::Radial { center: lightcraft_geom::Point::new(0.3, 0.5), rx: 0.12, ry: 0.3, angle: 0.0, feather: 0.0, invert: false }
+        MaskShape::Radial {
+            center: lightcraft_geom::Point::new(0.3, 0.5),
+            rx: 0.12,
+            ry: 0.3,
+            angle: 0.0,
+            feather: 0.0,
+            invert: false,
+            roundness: 100.0,
+        }
     }
 
     fn hard_brush() -> MaskShape {
