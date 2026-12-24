@@ -54,8 +54,22 @@ The mosaic stays a mosaic: nothing is demosaiced, scaled or white-balanced, at a
 and white levels, the colour matrices this engine uses for the camera, the as-shot white balance, the noise profile, the
 active area and crop, the lens corrections it can say as opcodes, the Exif, GPS and maker-note blocks, the original's file
 name, and an embedded preview. A raw that holds a finished linear picture (Canon sRAW) becomes a linear DNG; no
-other raw does. The camera's model is written as the raw said it, so the camera's own profile and look are still found, and the
-starting look fitted to the camera's JPEG is kept with the values it had.
+other raw does. The camera's model is written as the raw said it.
+
+**The photo is developed as the camera's raw, not as a DNG.** What a raw opens with here depends on more than a DNG's tags can
+say: its maker's white-balance scale, how its black is taken, the tone and colours fitted to its camera JPEG, its camera's neutral look. So
+the DNG also carries a private record (`DNGPrivateData`, `crates/raw/src/made_from.rs`): the original's name, size, hash and
+format, the levels, white balance and colour as the raw's decoder gave them, and the fitted look
+(`crates/engine/src/camera_preview/kept.rs`). `lightcraft_raw::decode` puts them back over the DNG's own sensor values, so
+everything above it sees the NEF or CR3 it was, and `Photo::camera_format` says so where only the photo is at hand. It takes 1 to 42 KB. A test
+(`a_converted_raw_is_drawn_like_the_original`) imports raws both ways and compares the settings and the pictures.
+
+- The record counts only while it fits the image it is in (size, layout, sound numbers). Without one, or with a damaged one, a file is the DNG its
+  tags describe, which is how every DNG from another program is read, and those *Convert to DNG*, *Copy as DNG* and the DNG export write.
+- The fitted look counts as long as fitting again would ask the same (`LOOK_VERSION`, the camera profiles, the lens data). After
+  that the DNG is fitted to its own preview, as a raw is to its JPEG. That preview is the camera's JPEG at 2,048 pixels.
+- Other programs ignore the record and go by the standard tags, which describe the same look as closely as they can.
+- The record stays when the DNG's metadata is written, and goes when another program writes the file anew without it.
 
 What each costs, as a share of the raw's size, over the raws of the test set (one file a camera, so a rough guide; the test
 `real_raws_through_the_import` with `LIGHTCRAFT_ALL_RAWS=1` measures them):
@@ -108,10 +122,11 @@ rendition is kept when `jxl` is asked for. PSD and GIF files are never converted
 
 The converted file is the photo's original from then on: it is what a sync server gets. `converted_from` came with catalog
 format 25. A server that doesn't know that format yet keeps the photos but not what they were converted from, so update the
-server first.
+server first. A server or device of an older version also draws the DNG by its tags, a little off from the original's look.
 
 ## Revision history
 
 | Date | Change | What |
 |---|---|---|
+| 2026-12-24 | major | A converted raw is developed as the raw it was made of |
 | 2026-12-24 | major | Written with the feature |

@@ -339,7 +339,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 });
                 let mut p = Photo::new(id, Source::File { path: stored }, &name, &info.format, info.width, info.height, &now);
                 p.origin = origin;
-                p.converted_from = report_made(&mut report, opts.mode, made, &p, &path, info.file_size);
+                p.converted_from = report_made(&mut report, opts.mode, made, &p, &path, info.file_size).or(info.converted_from.map(Box::new));
                 p.kind = info.kind;
                 p.duration = info.duration;
                 p.file_size = info.file_size;

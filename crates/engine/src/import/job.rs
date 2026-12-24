@@ -507,7 +507,7 @@ impl ImportJob {
 
 /// The settings and metadata of the XMP packet `x` for the file at `path` that `info` describes.
 pub(super) fn settings_of(x: &str, path: &str, info: &ProbeInfo) -> Option<crate::sidecar::SidecarData> {
-    let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
+    let target = crate::crs::Target::for_file(info.kind, info.camera_format(), info.preview_only.is_some(), &info.meta.camera);
     match crate::sidecar::parse_sidecar(x, target) {
         Ok(mut sc) => {
             // Lightroom's crop and saved Upright refer to the file's stored image
@@ -540,6 +540,7 @@ impl Session {
             p.as_shot_wb = info.as_shot_wb;
             p.embedded_lens = info.embedded_lens.map(Box::new);
             p.preview_only = info.preview_only.clone();
+            p.converted_from = info.converted_from.clone().map(Box::new);
         }
         p.develop = std::sync::Arc::new(p.import_defaults());
         let edge = edge.clamp(64, 1024);

@@ -312,7 +312,7 @@ pub(crate) fn with_starting_colour(raw: &mut RawImage, bytes: &[u8]) {
 
 /// A vignette centred on `raw`'s default crop (as [`jpeg_vignetting`] gives it) as a DNG `FixVignetteRadial` of its
 /// active area: the opcode's radius is the farthest active-area corner (`files::embedded_lens` reads it back).
-fn vignette_opcode(raw: &RawImage, v: &lightcraft_develop::EmbeddedVignette) -> Option<lightcraft_raw::Opcode> {
+pub(super) fn vignette_opcode(raw: &RawImage, v: &lightcraft_develop::EmbeddedVignette) -> Option<lightcraft_raw::Opcode> {
     let a = raw.active_area;
     let c = raw.crop.clipped(a.width, a.height);
     let c = if c.width == 0 || c.height == 0 { lightcraft_raw::Rect::new(0, 0, a.width, a.height) } else { c };

@@ -612,12 +612,19 @@ fn reasons_are_said_in_one_word() {
 }
 
 /// The raws of the test-raws set (`None` without them): all with `LIGHTCRAFT_ALL_RAWS=1`, which takes minutes and prints the tables of
-/// `docs/import-convert.md`; else the few in `some`.
+/// `docs/import-convert.md`; the ones whose name has `LIGHTCRAFT_ONLY_RAW` in it; else the few in `some`.
 fn test_raws(some: &[&str]) -> Option<(Vec<String>, bool)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/lightbites-swift/test-raws");
+    let only = std::env::var("LIGHTCRAFT_ONLY_RAW").ok();
     let all = std::env::var_os("LIGHTCRAFT_ALL_RAWS").is_some();
     let mut files = crate::import::expand(&[root.to_string_lossy().into_owned()], None, &[]);
-    files.retain(|f| !f.to_lowercase().ends_with("dng") && (all || some.iter().any(|s| f.ends_with(s))));
+    files.retain(|f| {
+        !f.to_lowercase().ends_with("dng")
+            && match &only {
+                Some(o) => f.contains(o.as_str()),
+                None => all || some.iter().any(|s| f.ends_with(s)),
+            }
+    });
     if files.is_empty() {
         lightcraft_testkit::skip!(Corpus, "no raws in apps/lightbites-swift/test-raws");
         return None;
@@ -659,6 +666,139 @@ fn real_raws_through_the_import() {
         }
         eprintln!("{line}");
     }
+}
+
+/// Where two settings differ, as `path: one, not the other`.
+fn differences(at: &str, is: &Value, was: &Value, out: &mut Vec<String>) {
+    match (is, was) {
+        (Value::Object(a), Value::Object(b)) => {
+            for k in a.keys().chain(b.keys().filter(|k| !a.contains_key(*k))) {
+                differences(&format!("{at}.{k}"), &is[k], &was[k], out);
+            }
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            a.iter().zip(b).enumerate().for_each(|(i, (a, b))| differences(&format!("{at}[{i}]"), a, b, out));
+        }
+        _ if is != was => out.push(format!("{at}: {is:.80}, not {was:.80}")),
+        _ => {}
+    }
+}
+
+/// The picture is the same one too: a raw imported as it is and as a DNG opens with the same settings, sides, camera and lens, and
+/// is drawn the same with the look it starts with. Skipped without the raws.
+#[test]
+fn a_converted_raw_is_drawn_like_the_original() {
+    // (a Nikon with its look fitted to its JPEG, one on the Kelvin scale of its camera, a Canon with a neutral look and measured vignetting)
+    let Some((files, all)) = test_raws(&["20170902_0047.NEF", "P1010607.RW2", "Canon_EOS_RP_CRAW_ISO_100_crop_nodual.CR3"]) else { return };
+    let mut wrong = Vec::new();
+    let edge = if all { 1200 } else { 600 };
+    for f in &files {
+        let name = Path::new(f).file_name().unwrap().to_string_lossy().into_owned();
+        let import = |convert: Value| {
+            let mut at = Place::new("drawn");
+            let r = at.import(&[f], "copy", convert);
+            let p = at.photo(&r);
+            (at, p, r["unconverted"][0]["reason"].clone())
+        };
+        let facts = |p: &Photo| {
+            json!({
+                "sides": [p.width, p.height], "captured": p.captured, "meta": p.meta, "wb": p.as_shot_wb, "develop": *p.develop,
+                "look": p.import_look.as_deref(), "lens": p.embedded_lens, "relative": p.relative_wb(), "fitted": p.fitted_look(),
+            })
+        };
+        let draw = |(at, p, _): &mut (Place, Photo, Value)| {
+            let drawn = at.s.render_now(p.id, edge, edge).unwrap().image;
+            // (a lens correction measured from the camera's JPEG is found by the first decode)
+            let lens = at.s.catalog.photo(p.id).unwrap().embedded_lens.clone();
+            // what a frontend that develops the file itself asks for to draw it as this engine does
+            let asked = ["photo.cameraTone", "photo.localTone", "photo.cameraMatch", "photo.lensProfile"];
+            let answers = asked.map(|c| at.s.execute(c, &json!({"id": p.id.0, "decode": true})).unwrap());
+            (drawn, json!(lens), json!(answers))
+        };
+        let mut original = import(Value::Null);
+        let (shown, measured, said) = draw(&mut original);
+        for compression in ["lossless", "jxl", "jxlHigh", "jxlSmall"] {
+            let mut made = import(json!({"raw": "dng", "compression": compression, "allowBigger": true}));
+            // (a raw the engine doesn't decode stays the file it is)
+            if made.2 == "unsupported" {
+                continue;
+            }
+            if made.1.converted_from.is_none() {
+                wrong.push(format!("{name} {compression}: kept, {}", made.2));
+                continue;
+            }
+            let mut differ = Vec::new();
+            differences("", &facts(&made.1), &facts(&original.1), &mut differ);
+            let (drawn, lens, says) = draw(&mut made);
+            let exact = compression == "lossless" || compression == "jxl";
+            differences(".lens drawn", &lens, &measured, &mut differ);
+            // (how bright and coloured the scene is follows the samples, which a lossy file has nearly)
+            if exact {
+                differences(".answers", &says, &said, &mut differ);
+            }
+            wrong.extend(differ.into_iter().map(|d| format!("{name} {compression} {d}")));
+            let sides = ((shown.width, shown.height), (drawn.width, drawn.height));
+            let off = shown.data.as_flattened().iter().zip(drawn.data.as_flattened()).map(|(x, y)| x.abs_diff(*y));
+            let (most, mean) = (off.clone().max().unwrap_or(0), off.map(f64::from).sum::<f64>() / shown.data.as_flattened().len() as f64);
+            eprintln!("{name} {compression}: {sides:?} at most {most}, {mean:.4} on average of 255");
+            if sides.0 != sides.1 || if exact { most > 1 } else { mean > 1.5 } {
+                wrong.push(format!("{name} {compression}: {sides:?} at most {most}, {mean:.4} on average"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What is left when the DNG's record says less: with its fitted look gone or out of date it is fitted again, to its own preview, and is
+/// still the raw; with a damaged record it is the DNG its tags describe, as if there were none. Skipped without the raws.
+#[test]
+fn a_converted_raw_without_its_kept_look_or_its_record() {
+    let Some((files, _)) = test_raws(&["20170902_0047.NEF"]) else { return };
+    let mut wrong = Vec::new();
+    for f in &files {
+        let name = Path::new(f).file_name().unwrap().to_string_lossy().into_owned();
+        let bytes = std::fs::read(f).unwrap();
+        let Ok(raw) = lightcraft_raw::decode(&bytes) else { continue };
+        let format = name.rsplit('.').next().unwrap().to_uppercase();
+        let file = lightcraft_raw::SourceFile { name: name.clone(), size: bytes.len() as u64, hash: "ab".into(), format };
+        let lossless = crate::import::RawTo::Lossless.compression();
+        let mut damaged = super::raw::dng_of(raw.clone(), &bytes, None, lossless, None, Some(file.clone())).unwrap();
+        let mut carry = lightcraft_raw::DngCarry::from_raw(&bytes, &raw.metadata);
+        carry.preview = lightcraft_raw::DngCarry::from_dng(&damaged, &raw.metadata).preview;
+        assert!(carry.preview.is_some(), "{name}");
+        let written = |raw: &lightcraft_raw::RawImage, carry: &lightcraft_raw::DngCarry| {
+            lightcraft_raw::write_dng_carrying(raw, &carry.options(lossless, None), carry).unwrap()
+        };
+        let mut tagged = raw.clone();
+        crate::camera_preview::with_kept_look(&mut tagged, &bytes);
+        let plain = written(&tagged, &carry);
+        eprintln!("{name}: {} bytes, {} of them the record", damaged.len(), damaged.len().saturating_sub(plain.len()));
+        carry.made_from(&lightcraft_raw::MadeFrom::new(file, &raw));
+        let refit = written(&raw, &carry);
+        let at = damaged.windows(21).position(|w| w == b"LightCraft camera raw").unwrap();
+        damaged[at] = b'l';
+        let draw = |name: &str, bytes: &[u8]| {
+            let mut at = Place::new("record");
+            let path = at.put(name, bytes);
+            let r = at.import(&[&path], "copy", Value::Null);
+            let p = at.photo(&r);
+            let image = at.s.render_now(p.id, 600, 600).unwrap().image;
+            (image, json!([*p.develop, p.camera_format(), p.converted_from, p.width, p.height]))
+        };
+        let (original, refit) = (draw(&name, &bytes), draw("refit.dng", &refit));
+        let mean = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| f64::from(x.abs_diff(*y))).sum::<f64>() / a.len() as f64;
+        let off = mean(original.0.data.as_flattened(), refit.0.data.as_flattened());
+        eprintln!("{name}: fitted again, {off:.4} on average of 255");
+        if off > 1.5 || refit.1[0] != original.1[0] {
+            wrong.push(format!("{name}: fitted again, {off:.4} on average"));
+        }
+        let (damaged, plain) = (draw("damaged.dng", &damaged), draw("plain.dng", &plain));
+        let off = mean(damaged.0.data.as_flattened(), plain.0.data.as_flattened());
+        if off > 0.0 || damaged.1 != plain.1 || damaged.1[1] != "DNG" {
+            wrong.push(format!("{name}: a damaged record, {off:.4} on average, {} and {}", damaged.1, plain.1));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// What the cameras' own JPEGs (the full-size ones raws carry) take as JPEG XL and as smaller JPEGs, and that each looks the same to the

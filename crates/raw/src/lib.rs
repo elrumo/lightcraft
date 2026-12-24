@@ -42,6 +42,7 @@ pub mod highlight;
 mod hotpixel;
 pub mod kelvin_builtin;
 pub mod kelvin_presets;
+pub mod made_from;
 mod makernote;
 pub use craft_raw::lens_metadata;
 pub mod opcodes;
@@ -73,6 +74,7 @@ pub use lightcraft_color::Mat3;
 pub use lightcraft_geom::Orientation;
 pub use lightcraft_meta::Metadata;
 pub use lightcraft_raster::Rgb32f;
+pub use made_from::{MadeFrom, SourceFile, made_from};
 pub use opcodes::{Opcode, OpcodeLists};
 
 use lightcraft_color::Xy;
@@ -118,7 +120,7 @@ pub fn olympus_as_shot_kelvin(bytes: &[u8]) -> Option<(f64, f64)> {
     convert::kelvin_presets(&presets)?.temp_tint(gains)
 }
 
-/// Decode a raw file.
+/// Decode a raw file. A DNG this program made of a camera's raw on import comes back as that raw ([`made_from`]).
 pub fn decode(bytes: &[u8]) -> Result<RawImage> {
     decode_with(bytes, Mode::Full)
 }

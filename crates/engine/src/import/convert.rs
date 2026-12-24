@@ -450,6 +450,8 @@ fn same_photo(original: &ProbeInfo, made: ProbeInfo, dated: bool) -> Result<Prob
         (!near(original.meta.gps, made.meta.gps), "location"),
         (original.meta.iso.is_some() && made.meta.iso != original.meta.iso, "ISO"),
         (original.meta.aperture.is_some() && made.meta.aperture != original.meta.aperture, "aperture"),
+        (original.kind == MediaKind::Raw && made.camera_format() != original.format, "camera raw format"),
+        (original.kind == MediaKind::Raw && made.as_shot_wb != original.as_shot_wb, "white balance"),
     ];
     if let Some((_, what)) = lost.iter().find(|(gone, _)| *gone) {
         return Err(failed(format!("the converted file lost the photo's {what}")));

@@ -378,8 +378,12 @@ pub fn verify_rewrite(
 /// for lossless) keeping its Exif IFD, maker note, DNG private data, noise profile, semantic masks and preview, and
 /// check the result by decoding it again ([`verify_rewrite`]). A failed check is an error and no bytes.
 pub fn write_dng_smaller(source: &[u8], compression: DngCompression) -> Result<SmallerDng> {
-    let raw = crate::decode(source)?;
-    let carry = DngCarry::from_dng(source, &raw.metadata);
+    let raw = crate::convert::decode_as_written(source)?;
+    let mut carry = DngCarry::from_dng(source, &raw.metadata);
+    // (a developed picture isn't the camera's raw it was made of any more)
+    if matches!(compression, DngCompression::LossyJpeg { .. }) {
+        carry.drop_made_from();
+    }
     let opts = crate::DngWriteOptions { compression, order: carry.order.unwrap_or(ByteOrder::Little), ..Default::default() };
     let (bytes, masks) = crate::dngwrite::write_dng_inner(&raw, &opts, carry.preview.as_deref(), Some(&carry))?;
     let error = verify_rewrite(&raw, &bytes, compression, Some(&carry), masks)?;

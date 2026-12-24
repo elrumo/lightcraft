@@ -16,6 +16,16 @@ use lightcraft_meta::{DateTime, Metadata};
 use crate::{ColorData, Mat3, Mode, Orientation, RawFormat, RawImage, Rect, Result};
 
 pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
+    decode_as(bytes, mode, true)
+}
+
+/// [`decode`] of a DNG as its tags describe it, also when it was made of a camera's raw here ([`crate::made_from`]): what a rewrite of
+/// the file has to write again.
+pub(crate) fn decode_as_written(bytes: &[u8]) -> Result<RawImage> {
+    decode_as(bytes, Mode::Full, false)
+}
+
+fn decode_as(bytes: &[u8], mode: Mode, as_camera_raw: bool) -> Result<RawImage> {
     let format = crate::probe(bytes);
     // the white balance of these two is measured from the samples, so the probe decodes them too
     let estimate_wb = matches!(format, Some(RawFormat::Erf | RawFormat::Mef));
@@ -39,11 +49,20 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     if mode == Mode::Header {
         img.data = craft_raw::RawData::U16(Vec::new());
     }
+    // (before `finish`, which goes by the format. Its samples are a camera raw's either way: none is lifted)
+    match (format == Some(RawFormat::Dng)).then(|| crate::made_from(bytes)).flatten().filter(|of| of.fits(&img)) {
+        Some(of) if as_camera_raw => of.restore(&mut img),
+        Some(_) => return Ok(img),
+        None => {}
+    }
     finish(&mut img);
     Ok(img)
 }
 
 pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>> {
+    if crate::made_from(bytes).is_some() {
+        return Ok(None);
+    }
     let Some(raw) = craft_raw::decode_reduced(bytes, min_long, &craft_raw::Limits::default())? else { return Ok(None) };
     // the developed size of the whole picture, which the metadata reports whatever copy the samples come from
     let full = craft_raw::probe_info(bytes)?;
@@ -56,6 +75,10 @@ pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<Raw
 /// [`crate::decode_binned`]: craft-raw's DNG decode reduced to `k × k` blocks as its tiles are read, with what [`decode`]
 /// adds. `Ok(None)` when the file can't be binned that way.
 pub(crate) fn decode_binned(bytes: &[u8], k: usize, clip: f32) -> Result<Option<RawImage>> {
+    // (a camera's raw is decoded whole and binned then, and so is the DNG made of one)
+    if crate::made_from(bytes).is_some() {
+        return Ok(None);
+    }
     let Some(raw) = craft_raw::decode_binned(bytes, k, clip, &craft_raw::Limits::default())? else { return Ok(None) };
     // the developed size of the whole picture, which the metadata reports whatever size the samples are binned to
     let full = craft_raw::probe_info(bytes)?;

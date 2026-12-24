@@ -38,9 +38,15 @@ pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path
     };
     let raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
     let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string());
-    let dng =
-        crate::import::dng_of(raw, &bytes, name.as_deref(), crate::import::RawTo::Lossless.compression(), Some(packet).filter(|p| !p.is_empty()))
-            .map_err(|e| format!("{path}: {e}; the raw is kept"))?;
+    let dng = crate::import::dng_of(
+        raw,
+        &bytes,
+        name.as_deref(),
+        crate::import::RawTo::Lossless.compression(),
+        Some(packet).filter(|p| !p.is_empty()),
+        None,
+    )
+    .map_err(|e| format!("{path}: {e}; the raw is kept"))?;
     drop(bytes);
     let out = lightcraft_catalog::safe_file::write_new_unique(&mut dng_names(path), &dng)
         .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
