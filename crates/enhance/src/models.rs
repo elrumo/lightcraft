@@ -776,22 +776,34 @@ pub const MLWNET_REALBLURJ_COREML: ModelSpec = ModelSpec {
 
 /// Models the engine downloads but never runs: a frontend runs them (Core ML) and lists them in its open options
 /// (`hostModels`), with where to download them. Elsewhere they are not offered.
-pub const HOST_RUN: &[&str] = &[
-    DDCOLOR_TINY.id,
-    DDCOLOR_LARGE.id,
-    DDCOLOR_ARTISTIC.id,
-    MIGAN_COREML.id,
-    DEPTH_COREML.id,
-    DEPTH_LARGE_COREML.id,
-    NSFW_COREML.id,
-    NSFW_LARGE_COREML.id,
-    SIGLIP_IMAGE_COREML.id,
-    YUNET_COREML.id,
-    SFACE_COREML.id,
-    DMS46_COREML.id,
-    SD15_COREML.id,
-    RESTORMER_DEFOCUS_COREML.id,
-    MLWNET_REALBLURJ_COREML.id,
+pub const HOST_RUN: &[&str] = &{
+    let mut ids = [""; HOST_SPECS.len()];
+    let mut i = 0;
+    while i < ids.len() {
+        ids[i] = HOST_SPECS[i].id;
+        i += 1;
+    }
+    ids
+};
+
+/// The models of [`HOST_RUN`], known on every system: a frontend that runs one is told whether it is in place wherever
+/// it runs. [`ALL`] lists them on Apple's systems, whose frontends run them.
+pub const HOST_SPECS: &[&ModelSpec] = &[
+    &DDCOLOR_TINY,
+    &DDCOLOR_LARGE,
+    &DDCOLOR_ARTISTIC,
+    &MIGAN_COREML,
+    &DEPTH_COREML,
+    &DEPTH_LARGE_COREML,
+    &NSFW_COREML,
+    &NSFW_LARGE_COREML,
+    &SIGLIP_IMAGE_COREML,
+    &YUNET_COREML,
+    &SFACE_COREML,
+    &DMS46_COREML,
+    &SD15_COREML,
+    &RESTORMER_DEFOCUS_COREML,
+    &MLWNET_REALBLURJ_COREML,
 ];
 
 /// Every enhancement model, for listings (the GPU weights only where there is a GPU to run them: Apple's, as are the
