@@ -230,7 +230,7 @@ impl HelperJob {
         let running = lock(&self.batch_began)[part.slot()].map_or(0.0, |t| t.elapsed().as_secs_f64());
         let worked = self.worked_ms[part.slot()].load(Ordering::Relaxed) as f64 / 1000.0 + running;
         let mine = self.done(part);
-        (mine >= 3 && worked >= 3.0).then(|| mine as f64 / worked)
+        (mine >= 3 && worked >= 3.0).then_some(mine as f64 / worked)
     }
 
     pub fn json(&self) -> Value {
