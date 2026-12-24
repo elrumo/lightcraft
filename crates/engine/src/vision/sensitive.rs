@@ -818,6 +818,13 @@ mod backend_tests {
             assert_eq!((r.model, r.output, r.inputs[0].shape.as_slice()), (HOST_ID, "logits", &[1, 3, 224, 224][..]));
             Ok(vec![0.0, 5.0])
         })));
+        if !crate::expand::HOST_MODELS_LISTED {
+            assert!(!s.vision.sensitive_installed(), "not a model of this system: its files don't count");
+            set_runner(None);
+            let _ = std::fs::remove_dir_all(&root);
+            lightcraft_testkit::skip!(System, "the Core ML conversions are models of Apple's systems only");
+            return;
+        }
         assert!(s.vision.sensitive_installed(), "the conversion stands in for the model's files");
         assert_eq!(s.vision.sensitive_backend_status()["hostInstalled"], true);
         let (provider, engine) = s.vision.classifier_provider().unwrap();

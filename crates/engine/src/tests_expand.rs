@@ -595,6 +595,13 @@ fn a_frontends_stable_diffusion_is_offered_downloaded_and_used_first() {
     for f in lightcraft_enhance::models::SD15_COREML.files {
         std::fs::write(dir.join(f.name), b"x").unwrap();
     }
+    if !crate::expand::HOST_MODELS_LISTED {
+        assert!(!s.expand_ready(ExpandModel::Sd15) && s.sd15_host_dir().is_none(), "not a model of this system: its files don't count");
+        set_runner(None);
+        let _ = std::fs::remove_dir_all(&root);
+        lightcraft_testkit::skip!(System, "the Core ML conversions are models of Apple's systems only");
+        return;
+    }
     assert!(s.expand_ready(ExpandModel::Sd15) && choice(&s).ready);
     assert_eq!(s.sd15_host_dir(), Some(dir.clone()));
     let load = crate::expand::load_diffusion_for_test(ExpandModel::Sd15, &dir);
@@ -653,6 +660,13 @@ fn a_phone_never_loads_the_engines_own_stable_diffusion() {
     let models = s.models();
     let find = |id: &str| models.iter().find(|m| m.id == id).unwrap();
     assert!(!find(ExpandModel::Sd15.id()).available, "the engine's copy isn't offered");
+    if !crate::expand::HOST_MODELS_LISTED {
+        assert!(!models.iter().any(|m| m.id == host_id), "not a model of this system");
+        set_runner(None);
+        let _ = std::fs::remove_dir_all(&root);
+        lightcraft_testkit::skip!(System, "the Core ML conversions are models of Apple's systems only");
+        return;
+    }
     assert!(find(host_id).available, "the frontend's is");
     // once the frontend's copy is downloaded, that one is used
     let dir = root.join(host_id);
