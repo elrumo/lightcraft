@@ -391,11 +391,16 @@ pub struct Profile {
     /// so settings saved before the default changed keep their JSON (and hash).
     #[serde(skip_serializing_if = "is_true")]
     pub camera_local_tone: bool,
+    /// Fade −100..100, over the finished look: below 0 takes out the black the look lifts, down to deep black at −100,
+    /// above 0 lifts the blacks further; the tones from the middle up stay as they are. Not written while 0, so settings
+    /// from before it keep their JSON and `hash64`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub fade: f64,
 }
 
 impl Default for Profile {
     fn default() -> Self {
-        Self { id: "lc.color".into(), amount: 100.0, camera_local_tone: true }
+        Self { id: "lc.color".into(), amount: 100.0, camera_local_tone: true, fade: 0.0 }
     }
 }
 

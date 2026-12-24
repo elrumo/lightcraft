@@ -71,7 +71,7 @@ pub(crate) fn playback_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &T
         Some(_) => Fade::Color,
     };
     let opts = [(Fade::Cross, "Crossfade"), (Fade::Black, "Through black"), (Fade::White, "Through white"), (Fade::Color, "Through a colour")];
-    if pick(ui, t, "settingsSlideshowFade", crate::i18n::tr("Fade"), &opts, &mut f) {
+    if pick(ui, t, "settingsSlideshowFade", crate::i18n::tr_ctx("slideshow", "Fade"), &opts, &mut f) {
         let c = match f {
             Fade::Cross => Value::Null,
             Fade::Black => json!("#000000"),

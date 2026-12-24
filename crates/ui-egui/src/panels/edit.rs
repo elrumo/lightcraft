@@ -147,8 +147,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         });
         if lightcraft_engine::presets::has_amount(&d.profile.id) {
             control(app, ui, &d, "profile.amount", true);
-            ui.add_space(6.0);
         }
+        // (without a look it still lifts the blacks)
+        control(app, ui, &d, "profile.fade", true);
+        ui.add_space(6.0);
         // a raw carrying its own local tone mapping (Apple ProRAW's gain table map): off renders it as
         // Lightroom Classic does, on as the camera does
         if app.session.source_info(id).local_tone.is_some() {
