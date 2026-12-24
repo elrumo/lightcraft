@@ -172,7 +172,7 @@ pub fn offer(app: &LightcraftApp, m: ExpandModel) -> Option<String> {
 /// The state of model `m`'s download: `Some(percent)` while it runs.
 pub fn downloading(app: &LightcraftApp, m: ExpandModel) -> Option<f64> {
     let (fetching, d) = app.session.enhancer.download_status();
-    (fetching.as_deref() == Some(m.id()) && d.running).then(|| if d.total > 0 { d.done as f64 / d.total as f64 * 100.0 } else { 0.0 })
+    (fetching.as_deref() == Some(m.id()) && d.running).then_some(if d.total > 0 { d.done as f64 / d.total as f64 * 100.0 } else { 0.0 })
 }
 
 /// Download model `m` (the user pressed Download after reading the offer).
