@@ -73,7 +73,10 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     for e in app.session.poll_erase() {
         app.toast_error(ctx, tr_format!("AI Remove failed: {}", e));
     }
-    if app.session.erase_running() > 0 {
+    for e in app.session.poll_deblur() {
+        app.toast_error(ctx, e);
+    }
+    if app.session.erase_running() + app.session.deblur_running() > 0 {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     if let Some(rx) = &app.erase.rx {

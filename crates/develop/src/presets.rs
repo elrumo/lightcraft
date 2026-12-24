@@ -408,7 +408,13 @@ pub fn apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> Devel
         Cow::Owned(Value::Object(partial.as_object().map(|p| interpolate_object(base.as_object(), p, amount, "")).unwrap_or_default()))
     };
     // (a white balance without a scale keeps its old meaning: `DevelopSettings::merged`)
-    s.merged(&patch).unwrap_or_else(|_| s.clone())
+    own_deblur(s.merged(&patch).unwrap_or_else(|_| s.clone()), s)
+}
+
+/// `out` with the Deblur areas of the photo it was made from: they are pictures of that photo, so a partial that names
+/// some (a hand-made preset) neither brings its own nor clears these.
+fn own_deblur(out: DevelopSettings, photo: &DevelopSettings) -> DevelopSettings {
+    DevelopSettings { deblur: photo.deblur.clone(), ..out }
 }
 
 /// What applying a preset left out, for the caller that reports it once: applying itself stays
@@ -469,7 +475,7 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
 /// merge. Quiet: the caller that applies on purpose reports it ([`PresetFallbacks`]).
 fn merged_or_keep(current: &DevelopSettings, patch: &Value) -> (DevelopSettings, bool) {
     match current.merged(patch) {
-        Ok(out) => (out, false),
+        Ok(out) => (own_deblur(out, current), false),
         Err(_) => (current.clone(), true),
     }
 }

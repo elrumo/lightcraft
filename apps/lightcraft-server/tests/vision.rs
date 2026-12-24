@@ -1052,6 +1052,9 @@ fn a_photo_the_model_cant_take_does_not_hold_up_the_others() {
     let w = &s["users"][0]["work"]["search"];
     assert_eq!((&w["failed"], &w["waiting"], &w["problem"]), (&json!(1), &json!(0), &Value::Null), "{s}");
     assert_eq!((&s["schedule"]["left"], &s["schedule"]["ready"]), (&json!(1), &json!(0)), "the one left can't be done: {s}");
+    // the devices are told it is done, not that one photo is still being worked on (HB-1024)
+    let (_, a) = get(&f.ann, "/api/activity");
+    assert_eq!((&a["search"]["done"], &a["search"]["total"], &a["moved"]), (&json!(3), &json!(3), &json!([])), "{a}");
 }
 
 #[test]
@@ -1467,6 +1470,8 @@ fn a_device_does_the_models_work_and_the_photos_never_stay_on_it() {
     assert_eq!((flagged["checked"].clone(), flagged["keys"].as_array().unwrap().len()), (json!(4), 1), "only the red photo: {flagged}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "the server's classifier never ran");
     assert_eq!(get(&f.ann, "/api/work/settings").1["moved"], json!(["search", "text", "faces", "sensitive"]), "the server was told");
+    // and every device of the user's reads from the server's activity that this work is not the server's (HB-1024)
+    assert_eq!(get(&f.ann, "/api/activity").1["moved"], json!(["search", "text", "faces", "sensitive"]));
 
     // asking the server to do it again hands out nothing: all of it is done
     assert!(keys_of(&claim(&f.ann, json!({"sensitive": "fake-nsfw"}), 10).1).is_empty());

@@ -16,6 +16,7 @@ pub mod crop_aspects;
 mod cull;
 pub mod curves;
 pub mod dcp_profiles;
+mod deblur;
 pub(crate) mod denoise;
 mod develop;
 mod disk_report;
@@ -212,6 +213,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(curves::specs());
         v.extend(crop_aspects::specs());
         v.extend(masks::specs());
+        v.extend(deblur::specs());
         v.extend(film::specs());
         v.extend(layers::specs());
         v.extend(lensblur::specs());

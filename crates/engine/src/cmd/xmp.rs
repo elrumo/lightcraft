@@ -218,6 +218,7 @@ fn setting_section(path: &str) -> &'static str {
         "crop" => "Crop",
         "masks" => "Masks",
         "spots" | "red_eye" => "Remove",
+        "deblur" => "Deblur",
         "lens_blur" => "Lens Blur",
         _ => "Other",
     }

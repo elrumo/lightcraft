@@ -38,6 +38,7 @@ pub mod contact_sheet;
 pub mod crop_suggest;
 pub mod crs;
 pub mod crs_masks;
+pub mod deblur;
 pub mod demo;
 pub mod denoise;
 pub mod depth;
@@ -826,6 +827,10 @@ pub struct Session {
     pub vision: vision::Vision,
     /// Selected spot (Remove panel), by index into the active photo's spots.
     pub active_spot: Option<usize>,
+    /// Selected Deblur area, by index into the active photo's.
+    pub active_deblur: Option<usize>,
+    /// The Deblur areas being restored in the background.
+    pub(crate) deblur: deblur::DeblurTasks,
     /// The persistent library this session writes to (`None` = in-memory only).
     pub library: Option<library::Library>,
     /// Identity of current library opening; refreshed only after a successful open.
@@ -1136,6 +1141,8 @@ impl Session {
             device: hardware::DeviceProfile::detect(),
             vision: vision::Vision::for_device(&hardware::DeviceProfile::detect()),
             active_spot: None,
+            active_deblur: None,
+            deblur: Default::default(),
             library: None,
             library_identity: Arc::new(()),
             xmp: sidecar::XmpPrefs::default(),
@@ -2371,6 +2378,7 @@ impl Session {
         }
         self.active_mask = None;
         self.active_spot = None;
+        self.active_deblur = None;
     }
 
     /// An offline destination remains undoable. Never replay a verified DNG's
@@ -2790,7 +2798,8 @@ impl Session {
         let mut delta = json_delta(&old_json, &new_json)?;
         if let Some(o) = delta.as_object_mut() {
             // (a double exposure's layers are photos of this library drawn over this photo: they stay with it)
-            for k in ["spots", "red_eye", "version", "process", "exposure_layers"] {
+            // (and Deblur's areas hold this photo's own pixels)
+            for k in ["spots", "red_eye", "version", "process", "exposure_layers", "deblur"] {
                 o.remove(k);
             }
             // (an estimated depth, surface or material map is a picture of this photo: each photo has its own, as copies leave them behind)
@@ -3061,6 +3070,8 @@ impl Session {
             let turn_area = !keep.area && settings.lens_blur.area == now.lens_blur.area && settings.lens_blur.area.is_some();
             let turn_focus = !keep.focus && settings.lens_blur.focus.iter().any(|s| now.lens_blur.focus.contains(s));
             let turn_blur = !keep.blur && settings.lens_blur.blur.iter().any(|s| now.lens_blur.blur.contains(s));
+            // (Deblur areas turn as they are, their pixels moved)
+            settings.deblur.iter_mut().filter(|d| now.deblur.contains(d)).for_each(|d| lightcraft_pipeline::mask_space::turn_deblur(d, t));
             if (turn_area || turn_focus || turn_blur || settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
                 && let (Some(old), Some(new)) = (self.mask_frame(id, &now), self.mask_frame(id, &settings))
             {

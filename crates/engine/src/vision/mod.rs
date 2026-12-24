@@ -1010,6 +1010,12 @@ impl Vision {
         self.remote.people_rev
     }
 
+    /// Changes whenever the people found in the photos may have: the server listed others, or this device's finder added
+    /// faces. Neither is a catalog change, so a frontend that only sees the host's state reads the people again by this.
+    pub fn found_people_rev(&self) -> u64 {
+        (self.remote.people_rev << 32).wrapping_add(self.faces_found() as u64)
+    }
+
     /// Faces in the index (0 until it has been opened).
     pub fn faces_found(&self) -> usize {
         self.shared.face_len.load(Ordering::Relaxed)
