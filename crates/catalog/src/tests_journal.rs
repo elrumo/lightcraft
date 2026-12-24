@@ -101,7 +101,7 @@ fn op_for(c: &mut Catalog, kind: u8, a: u8, b: u8) -> Op {
                 let mut v = (*src).clone();
                 v.id = id;
                 v.copy_of = Some(pid);
-                v.copy_name = Some(format!("Copy {b}"));
+                v.copy_name = Some(format!("Copy {b}").into());
                 Op::AddPhoto { photo: Box::new(v) }
             }
             None => Op::Batch { ops: vec![] },

@@ -77,6 +77,7 @@
 //! | 22 | hidden albums and albums left out of All Photos (this fork) | `Op::SetAlbumHidden`, `Op::SetAlbumLeftOut`, `Album.hidden`, `Album.left_out` (an older build would show a hidden album's photos everywhere) |
 //! | 23 | a double exposure layer's own edits (this fork, card #452) | `ExposureLayer.edits` (an older build would drop them and sync the layer back following its photo's edits) |
 //! | 24 | stand-ins in the catalog (this fork, card #573): the file a photo developed through a stand-in DNG was developed from | `Op::SetStandIn`, `Photo.stand_in_for` (it was the engine's `stand-ins.json`; an older build would drop it and show the photo in the library's Derived folder). Device-local, never synced: `SYNC_VERSION` stays 23 |
+//! | 25 | converted on import (this fork, card #1035): the original a photo's file was made from | `Photo.converted_from` (an older build would drop it and import the original again beside its converted photo) |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -106,7 +107,7 @@ pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 24;
+pub const VERSION: u32 = 25;
 
 /// The newest catalog format a sync peer must understand: what a server says it keeps (`format` of
 /// [`crate::sync::proto::Ops`]), which a device compares with its own before it sends changes. It moves with [`VERSION`]
@@ -115,8 +116,8 @@ pub const VERSION: u32 = 24;
 /// v14's `Photo.origin` goes over the protocol, so it is 14; v15's mask, lens and Lens Blur fields do too, so it is
 /// 15 (its shared grid table is only in `catalog.snap`); v16's text and behind-the-subject layers do too, v17's shape and drawing layers, v18's type options, v19's layer styles, v20's layer subjects and names and v21's layer groups, so it is 21; v22's hidden and left-out albums
 /// too, so it is 22; v23's layer edits too, so it is 23. v24's stand-ins are this device's (a path, like a photo's file), never
-/// sent: it stays 23.
-pub const SYNC_VERSION: u32 = 23;
+/// sent: it stayed 23; v25's `Photo.converted_from` goes over the protocol, so it is 25.
+pub const SYNC_VERSION: u32 = 25;
 
 /// How far into `catalog.snap` its header may reach: `"catalog":` comes after the develop defaults (a few KB).
 pub(crate) const HEADER_BYTES: usize = 64 << 10;

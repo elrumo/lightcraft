@@ -397,9 +397,9 @@ pub struct Photo {
     /// settings, metadata and history).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_of: Option<PhotoId>,
-    /// Virtual copies' name ("Copy 1").
+    /// Virtual copies' name ("Copy 1"). (`Box<str>`: the record is held to a small allocation.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub copy_name: Option<String>,
+    pub copy_name: Option<Box<str>>,
     /// The settings import gave the photo when a user default (a raw/JPEG default preset, see
     /// the engine's import defaults) changed them from [`Photo::camera_defaults`]. They count as
     /// unedited, and Reset returns to them.
@@ -448,6 +448,26 @@ pub struct Photo {
     /// ([`crate::sync::portable`]). (Boxed: the record is held to a small allocation, see the catalog's tests.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stand_in_for: Option<Box<String>>,
+    /// The file an import made this photo's file from, when it converted it (a DNG from a CR3, a JPEG XL from a JPEG). The photo's
+    /// own [`Photo::content_hash`], size and format are the converted file's; this is what tells that the original, met again, is
+    /// this photo ([`Photo::content_hashes`]). `None` for every other photo. Set when the photo is added (catalog format 25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converted_from: Option<Box<ConvertedFrom>>,
+}
+
+/// The file a photo's file was converted from ([`Photo::converted_from`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConvertedFrom {
+    /// Hash of the original's bytes, as [`Photo::content_hash`] is of the photo's file.
+    pub hash: String,
+    /// The original's size in bytes.
+    #[serde(default)]
+    pub size: u64,
+    /// The original's file name and format, as the import found it.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub format: String,
 }
 
 /// Where the original of a photo kept where it is lives ([`Photo::origin`]).
@@ -660,7 +680,14 @@ impl Photo {
             server_path: None,
             origin: None,
             stand_in_for: None,
+            converted_from: None,
         }
+    }
+    /// The contents this photo is known by, each with the size of the file: its own file's, and that of the original an import
+    /// converted it from ([`Photo::converted_from`]). A file with one of them is this photo again.
+    pub fn content_hashes(&self) -> impl Iterator<Item = (u64, &str)> {
+        let own = self.content_hash.as_deref().map(|h| (self.file_size, h));
+        own.into_iter().chain(self.converted_from.as_deref().map(|c| (c.size, c.hash.as_str())).filter(|(_, h)| !h.is_empty()))
     }
     /// The file that is this photo for the folder it is in: the original a stand-in was developed from, else the photo's own
     /// file. `None` for a demo scene. (Where the pixels are read from, and whether the disk is there, go by [`Photo::source`].)
