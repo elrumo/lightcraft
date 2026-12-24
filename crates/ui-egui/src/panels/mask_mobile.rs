@@ -336,7 +336,8 @@ fn mask_column(app: &mut LightcraftApp, ctx: &egui::Context, canvas: Rect) {
                 let badge = match c.op {
                     MaskOp::Add => None,
                     MaskOp::Subtract => Some("−"),
-                    MaskOp::Intersect => Some("∩"),
+                    // (∩ is in no UI font: it paints as a box)
+                    MaskOp::Intersect => Some("&"),
                 };
                 let name = masking::component_label(c);
                 let resp = tile(ui, &t, &format!("component:{k}"), &name, icon, PART_TILE, false, true, badge);
@@ -370,7 +371,7 @@ fn mask_column(app: &mut LightcraftApp, ctx: &egui::Context, canvas: Rect) {
 }
 
 /// A tile of the masks' column (`<key>`): `icon` on a rounded square `side` wide, ringed in the
-/// accent colour when `sel`, dimmed when hidden, with a `badge` (− or ∩) in its corner.
+/// accent colour when `sel`, dimmed when hidden, with a `badge` (− or &) in its corner.
 #[allow(clippy::too_many_arguments)]
 fn tile(ui: &mut Ui, t: &Tokens, key: &str, name: &str, icon: Icon, side: f32, sel: bool, visible: bool, badge: Option<&str>) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(MASK_TILE, side), Sense::click());

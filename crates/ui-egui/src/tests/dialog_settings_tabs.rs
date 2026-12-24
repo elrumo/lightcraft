@@ -59,9 +59,10 @@ fn count(image: &egui::ColorImage, rect: egui::Rect, colour: Color32) -> usize {
     (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|(x, y)| image.pixels[y * w + x] == colour).count()
 }
 
-/// How many pixels of the focus ring's colour run round `rect`: along its top and its two sides.
+/// How many pixels of the focus ring's colour run round `rect`: along its top and its two sides (upstream's buttons draw
+/// the ring 2 pt inside their edge, so that a clipped row never hides it).
 fn ring(image: &egui::ColorImage, rect: egui::Rect, colour: Color32) -> usize {
-    let [top, _, left, right] = edges(rect, 2.0);
+    let [top, _, left, right] = edges(rect, 4.0);
     [top, left, right].iter().map(|e| count(image, *e, colour)).sum()
 }
 
@@ -113,7 +114,7 @@ fn a_chosen_option_has_an_outline_and_the_others_do_not() {
         );
         assert!(outline("button:settingsPreview-1") < 8, "{kind:?}: another size is not ({})", outline("button:settingsPreview-1"));
         // And an outline is not the focus ring: nothing in the ring's colour runs round the chosen one
-        assert!(ring(&image, chosen, t.text) < 8, "{kind:?}: chosen is not focused ({})", ring(&image, chosen, t.text));
+        assert!(ring(&image, chosen, t.focus) < 8, "{kind:?}: chosen is not focused ({})", ring(&image, chosen, t.focus));
         // And the outline stands out from the button it is on, from one that is not chosen and from the window
         for (what, other) in [("its fill", t.pressed), ("a button", t.button), ("the window", t.chrome)] {
             assert!(contrast(t.text_label, other) >= 3.0, "{kind:?}: the outline against {what} is {}", contrast(t.text_label, other));
@@ -126,7 +127,7 @@ fn a_choice_reached_with_the_keyboard_shows_the_focus() {
     let mut h = demo();
     let t = Tokens::get(&h.view.ctx);
     show(&mut h, "performance");
-    let ring = |h: &Headless, id: &str| ring(&h.paint(), rect(h, id), t.text);
+    let ring = |h: &Headless, id: &str| ring(&h.paint(), rect(h, id), t.focus);
     assert!(ring(&h, "button:settingsPreview-1") < 8);
     // When Tab is pressed until the second preview size has the focus (the sidebar's rows and the GPU switch come first)
     let reached = (0..40).any(|_| {
@@ -139,6 +140,17 @@ fn a_choice_reached_with_the_keyboard_shows_the_focus() {
     // And Space chooses it
     key(&mut h, "Space");
     assert_eq!(h.app.ui.settings.preview_limit, crate::state::PREVIEW_LIMITS[1]);
+}
+
+/// Tab walks the whole page, rows out of view too, and never loses the focus on the way.
+#[test]
+fn tab_walks_a_long_page_without_losing_the_focus() {
+    let mut h = demo();
+    show(&mut h, "performance");
+    for n in 0..70 {
+        key(&mut h, "Tab");
+        assert!(h.view.ctx.memory(|m| m.focused()).is_some(), "Tab number {n} left nothing focused");
+    }
 }
 
 /// What a screen reader is told: a choice is a radio button that says whether it is the one

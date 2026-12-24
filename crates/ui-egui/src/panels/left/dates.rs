@@ -285,7 +285,9 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         CollectionEvent::LeadMoved { key, .. } => Some(key.clone()),
         _ => None,
     });
-    let current_lead = moved_lead.or(drawn_lead);
+    // (as the other lists: the focused row out of the window stays the one, not the window's own new lead)
+    let retained = ui.data(|d| d.get_temp::<String>(lead_id)).filter(|key| source.has_row(key) && !source.index.contains_key(key));
+    let current_lead = retained.filter(|_| !super::rows::navigated(ui)).or(moved_lead).or(drawn_lead);
     if let Some(key) = &current_lead {
         ui.data_mut(|d| d.insert_temp(lead_id, key.clone()));
     }

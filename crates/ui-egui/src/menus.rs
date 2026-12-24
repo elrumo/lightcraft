@@ -130,17 +130,7 @@ pub fn menu_entries(app: &LightcraftApp) -> Vec<MenuEntry> {
         })
         .collect();
     for c in app.session.commands() {
-        // the density conversion of a negative has no menu path of its own: Photo has it, under a name that tells it from
-        // Convert Negative (the film model, `photo.convertNegative`)
-        if c.id == "negative.auto" {
-            v.push(MenuEntry {
-                id: c.id.into(),
-                label: "Convert Negative by Density".into(),
-                menu: vec!["Photo".into()],
-                shortcut: crate::shortcuts::shortcut_of(&app.ui.settings.keymap, c.id).map(str::to_string),
-                enabled: c.enabled,
-            });
-        } else if !c.menu.is_empty() {
+        if !c.menu.is_empty() {
             v.push(MenuEntry {
                 id: c.id.into(),
                 label: c.label.into(),

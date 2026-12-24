@@ -656,6 +656,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             if real {
                 shown_layer.set(Some(ui.layer_id()));
             }
+            let focus = if real { None } else { ui.memory(|m| m.focused()) };
             if import {
                 // The review is as large as its window (it can be resized): its body takes the width the dialog gives
                 // it, less the scroll bar's gutter while it scrolls; a width of its own would run under the clip.
@@ -679,6 +680,11 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 content_h = ui.min_rect().height();
             }
             can_now.set(Some(can_confirm_now(app, &ctx, &dlg, informational)));
+            // (the framework measures the body by running it once more, disabled, and a disabled egui widget gives up the
+            // keyboard focus: the measuring run must not move it)
+            if let Some(id) = focus.filter(|id| ui.memory(|m| m.focused()) != Some(*id)) {
+                ui.memory_mut(|m| m.request_focus(id));
+            }
         })
         .output;
     if !withheld.is_empty() {
@@ -1176,6 +1182,7 @@ pub(crate) fn toast_created_folder(app: &mut LightcraftApp, ctx: &egui::Context,
 }
 
 /// The dialog's confirm was pressed: do it. Whether the dialog closes.
+#[allow(clippy::cognitive_complexity)] // one arm per request, this fork's and upstream's together; split it when it is next reworked
 fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> bool {
     let mut closed = false;
     match confirm_dialog(app, dlg) {
@@ -2296,7 +2303,9 @@ fn new_album_body(app: &mut LightcraftApp, ui: &mut egui::Ui, confirm: &mut bool
     let Dialog::NewAlbum { name, folder, include_selected, ids, .. } = dlg else {
         return;
     };
-    if new_album_name_field(ui, name) {
+    // (a phone's page has the look of its other name fields, and reports the field to the host in the tap that opens it)
+    let named = if crate::is_compact(ui.ctx()) { dialog_field(ui, "field:albumName", name, "Name") } else { new_album_name_field(ui, name) };
+    if named {
         *confirm = true;
     }
     // a pin's photos replace the selection, so the checkbox would do nothing

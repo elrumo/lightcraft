@@ -16,7 +16,7 @@ use crate::SaveDone;
 /// Says how the save went, once, whichever of PhotoKit's callbacks gets there first.
 type Finish = Arc<dyn Fn(Result<usize, String>) + Send + Sync>;
 
-const DENIED: &str = "LightCraft may not add photos to your library: allow it in Settings ▸ LightCraft ▸ Photos";
+const DENIED: &str = "LightCraft may not add photos to your library: allow it in Settings → LightCraft → Photos";
 
 pub fn save(paths: &[PathBuf], done: SaveDone) {
     let done = Arc::new(Mutex::new(Some(done)));

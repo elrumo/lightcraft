@@ -562,7 +562,9 @@ fn activity(st: &State, l: &Mutex<UserLib>, who: &Session) -> Resp {
     let video = st.video.progress(st, &who.user);
     // (what the user's other devices say they are working on: kept in memory by presence, gone when they go quiet)
     let devices = st.presence.peers(&who.user, who.device, Instant::now());
-    json(200, &json!(proto::Activity { scan, previews, search, text, faces, video, devices }))
+    // (which of these counts a device of theirs works off, not this server)
+    let moved = st.vision.work.moved_names(&who.user);
+    json(200, &json!(proto::Activity { scan, previews, search, text, faces, video, devices, moved }))
 }
 
 /// The files of one kind under `blobs/<kind>/<xx>/<hash>`.

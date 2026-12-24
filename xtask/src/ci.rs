@@ -261,6 +261,26 @@ fn options<'a>(args: &[&'a str]) -> Result<Options<'a>, String> {
     Ok(Options { hardware, print_md, quick, lint, affected, base, only, shard, packages, prebuilt })
 }
 
+/// What `--quick` checks: the changes since `base`, or the packages `--only` names; says so on stderr.
+fn quick_plan(root: &std::path::Path, base: Option<&str>, only: &[&str]) -> Result<ci_quick::Plan, String> {
+    let (base, files) = ci_quick::changed_files(root, base)?;
+    let workspace = ci_quick::packages(root, &metadata()?);
+    let mut plan = ci_quick::plan(&files, &workspace, base);
+    if !only.is_empty() {
+        plan = ci_quick::only(plan, only, &workspace)?;
+    }
+    let packages: Vec<&str> = plan.packages.iter().map(String::as_str).collect();
+    eprintln!("=== ci --quick: {} changed file(s) since {} ===", plan.files, plan.base);
+    eprintln!("  packages: {}", if packages.is_empty() { "none".to_owned() } else { packages.join(", ") });
+    if plan.only {
+        eprintln!("  --only: fmt, clippy and the tests of these packages alone, whatever else changed");
+    }
+    if plan.workspace_wide {
+        eprintln!("  a workspace-wide file changed: testing every package");
+    }
+    Ok(plan)
+}
+
 pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let Options { hardware, print_md, quick, lint, affected, base, only, shard, packages, prebuilt } = options(args)?;
     if !packages.is_empty() && shard.is_some_and(|s| s.k == 1) {
@@ -277,26 +297,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let scope = if affected { ci_affected::scope(&root, base, &packages)? } else { None };
     let none_affected = scope.as_ref().is_some_and(std::collections::BTreeSet::is_empty);
     let listed_tests = std::cell::Cell::new(None);
-    let plan = if quick {
-        let (base, files) = ci_quick::changed_files(&root, base)?;
-        let workspace = ci_quick::packages(&root, &metadata()?);
-        let mut plan = ci_quick::plan(&files, &workspace, base);
-        if !only.is_empty() {
-            plan = ci_quick::only(plan, &only, &workspace)?;
-        }
-        let packages: Vec<&str> = plan.packages.iter().map(String::as_str).collect();
-        eprintln!("=== ci --quick: {} changed file(s) since {} ===", plan.files, plan.base);
-        eprintln!("  packages: {}", if packages.is_empty() { "none".to_owned() } else { packages.join(", ") });
-        if plan.only {
-            eprintln!("  --only: fmt, clippy and the tests of these packages alone, whatever else changed");
-        }
-        if plan.workspace_wide {
-            eprintln!("  a workspace-wide file changed: testing every package");
-        }
-        Some(plan)
-    } else {
-        None
-    };
+    let plan = if quick { Some(quick_plan(&root, base, &only)?) } else { None };
     let workspace_extras = plan.is_none() && packages.is_empty() && !none_affected && shard.is_none_or(|s| s.k == 1);
     let report_dir = ci_report::prepare(&root)?;
     let started = std::time::Instant::now();

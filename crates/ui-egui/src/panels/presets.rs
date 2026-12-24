@@ -110,6 +110,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     super::compact::note_sheet_content(app, ui.ctx(), out.content_size.y);
 }
 
+#[allow(clippy::cognitive_complexity)] // fork code that predates the lint; split it when it is next reworked
 fn list(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let measuring = craft::ui::runtime::measure::active(ui.ctx());
     let t = Tokens::get(ui.ctx());
@@ -302,14 +303,16 @@ fn list(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let open_id = egui::Id::unique(("preset-group", favorites, &g));
             let open: bool = ui.data(|d| d.get_temp(open_id)).unwrap_or(true);
             let (_, r) = ui.allocate_space(vec2(ui.available_width(), 32.0));
+            // (the Favorites section is not a group: it can't be dragged to another place. The framework's row senses clicks
+            // alone, so the drag is sensed by a widget under it: one over it would take the clicks too)
+            let grip = (!favorites && !measuring).then(|| ui.interact(r, open_id.with("drag"), Sense::drag()));
             let shown = sdk::group_row(ui, r, grp, crate::i18n::builtin_label(&g, builtin), open);
             let resp = shown.response;
             let dragged = !favorites && dragging.as_ref() == Some(&g);
-            // (the Favorites section is not a group: it can't be dragged to another place)
-            if !favorites && !measuring {
+            if let Some(grip) = grip {
                 headers.push((g.clone(), r));
-                // (the framework's row senses clicks alone: the same widget senses the drag too)
-                if resp.interact(Sense::click_and_drag()).drag_started() {
+                // (a widget that senses drags alone is dragged from the press on: a plain click is not a drag yet)
+                if grip.dragged() && dragging.is_none() && ui.input(|i| i.pointer.is_decidedly_dragging()) {
                     ui.data_mut(|d| d.insert_temp(drag_id, g.clone()));
                 }
                 if dragged {
@@ -1007,11 +1010,14 @@ mod tests {
                 })
                 .collect(),
         );
+        // (this fork has stock groups whose names sort before it)
+        h.state_mut().session.execute("preset.moveGroup", &json!({"group": "AAA scale", "to": 0})).unwrap();
         h.run_steps(4);
         let rows: Vec<_> = h.state().widget_hits.iter().filter(|(id, _)| id.starts_with("preset:")).collect();
         assert!((2..20).contains(&rows.len()), "only visible rows plus one-row overscan: {}", rows.len());
         assert!(rows.iter().all(|(_, hit)| hit.interact_rect.top() >= 0.0 && hit.interact_rect.bottom() <= 240.0));
-        assert!(rows.iter().any(|(id, _)| id.starts_with("preset:user.sdk.")));
+        // (this fork names an added preset by its content, so one preset imported on two synced devices stays one)
+        assert!(rows.iter().any(|(id, _)| id.starts_with("preset:user.imp.")));
     }
 
     #[test]

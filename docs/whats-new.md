@@ -2771,7 +2771,7 @@
 
 ### A long album name on the phone is cut short
 - The title above the photo grid on a phone ran under the filter and sort buttons when the album, folder or collection
-  had a long name ("Manifestación Vivienda" lost its end). It is now cut short with … before the ▾ and the buttons;
+  had a long name ("Manifestación Vivienda" lost its end). It is now cut short with … before the arrow and the buttons;
   tapping it still opens the albums list.
 
 ### Light themes: no more black borders

@@ -841,7 +841,7 @@ pub struct UiState {
     #[serde(skip)]
     pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 3])>,
     /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "negBase", "negGray", "straighten", "remove",
-    /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
+    /// "lensFocus" / "lensBrush" (Lens Blur's focus picker and Refine brush, in the Edit panel).
     /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
     /// …: as a component of the selected mask).
     pub tool: String,

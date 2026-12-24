@@ -5,8 +5,9 @@ use craft::ui::contract::{Bind, Props as _, Show as _};
 
 use super::general::{cameras, preset_combo};
 use super::widgets::{check, field, heading, hint, row};
-use super::{IOS, LightcraftApp, RichText, Tokens, json, path_label_beside, pick, register, row_field};
+use super::{IOS, LightcraftApp, RichText, Tokens, json, path_label_beside, pick, row_field};
 use crate::dialogs::import::{DEFAULT_FOLDER_TEMPLATE, folder_param, missing_date_picker, organize_picker};
+use crate::text_field::Save;
 use lightcraft_engine::import::Organize;
 
 fn auto_import_measuring(ui: &egui::Ui) -> bool {
@@ -203,12 +204,23 @@ pub(crate) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
     }
     // under the raw preset (a preset that sets Detail wins); part of the photo's import look, so it isn't an edit
     row(ui, t, "Color Noise Reduction", |ui| {
-        let mut v = d.color_noise_reduction();
-        let r = ui.add(egui::Slider::new(&mut v, 0.0..=100.0).step_by(1.0).max_decimals(0));
-        register(ui, "slider:settingsImportColorNoise".to_string(), r.rect);
-        // (saved when let go, not on every step of a drag)
-        if r.drag_stopped() || (r.changed() && !r.dragged()) {
-            let _ = app.run("library.preferences", json!({"import": {"colorNoiseReduction": v}}));
+        use super::controls::{self, Shape, Step};
+        let shape = Shape { label: "Color Noise Reduction", lo: 0.0, hi: 100.0, unit: "", step: 1.0, log: false };
+        let owner = controls::owner("settingsImportColorNoise");
+        // (the value under a drag: saved when let go, not on every step)
+        let drag = owner.with("drag");
+        let value = ui.data(|m| m.get_temp(drag)).unwrap_or_else(|| d.color_noise_reduction());
+        for step in controls::slider(ui, owner, "settingsImportColorNoise", &shape, value) {
+            match step {
+                Step::Begin(_) => {}
+                Step::Preview(v) => {
+                    ui.data_mut(|m| m.insert_temp(drag, v));
+                }
+                Step::Save(v) => {
+                    let _ = app.run("library.preferences", json!({"import": {"colorNoiseReduction": v}}));
+                }
+                Step::End => ui.data_mut(|m| m.remove::<f64>(drag)),
+            }
         }
     });
     let mut camera_detail = d.camera_detail;
@@ -332,18 +344,22 @@ pub(crate) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         let id = egui::Id::unique("settingsIgnore");
         let value = d.ignore.join("\n");
         let mut text: String = ui.data(|m| m.get_temp(id)).unwrap_or(value.clone());
-        let r = ui.add(crate::widgets::text_box(
-            ui,
-            egui::TextEdit::multiline(&mut text).desired_rows(4).desired_width(f32::INFINITY).hint_text("*.fcpbundle"),
-        ));
-        register(ui, "field:settings.ignore", r.rect);
-        if r.lost_focus()
-            && text != value
-            && let Err(e) = app.run("library.preferences", json!({"import": {"ignore": text}}))
+        let mut field = crate::text_field::TextField::multiline("field:settings.ignore", &mut text)
+            .rows(4)
+            .hint("*.fcpbundle")
+            .label(crate::i18n::tr("Ignored folders and files"))
+            .saves_with(|typed| (typed != value).then(|| Save::new("library.preferences", json!({"import": {"ignore": typed}}))));
+        if crate::is_compact(ui.ctx()) {
+            // (a phone's text size and padding, `widgets::text_box`)
+            field = field.font(egui::FontId::proportional(17.0)).margin(egui::Margin::symmetric(12, 10));
+        }
+        let r = field.show_control_rows(ui);
+        if let Some(save) = r.save
+            && let Err(e) = app.run(save.command, save.params)
         {
             app.toast(ui.ctx(), e);
         }
-        if r.has_focus() {
+        if r.editing {
             ui.data_mut(|m| m.insert_temp(id, text));
         } else {
             ui.data_mut(|m| m.remove::<String>(id));

@@ -1,17 +1,30 @@
-//! A cancelled AI Remove stroke taken back: the photo and its undo history go back to what they were before it.
+//! A cancelled AI Remove stroke, or Deblur area, taken back: the photo and its undo history go back to what they were before it.
 
 use std::sync::Arc;
 
 use lightcraft_catalog::{HistoryStep, Op, PhotoId};
 use lightcraft_develop::DevelopSettings;
 
-use super::SpotKey;
 use crate::{Result, Session};
 
+/// What tells a stroke whose fill is being made apart in its photo's settings, and where they keep it.
+pub(crate) trait Stroke {
+    type Item: Clone + PartialEq;
+    /// The name of the step that adds one.
+    const STEP: &'static str;
+
+    fn list(d: &DevelopSettings) -> &Vec<Self::Item>;
+    fn list_mut(d: &mut DevelopSettings) -> &mut Vec<Self::Item>;
+    /// The selected one, by its place in the active photo's list.
+    fn active(s: &mut Session) -> &mut Option<usize>;
+    /// Whether `item` is the stroke as it is while its fill is made (one like it that was filled is another one).
+    fn waits(&self, item: &Self::Item) -> bool;
+}
+
 /// The stroke being taken out of its photo's steps.
-struct Gone<'a> {
+struct Gone<'a, K> {
     photo: PhotoId,
-    key: &'a SpotKey,
+    key: &'a K,
     /// The settings its own History step holds, when that step goes too.
     step: Option<Arc<DevelopSettings>>,
     /// Settings already cleaned and what they became: the steps share their settings, and go on sharing them.
@@ -34,10 +47,10 @@ fn sets_a_cursor(op: &Op) -> bool {
     flat(op).iter().any(|o| matches!(o, Op::SetHistoryCursor { cursor: Some(_), .. }))
 }
 
-impl Gone<'_> {
-    /// Whether `d` has the stroke (as it is while its fill is painted: a spot like it that was filled is another one).
+impl<K: Stroke> Gone<'_, K> {
+    /// Whether `d` has the stroke.
     fn is_in(&self, d: &DevelopSettings) -> bool {
-        d.spots.iter().any(|s| s.fill.is_none() && self.key.is(s))
+        K::list(d).iter().any(|s| self.key.waits(s))
     }
 
     /// The settings `op` leaves the photo with, when it sets them.
@@ -65,7 +78,7 @@ impl Gone<'_> {
             return clean.clone();
         }
         let mut clean = (**d).clone();
-        clean.spots.retain(|s| s.fill.is_some() || !self.key.is(s));
+        K::list_mut(&mut clean).retain(|s| !self.key.waits(s));
         let clean = Arc::new(clean);
         self.cleaned.push((d.clone(), clean.clone()));
         clean
@@ -98,10 +111,10 @@ impl Session {
     /// Take back the stroke `key` names on `photo`: its fill was cancelled. The photo goes back to how it was before the
     /// stroke and the stroke's undo step goes, not to be redone; edits made since stay, their steps without the stroke.
     /// Nothing happens when the stroke isn't there any more (undone, deleted or moved meanwhile).
-    pub(super) fn take_back_stroke(&mut self, photo: PhotoId, key: &SpotKey) -> Result<()> {
+    pub(crate) fn take_back_stroke<K: Stroke>(&mut self, photo: PhotoId, key: &K) -> Result<()> {
         let Some(shown) = self.develop_of(photo) else { return Ok(()) };
         let here = self.active() == Some(photo);
-        let selected = self.active_spot.filter(|_| here).and_then(|i| shown.spots.get(i)).cloned();
+        let selected = (*K::active(self)).filter(|_| here).and_then(|i| K::list(&shown).get(i)).cloned();
         // an edit still held on the photo (a slider, a pinch) is no step yet: put aside, and put back without the stroke
         let mut held = self.interaction.take_if(|i| i.photo == photo);
         let aside = |settings, label: &str| Op::SetDevelop { id: photo, settings, label: label.into(), edited: None };
@@ -115,13 +128,13 @@ impl Session {
         self.interaction = held.or(self.interaction.take());
         if here {
             let d = self.develop_of(photo).unwrap_or_default();
-            self.active_spot = selected.and_then(|s| d.spots.iter().position(|x| *x == s));
+            *K::active(self) = selected.and_then(|s| K::list(&d).iter().position(|x| *x == s));
         }
         taken
     }
 
     /// [`Session::take_back_stroke`] for what is stored.
-    fn take_back_step(&mut self, photo: PhotoId, key: &SpotKey) -> Result<()> {
+    fn take_back_step<K: Stroke>(&mut self, photo: PhotoId, key: &K) -> Result<()> {
         let mut gone = Gone { photo, key, step: None, cleaned: Vec::new() };
         let Some(p) = self.catalog.photo(photo).filter(|p| gone.is_in(&p.develop)) else { return Ok(()) };
         let (now, mut history, on_a_step) = (p.develop.clone(), p.history.clone(), p.history_cursor.is_some());
@@ -141,7 +154,7 @@ impl Session {
         let goes = undo.is_some() || (own && alone);
         let back = undo.unwrap_or_else(|| {
             gone.history(&mut history);
-            let set = Op::SetDevelop { id: photo, settings: gone.settings(&now), label: "Remove".into(), edited: Some((self.clock)()) };
+            let set = Op::SetDevelop { id: photo, settings: gone.settings(&now), label: K::STEP.into(), edited: Some((self.clock)()) };
             Op::Batch { ops: vec![set, Op::SetHistory { id: photo, history }] }
         });
         self.apply_quiet(back)?;

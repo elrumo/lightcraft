@@ -64,9 +64,9 @@ fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-/// "Imported 2 profiles (Profile browser ▸ their groups)": the same message the toast uses.
+/// "Imported 2 profiles (Profile browser → their groups)": the same message the toast uses.
 fn profiles_imported(n: usize) -> String {
-    crate::i18n::tr_format!("Imported {profiles} profile{} (Profile browser ▸ their groups)", plural(n), profiles = n)
+    crate::i18n::tr_format!("Imported {profiles} profile{} (Profile browser → their groups)", plural(n), profiles = n)
 }
 
 // ------------------------------------------------------------------------------------ reading

@@ -409,6 +409,10 @@ impl Runner {
 
     /// The task is over: keep its result (with the catalog's `path`) for [`Runner::status`].
     fn finish(&mut self, mut task: Task, mut value: Value) -> Finished {
+        // (an import with no report still names its catalog: a batch goes on by it)
+        if value.is_null() {
+            value = json!({});
+        }
         if let Some(o) = value.as_object_mut() {
             o.entry("path").or_insert_with(|| json!(task.path));
         }

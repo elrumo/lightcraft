@@ -501,14 +501,15 @@ fn a_failed_pick_is_toasted() {
     assert!(toast(&h).contains("at most"), "{}", toast(&h));
 }
 
-/// A picker that ends under another tool's overlay (the Lens Blur shape tool, with the Edit panel
+/// A picker that ends under another tool's overlay (Lens Blur's brush, with the Edit panel
 /// still open) does not move the focus to its button when the overlay is put away.
 #[test]
 fn a_picker_ended_under_another_tool_does_not_take_the_focus_later() {
     let mut h = edit();
     arm(&mut h, "wbPicker");
     tab_to_cursor(&mut h);
-    h.app.ui.tool = "lensBlurShape".into();
+    // (this fork's Lens Blur has a brush and a focus picker on the photo, no shape tool)
+    h.app.ui.tool = crate::lensblur::BRUSH_TOOL.into();
     h.step();
     h.step();
     h.app.ui.tool.clear();

@@ -222,7 +222,7 @@ fn full_json(s: &DevelopSettings) -> Value {
     if let Some(obj) = v.as_object_mut() {
         obj.entry("hdr").or_insert_with(|| serde_json::to_value(s.hdr).unwrap_or(Value::Null));
         // (as HDR, both negative conversions are left out of stored JSON at their defaults)
-        obj.entry("negative").or_insert_with(|| serde_json::to_value(&s.negative).unwrap_or(Value::Null));
+        obj.entry("negative").or_insert_with(|| serde_json::to_value(s.negative).unwrap_or(Value::Null));
         obj.entry("film_negative").or_insert_with(|| serde_json::to_value(&s.film_negative).unwrap_or(Value::Null));
     }
     v

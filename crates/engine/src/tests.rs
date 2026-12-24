@@ -23,6 +23,7 @@ mod cube_profiles;
 mod custom_order;
 mod dcp;
 mod dcp_corpus;
+mod deblur;
 pub(crate) mod denoise;
 mod export;
 mod face_models;
@@ -2113,10 +2114,10 @@ fn auto_sync_carries_remove_hot_pixels_off() {
     assert!(!s.develop_of(ids[1]).unwrap().detail.nr_outliers);
 }
 
-/// Lens Blur is not among the default copy groups: a Sync with them leaves the other photo's Lens Blur (its Boost,
-/// brushes, shape and area included) as it is, even now that copying states its defaults (issue #5190).
+/// A Sync of other groups leaves the other photo's Lens Blur (its Boost, brushes, shape and area included) as it is,
+/// even now that copying states its defaults (issue #5190). (Lens Blur is among this fork's default copy groups.)
 #[test]
-fn a_default_sync_leaves_the_other_photos_lens_blur_alone() {
+fn a_sync_of_other_groups_leaves_the_other_photos_lens_blur_alone() {
     use lightcraft_catalog::PhotoId;
     use lightcraft_develop::{BrushStroke, FocusArea, FocusShape};
     let mut s = demo();
@@ -2139,8 +2140,8 @@ fn a_default_sync_leaves_the_other_photos_lens_blur_alone() {
     s.set_develop(ids[1], d, "Setup").unwrap();
     let other = s.develop_of(ids[1]).unwrap().lens_blur.clone();
     s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
-    s.execute("develop.sync", &json!({})).unwrap();
-    assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur, other, "a default Sync keeps the other photo's Lens Blur");
+    s.execute("develop.sync", &json!({"groups": ["light", "effects"]})).unwrap();
+    assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur, other, "a Sync without Lens Blur keeps the other photo's");
 }
 
 #[test]

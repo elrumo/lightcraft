@@ -277,9 +277,11 @@ impl Review {
     }
     fn reveal(&mut self, name: &str) -> Rect {
         for _ in 0..10 {
+            // (this fork's Settings scrolls its page: what is past the page's edge is laid out, not on screen)
+            let page = self.rect("settings:pageRoom").unwrap_or(Rect::from_min_size(Pos2::ZERO, self.size));
             if let Some(rect) = self.rect(name)
-                && rect.min.y >= 0.0
-                && rect.max.y < self.size.y
+                && rect.min.y >= page.min.y
+                && rect.max.y < page.max.y
             {
                 return rect;
             }
@@ -293,7 +295,8 @@ impl Review {
                     modifiers: Modifiers::NONE,
                 },
             ]);
-            self.idle(3);
+            // (until the wheel's smoothed scroll has come to rest)
+            self.idle(24);
         }
         panic!("real visible target absent {name}; aliases {:?}", self.app.widgets);
     }

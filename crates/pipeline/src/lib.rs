@@ -40,6 +40,7 @@ pub mod curve_input;
 pub mod curve_stage;
 #[rustfmt::skip]
 mod curve_stage_model;
+pub mod deblur;
 pub mod default_tone;
 #[rustfmt::skip]
 mod default_tone_model;
@@ -889,8 +890,8 @@ pub fn plan<'a, 'b>(src: impl Into<PixelView<'b>>, info: &SourceInfo, s: &'a Dev
         [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
         // Updating or undoing the process can switch between legacy, checked and bounded Bradford WB.
         (local::checked_wb(s), local::smooth_wb_tint(s)),
-        // the spots, and how the process heals them (Update to Current Process, undo)
-        (format!("{:?}", s.spots), (!s.spots.is_empty()).then(|| spots::HealMethod::of(s))),
+        // the spots, how the process heals them (Update to Current Process, undo), and the Deblur areas before them
+        (format!("{:?}", s.spots), (!s.spots.is_empty()).then(|| spots::HealMethod::of(s)), deblur::key(s)),
         // (red eye and defringe as one element: a tuple hashes up to twelve)
         (
             format!("{eyes:?}"),
@@ -1059,11 +1060,11 @@ pub fn black_noise<'a>(src: impl Into<PixelView<'a>>, info: &SourceInfo, p: &Pla
     Some(c).filter(|c| c.is_finite() && *c > 0.0)
 }
 
-/// Whether the scene-linear stage needs work only the CPU does (defringe, spot removal, Colorize, a negative's conversion).
+/// Whether the scene-linear stage needs work only the CPU does (defringe, Deblur, spot removal, Colorize, a negative's conversion).
 pub fn lin_needs_cpu(s: &DevelopSettings, info: &SourceInfo) -> bool {
     let o = &s.optics;
     let defringe = s.section_enabled("optics") && (o.defringe_purple_amount > 0.0 || o.defringe_green_amount > 0.0);
-    defringe || !s.spots.is_empty() || lin_needs_cpu_stage(info, s)
+    defringe || !s.deblur.is_empty() || !s.spots.is_empty() || lin_needs_cpu_stage(info, s)
 }
 
 /// Whether a GPU render runs the whole scene-linear stage through [`lin_cpu`]: the camera's local
@@ -1084,6 +1085,7 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, black: Option<
 pub fn lin_cpu_around(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, src: Option<PixelView<'_>>, black: Option<f32>) {
     let s = &*p.settings;
     before_spots(img, info, p, p.colorize.as_ref());
+    deblur::apply(img, info, p, p.colorize.as_ref());
     // (an AI fill stored in the plain light is given the per-pixel steps the picture just got, in their order)
     let light = if s.spots.iter().any(|sp| sp.fill.as_ref().is_some_and(|f| f.plain)) {
         spots::FillLight {
@@ -1135,6 +1137,7 @@ pub(crate) fn around_crop(src: PixelView<'_>, info: &SourceInfo, p: &Plan<'_>, r
     let mut img = frame.sample(src, w, h);
     let part = p.part(frame, w, h, [0, 0]);
     before_spots(&mut img, info, &part, p.colorize.as_ref());
+    deblur::apply(&mut img, info, &part, p.colorize.as_ref());
     Some((img, shows))
 }
 

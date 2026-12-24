@@ -8,7 +8,8 @@ use std::time::Duration;
 /// than a developer machine.
 const T: Duration = Duration::from_secs(90);
 fn steps(h: &mut Headless) {
-    for _ in 0..4 {
+    // (this fork's Settings scrolls its page: a control the focus moves to out of view glides in)
+    for _ in 0..20 {
         h.step();
     }
 }
@@ -51,23 +52,24 @@ fn a_raw_batch_of_tab_presses_and_releases_moves_once_per_press_in_its_own_direc
     let mut h = fixture();
     ask(&mut h, "ui.clickWidget", json!({"id":"field:settings.copyright"}));
     assert_eq!(focused(&h).as_deref(), Some("field:settings.copyright"));
-    // The framework moves the focus once for each Tab press of a batch: two forward presses walk two stops.
+    // The framework moves the focus once for each Tab press of a batch: two forward presses walk two stops (Creator,
+    // then this fork's Ignored folders).
     h.events.extend([raw_tab(false, true), raw_tab(false, false), raw_tab(false, true), raw_tab(false, false)]);
     h.step();
     steps(&mut h);
     eprintln!("SETTINGS_RAW_TWO_FORWARD={:?}", focused(&h));
-    assert_eq!(focused(&h).as_deref(), Some("check:settings.autoWriteXmp"));
+    assert_eq!(focused(&h).as_deref(), Some("field:settings.ignore"));
     // A forward press then a reverse one walks a stop on and back to where it was.
     h.events.extend([raw_tab(false, true), raw_tab(false, false), raw_tab(true, true), raw_tab(true, false)]);
     h.step();
     steps(&mut h);
     eprintln!("SETTINGS_RAW_FORWARD_THEN_REVERSE={:?}", focused(&h));
-    assert_eq!(focused(&h).as_deref(), Some("check:settings.autoWriteXmp"));
+    assert_eq!(focused(&h).as_deref(), Some("field:settings.ignore"));
     // A release by itself is not a focus movement.
     h.events.push(raw_tab(false, false));
     h.step();
     steps(&mut h);
-    assert_eq!(focused(&h).as_deref(), Some("check:settings.autoWriteXmp"));
+    assert_eq!(focused(&h).as_deref(), Some("field:settings.ignore"));
 }
 
 #[test]
@@ -171,6 +173,8 @@ fn reach(h: &mut Headless, name: &str) {
 #[test]
 fn coalesced_tab_then_enter_activates_the_new_real_sidecar_choice() {
     let mut h = fixture();
+    // (this fork's Settings scrolls its page)
+    super::slideshow::reveal(&mut h, "button:settingsXmpNaming-0");
     ask(&mut h, "ui.clickWidget", json!({"id":"button:settingsXmpNaming-0"}));
     reach(&mut h, "button:settingsXmpNaming-0");
     let enter = |pressed| egui::Event::Key {
@@ -223,10 +227,13 @@ fn held_tab_repeat_moves_once_per_real_render_without_release_activation() {
     if let egui::Event::Key { repeat, .. } = &mut repeated {
         *repeat = true;
     }
-    h.events.push(repeated);
-    h.step();
-    steps(&mut h);
-    assert_eq!(focused(&h).as_deref(), Some("check:settings.autoWriteXmp"));
+    // (this fork's Ignored folders come between Creator and the sidecar switch)
+    for stop in ["field:settings.ignore", "check:settings.autoWriteXmp"] {
+        h.events.push(repeated.clone());
+        h.step();
+        steps(&mut h);
+        assert_eq!(focused(&h).as_deref(), Some(stop));
+    }
     let before = h.app.session.xmp.auto_write;
     h.events.push(raw_tab(false, false));
     h.step();

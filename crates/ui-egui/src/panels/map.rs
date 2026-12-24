@@ -1676,7 +1676,7 @@ fn empty_note(app: &LightcraftApp, ui: &egui::Ui, canvas: Rect, map_ui: &crate::
     let (title, body) = if app.session.filter != Default::default() && located_anywhere() {
         ("No photos with a location match", "Remove a filter above, or choose Clear all")
     } else {
-        ("No photos with a location yet", "Photos taken with GPS on show here. Photo ▸ Auto-Tag from Tracklog… adds locations from a GPX file.")
+        ("No photos with a location yet", "Photos taken with GPS on show here. Photo → Auto-Tag from Tracklog… adds locations from a GPX file.")
     };
     let card = Rect::from_center_size(canvas.center(), vec2(420.0_f32.min(canvas.width() - 24.0), 70.0));
     ui.painter().rect_filled(card, 8.0, Tokens::get(ui.ctx()).chrome.gamma_multiply(0.92));

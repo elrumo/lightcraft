@@ -1019,15 +1019,14 @@ fn cursors_on_a_cropped_photo_are_the_size_the_render_paints() {
         let want = size * long + if panel == "panel.remove" { 3.0 } else { 0.0 };
         assert!(radii.iter().any(|r| (r - want).abs() < 0.5), "{panel}: cursor radius {want} not among {radii:?}");
     }
-    // the Lens Blur Focus brush on the Edit panel, whose strokes render the same way
+    // Lens Blur's Refine brush on the Edit panel, whose strokes render the same way (armed here without its button, which
+    // this fork shows once Lens Blur is applied to the photo's depth: `tests::lensblur`)
     let mut h = detail("panel.masking");
-    assert_eq!(h.request("ui.resize", json!({"width": 1200, "height": 1400}), T)["ok"], true);
     let r = h.request("ui.set", json!({"right": "edit", "openSections": ["lensBlur"], "histogram": false}), T);
     assert_eq!(r["ok"], true, "{r}");
-    click(&mut h, "check:lensBlur.enabled");
-    click(&mut h, "button:lensBlurFocus");
-    assert_eq!(h.app.ui.tool, "lensBlurFocus");
+    h.app.ui.tool = crate::lensblur::BRUSH_TOOL.into();
     let (long, radii) = measure(&mut h);
+    assert_eq!(h.app.ui.tool, crate::lensblur::BRUSH_TOOL);
     let want = h.app.ui.brush_size * long;
     assert!(radii.iter().any(|r| (r - want).abs() < 0.5), "Lens Blur: cursor radius {want} not among {radii:?}");
 }
@@ -1617,7 +1616,9 @@ fn local_folder_tree_expands_and_browses() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("Trip/Day 1")).unwrap();
     std::fs::create_dir_all(base.join(".hidden")).unwrap();
-    let mut h = detail("panel.edit");
+    // (no built-in places, Home, Pictures…: this fork lists them above, and many push the rows clicked below off the sidebar)
+    let services = Services { png: None, local_places: Some(vec![]), ..Default::default() };
+    let mut h = detail_with_app(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), "panel.edit");
     exec(&mut h, "view.leftPanel", json!({"show": true}));
     h.hide_home_above(&base);
     exec(&mut h, "local.addRoot", json!({"path": base.to_string_lossy()}));
@@ -2097,14 +2098,14 @@ fn only_the_user_types_the_editor_into_settings() {
     let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
     h.app.ui.settings.external_editor = "DxO PhotoLab".into();
     show_external_editing(&mut h);
-    let field = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r);
     let value = |h: &Headless, id: &str| {
         let s = &h.app.ui.settings;
         if id == "field:externalEditor" { s.external_editor.clone() } else { s.photocraft_path.clone() }
     };
     h.view.clipboard = "/bin/sh".into();
     for (id, before) in [("field:externalEditor", "DxO PhotoLab"), ("field:photocraftPath", "")] {
-        assert!(field(&h, id).is_some(), "{id} is on screen");
+        // (this fork's Settings scrolls its page)
+        super::slideshow::reveal(&mut h, id);
         click(&mut h, id);
         // the field's own Paste, chosen by a client: the host hands over the clipboard's text a
         // frame later, in input that isn't synthetic
@@ -2131,7 +2132,7 @@ fn only_the_user_types_the_editor_into_settings() {
     }
 
     // the user's own click and typing come from the host, not the control channel
-    let at = field(&h, "field:externalEditor").unwrap().center();
+    let at = super::slideshow::reveal(&mut h, "field:externalEditor").center();
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     h.events.extend([egui::Event::PointerMoved(at), button(true)]);
     h.step();
@@ -3242,9 +3243,9 @@ fn adding_a_component_disarms_the_tools_of_other_kinds() {
         }
     }
     // a tool that doesn't take the photo's presses is left alone
-    h.app.ui.tool = "lensBlurFocus".into();
+    h.app.ui.tool = crate::lensblur::BRUSH_TOOL.into();
     exec(&mut h, "mask.addComponent", json!({"kind": "radial", "op": "add"}));
-    assert_eq!(h.app.ui.tool, "lensBlurFocus");
+    assert_eq!(h.app.ui.tool, crate::lensblur::BRUSH_TOOL);
 }
 
 /// The Object tool takes every click on the photo and ignores drags, so a gradient added while it

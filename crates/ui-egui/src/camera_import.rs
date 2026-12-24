@@ -470,7 +470,7 @@ fn connections(app: &mut LightcraftApp, ctx: &egui::Context) {
     let busy = app.ui.dialog.is_some() || app.import.is_some() || app.scan.is_some() || app.camera_copy.is_some();
     if !app.ui.settings.import_on_connect || busy {
         // (where to find it: the phone has no File menu)
-        let hint = if app.compact { " · + ▸ Connected Camera/Card" } else { " · File ▸ Import from Device" };
+        let hint = if app.compact { " · + → Connected Camera/Card" } else { " · File → Import from Device" };
         app.toast(ctx, crate::i18n::tr_format!("{name} connected", name = name) + crate::i18n::tr(hint));
         return;
     }

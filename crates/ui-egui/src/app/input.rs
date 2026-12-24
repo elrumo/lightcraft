@@ -163,6 +163,7 @@ impl LightcraftApp {
         self.host_clipboard = raw.events.iter().any(|e| matches!(e, egui::Event::Cut | egui::Event::Paste(_)));
         self.host_pastes = u32::try_from(raw.events.iter().filter(|e| matches!(e, egui::Event::Paste(_))).count()).unwrap_or(u32::MAX);
         self.prepare_raw_input(ctx, raw);
+        drop_repeated_press(ctx, raw);
         let held = ctx.input(|i| HELD_BUTTONS.map(|b| i.pointer.button_down(b)));
         self.take_side_buttons(raw, held);
         // The framework routes Escape to its captured press or focused control and removes it
@@ -402,6 +403,32 @@ impl LightcraftApp {
         self.synthetic_edits = edits;
         crate::panels::edit::prepare_keys(self, ctx, raw);
     }
+}
+
+/// Leaves out the press of a finger that is down already. A browser reports a finger's press twice, as the pointer's and
+/// (with the release, a frame later) as the touch's, and the framework takes one press a pass and holds back what follows
+/// it: the release, and with it the page a tap opens, would come after the tap, when a phone's browser no longer raises
+/// its keyboard.
+fn drop_repeated_press(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    let id = egui::Id::unique("lc-finger-down");
+    let touch = raw.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+    let mut down: Option<egui::Pos2> = ctx.data(|d| d.get_temp(id));
+    raw.events.retain(|e| match e {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+            let again = touch && *pressed && down == Some(*pos);
+            down = pressed.then_some(*pos);
+            !again
+        }
+        egui::Event::PointerGone | egui::Event::WindowFocused(_) => {
+            down = None;
+            true
+        }
+        _ => true,
+    });
+    ctx.data_mut(|d| match down {
+        Some(at) => _ = d.insert_temp(id, at),
+        None => d.remove::<egui::Pos2>(id),
+    });
 }
 
 /// The user's `events` edit a field naming a program Edit In starts: the focused one, or the one an

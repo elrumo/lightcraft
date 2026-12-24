@@ -395,6 +395,25 @@ fn source(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+/// Where a system player can stream a synced clip from while its original is still on the server (the server answers byte ranges).
+fn stream(s: &mut Session, p: &Value) -> Result<Value> {
+    use lightcraft_catalog::{MediaKind, PhotoId};
+    const C: &str = "video.stream";
+    let id = match p.get("id").filter(|v| !v.is_null()) {
+        Some(v) => PhotoId(v.as_u64().ok_or_else(|| bad(C, "`id` must be a photo id"))?),
+        None => s.active().ok_or_else(|| bad(C, "no photo selected: pass `id`"))?,
+    };
+    let photo = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
+    if photo.kind != MediaKind::Video {
+        return Err(bad(C, format!("photo {} is not a video", id.0)));
+    }
+    if !crate::cloud_sync::is_remote(photo) {
+        return Err(bad(C, "this clip's file is on this computer: play it from `video.source`'s `path`"));
+    }
+    let t = s.sync_stream_target(photo).ok_or_else(|| bad(C, "this device isn't signed in to the sync server"))?;
+    Ok(json!({"photo": id.0, "url": t.url, "authorization": format!("Bearer {}", t.token)}))
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -474,7 +493,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Video",
             [],
             None,
-            "{id?, path: \"….mp4\", maxEdge?: 64–8192 (the long edge; default the clip's own), quality?: \"smaller\"|\"balanced\"|\"better\", edits?: true (apply the develop settings to every picture), trim?: true (keep only the trimmed part), wait?: false} → {taskId, background, path, frames, width, height, notApplied} (with `wait`: {path, frames, width, height, seconds, bytes, audio, fps, notApplied}) — write a video clip again as an H.264 MP4 with its edits, the part kept at its speed and frame rate (`video.setSpeed`, `video.setFrameRate`: pictures held, none made between), and its sound as recorded (none when it is muted or at volume 0, or at another speed: this encoder copies the sound and can't retime or level it). `notApplied` names the clip's edits it leaves out: `stabilize` and `denoise`, which only a frontend that measures the camera's motion applies (empty with `edits: false`). In the background with a row in the activity stack (`activity.cancel {id}` stops it, leaving no file); `video.exportStatus` reads how it goes. Never overwrites an original",
+            "{id?, path: \"….mp4\", maxEdge?: 64–8192 (the long edge; default the clip's own), quality?: \"smaller\"|\"balanced\"|\"better\", edits?: true (apply the develop settings to every picture), trim?: true (keep only the trimmed part), wait?: false} → {taskId, background, path, frames, width, height, notApplied} (with `wait`: {path, frames, width, height, seconds, bytes, audio, fps, notApplied}) — write a video clip again as an H.264 MP4 with its edits, the part kept at its speed and frame rate (`video.setSpeed`, `video.setFrameRate`: pictures held, none made between), and its sound as recorded (none when it is muted or at volume 0, or at another speed: this encoder copies the sound and can't retime or level it). `notApplied` names the clip's edits it leaves out: `stabilize` and `denoise`, which only a frontend that measures the camera's motion applies, and `motionBlur` and `smooth` (a slowed clip's only), a frontend's frame interpolation (empty with `edits: false`). In the background with a row in the activity stack (`activity.cancel {id}` stops it, leaving no file); `video.exportStatus` reads how it goes. Never overwrites an original",
             always,
             export
         ),
@@ -497,11 +516,20 @@ pub fn specs() -> Vec<CommandSpec> {
             source
         ),
         cmd!(
+            query "video.stream",
+            "Video Stream",
+            [],
+            None,
+            "{id?} → {photo, url, authorization} — where a frontend's system player can play a synced clip from while its original is still on the sync server, with no wait for the download: GET `url` with the header `Authorization: <authorization>` (byte ranges are answered, so playback starts at once and seeks). Fails for a clip whose file is on this computer and when this device isn't signed in. The authorization is this device's own sign-in: keep it out of logs",
+            always,
+            stream
+        ),
+        cmd!(
             query "video.info",
             "Video Info",
             [],
             None,
-            "{id?} → {photo, duration, width, height, rotation, fps, codec, format, bitDepth, hdr, hasAudio, frames, created, gps, make, model, unsupported, trimStart, trimEnd, cover, muted, stabilize, denoise, notApplied} — what a video clip's file says about itself, read in place (the active photo when `id` is left out). `format` is the picture's format as people write it (`10-bit 4:2:2 HEVC`). `unsupported` says why this version's own decoders can't read its pictures (a codec that isn't built in), else null: a frontend that brings the system's decoder still shows, plays and exports the clip where that reads it; `notApplied` names the clip's edits this engine's `video.export` leaves out (`stabilize`, `denoise`: a frontend that measures the camera's motion applies them)",
+            "{id?} → {photo, duration, width, height, rotation, fps, codec, format, bitDepth, hdr, hasAudio, frames, created, gps, make, model, unsupported, trimStart, trimEnd, cover, muted, stabilize, denoise, notApplied} — what a video clip's file says about itself, read in place (the active photo when `id` is left out). `format` is the picture's format as people write it (`10-bit 4:2:2 HEVC`). `unsupported` says why this version's own decoders can't read its pictures (a codec that isn't built in), else null: a frontend that brings the system's decoder still shows, plays and exports the clip where that reads it; `notApplied` names the clip's edits this engine's `video.export` leaves out (`stabilize`, `denoise`: a frontend that measures the camera's motion applies them; `motionBlur`, `smooth` while the clip is slowed: a frontend's frame interpolation)",
             always,
             info
         ),

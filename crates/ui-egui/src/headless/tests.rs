@@ -4589,19 +4589,21 @@ fn a_disabled_slider_value_does_not_capture_the_focused_sliders_arrow_key() {
     let t = Duration::from_secs(10);
     let photo = h.app.session.visible_cloned()[0];
     h.app.run("library.select", json!({"ids": [photo.0]})).unwrap();
-    h.request("ui.set", json!({"view": "detail", "right": "edit", "openSections": ["light", "lensBlur"]}), t);
+    // (Radius is off while Sharpening is 0; this fork's Lens Blur shows its sliders only once it is applied)
+    h.app.run("develop.set", json!({"values": {"detail.sharpenAmount": 0.0}})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "edit", "openSections": ["light", "detail"], "histogram": false}), t);
     h.settle(SETTLE);
 
     assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), t)["ok"], true);
-    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:lensBlur.amount"}), t)["ok"], true);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:detail.sharpenRadius"}), t)["ok"], true);
     assert!(crate::widgets::slider_has_focus(&h.view.ctx));
     let exposure = |h: &Headless| h.app.session.develop_of(photo).unwrap().light.exposure;
     let before = exposure(&h);
-    let blur = |h: &Headless| h.app.session.develop_of(photo).unwrap().lens_blur.amount;
-    let blur_before = blur(&h);
+    let radius = |h: &Headless| h.app.session.develop_of(photo).unwrap().detail.sharpen_radius;
+    let radius_before = radius(&h);
     h.request("ui.key", json!({"key": "up"}), t);
     assert!(exposure(&h) > before, "a disabled readout leaves the focused slider in control");
-    assert_eq!(blur(&h), blur_before, "a disabled readout nudges nothing");
+    assert_eq!(radius(&h), radius_before, "a disabled readout nudges nothing");
 }
 
 /// Reset takes precedence over the value being typed when its button is clicked.

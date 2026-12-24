@@ -3487,8 +3487,7 @@ mod stage_budget_tests {
             fn update(&mut self, _: Slot, _: Rgba8, _: &mut ()) {}
         }
         let mut session = Session::new();
-        let mut r = Scheduler::<()>::default();
-        r.pool = JobPool::new(0);
+        let mut r = Scheduler::<()> { pool: JobPool::new(0), ..Default::default() };
         r.stages.insert(Slot::Main, populated_stage_cache());
         let start = std::time::Instant::now();
         let _ = r.trim_when_idle(start);

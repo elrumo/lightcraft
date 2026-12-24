@@ -392,9 +392,10 @@ fn real_settings_tab_bar_wraps_inside_a_phone_width_without_changing_button_widt
     frames.settle(|ui| crate::dialogs::settings::window(&mut app, ui, &mut tab, 600.0));
     let rects: Vec<_> = crate::dialogs::settings::TABS.iter().map(|(id, _)| frames.rect(&format!("button:settingsTab-{id}"))).collect();
     assert!(rects.iter().any(|r| r.top() > rects[0].bottom()), "the real Settings tabs wrap");
-    for rect in rects {
+    // (this fork's tabs are the rows of a sidebar, one under another and all as wide)
+    for rect in &rects {
         assert!(rect.left() >= 0.0 && rect.right() <= frames.size.x, "{rect:?}");
-        assert_eq!(rect.height(), 24.0);
+        assert_eq!(rect.size(), vec2(rects[0].width(), 32.0));
     }
 }
 

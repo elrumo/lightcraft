@@ -563,7 +563,7 @@ pub fn actions_wide(ctx: &egui::Context, id: &str, title: Option<&str>, menu_w: 
     ctx.set_sublayer(dim.response.layer_id, shown.response.layer_id);
     crate::widgets::register_geometry(ctx, format!("actions:{id}"), shown.response.rect);
     ctx.data_mut(|d| d.insert_temp(h_id, shown.response.rect.height()));
-    if !closing && (close || ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
+    if !closing && (close || crate::shortcuts::overlay_escape(ctx)) {
         close_actions(ctx);
     }
 }

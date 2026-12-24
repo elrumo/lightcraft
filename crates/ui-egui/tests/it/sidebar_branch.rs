@@ -725,7 +725,8 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
 
     let r = h.request("ui.set", json!({"leftPanel": true}), T);
     assert_eq!(r["ok"], true, "{r}");
-    frames(&mut h);
+    // (this fork slides the panel in: a click on a row lands once it stands)
+    assert!(h.settle(T));
 
     // Focusing a Local root while another is selected, then hiding the focused root between frames,
     // invalidates stale focus and falls back to the selected root; hiding the selected one too fails.

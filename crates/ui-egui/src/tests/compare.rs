@@ -969,10 +969,13 @@ fn right_click_on_another_compare_photo_drops_the_active_mask_and_spot() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(b), "the candidate is active");
-    h.app.session.active_mask = Some(1);
+    // (a real mask: this fork's session forgets the selection of one the photo doesn't have)
+    h.app.run("mask.add", json!({"kind": "linear"})).unwrap();
+    let mask = h.app.session.active_mask;
+    assert!(mask.is_some());
     h.app.session.active_spot = Some(0);
     context_choice(&mut h, b, "button:contextSetRating", "button:contextRate:1");
-    assert_eq!((h.app.session.active_mask, h.app.session.active_spot), (Some(1), Some(0)), "the active photo keeps them");
+    assert_eq!((h.app.session.active_mask, h.app.session.active_spot), (mask, Some(0)), "the active photo keeps them");
     context_choice(&mut h, a, "button:contextSetRating", "button:contextRate:1");
     assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(a));
     assert_eq!((h.app.session.active_mask, h.app.session.active_spot), (None, None), "another photo's mask and spot are gone");

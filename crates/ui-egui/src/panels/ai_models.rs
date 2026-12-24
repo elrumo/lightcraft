@@ -137,7 +137,8 @@ fn card(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &ModelInfo) {
                 register(ui, format!("label:modelStatus-{}", m.id), r.rect);
             });
         });
-        hint(ui, t, m.purpose.as_str());
+        // (a native (non-Rust) frontend shows the same text, in a font that has ▸)
+        hint(ui, t, crate::dialogs::whats_new_glyphs(&m.purpose));
         if !m.available {
             return;
         }

@@ -519,8 +519,9 @@ fn filmstrip_top_bar_uses_the_divider_colour_in_every_theme() {
             h.step();
         }
         let img = h.paint();
-        let cell = h.app.widgets.iter().find(|(key, _)| key.starts_with("film:")).expect("the filmstrip shows a photo").1;
-        let (x, y) = (cell.center().x as usize, (cell.top() - 2.0) as usize);
+        // a one point line along the strip's top edge
+        let edge = rect(&h, "filmstripResize");
+        let (x, y) = (edge.center().x as usize, edge.top() as usize);
         assert_eq!(img[(x, y)], Tokens::for_kind(kind).divider, "{kind:?} filmstrip bar at ({x}, {y})");
     }
 }

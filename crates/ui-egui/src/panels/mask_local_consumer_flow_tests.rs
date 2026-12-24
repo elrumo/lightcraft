@@ -238,31 +238,12 @@ fn before(f: &Fixture) -> (DevelopSettings, Value, Value, Value) {
     (f.settings(), f.photos(), f.undo(), json!(f.app.session.catalog.photo(f.photos[1]).unwrap()))
 }
 #[test]
-fn local_parent_all_nineteen_rows_keep_specs_target_units_shift_five_and_exact_undo_redo() {
-    let mut specs = super::LOCAL.iter().filter(|spec| spec.id != "lens_blur").copied().collect::<Vec<_>>();
-    specs.push(lightcraft_develop::ControlSpec {
-        id: "amount",
-        label: "Amount",
-        section: lightcraft_develop::Section::Light,
-        min: 0.0,
-        max: 200.0,
-        default: 100.0,
-        step: 1.0,
-        decimals: 0,
-        track: lightcraft_develop::Track::Plain,
-    });
-    specs.push(lightcraft_develop::ControlSpec {
-        id: "refine",
-        label: "Refine Edges",
-        section: lightcraft_develop::Section::Light,
-        min: 0.0,
-        max: 100.0,
-        default: 0.0,
-        step: 1.0,
-        decimals: 0,
-        track: lightcraft_develop::Track::Plain,
-    });
-    assert_eq!(specs.len(), 19);
+fn local_parent_all_rows_keep_specs_target_units_shift_five_and_exact_undo_redo() {
+    // every row of the four groups, and the mask's own Amount and Refine Edges (this fork has seven more sliders than the
+    // nineteen of upstream: Blur's direction and centre, and frequency separation)
+    let specs: Vec<_> =
+        super::LOCAL.iter().chain([&lightcraft_develop::controls::LOCAL_AMOUNT, &lightcraft_develop::controls::MASK_REFINE]).copied().collect();
+    assert_eq!(specs.len(), 26);
     for spec in specs {
         let mut f = Fixture::new();
         f.app.run("view.maskOverlay", json!({"show":true})).unwrap();

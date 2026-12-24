@@ -822,7 +822,7 @@ fn settled_revealed(h: &mut Headless, id: &str, pinned: bool) -> egui::Rect {
             stable = 0;
             continue;
         };
-        let room = latest_widget_rect(h, "settings:pageRoom").expect("the Slideshow settings are open");
+        let room = latest_widget_rect(h, "settings:pageRoom").expect("a Settings page is open");
         let in_place = if pinned { now.bottom() <= room.top() } else { in_page_room(room, now) };
         if !in_place || h.view.ctx.input(|i| i.is_scrolling()) {
             last = Some(now);
@@ -842,17 +842,17 @@ fn settled_revealed(h: &mut Headless, id: &str, pinned: bool) -> egui::Rect {
     panic!("{id} never settled in view");
 }
 
-/// Scroll the Settings ▸ Slideshow page until widget `id` is in view (in the middle of the room
-/// for the page): the sections are taller than the dialog. (The slide preview and its choice are pinned
+/// Scroll the open Settings page until widget `id` is in view (in the middle of the room
+/// for the page): the pages are taller than the dialog. (The slide preview and its choice are pinned
 /// above the page and are in view already.) Returns the settled rect that the click will use.
-fn reveal(h: &mut Headless, id: &str) -> egui::Rect {
+pub(crate) fn reveal(h: &mut Headless, id: &str) -> egui::Rect {
     // (the preview and its Photo / Intro / Ending choice are pinned above the page: always in
     // view, never scrolled to)
     let pinned = id == "slideshow:preview" || id.starts_with("button:settingsSlideshowPreviewShows-");
     for _ in 0..60 {
         h.step();
         wait_for_scroll_settled(h);
-        let room = latest_widget_rect(h, "settings:pageRoom").expect("the Slideshow settings are open");
+        let room = latest_widget_rect(h, "settings:pageRoom").expect("a Settings page is open");
         let in_view = latest_widget_rect(h, id).is_some_and(|w| if pinned { w.bottom() <= room.top() } else { in_page_room(room, w) });
         if in_view {
             return settled_revealed(h, id, pinned);

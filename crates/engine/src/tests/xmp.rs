@@ -2413,7 +2413,7 @@ fn redo_accepts_only_metadata_edits_and_tracks_the_current_dng_bytes() {
     std::fs::write(path, &edited).unwrap();
     s.execute("edit.redo", &json!({})).unwrap();
     let photo = s.catalog.photo(id).unwrap();
-    let hash = lightcraft_preview::hash_bytes(&edited).to_string();
+    let hash = lightcraft_preview::content_hash(&edited).to_string();
     assert_eq!(photo.library_file(), Some(path));
     assert_eq!(photo.file_size, edited.len() as u64);
     assert_eq!(photo.content_hash.as_ref(), Some(&hash));

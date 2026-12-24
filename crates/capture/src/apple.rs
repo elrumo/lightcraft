@@ -356,7 +356,7 @@ pub fn open(device: &str) -> Result<(), String> {
 
 #[cfg(target_os = "ios")]
 fn denied() -> String {
-    "LightCraft isn't allowed to read cameras and cards: allow it in Settings ▸ Privacy & Security".into()
+    "LightCraft isn't allowed to read cameras and cards: allow it in Settings → Privacy & Security".into()
 }
 
 fn open_session(camera: &ICCameraDevice) {

@@ -422,7 +422,8 @@ mod tests {
     /// first frame, and each one shows, at the top or once the strip is scrolled down.
     #[test]
     fn in_a_short_strip_no_button_covers_another_and_each_can_be_reached() {
-        for (size, zoom) in [([900.0, 560.0], 1.0), ([1280.0, 800.0], 1.5), ([1600.0, 1000.0], 2.0), ([1600.0, 1000.0], 1.0)] {
+        // (no more zoom than this: a window under `COMPACT_BELOW_PT` wide has this fork's compact layout, without the strip)
+        for (size, zoom) in [([900.0, 560.0], 1.0), ([1280.0, 800.0], 1.4), ([1600.0, 1000.0], 1.75), ([1600.0, 1000.0], 1.0)] {
             let case = format!("{}x{} at zoom {zoom}", size[0], size[1]);
             let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
             app.ui.settings.gpu = false;

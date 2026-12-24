@@ -1040,6 +1040,15 @@ pub(super) fn library_rows<R>(ui: &mut egui::Ui, salt: &str, size: egui::Vec2, m
     out
 }
 
+/// Whether this pass has a press or a key that moves a list's focused row.
+pub(super) fn navigated(ui: &egui::Ui) -> bool {
+    ui.input(|input| input.pointer.any_pressed())
+        || craft::ui::runtime::keys::pass_events(ui.ctx()).iter().any(|(_, event)| {
+            matches!(event, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::PageUp | egui::Key::PageDown | egui::Key::Home | egui::Key::End, pressed: true, modifiers, .. }
+                if !modifiers.command && !modifiers.ctrl && !modifiers.alt)
+        })
+}
+
 fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> SideOut {
     let SideSpec { salt, name, selected, show_counts, tree, focus_on_press, section_drag, album_drag, .. } = *spec;
     let has_notes = source.rows.iter().any(|row| row.note.is_some());
@@ -1107,13 +1116,16 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
         if pinned.cut || item.tip.is_some() {
             // the whole name where the pin cut it short, then what resting on the row says
             let (full, cut, tip) = (item.label.clone(), pinned.cut, item.tip.clone());
+            // (the framework draws an item's own tip bare: the panel it is read on is ours)
             icx.tip(move |ui| {
-                if cut {
-                    ui.label(full);
-                }
-                if let Some(tip) = &tip {
-                    ui.label(tip.as_str());
-                }
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    if cut {
+                        ui.label(full);
+                    }
+                    if let Some(tip) = &tip {
+                        ui.label(tip.as_str());
+                    }
+                });
             });
         }
         list_row(item, &pinned, tree, show_counts)
@@ -1144,16 +1156,7 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
     let retained = ui.data(|d| d.get_temp::<String>(lead_id)).filter(|key| source.has_row(key) && !source.index.contains_key(key));
     // The collection can report a new default lead as its window moves. Keep
     // the last focused row unless the user actually navigated or clicked.
-    let current_lead = retained
-        .filter(|_| {
-            !ui.input(|input| input.pointer.any_pressed())
-                && !craft::ui::runtime::keys::pass_events(ui.ctx()).iter().any(|(_, event)| {
-                    matches!(event, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::PageUp | egui::Key::PageDown | egui::Key::Home | egui::Key::End, pressed: true, modifiers, .. }
-                        if !modifiers.command && !modifiers.ctrl && !modifiers.alt)
-                })
-        })
-        .or(moved_lead)
-        .or(drawn_lead);
+    let current_lead = retained.filter(|_| !navigated(ui)).or(moved_lead).or(drawn_lead);
     if let Some(key) = &current_lead {
         ui.data_mut(|d| d.insert_temp(lead_id, key.clone()));
     }

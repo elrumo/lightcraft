@@ -369,6 +369,7 @@ impl Session {
         self.selection = Selection::single(id);
         self.active_mask = None;
         self.active_spot = None;
+        self.active_deblur = None;
         Ok(())
     }
 

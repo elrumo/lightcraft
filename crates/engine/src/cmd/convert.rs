@@ -1437,7 +1437,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
         cmd!(
             "photo.renderToDng",
             "Render to DNG",
-            ["Photo"],
+            ["Photo", "Enhance"],
             None,
             "{ids?, colorSpace?: proPhoto (default) | rec2020 | adobeRgb | displayP3 | srgb, dir?} — render each selected photo (or `ids`, at most 500) with its edits as a linear 16-bit float DNG `<name>-Rendered.dng` next to it (a demo photo into `dir`), add each stacked on its original and select them; a batch shows in the activity stack and can be cancelled between photos → {copies: [{path, id, original}], failed: [{id, error}], cancelled}",
             has_selection,

@@ -323,7 +323,8 @@ impl Fixture {
         hit
     }
     fn settle(&mut self) {
-        for _ in 0..3 {
+        // (this fork folds a section or flyout open or shut over `motion::FOLD_S`, moving what is below it: 11 frames)
+        for _ in 0..14 {
             self.frame(vec![]);
         }
     }

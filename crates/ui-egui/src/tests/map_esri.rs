@@ -30,6 +30,8 @@ fn ok(h: &mut Headless, method: &str, params: serde_json::Value) {
 
 /// Type `text` into the key field and press Return.
 fn type_key(h: &mut Headless, text: &str) {
+    // (this fork's Map page has more rows above the key: it is scrolled to)
+    super::slideshow::reveal(h, "field:esriKey");
     ok(h, "ui.clickWidget", json!({"id": "field:esriKey"}));
     frames(h, 2);
     ok(h, "ui.text", json!({"text": text}));
@@ -63,7 +65,7 @@ fn the_esri_key_is_applied_on_return_and_never_shown_or_saved_with_the_window() 
     assert!(h.app.session.map.esri_key_set());
     assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("ArcGIS API key") && !t.0.contains("not a key")), "{:?}", h.app.ui.toast);
     // Remove Key clears it
-    let remove = widget(&h, "button:esriKeyClear").expect("Remove Key").center();
+    let remove = super::slideshow::reveal(&mut h, "button:esriKeyClear").center();
     ok(&mut h, "ui.click", json!({"x": remove.x, "y": remove.y}));
     frames(&mut h, 3);
     assert!(!h.app.session.map.esri_key_set());

@@ -2046,6 +2046,7 @@ struct StartState {
     develop: Arc<lightcraft_develop::DevelopSettings>,
     import_look: Option<Arc<lightcraft_develop::DevelopSettings>>,
     edited: Option<String>,
+    #[allow(clippy::box_collection)] // as the photo keeps it
     sidecar_read_profile: Option<Box<String>>,
     kept: bool,
 }

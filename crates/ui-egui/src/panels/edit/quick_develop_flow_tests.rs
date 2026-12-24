@@ -548,7 +548,7 @@ impl Review {
                 Op::Batch {
                     ops: vec![
                         Op::SetDevelop { id: *id, settings: settings.clone(), label: label.clone(), edited: Some(CLOCK.into()) },
-                        Op::PushHistory { id: *id, step: HistoryStep { label: label.clone(), settings, at: None, start: false } },
+                        Op::PushHistory { id: *id, step: HistoryStep { label: label.clone(), settings, at: Some(CLOCK.into()), start: false } },
                     ],
                 }
             })

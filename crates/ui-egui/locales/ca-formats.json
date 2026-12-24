@@ -349,7 +349,7 @@
   "· {in_source} identical copies": "· {in_source} còpies idèntiques",
   "· {n} photo{}": "· {n} foto{}",
   "· {trashed} in Recently Deleted": "· {trashed} a Suprimides recentment",
-  "“{name}” is still being scanned: wait for it, or stop it with ✕ on its row": "“{name}” encara s'està analitzant: espera que acabi o atura'l amb × a la seva fila",
+  "“{name}” is still being scanned: wait for it, or stop it with × on its row": "“{name}” encara s'està analitzant: espera que acabi o atura'l amb × a la seva fila",
   "“{parent}” has a “{name}” already. Merge the two?": "“{parent}” ja té “{name}”. Vols combinar-les?",
   "“{to}” is already a person. Combining them makes one person; Undo separates them again.": "“{to}” ja és una persona. Si les combines, en queda una de sola; Desfés les separa de nou.",
   "•  {assumption}": "•  {assumption}",

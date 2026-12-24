@@ -9,7 +9,7 @@ use crate::Session;
 
 /// Controls a preview of a raw can't show, and why.
 fn preview_cannot_show(id: &str, has_lens: bool, scale: f64) -> Option<&'static str> {
-    if id == "enhance.denoise" || id.starts_with("lensBlur.") || id.starts_with("hdr.") {
+    if id == "enhance.denoise" || id == "optics.aiDefringe" || id.starts_with("lensBlur.") || id.starts_with("hdr.") {
         return Some("needs a model, a depth map or an HDR display");
     }
     // (a native frontend draws the border; the core keeps its sliders and renders the photo plain, card #1008)
@@ -64,10 +64,16 @@ fn every_control_changes_a_real_raw() {
             let mut base: DevelopSettings = own.clone();
             controls::prepare_to_show(&mut base, c.id);
             controls::set(&mut base, c.id, c.default);
-            s.execute("develop.merge", &json!({"settings": base.to_json()})).unwrap();
+            // (a merge keeps what it doesn't name, and a conversion that is off isn't written: the Negative group's, left on
+            // by its own sliders, would go before the film negative's)
+            let mut settings = base.to_json();
+            settings["negative"]["enabled"] = json!(base.negative.enabled);
+            s.execute("develop.merge", &json!({"settings": settings})).unwrap();
             let before = render(&mut s);
+            // (a hue is a circle: its 360 is its 0, the default)
+            let circle = (c.id.starts_with("grading.") && c.id.ends_with(".hue")) || (c.id.starts_with("filmNegative.") && c.id.ends_with("Hue"));
             for (name, end) in [("min", c.min), ("max", c.max)] {
-                if end == c.default || (c.id.starts_with("grading.") && c.id.ends_with(".hue") && end == c.max) {
+                if end == c.default || (circle && end == c.max) {
                     continue;
                 }
                 s.execute("develop.set", &json!({"control": c.id, "value": end})).unwrap();
