@@ -12,7 +12,7 @@ have their own documents: [raw-parity.md](raw-parity.md), [file-format-parity.md
 
 | Number | Value | Kind |
 |---|---:|---|
-| **Feature breadth**, checklist | **83.7%** of 575 in-scope rows (P0 97.8%, P1 92.4%, P2 62.5%) | **measured**: recount of [parity-checklist.md](parity-checklist.md) rows (✅ 1, 🟡 ½, 🚫 left out), the same rule `cargo xtask parity` uses |
+| **Feature breadth**, checklist | **83.4%** of 594 in-scope rows (P0 97.0%, P1 92.1%, P2 64.9%) | **measured**: recount of [parity-checklist.md](parity-checklist.md) rows (✅ 1, 🟡 ½, 🚫 left out), the same rule `cargo xtask parity` uses |
 | **Feature breadth**, weighted by use | **~77%** | estimated: feature-area table below |
 | **Ready for real work** (full target) | **~62%** (range 57–67%) | estimated: weighted sum over the dimensions with written weights, see [below](#ready-for-real-work-mainstream-practitioner-and-essentials-user) |
 | **Mainstream practitioner** | **~51%** (range 46–56%) | estimated: weekly areas of a working photographer, depth 74.5% × 0.804 × colour 0.85 |
@@ -46,7 +46,7 @@ phase #85, duplicate Local entries #22, black GPU exports on an Intel iGPU #78).
 
 | Dimension | Breadth | Ready for real work | Remaining | Doc |
 |---|---:|---:|---:|---|
-| Features (weighted areas below) | ~77% (checklist 83.7%, measured) | ~62% | 600–1,100 h | [Features](#features) |
+| Features (weighted areas below) | ~77% (checklist 83.4%, measured) | ~62% | 600–1,100 h | [Features](#features) |
 | ↳ RAW cameras, colour and lens profiles (part of features) | 87% of Adobe's 1,446 models decode (40% verified), measured | ~56% | 255–480 h | [raw-parity.md](raw-parity.md) |
 | UI/UX fidelity | ~85% | ~70% | 32–54 h | [ui-parity.md](ui-parity.md) |
 | File formats (non-raw: images, sidecars, presets, catalogs) | ~85% | ~70% | 30–55 h | [file-format-parity.md](file-format-parity.md) |
@@ -275,6 +275,7 @@ most of its list; what remains is the data-heavy part (colour, lenses, models) i
 
 | Date | Checklist (all / P0 / P1 / P2) | Ready for real work | Remaining to full parity | Source |
 |---|---|---|---|---|
+| 2026-12-22 | 83.4% / 97.0% / 92.1% / 64.9% (594 rows) | not reassessed | not reassessed | upstream main merged through 6fec379e3: both sides' rows, upstream's downgrades of ✅ rows kept |
 | 2026-11-15 | 83.7% / 97.8% / 92.4% / 62.5% (575 rows) | ~62% full · ~51% mainstream · ~65% essentials | unchanged | upstream v0.21.1 merged into the fork: both sides' rows, 581 raw models verified, compressed ORF preview-only again |
 | 2026-10-20 | 84.3% / 98.0% / 93.9% / 61.2% (554 rows) | ~61% full · ~51% mainstream · ~65% essentials | unchanged | the colour mixer fitted to Lightroom's single-slider exports (still 🟡); Calibration ✅ → 🟡 after an EOS R6 edit showed it far weaker than Lightroom's |
 | 2026-10-16 | 84.3% / 98.3% / 94.5% / 60.0% (550 rows) | ~61% full · ~51% mainstream · ~65% essentials | unchanged | browser export runs on a Web Worker instead of freezing the page; one new 🟡 row (LR-BEHAV-WEB-EXPORT) |
@@ -303,7 +304,7 @@ P2 items 12–25 h; look tuning, performance, packaging, hardening 25–45 h.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-22 | minor | Upstream LightCraft main merged through 6fec379e3: compressed ORF decodes through the shared decoder, the Map view gains upstream's saved locations and track logs, film negatives have a second, film-model conversion; checklist rows merged from both sides, the percentages below remain the 2026-11-15 count |
+| 2026-12-22 | minor | Upstream LightCraft main merged through 6fec379e3: compressed ORF decodes through the shared decoder, the Map view gains upstream's saved locations and track logs, film negatives have a second, film-model conversion; checklist rows merged from both sides and recounted 83.4% of 594 in-scope rows (P0 97.0%, P1 92.1%, P2 64.9%), the percentages below remain the 2026-11-15 count |
 | 2026-11-17 | minor | Upstream LightCraft main through aa08a7706 (v0.22.0; 159 commits since the previous sync) merged, including later shared Craft image-codec, PDF print, MIME and plist cutovers; the measured percentages below remain the 2026-11-15 count. |
 | 2026-11-15 | minor | Upstream v0.21.1 merged (1,219 commits): checklist recounted 83.7% of 575 in-scope rows (P0 97.8%, P1 92.4%, P2 62.5%); RAW coverage regenerated with both sides' decoders (Canon CRW from upstream; pre-X FinePix, GoPro GPR, Coolpix and the Olympus work from the fork): 581 verified (40%), 87% of Adobe's 1,446 models decode, ~95% use-weighted (86% on a verified body); compressed ORF stays preview-only (upstream withdrew its decoder, #3775); Ready for real work ~62% as upstream; Stability counts the Windows leg; the discount table's Stability and File exchange rows, listed three times by earlier merges, listed once |
 | 2026-11-15 | minor | Lens Blur renders with AI subject focus and per-mask bokeh (the AI table's 🟡 and the missing depth map are unchanged); survey layout, opened-library folder safety, direct Lightroom backup-zip import, legacy shutter repair and the Highlights/Shadows block fix landed; craft-libs cutover (TIFF/JPEG/JXL/GIF/PSD/HEIF/raw, metadata, gain maps); v0.21.0 and v0.21.1 released. Headline numbers, coverage and estimates were not re-measured. |

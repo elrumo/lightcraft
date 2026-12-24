@@ -12,7 +12,7 @@ from [docs/gaps.md](docs/gaps.md). The full assessment, method and evidence are 
 
 | | Value | Kind |
 |---|---:|---|
-| **Feature breadth** (checklist) | **83.7%** of 575 rows (P0 97.8%, P1 92.4%, P2 62.5%) | measured: [parity-checklist.md](docs/parity-checklist.md) recount |
+| **Feature breadth** (checklist) | **83.4%** of 594 rows (P0 97.0%, P1 92.1%, P2 64.9%) | measured: [parity-checklist.md](docs/parity-checklist.md) recount |
 | **Feature breadth** (weighted by use) | **~77%** | estimated |
 | **Ready for real work** (full target) | **~62%** (57–67%) | estimated: weighted sum over the dimensions |
 | **Mainstream practitioner** | **~51%** (46–56%) | estimated |
@@ -45,7 +45,7 @@ Hours are calibrated on this repo's PR history; see
 
 | Dimension | Ready | Breadth | Remaining | Doc |
 |---|---:|---:|---:|---|
-| Features | ~62% | ~77% (checklist 83.7%) | 600–1,100 h | [target-app-parity](docs/target-app-parity.md#features) |
+| Features | ~62% | ~77% (checklist 83.4%) | 600–1,100 h | [target-app-parity](docs/target-app-parity.md#features) |
 | ↳ RAW cameras, colour, lens profiles | ~60% | 87% of 1,446 Adobe models decode, 40% verified | 255–480 h | [raw-parity](docs/raw-parity.md) |
 | UI/UX fidelity | ~70% | ~85% | 32–54 h | [ui-parity](docs/ui-parity.md) |
 | File formats (non-raw) | ~70% | ~85% | 30–55 h | [file-format-parity](docs/file-format-parity.md) |
@@ -143,7 +143,7 @@ it); then sharing between people with accounts (comments, likes, shared librarie
 
 - 2026-12-22: Upstream merged again (through 6fec379e3). From upstream: the shared lossless ORF decoder, process
   versions V16 to V18 (V17 to V19 here) measured against Camera Raw, saved map locations and track logs, a film-model
-  negative conversion beside this fork's own. Catalog format 28 here carries upstream's formats 14 to 27.
+  negative conversion beside this fork's own. Catalog format 28 here carries upstream's formats 14 to 27. Checklist 83.4% of 594 rows.
 - 2026-11-15: Upstream merged again (v0.21.1, 6b2b7e6d1; 1,219 commits). From upstream: the raw decoders, TIFF, HEIF
   and metadata code move to craft-libs (this fork keeps a patched copy in `third_party/craft-libs` with its Olympus,
   Sony lens, HEIC gain map, GPX and big-TIFF work), Canon CRW decodes (581 models verified, ~95% of photographers'
@@ -270,7 +270,7 @@ it); then sharing between people with accounts (comments, likes, shared librarie
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-22 | minor | Upstream LightCraft main merged through 6fec379e3: Compressed ORF becomes a coverage item (the shared decoder reads the lossless streams), AI masks and CI wording as upstream has them; headline numbers not reassessed (the checklist count is `cargo xtask parity`'s) |
+| 2026-12-22 | minor | Upstream LightCraft main merged through 6fec379e3: Compressed ORF becomes a coverage item (the shared decoder reads the lossless streams), AI masks and CI wording as upstream has them; checklist recounted 83.4% of 594 rows (P0 97.0%, P1 92.1%, P2 64.9%), the other headline numbers not reassessed |
 | 2026-11-17 | minor | Upstream LightCraft main through aa08a7706 (v0.22.0; 159 commits since the previous sync) merged, including its later shared Craft image-codec, PDF print, MIME and plist cutovers; parity counts remain at the 2026-11-15 assessment. |
 | 2026-11-15 | minor | Upstream v0.21.1 merged (1,219 commits): checklist recounted 83.7% of 575 rows (P0 97.8%, P1 92.4%, P2 62.5%); RAW 87% of Adobe's models decode, 40% verified (581), ~95% use-weighted; Features ~62% as upstream; Upcoming items 1, 3 and 7 take upstream's notes; a revision row that sat in the Fork additions table moved here |
 | 2026-10-25 | minor | Pre-X FinePix and SuperCCD RAFs decode (upstream #2316 for #2063, raw-parity.md): 11 more Fujifilm models verified (562, 39%), 85% of Adobe's models decode; use-weighted share unchanged at ~94% (86% on a verified body); headline numbers unchanged |
