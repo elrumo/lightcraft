@@ -19,14 +19,17 @@ use lightcraft_geom::Point;
 /// Add a colour-grading wheel (`hue` °, `sat` 0..100, `lum` −100..100) scaled by `k` to `w`, as a
 /// colour vector (so a profile's tint combines with the user's instead of replacing it).
 fn wheel(w: &mut Wheel, hue: f64, sat: f64, lum: f64, k: f64) {
+    if w.sat == 0.0 {
+        // (no tint of the photo's own to combine with: the profile's, its hue exactly)
+        *w = Wheel { hue, sat: (sat * k).clamp(0.0, 100.0), lum: (w.lum + lum * k).clamp(-100.0, 100.0) };
+        return;
+    }
     let (ua, ub) = (w.sat * w.hue.to_radians().cos(), w.sat * w.hue.to_radians().sin());
     let (pa, pb) = (sat * k * hue.to_radians().cos(), sat * k * hue.to_radians().sin());
     let (a, b) = (ua + pa, ub + pb);
     let s = a.hypot(b);
     if s > 1e-9 {
         w.hue = b.atan2(a).to_degrees().rem_euclid(360.0);
-    } else if w.sat == 0.0 {
-        w.hue = hue;
     }
     w.sat = s.clamp(0.0, 100.0);
     w.lum = (w.lum + lum * k).clamp(-100.0, 100.0);
@@ -286,6 +289,14 @@ fn look_section(c: &controls::ControlSpec) -> bool {
         && !matches!(c.section, Section::Optics | Section::Geometry | Section::Profile | Section::PointColor | Section::RedEye | Section::LensBlur)
 }
 
+/// The parts of a colour-grading wheel, as its sliders' ids end.
+const WHEEL: [&str; 3] = [".hue", ".sat", ".lum"];
+
+/// Whether slider `id` is a part of a grading wheel, which [`wheel`] adds whole.
+fn is_wheel(id: &str) -> bool {
+    id.starts_with("grading.") && WHEEL.iter().any(|part| id.ends_with(part))
+}
+
 /// Whether point curve `c` changes nothing: the renderer's own test ([`ToneCurve::point_curve_is_identity`]), so a
 /// curve the render treats as the identity (any number of points on the diagonal) is one here too, both for the look's
 /// curves and for the photo's own, which a look's curve replaces only when it is the identity.
@@ -411,9 +422,20 @@ impl Look {
     /// slider, black and white, a vignette style, or a point curve where the photo had none of its own.
     fn apply(&self, s: &mut DevelopSettings, k: f64) -> bool {
         let mut applied = !self.deltas.is_empty() || self.bw || self.vignette_style.is_some();
-        for (id, d) in &self.deltas {
+        for (id, d) in self.deltas.iter().filter(|(id, _)| !is_wheel(id)) {
             if let Some(v) = controls::get(s, id) {
                 controls::set(s, id, v + d * k);
+            }
+        }
+        // (a wheel's hue is an angle: scaled with the rest, blue shadows at Amount 200 were pink ones)
+        let g = &mut s.grading;
+        for (name, w) in [("shadows", &mut g.shadows), ("midtones", &mut g.midtones), ("highlights", &mut g.highlights), ("global", &mut g.global)] {
+            let [hue, sat, lum] = WHEEL.map(|part| {
+                let own = |id: &str| id.strip_prefix("grading.").and_then(|r| r.strip_suffix(part)) == Some(name);
+                self.deltas.iter().find(|(id, _)| own(id)).map_or(0.0, |(_, d)| *d)
+            });
+            if hue != 0.0 || sat != 0.0 || lum != 0.0 {
+                wheel(w, hue, sat, lum, k);
             }
         }
         if self.bw {
@@ -595,6 +617,19 @@ mod tests {
         let mut flat = l.clone();
         flat.curve.master = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.5), Point::new(1.0, 1.0)];
         assert_eq!(Look::new(&flat, true).curves[0], None);
+        // a tint keeps its hue at every Amount, and adds to the photo's own as a built-in look's does
+        let mut tint = DevelopSettings::default();
+        tint.grading.shadows = Wheel { hue: 210.0, sat: 30.0, lum: 0.0 };
+        let tinted = info(Look::new(&tint, true));
+        for (amount, sat) in [(50.0, 15.0), (100.0, 30.0), (200.0, 60.0)] {
+            s.profile.amount = amount;
+            assert_eq!(effective(&s, &tinted).grading.shadows, Wheel { hue: 210.0, sat, lum: 0.0 }, "{amount}");
+        }
+        s.profile.amount = 100.0;
+        s.grading.shadows = Wheel { hue: 210.0, sat: 10.0, lum: 5.0 };
+        let both = effective(&s, &tinted).grading.shadows;
+        assert!((both.hue - 210.0).abs() < 1e-9 && (both.sat - 40.0).abs() < 1e-9 && both.lum == 5.0, "{both:?}");
+        s.grading.shadows = Wheel::default();
         // a look without Amount applies fully
         let fixed = info(Look::new(&l, false));
         s.profile.amount = 0.0;
