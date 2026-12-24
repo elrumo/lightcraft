@@ -1063,6 +1063,8 @@ fn a_photo_the_model_cant_take_does_not_hold_up_the_others() {
 fn an_admin_turns_search_on_and_off_for_every_device() {
     let f = fixture("switch", Some(Arc::new(FakeEmbedder)));
     indexed(&f, 4);
+    // (the colours are worked out before the descriptions, so a photo whose preview comes in between has them a turn later)
+    colored(&f, 4);
     accounts::set_admin(&f.data, "ann", true).unwrap();
     let admin = admin_login(&f.server, "ann", "correct horse");
 
