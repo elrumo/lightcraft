@@ -656,7 +656,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             if real {
                 shown_layer.set(Some(ui.layer_id()));
             }
-            let focus = if real { None } else { ui.memory(|m| m.focused()) };
+            let focus = if real { None } else { ui.memory(|m| m.focused().zip(m.focus_lock_filter())) };
             if import {
                 // The review is as large as its window (it can be resized): its body takes the width the dialog gives
                 // it, less the scroll bar's gutter while it scrolls; a width of its own would run under the clip.
@@ -681,9 +681,9 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             }
             can_now.set(Some(can_confirm_now(app, &ctx, &dlg, informational)));
             // (the framework measures the body by running it once more, disabled, and a disabled egui widget gives up the
-            // keyboard focus: the measuring run must not move it)
-            if let Some(id) = focus.filter(|id| ui.memory(|m| m.focused()) != Some(*id)) {
-                ui.memory_mut(|m| m.request_focus(id));
+            // keyboard focus: the measuring run must not move it, nor lose the keys its owner keeps, such as Escape)
+            if let Some((id, filter)) = focus.filter(|(id, _)| ui.memory(|m| m.focused()) != Some(*id)) {
+                ui.memory_mut(|m| m.request_focus_with_filter(id, filter));
             }
         })
         .output;
@@ -806,7 +806,10 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
         if app.ui.settings.close_dialogs_outside && !import && clicked_backdrop(ctx, window, title_bar, popup_was_open) {
             close = true;
         }
-        if escaped_field(ctx) && !popup_was_open {
+        // (the framework leaves the Escape of a focused widget of the app's own, a switch row, to egui, which only drops
+        // the focus: nothing else in the dialog took it, so it closes the dialog as any other does)
+        let left = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !crate::widgets::escape_taken(ctx);
+        if (escaped_field(ctx) || left) && !popup_was_open {
             close = true;
         }
         match closed {
