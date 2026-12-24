@@ -1193,6 +1193,11 @@ pub(crate) fn status(st: &State, l: &Mutex<UserLib>, user: &str) -> Resp {
     )
 }
 
+/// How many photos of the library the server's parts go over: every one it holds, those a part could not do included.
+pub(crate) fn photos(l: &Mutex<UserLib>) -> usize {
+    hashed(&lock(l)).len()
+}
+
 /// How far the user's photos are indexed for search by description, for the text in them and for the
 /// people in them (`GET /api/activity`): each `None` when the server doesn't do it for this user
 /// (the model isn't installed, or an admin hasn't turned finding people on). The photos a part could not do are left out
@@ -1208,7 +1213,7 @@ pub(crate) fn progress(
 ) {
     use lightcraft_catalog::sync::proto::Progress;
     let v = &st.vision;
-    let photos = hashed(&lock(l)).len();
+    let photos = photos(l);
     let of = |part: Part, done: usize| {
         let total = photos.saturating_sub(failed(st, part, user)) as u64;
         Progress { done: (done as u64).min(total), total, eta_secs: None }
