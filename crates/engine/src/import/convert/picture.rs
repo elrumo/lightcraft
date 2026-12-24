@@ -345,7 +345,7 @@ fn encoded(bytes: &[u8], format: Format, to: PhotosTo, gain: Option<JpegGainMap>
             }
             (Some(g), _) => gainmap::encode_jpeg(image, &g.gain, &g.meta, to.quality, sub, &meta),
             (None, _) if grey => {
-                let one: Vec<u8> = picture.data.chunks_exact(3).filter_map(|p| p.first()).map(|v| *v as u8).collect();
+                let one: Vec<u8> = picture.data.as_chunks::<3>().0.iter().filter_map(|p| p.first()).map(|v| *v as u8).collect();
                 // (a profile of three colours says nothing of one: grey without one is sRGB's, which its curve was made)
                 let grey = EncodeImage::new(image.width, image.height, 1, Samples::U8(&one));
                 lightcraft_codecs::encode_jpeg(&grey, to.quality, sub, &EncodeMeta { icc: None, ..meta })
