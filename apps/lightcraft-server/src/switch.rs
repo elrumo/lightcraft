@@ -211,7 +211,7 @@ impl Switch {
             }
         }
         let secs = now.duration_since(began).min(PACE_WINDOW).as_secs_f64().max(1.0);
-        (photos > 0).then(|| photos as f64 * 60.0 / secs)
+        (photos > 0).then_some(photos as f64 * 60.0 / secs)
     }
 
     /// How long ago the worker last finished a photo for `part`.

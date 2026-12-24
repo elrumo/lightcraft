@@ -38,7 +38,7 @@ fn facts(key: u64) -> StoredFacts {
         lens: Some(lens()),
         camera_tone: Some(tone()),
         level: Some(std::array::from_fn(|i| 0.01 * (i + 1) as f32)),
-        colour: Some((0..96).map(|i| (i % 7 != 3).then(|| [0.1 + i as f32 / 300.0, 0.2, 0.3 - i as f32 / 1000.0])).collect()),
+        colour: Some((0..96).map(|i| (i % 7 != 3).then_some([0.1 + i as f32 / 300.0, 0.2, 0.3 - i as f32 / 1000.0])).collect()),
         camera_match: true,
         local_tone: false,
         mattes: false,
