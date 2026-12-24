@@ -1054,10 +1054,9 @@ impl<V> Scheduler<V> {
         if let Some(&(k, p)) = self.pending.get(&slot) {
             return k != key || (p != priority && self.is_queued(slot));
         }
-        if self.textures.get(&slot).is_some_and(|t| t.key == key) || self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev) {
-            return false;
-        }
-        true
+        let drawn = self.textures.get(&slot).is_some_and(|t| t.key == key);
+        let failed = self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev);
+        !drawn && !failed
     }
     /// Stop rendering for `slot` and forget what it shows: its queued job is dropped, a running
     /// one's result is ignored, and its stage cache freed (a view the frontend closed).
