@@ -232,5 +232,6 @@ fn own(key: &str) -> Result<(&'static str, &'static str, &'static str), String> 
         .ok_or_else(|| format!("`{key}` is not work that can be paused (people, index, previews, focus, helper:<part>)"))
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests;
