@@ -284,7 +284,7 @@ pub(crate) fn starting_colour_tags(raw: &mut RawImage, bytes: &[u8]) -> Option<C
     dng_colour(&raw.color, &white, &t, look.as_ref())
 }
 
-/// Give a raw about to be written as a DNG of its own (Export as DNG, Convert / Copy as DNG) the colour it opens
+/// Give a raw about to be written as a DNG of its own (Export as DNG, Convert to DNG; an import's: `super::kept`) the colour it opens
 /// with, when the file has no colour matrices (issue #1745: a Z 9 NEF's DNG had no `ColorMatrix1`, and other raw
 /// converters refused it). The lens corrections stay in the DNG; only the fit sees the raw without them, as when
 /// the photo opens. A raw that opens with the vignetting its camera corrected in its JPEG ([`jpeg_vignetting`])

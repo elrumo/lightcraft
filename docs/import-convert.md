@@ -65,7 +65,7 @@ everything above it sees the NEF or CR3 it was, and `Photo::camera_format` says 
 (`a_converted_raw_is_drawn_like_the_original`) imports raws both ways and compares the settings and the pictures.
 
 - The record counts only while it fits the image it is in (size, layout, sound numbers). Without one, or with a damaged one, a file is the DNG its
-  tags describe, which is how every DNG from another program is read, and those *Convert to DNG*, *Copy as DNG* and the DNG export write.
+  tags describe, which is how every DNG from another program is read, and those the *Convert to DNG* command and the DNG export write (the import's *Copy as DNG* has the record: it is this conversion).
 - The fitted look counts as long as fitting again would ask the same (`LOOK_VERSION`, the camera profiles, the lens data). After
   that the DNG is fitted to its own preview, as a raw is to its JPEG. That preview is the camera's JPEG at 2,048 pixels.
 - Other programs ignore the record and go by the standard tags, which describe the same look as closely as they can.
