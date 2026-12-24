@@ -75,6 +75,7 @@ Remaining: **22–39 h** (AVIF decode 8–15 h if a permissive decoder is writte
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-24 | minor | Import can convert: raws to DNG, pictures to JPEG, JPEG XL or (a host's encoder) HEIC ([`import-convert.md`](import-convert.md)); statuses unchanged |
 | 2026-12-24 | minor | DNG write: JPEG XL tiles take a mosaic (its colour planes stored apart, DNG 1.7.1), lossless or lossy; the DNG versions a file needs are written; a camera raw's Exif, GPS, maker note and preview are carried into its DNG. JPEG XL write: `jpeg_to_jxl` repacks a JPEG without loss |
 | 2026-11-15 | minor | Upstream v0.21.1 merged: HEIC decode through `craft-heif` and gain map maths through `craft-gainmap` (craft-libs); statuses unchanged |
 | 2026-10-25 | minor | FB-HDR-6: import reads the gain map of an Ultra HDR / ISO 21496-1 JPEG and of an iPhone HEIC (Apple gain map and maker note, ISO `tmap` item); the HDR render starts from the highlights it holds and the SDR render is unchanged (row stays 🟡: no real sample file, no HDR display) |

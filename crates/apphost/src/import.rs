@@ -288,7 +288,20 @@ pub struct Tally {
     /// Smart import: photos filed in the album nearest them in time, and those albums.
     pub filed: usize,
     pub filed_albums: std::collections::BTreeSet<u64>,
+    /// Files converted on the way in (`convert`): how many, the bytes of their originals and of the files made, and whether the
+    /// originals are in the library too.
+    pub converted: usize,
+    pub converted_from: u64,
+    pub converted_to: u64,
+    pub with_originals: bool,
+    /// Files that were to be converted and came in as they are: how many for each reason, and the first [`UNCONVERTED_LISTED`] of
+    /// them (`{path, reason, detail}`).
+    pub unconverted: std::collections::BTreeMap<String, usize>,
+    pub unconverted_files: Vec<Value>,
 }
+
+/// The files an import's answer names among those it could not convert; the counts have them all.
+const UNCONVERTED_LISTED: usize = 200;
 
 impl Tally {
     /// Count a batch's answer ([`commit`]'s).
@@ -307,6 +320,18 @@ impl Tally {
         }
         self.filed += v["smart"]["filed"].as_u64().map_or(0, |n| n as usize);
         self.filed_albums.extend(v["smart"]["albums"].as_array().into_iter().flatten().filter_map(Value::as_u64));
+        for c in v["converted"].as_array().into_iter().flatten() {
+            self.converted += 1;
+            self.converted_from = self.converted_from.saturating_add(c["originalSize"].as_u64().unwrap_or(0));
+            self.converted_to = self.converted_to.saturating_add(c["size"].as_u64().unwrap_or(0));
+            self.with_originals |= c["original"].is_string();
+        }
+        for u in v["unconverted"].as_array().into_iter().flatten() {
+            *self.unconverted.entry(u["reason"].as_str().unwrap_or("failed").to_string()).or_default() += 1;
+            if self.unconverted_files.len() < UNCONVERTED_LISTED {
+                self.unconverted_files.push(u.clone());
+            }
+        }
         if self.first.is_none() {
             self.first = ["imported", "restored"].iter().find_map(|k| v[*k].as_array().and_then(|a| a.first()).and_then(Value::as_u64));
         }
@@ -325,13 +350,24 @@ impl Tally {
     }
 
     /// As a frontend reads it: `{imported, restored, duplicates, existing, failed, moved, kept, warnings, first, filed,
-    /// filedAlbums}` (`filed`: photos smart import put in an album, `filedAlbums`: how many albums).
+    /// filedAlbums, converted?, unconverted?}` (`filed`: photos smart import put in an album, `filedAlbums`: how many albums;
+    /// `converted`: `{count, originalBytes, bytes, withOriginals}`; `unconverted`: `{counts: {reason: how many}, files: [{path,
+    /// reason, detail}]}`, both only when there are any).
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "imported": self.imported, "restored": self.restored, "duplicates": self.duplicates, "existing": self.existing,
             "failed": self.failed, "moved": self.moved, "kept": self.kept, "warnings": self.warnings, "first": self.first,
             "filed": self.filed, "filedAlbums": self.filed_albums.len(),
-        })
+        });
+        if self.converted > 0 {
+            v["converted"] = json!({
+                "count": self.converted, "originalBytes": self.converted_from, "bytes": self.converted_to, "withOriginals": self.with_originals,
+            });
+        }
+        if !self.unconverted.is_empty() {
+            v["unconverted"] = json!({"counts": self.unconverted, "files": self.unconverted_files});
+        }
+        v
     }
 }
 
@@ -405,6 +441,24 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// What was converted, what wasn't and why, over every batch.
+    #[test]
+    fn conversions_are_counted_with_their_reasons() {
+        let mut t = Tally::default();
+        assert!(t.to_json().get("converted").is_none() && t.to_json().get("unconverted").is_none());
+        t.add(&json!({"imported": [1, 2], "converted": [{"originalSize": 100, "size": 60}, {"originalSize": 50, "size": 20}]}));
+        t.add(&json!({"imported": [3], "converted": [{"originalSize": 10, "size": 5, "original": "/lib/a.cr3"}]}));
+        let kept = |path: &str, reason: &str| json!({"path": path, "reason": reason, "detail": "why"});
+        t.add(&json!({"imported": [4, 5, 6], "unconverted": [kept("/a", "hdr"), kept("/b", "bigger"), kept("/c", "hdr")]}));
+        let v = t.to_json();
+        assert_eq!(v["converted"], json!({"count": 3, "originalBytes": 160, "bytes": 85, "withOriginals": true}));
+        assert_eq!(v["unconverted"]["counts"], json!({"bigger": 1, "hdr": 2}));
+        assert_eq!(v["unconverted"]["files"].as_array().map(Vec::len), Some(3));
+        t.add(&json!({"unconverted": (0..300).map(|i| kept(&i.to_string(), "depth")).collect::<Vec<_>>()}));
+        let v = t.to_json();
+        assert_eq!((v["unconverted"]["counts"]["depth"].as_u64(), v["unconverted"]["files"].as_array().map(Vec::len)), (Some(300), Some(200)));
     }
 
     /// Smart import through the app's run: each batch files its photos by time against the library as the import

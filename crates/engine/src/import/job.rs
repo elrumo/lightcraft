@@ -1,4 +1,4 @@
-use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, run_transfers, system_clock};
+use super::commit::{Conversion, How, Plan, Slot, Tools, Transfer, commit_prepared, name_family, run_transfers, system_clock};
 use super::files::{Seen, expand, probe_all, reusable_probes, sidecars_of};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
@@ -95,6 +95,27 @@ pub(super) struct ReadyFile {
     /// The sidecar file read, and its modification time before it was read.
     pub(super) sidecar_file: Option<(PathBuf, Option<u64>)>,
     pub(super) placed: Option<crate::import_move::Placed>,
+    pub(super) made: Made,
+}
+
+/// What became of a file an import was to convert ([`super::convert`]).
+#[derive(Clone, Debug, Default)]
+pub(super) enum Made {
+    /// It wasn't to be converted.
+    #[default]
+    AsItWas,
+    /// It couldn't be, and why.
+    Kept(super::WhyKept, String),
+    /// [`ReadyFile::stored`] was made from it; where the original is in the library's folder, when it is.
+    From(Box<lightcraft_catalog::ConvertedFrom>, Option<String>),
+}
+
+impl ReadyFile {
+    /// The contents the photo will be known by: its file's, and the original's when that was converted.
+    pub(super) fn hashes(&self) -> impl Iterator<Item = &String> {
+        let original = if let Made::From(c, _) = &self.made { Some(&c.hash).filter(|h| !h.is_empty()) } else { None };
+        self.info.content_hash.iter().chain(original)
+    }
 }
 
 impl Prepared {
@@ -129,9 +150,7 @@ impl Prepared {
             if let Some(path) = photo.kept_path() {
                 paths.insert(normalize_import_path(path), photo.id);
             }
-            if let Some(hash) = &photo.content_hash {
-                hashes.insert(hash.clone(), photo.id);
-            }
+            hashes.extend(photo.content_hashes().map(|(_, hash)| (hash.to_string(), photo.id)));
         }
         let mut items = Vec::with_capacity(self.items.len());
         for item in std::mem::take(&mut self.items) {
@@ -139,10 +158,11 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, sidecar_file, placed } = *ready;
-            let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
-            let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(hash).copied());
+            let find = |path: &str| paths.get(&normalize_import_path(path)).copied();
+            let existing_path = find(&ready.stored).or_else(|| find(&ready.path));
+            let existing_hash = ready.hashes().find_map(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
+                let ReadyFile { path, info, placed, .. } = *ready;
                 if let Some(placed) = &placed {
                     crate::import_move::rollback(placed);
                 }
@@ -154,7 +174,7 @@ impl Prepared {
                     file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured.or(info.file_modified) })),
                 });
             } else {
-                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, sidecar_file, placed })));
+                items.push(PreparedItem::Ready(ready));
             }
         }
         self.items = items;
@@ -255,9 +275,10 @@ impl ImportJob {
             if let Some(path) = p.kept_path() {
                 self.by_path.insert(path.to_string(), (p.id, p.local));
             }
-            if let Some(h) = &p.content_hash {
-                self.by_hash.insert(h.clone(), Some(p.id));
-            }
+            // (a deleted photo that was converted, its file gone: the original can't stand in for it, and is a new photo)
+            let own_only = p.deleted && p.converted_from.is_some() && p.kept_path().is_some_and(|f| !Path::new(f).exists());
+            let hashes = p.content_hashes().filter(|(_, h)| !own_only || p.content_hash.as_deref() == Some(h));
+            self.by_hash.extend(hashes.map(|(_, h)| (h.to_string(), Some(p.id))));
         }
         Some(library)
     }
@@ -366,18 +387,8 @@ impl ImportJob {
             } else {
                 sidecar_file.as_ref().and_then(|(f, _)| std::fs::read_to_string(f).ok()).or_else(|| info.xmp.clone().filter(|_| raw))
             };
-            let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
-            let sidecar = packet.and_then(|x| match crate::sidecar::parse_sidecar(&x, target) {
-                Ok(mut sc) => {
-                    // Lightroom's crop and saved Upright refer to the file's stored image
-                    sc.set_frame(info.stored_frame());
-                    Some(sc)
-                }
-                Err(e) => {
-                    log::warn!("import {path}: XMP: {e}");
-                    None
-                }
-            });
+            let sidecar = packet.as_deref().and_then(|x| settings_of(x, &path, &info));
+            let dated = info.captured.is_some();
             if info.captured.is_none() {
                 info.captured = sidecar.as_ref().and_then(|sc| sc.captured.clone());
             }
@@ -440,13 +451,17 @@ impl ImportJob {
                         }
                         How::Copy { name }
                     };
-                    // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
-                    let dng = opts.convert_dng && mode == ImportMode::Copy && raw && !info.format.eq_ignore_ascii_case("DNG");
+                    let convert = Some(opts.convert).filter(|c| c.concerns(&info)).map(|convert| Conversion {
+                        convert,
+                        dated,
+                        live: opts.motions.contains_key(&path),
+                        packet: packet.filter(|_| raw),
+                    });
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
                     plan.pending_hashes.extend(info.content_hash.clone());
-                    plan.transfers.push(Transfer { path, info, sidecar, dir, how, dng });
+                    plan.transfers.push(Transfer { path, info, sidecar, dir, how, convert });
                     continue;
                 }
                 (ImportMode::Move, _) => {
@@ -460,7 +475,8 @@ impl ImportJob {
                 self.by_hash.insert(h.clone(), None);
             }
             self.done.fetch_add(1, Relaxed);
-            plan.slots.push(Slot::Item(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, sidecar_file, placed: None }))));
+            let ready = ReadyFile { path, stored, info, sidecar, sidecar_file, placed: None, made: Made::AsItWas };
+            plan.slots.push(Slot::Item(PreparedItem::Ready(Box::new(ready))));
         }
         self.run_plan(&mut plan, &mut out, cancel);
         out
@@ -471,7 +487,8 @@ impl ImportJob {
     fn run_plan(&mut self, plan: &mut Plan, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
         plan.pending_hashes.clear();
         plan.pending_families.clear();
-        let mut done = run_transfers(std::mem::take(&mut plan.transfers), self.file_bytes.as_ref(), cancel, &self.done).into_iter();
+        let with = Tools { file_bytes: self.file_bytes.as_ref(), known: &self.known, cancel };
+        let mut done = run_transfers(std::mem::take(&mut plan.transfers), with, &self.done).into_iter();
         for slot in std::mem::take(&mut plan.slots) {
             let item = match slot {
                 Slot::Item(it) => it,
@@ -480,12 +497,26 @@ impl ImportJob {
                     None => continue,
                 },
             };
-            if let PreparedItem::Ready(r) = &item
-                && let Some(h) = &r.info.content_hash
-            {
-                self.by_hash.insert(h.clone(), None);
+            if let PreparedItem::Ready(r) = &item {
+                self.by_hash.extend(r.hashes().map(|h| (h.clone(), None)));
             }
             out.items.push(item);
+        }
+    }
+}
+
+/// The settings and metadata of the XMP packet `x` for the file at `path` that `info` describes.
+pub(super) fn settings_of(x: &str, path: &str, info: &ProbeInfo) -> Option<crate::sidecar::SidecarData> {
+    let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
+    match crate::sidecar::parse_sidecar(x, target) {
+        Ok(mut sc) => {
+            // Lightroom's crop and saved Upright refer to the file's stored image
+            sc.set_frame(info.stored_frame());
+            Some(sc)
+        }
+        Err(e) => {
+            log::warn!("import {path}: XMP: {e}");
+            None
         }
     }
 }

@@ -348,7 +348,8 @@ fn name_keys(name: &str) -> Vec<String> {
 /// The library's photos keyed to spot a camera file it already has without reading the file
 /// (which may be on a camera at USB 2 speed): the same size and the same name (a copy renamed
 /// `IMG_0042-1.CR3` because the name was taken counts as `IMG_0042.CR3`), and the same capture time
-/// to the second when both sides know it (the camera's from the file's EXIF date). Photos in
+/// to the second when both sides know it (the camera's from the file's EXIF date). A photo converted on the way in
+/// counts as the file it was made from. Photos in
 /// Recently Deleted don't count: importing the
 /// file again brings them back (the import's `onDeleted`). A miss costs little: the import still
 /// recognises a file whose bytes the library has, and skips it.
@@ -361,11 +362,15 @@ impl LibraryIndex {
     pub fn new(catalog: &Catalog) -> Self {
         let mut by_key: HashMap<(String, u64), Vec<(PhotoId, Option<String>)>> = HashMap::new();
         for p in catalog.photos() {
-            if p.deleted || p.local || p.copy_of.is_some() || p.file_size == 0 {
+            if p.deleted || p.local || p.copy_of.is_some() {
                 continue;
             }
-            for key in name_keys(&p.file_name) {
-                by_key.entry((key, p.file_size)).or_default().push((p.id, capture_second(p.captured.as_deref())));
+            // (a photo converted as it was imported is the card's file by what that file was called and how large it was)
+            let original = p.converted_from.as_deref().map(|c| (c.name.as_str(), c.size));
+            for (name, size) in std::iter::once((p.file_name.as_str(), p.file_size)).chain(original).filter(|(_, size)| *size > 0) {
+                for key in name_keys(name) {
+                    by_key.entry((key, size)).or_default().push((p.id, capture_second(p.captured.as_deref())));
+                }
             }
         }
         LibraryIndex { by_key }
@@ -505,6 +510,21 @@ mod tests {
         p.file_size = size;
         p.captured = captured.map(str::to_string);
         p
+    }
+
+    /// A photo converted as it was imported has another name and size than the file on the card, which is still that photo.
+    #[test]
+    fn a_cards_file_is_the_photo_it_was_converted_into() {
+        let mut s = crate::Session::new();
+        let mut p = photo(7, "IMG_0007-1.dng", 300, Some("2026-10-03T14:22:05"));
+        p.converted_from =
+            Some(Box::new(lightcraft_catalog::ConvertedFrom { hash: "1".into(), size: 900, name: "IMG_0007.CR3".into(), format: "CR3".into() }));
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let index = LibraryIndex::new(&s.catalog);
+        assert_eq!(index.find(&file("IMG_0007.CR3", 900, Some("2026-10-03T14:22:05"))), Some(PhotoId(7)));
+        assert_eq!(index.find(&file("IMG_0007.dng", 300, None)), Some(PhotoId(7)));
+        assert_eq!(index.find(&file("IMG_0007.CR3", 300, None)), None);
+        assert_eq!(index.find(&file("IMG_0007.CR3", 900, Some("2026-10-04T14:22:05"))), None);
     }
 
     fn file(name: &str, size: u64, captured: Option<&str>) -> CameraFile {
