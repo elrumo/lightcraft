@@ -782,6 +782,57 @@ fn a_zoomed_view_gets_a_window_of_what_is_on_screen() {
     assert!(n(&main["width"]).max(n(&main["height"])) <= 512 && main["window"].is_null(), "{main}");
 }
 
+// The window over a zoomed photo says which edit it shows, as the picture under it does: a drag redraws that picture alone, and a
+// frontend that kept the window on top showed the photo with a patch of the edit before in its middle
+#[test]
+fn a_zoom_window_and_the_picture_under_it_say_which_edit_they_show() {
+    let h = demo();
+    let first = h.call(&req(1, "engine.execute", json!({"command": "catalog.query", "params": {"limit": 1}})), Duration::from_secs(30));
+    let photo = first["result"]["photos"][0]["id"].as_u64().unwrap();
+    h.call(&req(2, "engine.execute", json!({"command": "library.select", "params": {"ids": [photo]}})), Duration::from_secs(30));
+    // (on a wide-gamut screen, where a render's key is not the one its job was made with: the window came without its place and was never drawn)
+    h.call(&req(10, "render.displaySpace", json!({"space": "displayP3"})), Duration::from_secs(30));
+    let zoom = json!({"drawn": 1200, "visible": [0.333, 0.333, 0.667, 0.667]});
+    let view = |id: u64, draft: bool| req(id, "render.view", json!({"width": 400, "height": 300, "draft": draft, "zoom": zoom}));
+    // the picture `render.view` answers for: the slots' events in whatever order they come
+    let shown = |id: u64, draft: bool| {
+        let r = h.call(&view(id, draft), Duration::from_secs(30));
+        let key = r["result"]["key"].as_str().unwrap().parse::<u64>().unwrap();
+        h.wait_for(|e| e["kind"] == "image" && e["slot"] == "main" && e["key"].as_u64() == Some(key))["edit"].as_u64().unwrap()
+    };
+    let expose = |id: u64, ev: f64| {
+        let r = h.call(
+            &req(id, "engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": ev}})),
+            Duration::from_secs(30),
+        );
+        assert!(r["error"].is_null(), "{r}");
+    };
+    let before = shown(3, false);
+    let window = h.wait_for(|e| e["kind"] == "image" && e["slot"] == "region");
+    assert_eq!(window["edit"].as_u64(), Some(before), "{window}");
+    assert!(window["window"].is_object(), "{window}");
+    // a drag: the picture alone is drawn again, and it is of another edit than the window left over it
+    expose(4, 1.0);
+    let drafted = shown(5, true);
+    assert_ne!(drafted, before);
+    // the sharp render after it is of the draft's edit, and so is its window
+    assert_eq!(shown(6, false), drafted);
+    let window = h.wait_for(|e| e["kind"] == "image" && e["slot"] == "region" && e["edit"].as_u64() != Some(before));
+    assert_eq!(window["edit"].as_u64(), Some(drafted), "{window}");
+}
+
+// A photo as high as a wide canvas is drawn from a picture only as long as the canvas is high: magnified past that it needs a window,
+// though it is not longer than the canvas is wide yet
+#[test]
+fn a_photo_narrower_than_the_canvas_gets_its_window_as_soon_as_it_is_magnified() {
+    let h = demo();
+    let first = h.call(&req(1, "engine.execute", json!({"command": "catalog.query", "params": {"limit": 1}})), Duration::from_secs(30));
+    let photo = first["result"]["photos"][0]["id"].as_u64().unwrap();
+    let zoom = json!({"drawn": 1200, "visible": [0.2, 0.2, 0.8, 0.8]});
+    h.submit(&req(2, "render.view", json!({"photo": photo, "width": 1200, "height": 300, "zoom": zoom}))).unwrap();
+    h.wait_for(|e| e["kind"] == "image" && e["slot"] == "region");
+}
+
 // Zoomed to 1:1, the original the windows are cut from stays decoded while the view is zoomed, over the
 // cache budget (a 48 MP one is 560 MB, more than a phone's share): before, every pan decoded it again.
 // Zoomed out, it goes.

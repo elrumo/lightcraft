@@ -207,6 +207,11 @@ pub enum Event {
         /// from and where it goes in it.
         #[serde(skip_serializing_if = "Option::is_none")]
         window: Option<Value>,
+        /// For `main` and `region`: the edit the picture shows, the same number for the two (and for a draft and the sharp
+        /// render after it) while the photo looks the same. A window is drawn over `main` only while they are equal: a
+        /// drag redraws `main` alone, and the window it leaves is of the edit before.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        edit: Option<u64>,
         /// For `main` and `region` of an HDR edit on a display that can show it
         /// (`render.hdrDisplay`): `{token, width, height, peak}`, the same picture as float pixels:
         /// `token`'s lease is RGBA16F (half floats, 8 bytes a pixel, Display P3 encoded with the sRGB

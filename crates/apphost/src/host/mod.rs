@@ -461,6 +461,8 @@ struct Engine {
     admin: admin::Admin,
     /// The zoom window last asked for (`render.view {zoom}`): its image event says where it goes.
     region: Option<RegionShown>,
+    /// The edit (`edit_of`) of the loupe's latest renders, by their key: a drag's drafts come back after newer ones were asked for.
+    drawn_edits: VecDeque<(u64, u64)>,
     /// The system ends the app past a memory limit (a phone): a zoomed view keeps one window's stages.
     memory_limited: bool,
     /// `import.scan` running on its worker, and the candidates of the last one (`render.candidate`).
@@ -525,8 +527,21 @@ struct PendingExport {
 #[derive(Clone, Copy)]
 struct RegionShown {
     key: u64,
+    edit: u64,
     full: (usize, usize),
     window: lightcraft_engine::pipeline::PixelWindow,
+}
+
+/// What `job`'s picture shows of the photo, whatever size and quality it is rendered at: its settings, its layers' and what is
+/// drawn over it. The loupe's picture and the zoom window over it are of one edit when these are equal.
+fn edit_of(job: &lightcraft_engine::RenderJob) -> u64 {
+    let r = &job.request;
+    let mut h = lightcraft_preview::Hasher128::new();
+    h.u64(job.photo.0).u64(job.settings.hash64()).u64(r.overlay.key()).u64(r.proof.map_or(0, |p| p.key())).u64(u64::from(r.apply_crop));
+    for l in &job.layers {
+        h.u64(l.job.settings.hash64());
+    }
+    h.finish().0 as u64
 }
 
 /// The largest picture a native frontend draws in one piece (a window is at most this wide).
@@ -658,6 +673,7 @@ impl Engine {
             sheet_preview: None,
             export_runs: 0,
             region: None,
+            drawn_edits: VecDeque::new(),
             memory_limited: available.is_some(),
             scan: None,
             candidates: Vec::new(),
@@ -1083,6 +1099,12 @@ impl Engine {
                         .sched
                         .job_for(Slot::Main, if draft { job.draft() } else { job }.with_overlay(shown).with_proof(proof).with_film_frame(film_frame));
                     key = job.key;
+                    let edit = edit_of(&job);
+                    self.drawn_edits.retain(|(k, _)| *k != key);
+                    if self.drawn_edits.len() >= 64 {
+                        self.drawn_edits.pop_front();
+                    }
+                    self.drawn_edits.push_back((key, edit));
                     self.sched.request(Slot::Main, job, 100);
                     // zoomed in: the window on screen at the zoom scale too (a drag keeps the one there is;
                     // a proof is of the whole frame, as egui's)
@@ -1272,10 +1294,12 @@ impl Engine {
             }
             let quick = shown.quick.map(|q| serde_json::to_value(q).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default());
             // a zoom window: where it goes in the zoomed frame
-            let window = (slot == Slot::Region)
-                .then(|| self.region.filter(|r| r.key == shown.key))
-                .flatten()
-                .map(|r| json!({"full": [r.full.0, r.full.1], "x": r.window.x, "y": r.window.y, "w": r.window.w, "h": r.window.h}));
+            let region = (slot == Slot::Region).then(|| self.region.filter(|r| r.key == shown.key)).flatten();
+            let edit = match slot {
+                Slot::Main => self.drawn_edits.iter().find(|(k, _)| *k == shown.key).map(|(_, e)| *e),
+                _ => region.map(|r| r.edit),
+            };
+            let window = region.map(|r| json!({"full": [r.full.0, r.full.1], "x": r.window.x, "y": r.window.y, "w": r.window.w, "h": r.window.h}));
             let event = Event::Image {
                 slot: name,
                 photo: shown.photo,
@@ -1289,6 +1313,7 @@ impl Engine {
                 ms: shown.ms,
                 histogram,
                 window,
+                edit,
                 hdr,
                 space,
             };
@@ -1637,9 +1662,11 @@ impl Engine {
             log::info!("zoom: the original of photo {} doesn't fit in the memory left: windows from the preview", id.0);
             native_long.min(lightcraft_engine::SourceLevel::Preview.max_edge())
         };
+        // (against the whole-frame picture, which fits the canvas: a portrait photo in a wide one is only as long as the canvas is high)
+        let fitted = (canvas.0 as f64 / nw).min(canvas.1 as f64 / nh) * nw.max(nh);
         let sizes = region::ViewSizes {
             drawn_long: drawn as f32,
-            canvas_long: canvas.0.max(canvas.1) as f32,
+            canvas_long: fitted as f32,
             native_long,
             texture_side: TEXTURE_SIDE,
             draft: None,
@@ -1665,12 +1692,13 @@ impl Engine {
         if job.level == lightcraft_engine::SourceLevel::Full {
             self.session.media.set_on_screen(Some(id));
         }
-        let job = job.with_overlay(overlay).with_film_frame(film_frame);
+        // (as the scheduler renders it: for a wide-gamut or HDR display it has another key, by which its picture is told from an older one)
+        let job = self.sched.job_for(Slot::Region, job.with_overlay(overlay).with_film_frame(film_frame));
         // another window: what the last one's stages hold can't serve it (only a pan back), and a phone needs the room
         if self.memory_limited && self.region.as_ref().is_some_and(|r| (r.full, r.window) != ((fw, fh), window)) {
             self.sched.clear_stages(Slot::Region);
         }
-        self.region = Some(RegionShown { key: job.key, full: (fw, fh), window });
+        self.region = Some(RegionShown { key: job.key, edit: edit_of(&job), full: (fw, fh), window });
         self.sched.request(Slot::Region, job, 95);
         self.busy = true;
     }
@@ -1791,6 +1819,7 @@ impl Engine {
                                         ms: 0.0,
                                         histogram: None,
                                         window: None,
+                                        edit: None,
                                         hdr: None,
                                         // (the merge preview is sRGB: it does not go through the scheduler's display)
                                         space: None,
