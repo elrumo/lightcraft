@@ -55,7 +55,8 @@ fn apply_paint_refine_and_drag_the_focal_range() {
     let id = r["imported"][0].as_u64().unwrap();
     session.execute("library.select", &json!({"ids": [id], "active": id})).unwrap();
     let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    // (tall enough for the panel down to the brushes: a click doesn't scroll to its widget)
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
     ok(&mut h, "ui.set", json!({"view": "detail", "right": "edit", "openSections": ["lensBlur"], "histogram": false}));
     // Apply: the photo's own depth, no model needed
     ok(&mut h, "ui.clickWidget", json!({"id": "button:lensBlurApply"}));
