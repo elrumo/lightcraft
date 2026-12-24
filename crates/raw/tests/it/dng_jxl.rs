@@ -132,13 +132,79 @@ fn hostile_tiles_and_distances_never_panic() {
     }
 }
 
+/// A `w × h` 14-bit mosaic of `cfa`: each colour its own gradient over a black level of 2048, with noise, as a sensor gives it.
+fn mosaic(w: usize, h: usize, cfa: Cfa) -> RawImage {
+    let mut raw = linear(w, h);
+    let mut seed = 0x9876_5432u32;
+    let data = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = ((seed >> 20) & 31) as f32 - 16.0;
+            let gain = [0.4, 1.0, 0.6][cfa.color_at(x, y) as usize % 3];
+            (2048.0 + 13000.0 * gain * (x + y) as f32 / (w + h) as f32 + noise).clamp(0.0, 16383.0) as u16
+        })
+        .collect();
+    raw.cpp = 1;
+    raw.cfa = Some(cfa);
+    raw.data = RawData::U16(data);
+    raw.bits = 14;
+    raw.black = BlackLevel::uniform(2048.0);
+    raw.white = vec![16383.0];
+    raw.active_area = Rect::new(3, 2, w - 5, h - 3);
+    raw.crop = Rect::new(1, 1, w - 8, h - 6);
+    raw
+}
+
+fn xtrans() -> Cfa {
+    // green everywhere but on a scatter of red and blue, repeating every six
+    let pattern = (0..36).map(|i| [1u8, 0, 1, 1, 2, 1, 2, 1, 0][(i + i / 6) % 9]).collect();
+    Cfa { width: 6, height: 6, pattern, origin_x: 0, origin_y: 0 }
+}
+
 #[test]
-fn mosaic_and_float_data_are_refused_not_written_wrong() {
-    let mut mosaic = linear(16, 16);
-    mosaic.cpp = 1;
-    mosaic.cfa = Cfa::bayer("RGGB");
-    mosaic.data = RawData::U16(vec![100; 16 * 16]);
-    assert!(write_dng(&mosaic, &opts(jxl(16, None))).is_err());
+fn a_mosaic_stays_a_mosaic_in_lossless_jxl_tiles() {
+    use craft_tiff::tags as t;
+    let bayer = Cfa::bayer("GBRG").unwrap();
+    // (odd sizes: the last fields of the interleave are a line short)
+    for (w, h, tile, cfa) in [(64, 48, 32, bayer.clone()), (77, 51, 32, bayer), (79, 65, 512, xtrans())] {
+        let raw = mosaic(w, h, cfa.clone());
+        for slow in [false, true] {
+            let c = DngCompression::Jxl { tile, distance: None, slow };
+            let bytes = write_dng(&raw, &opts(c)).unwrap();
+            let ifd = &Tiff::parse(&bytes).unwrap().ifds[0];
+            assert_eq!((ifd.u16(t::COMPRESSION), ifd.u16(t::PHOTOMETRIC)), (Some(52546), Some(32803)), "still a colour filter array");
+            assert_eq!((ifd.u16(t::ROW_INTERLEAVE_FACTOR), ifd.u16(t::COLUMN_INTERLEAVE_FACTOR)), (Some(cfa.height as u16), Some(cfa.width as u16)));
+            assert_eq!(ifd.bytes(t::DNG_BACKWARD_VERSION), Some([1, 7, 1, 0].as_slice()), "an older reader must not take the fields for the picture");
+            let back = lightcraft_raw::decode(&bytes).unwrap();
+            assert_eq!((back.width, back.height, back.cpp), (w, h, 1));
+            assert_eq!(samples(&back), samples(&raw), "{w}x{h} slow {slow}");
+            assert_eq!((back.active_area, back.crop), (raw.active_area, raw.crop));
+            let (a, b) = (raw.develop(lightcraft_raw::Method::Ahd).unwrap(), back.develop(lightcraft_raw::Method::Ahd).unwrap());
+            assert_eq!(a.data, b.data, "it develops the same");
+        }
+    }
+}
+
+#[test]
+fn a_lossy_mosaic_keeps_every_place_and_stays_near_its_values() {
+    for cfa in [Cfa::bayer("RGGB").unwrap(), xtrans()] {
+        let raw = mosaic(240, 180, cfa);
+        let mut last = (usize::MAX, 0.0);
+        for d in [0.1f32, 0.5, 2.0] {
+            let c = jxl(64, Some(d));
+            let bytes = write_dng(&raw, &opts(c)).unwrap();
+            let err = verify_rewrite(&raw, &bytes, c, None, 0).unwrap_or_else(|e| panic!("distance {d}: {e}"));
+            assert!(bytes.len() < last.0 && err.mean > last.1, "distance {d}: {} bytes, mean {}", bytes.len(), err.mean);
+            // (of the sensor's own range, 14335 steps over black: the noise added above spans 32 of them)
+            assert!(d > 1.0 || err.mean < 32.0 / 14335.0, "distance {d}: mean {}", err.mean);
+            last = (bytes.len(), err.mean);
+        }
+    }
+}
+
+#[test]
+fn float_data_is_refused_not_written_wrong() {
     let mut float = linear(16, 16);
     float.data = RawData::F32(vec![0.5; 16 * 16 * 3]);
     float.white = vec![1.0];
@@ -186,6 +252,7 @@ fn proraw_carry() -> DngCarry {
         ],
         masks: vec![mask("Skin", None, 12, 9), mask("Hair", Some("A"), 7, 5)],
         preview: Some(preview()),
+        ..Default::default()
     };
     // a parsed IFD lists its entries by tag
     carry.exif.sort_by_key(|(tag, _)| *tag);
@@ -271,6 +338,65 @@ fn a_damaged_source_gives_an_empty_carry_never_a_panic() {
         bad[at] ^= 0xa5;
         let _ = DngCarry::from_dng(&bad, &Default::default());
         let _ = write_dng_smaller(&bad, jxl(32, Some(1.0)));
+    }
+}
+
+/// Real raws of each kind (Bayer, X-Trans, a linear sRAW) as DNGs in every lossless way: the sensor's values are the raw's own, and the
+/// file still says who took it, when, where and with what. Each file missing from the test-raws set is skipped.
+#[test]
+fn a_real_raw_becomes_a_dng_that_says_the_same() {
+    use craft_tiff::{makernote::parse_makernote, tags as t};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/lightbites-swift/test-raws");
+    let mut found = 0;
+    for name in [
+        "Canon/EOS RP/Canon_EOS_RP_CRAW_ISO_100_crop_nodual.CR3",
+        "Canon/EOS 7D/RAW_CANON_EOS_7D-sraw.CR2",
+        "Nikon/D70/20170902_0047.NEF",
+        "Sony/ILCE-7SM3/DSC01569.ARW",
+        "Fujifilm/X100V/DSCF0734.RAF",
+        "Panasonic/DMC-GH4/P1010607.RW2",
+        "Pentax/K10D/_IGP7284.PEF",
+    ] {
+        let Ok(source) = std::fs::read(root.join(name)) else { continue };
+        found += 1;
+        let raw = lightcraft_raw::decode(&source).unwrap();
+        let carry = DngCarry::from_raw(&source, &raw.metadata);
+        let note = |dng: &[u8]| {
+            let tiff = Tiff::parse(dng).ok()?;
+            let e = tiff.exif()?.get(t::MAKER_NOTE)?;
+            let note = parse_makernote(dng, e.offset, e.value.as_bytes()?.len() as u64, tiff.order, "")?;
+            Some((note.kind, note.ifd.entries.iter().map(|e| (e.tag, e.value.clone())).collect::<Vec<_>>()))
+        };
+        for compression in [DngCompression::Uncompressed, DngCompression::Lj92 { tile: 256 }, jxl(512, None)] {
+            let opts = DngWriteOptions { compression, order: carry.order.unwrap_or(craft_tiff::ByteOrder::Little), xmp: None };
+            let bytes = write_dng_carrying(&raw, &opts, &carry).unwrap();
+            let err = verify_rewrite(&raw, &bytes, compression, Some(&carry), 0).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((err.max, err.mean), (0.0, 0.0), "{name}");
+            let back = lightcraft_raw::decode(&bytes).unwrap();
+            let (a, b) = (&raw.metadata, &back.metadata);
+            assert_eq!((&b.make, &b.model, &b.lens_model), (&a.make, &a.model, &a.lens_model), "{name}");
+            assert_eq!((b.capture_time, b.exposure_time, b.f_number, b.iso), (a.capture_time, a.exposure_time, a.f_number, a.iso), "{name}");
+            assert_eq!((b.focal_length, b.gps, back.orientation), (a.focal_length, a.gps, raw.orientation), "{name}");
+            assert_eq!(craft_raw::embedded_preview(&bytes), carry.preview, "{name}");
+            let kept = note(&bytes);
+            if compression == DngCompression::Uncompressed {
+                let own = lightcraft_meta::exif_block(&source).and_then(|b| note(&b));
+                let (Some((kind, kept)), Some((_, own))) = (&kept, &own) else {
+                    eprintln!("{name}: maker note {:?}, its own {}", kept.as_ref().map(|k| (k.0, k.1.len())), own.is_some());
+                    continue;
+                };
+                let same = own.iter().filter(|e| kept.contains(e)).count();
+                eprintln!(
+                    "{name}: {kind:?} maker note, {same} of {} entries as in the raw, preview {:?}",
+                    own.len(),
+                    carry.preview.as_ref().map(Vec::len)
+                );
+                assert_eq!(same, own.len(), "{name}: the maker note reads as it did");
+            }
+        }
+    }
+    if found == 0 {
+        lightcraft_testkit::skip!(Corpus, "no raws in apps/lightbites-swift/test-raws");
     }
 }
 

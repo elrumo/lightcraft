@@ -41,6 +41,7 @@ pub mod highlight;
 mod hotpixel;
 pub mod kelvin_builtin;
 pub mod kelvin_presets;
+mod makernote;
 pub use craft_raw::lens_metadata;
 pub mod opcodes;
 pub mod profile;

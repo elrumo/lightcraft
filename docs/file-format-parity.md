@@ -24,7 +24,7 @@ import and export formats. Ours come from `crates/codecs/src/sniff.rs`, `crates/
 | JPEG XL | ✅ | ✅ | ✅ (`jxl-oxide`) incl. DNG 1.7 JXL tiles | ✅ lossy / lossless, 8/16-bit, PQ HDR (`jixel`, native only; ⬜ web) | `crates/engine/src/tests/export.rs` |
 | WebP | not in its document types | ⬜ | ✅ | ✅ | beyond target |
 | GIF, BMP | ⬜ | ⬜ | ✅ | ⬜ | beyond target |
-| DNG (from raw) | ✅ | ✅ incl. lossy, embedded original | ✅ | ✅ uncompressed, LJ92, Deflate or lossy (JPEG tiles, optional long edge); ⬜ embedded original | `crates/raw/src/dngwrite.rs` |
+| DNG (from raw) | ✅ | ✅ incl. lossy, embedded original | ✅ | ✅ uncompressed, LJ92, Deflate, JPEG XL lossless or lossy with the mosaic kept as a mosaic (DNG 1.7.1, native only) or lossy (JPEG tiles, optional long edge); a camera raw's Exif, GPS, maker note and preview go along; ⬜ embedded original | `crates/raw/src/dngwrite.rs`, `crates/raw/src/dngjxl.rs`, `crates/raw/src/dngextra.rs` |
 | Render to DNG (15.5) | — | ✅ | — | ✅ Photo ▸ Render to DNG (stacked with the original) and the "Rendered DNG" export (linear float DNG, edit baked in) | `crates/raw/src/dngwrite.rs` (`write_rendered_dng`) |
 | Original + sidecar | — | ✅ | — | ✅ | |
 | HDR gain map JPEG (ISO 21496-1) | ✅ | ✅ | 🟡 import reads the gain map of an Ultra HDR / ISO 21496-1 JPEG and of a HEIC (an iPhone photo's Apple gain map sized by its maker note, or an ISO `tmap` item) and the HDR render starts from the picture it rebuilds (`gainmap::read`, `files::load_bytes_now`, `DecodedSource::hdr_input`); the SDR render stays the base's. Tested on synthetic files and a LightCraft round trip only: no iPhone, Pixel or Lightroom file, no HDR display; Apple's maker-note recipe and a HEIC whose primary image is the `tmap` item are unchecked against real files, a gain map in a smart preview is dropped, a three-channel HEIC map reads its luma | ✅ | `crates/codecs/src/gainmap.rs`, `crates/engine/src/tests_hdr_sources.rs` (JPEG layout), `craft-gainmap` (metadata, compute, apply) |
@@ -75,6 +75,7 @@ Remaining: **22–39 h** (AVIF decode 8–15 h if a permissive decoder is writte
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-24 | minor | DNG write: JPEG XL tiles take a mosaic (its colour planes stored apart, DNG 1.7.1), lossless or lossy; the DNG versions a file needs are written; a camera raw's Exif, GPS, maker note and preview are carried into its DNG |
 | 2026-11-15 | minor | Upstream v0.21.1 merged: HEIC decode through `craft-heif` and gain map maths through `craft-gainmap` (craft-libs); statuses unchanged |
 | 2026-10-25 | minor | FB-HDR-6: import reads the gain map of an Ultra HDR / ISO 21496-1 JPEG and of an iPhone HEIC (Apple gain map and maker note, ISO `tmap` item); the HDR render starts from the highlights it holds and the SDR render is unchanged (row stays 🟡: no real sample file, no HDR display) |
 | 2026-10-25 | minor | HDR gain map JPEG read 🟡 (the reader and `apply` exist and are tested, import never calls them: a gain map JPEG or iPhone HEIC opens as its SDR base); PQ / HLG HDR read: PNG and HEIF `nclx` (cICP 16 / 18) and lossless PQ JPEG XL decode to linear light, SDR white at 203 cd/m² (they were read as sRGB, or tone mapped down to 255 cd/m²); PQ / HLG write row corrected (HLG AVIF and PQ PNG exist) |
