@@ -2142,6 +2142,8 @@ fn a_brush_stroke_is_not_tinted_while_the_mask_overlay_is_hidden() {
 #[test]
 fn effect_dropdown_applies_saves_and_shows_the_matching_effect() {
     let mut h = detail("panel.masking");
+    // (a radial's own sliders push the dropdown below an 800 pt window, and a click doesn't scroll the panel)
+    assert_eq!(h.request("ui.resize", json!({"width": 1200, "height": 1200}), T)["ok"], true);
     exec(&mut h, "mask.add", json!({"kind": "radial"}));
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 0.7, "shadows": 25, "amount": 80}}));
     h.step();
