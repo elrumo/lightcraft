@@ -70,6 +70,28 @@ impl HelperPart {
         }
     }
 
+    /// Its key among the device's work that can be paused and stopped ([`crate::work`]).
+    pub(crate) fn work(self) -> &'static str {
+        match self {
+            HelperPart::Search => "helper:search",
+            HelperPart::Text => "helper:text",
+            HelperPart::Faces => "helper:faces",
+            HelperPart::Sensitive => "helper:sensitive",
+            HelperPart::Previews => "helper:previews",
+        }
+    }
+
+    /// Its row's label in the activity stack.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            HelperPart::Search => "Describing photos for your server",
+            HelperPart::Text => "Reading text in photos for your server",
+            HelperPart::Faces => "Finding people for your server",
+            HelperPart::Sensitive => "Checking sensitive content for your server",
+            HelperPart::Previews => "Building previews for your server",
+        }
+    }
+
     pub fn from_key(k: &str) -> Option<HelperPart> {
         HelperPart::ALL.into_iter().find(|p| p.key() == k)
     }
@@ -795,6 +817,7 @@ impl crate::Session {
         if let Some(job) = &self.vision.helper {
             // (a running helper has the old choice: it ends, and the upkeep starts one with the new)
             job.cancel.store(true, Ordering::Relaxed);
+            self.vision.helper_changed = true;
         }
         self.vision.helper_retry = None;
         self.vision_helper_upkeep();
@@ -842,6 +865,7 @@ impl crate::Session {
         if let Some(job) = &self.vision.helper {
             // (the running helper has the old choice: it ends, and the upkeep starts one with the new)
             job.cancel.store(true, Ordering::Relaxed);
+            self.vision.helper_changed = true;
         }
         self.vision.helper_retry = None;
         self.vision_helper_upkeep();
@@ -920,7 +944,10 @@ impl crate::Session {
             if job.finished.load(Ordering::Relaxed) {
                 self.vision.helper_error = job.error();
                 self.vision.helper = None;
-                self.vision.helper_retry = Some(web_time::Instant::now() + RETRY * 2);
+                // (one that ended because the choice changed is followed at once by the next: pausing one kind of work
+                // doesn't hold the others back for a minute)
+                let changed = std::mem::take(&mut self.vision.helper_changed);
+                self.vision.helper_retry = (!changed).then(|| web_time::Instant::now() + RETRY * 2);
             } else if !wanted || job.server != server || job.token != token {
                 job.cancel.store(true, Ordering::Relaxed);
             }
@@ -966,14 +993,10 @@ impl crate::Session {
         let guards: Vec<(HelperPart, TaskGuard)> = parts
             .iter()
             .map(|p| {
-                let label = match p {
-                    HelperPart::Search => "Describing photos for your server",
-                    HelperPart::Text => "Reading text in photos for your server",
-                    HelperPart::Faces => "Finding people for your server",
-                    HelperPart::Sensitive => "Checking sensitive content for your server",
-                    HelperPart::Previews => "Building previews for your server",
-                };
-                (*p, self.activity.start("helper", label, crate::activity::Cancel::Flag(cancel.clone())))
+                let row = self.activity.start("helper", p.label(), crate::activity::Cancel::Flag(cancel.clone()));
+                // (paused or stopped, only its own part is: `activity.pause`, `activity.stop`)
+                row.set_work(p.work());
+                (*p, row)
             })
             .collect();
         let scratch = std::env::temp_dir().join(format!("lightcraft-helper-{}-{}", std::process::id(), next_id()));

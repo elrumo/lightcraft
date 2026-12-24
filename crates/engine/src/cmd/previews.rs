@@ -233,6 +233,9 @@ fn task_for(activity: &crate::activity::Activity, state: &PreviewBuild) -> TaskG
     };
     let task = activity.start(kind, label, Cancel::Flag(state.cancel.clone()));
     task.progress(0, state.total as u64);
+    if state.background && state.what.is_empty() {
+        task.set_work(crate::work::PREVIEWS);
+    }
     task
 }
 

@@ -1589,6 +1589,37 @@ fn an_activity_row_that_starts_or_ends_is_sent_at_once() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Paused work isn't running, so it has no row: the frontend hears of it beside the rows, at once, and again when it is
+/// resumed.
+#[test]
+fn paused_work_is_sent_beside_the_rows() {
+    let root = std::env::temp_dir().join(format!("lc-host-held-{}-{}", std::process::id(), lightcraft_preview::next_tick()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (mut e, events) = engine_at_home(&root, Profile::Mobile);
+    let tick = |e: &mut Engine| -> Vec<Value> {
+        e.tick();
+        events.poll(Duration::from_millis(5)).into_iter().filter(|ev| ev["kind"] == "activity").collect()
+    };
+    let first = tick(&mut e);
+    assert!(first.iter().all(|ev| ev["held"] == json!([])), "{first:?}");
+    let row = e.session.activity.start("focus", "Reading focus points", lightcraft_engine::activity::Cancel::No);
+    row.set_work("focus");
+    row.progress(3, 9);
+    let started = tick(&mut e);
+    assert!(started.last().is_some_and(|ev| ev["tasks"][0]["work"] == "focus"), "{started:?}");
+    e.dispatch("engine.execute", &json!({"command": "activity.pause", "params": {"id": row.id()}})).unwrap();
+    drop(row);
+    let paused = tick(&mut e);
+    let said = json!([{"work": "focus", "kind": "focus", "label": "Reading focus points", "state": "paused", "done": 3, "total": 9}]);
+    assert!(paused.last().is_some_and(|ev| ev["tasks"] == json!([]) && ev["held"] == said), "{paused:?}");
+    assert!(tick(&mut e).is_empty(), "said once");
+    e.dispatch("engine.execute", &json!({"command": "activity.resume", "params": {"work": "focus"}})).unwrap();
+    let resumed = tick(&mut e);
+    assert!(resumed.last().is_some_and(|ev| ev["held"] == json!([])), "{resumed:?}");
+    drop(e);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Work that adds photos to the open library would land in the next one: switching waits for it.
 #[test]
 fn a_library_is_not_left_while_work_runs_on_it() {

@@ -133,7 +133,8 @@ engine forgot what the cloud has, so the frontend drops its own sync state and f
 selected mask, the Remove tool's selected spot and the selected [Deblur](deblur.md) area, wherever they were chosen) (`sync`: the server sync for the cloud icon, `{state, server, pending, uploads,
 downloads, reading, error}` with `state` one of `signedOut`, `signingOut`, `conflict`, `paused`, `error`, `syncing`, `idle`; absent for a local library, and
 after a sign-out has emptied it, together with a new `libraryGeneration`: a frontend then drops whatever names the old
-library's photos, as it does for any other library; see [sync.md](sync.md#signing-out)); `activity {tasks}` (the activity stack); `message {text,
+library's photos, as it does for any other library; see [sync.md](sync.md#signing-out)); `activity {tasks, held}` (the activity stack, and the work
+that is paused, stopped or left to the server: [background-tasks.md](background-tasks.md#pause-stop-and-resume)); `message {text,
 level}`; `copy {text}` (put it on the clipboard: a share link just made); `ask {dialog, params}` (show a dialog the
 engine needs an answer from: `syncChoice`); `uiRequest {id, method, params}`; `closed`.
 

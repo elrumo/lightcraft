@@ -785,7 +785,7 @@
   "Find photos added to or missing from this folder on disk, and XMP sidecars changed by other apps": "Sök efter foton som lagts till i eller saknas i den här mappen på disken, och XMP-sidofiler som ändrats av andra appar",
   "Find Similar Photos": "Sök efter likartade foton",
   "Find tools and commands…": "Sök verktyg och kommandon…",
-  "Finding faces": "Söker efter ansikten",
+  "Finding people": "Söker efter personer",
   "Find…": "Sök…",
   "First": "Första",
   "First commit": "Första commit",
@@ -2583,5 +2583,11 @@
   "Silver Retained": "Kvarhållet silver",
   "Faded Reel": "Blekt filmrulle",
   "Film Effects": "Filmeffekter",
-  "Film for Clips": "Film för klipp"
+  "Film for Clips": "Film för klipp",
+  "Pause": "Pausa",
+  "Resume": "Återuppta",
+  "Paused": "Pausad",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Din server hittar personerna i dina foton, så den här datorn letar inte själv.",
+  "Look on this computer instead": "Leta på den här datorn i stället",
+  "Leave it to the server": "Låt servern göra det"
 }

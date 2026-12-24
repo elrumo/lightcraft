@@ -91,10 +91,39 @@ fn more_than_three_rows_overflow_and_expand() {
 #[test]
 fn not_cancellable_rows_have_no_cross() {
     let mut h = demo();
-    let g = h.app.session.activity.start("faces", "Finding faces", Cancel::No);
+    let g = h.app.session.activity.start("faces", "Finding people", Cancel::No);
     wait_visible(&mut h);
     assert!(has(&h, &format!("activity:row:{}", g.id())));
     assert!(!has(&h, &format!("activity:cancel:{}", g.id())));
+}
+
+/// The device's own work has a pause button; paused it stays in the stack with Resume, stopped it leaves it.
+#[test]
+fn own_work_is_paused_resumed_and_stopped_from_the_stack() {
+    let mut h = demo();
+    let start = |h: &Headless| {
+        let g = h.app.session.activity.start("focus", "Reading focus points", Cancel::No);
+        g.set_work(lightcraft_engine::work::FOCUS);
+        g.progress(2, 5);
+        g
+    };
+    let g = start(&h);
+    wait_visible(&mut h);
+    click(&mut h, &format!("activity:pause:{}", g.id()));
+    assert!(h.app.session.work_held("focus"));
+    drop(g);
+    h.step();
+    assert!(has(&h, "activity:held:focus"), "still there, though nothing runs");
+    let held = h.request("ui.inspect", json!({}), T)["result"]["heldWork"].clone();
+    assert_eq!((&held[0]["state"], &held[0]["done"], &held[0]["total"]), (&json!("paused"), &json!(2), &json!(5)), "{held}");
+    click(&mut h, "activity:resume:focus");
+    assert!(!h.app.session.work_held("focus") && !has(&h, "activity:held:focus"));
+    let g = start(&h);
+    wait_visible(&mut h);
+    click(&mut h, &format!("activity:cancel:{}", g.id()));
+    drop(g);
+    h.step();
+    assert!(h.app.session.work_held("focus") && !has(&h, "activity:held:focus"), "stopped: out of the way");
 }
 
 #[test]
@@ -116,6 +145,7 @@ fn count_text_by_unit() {
         age_ms: 600,
         photo: None,
         failed: Vec::new(),
+        work: None,
     };
     assert_eq!(count_text(&t), "3 of 25");
     (t.done, t.total, t.unit) = (12 * 1_048_576, 340 * 1_048_576, Unit::Bytes);
@@ -221,7 +251,7 @@ fn cancelling_task_does_not_block_quit() {
     let mut h = demo();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
     h.app.session.activity.cancel(g.id()).unwrap();
-    let _f = h.app.session.activity.start("faces", "Finding faces", Cancel::No);
+    let _f = h.app.session.activity.start("faces", "Finding people", Cancel::No);
     assert!(crate::panels::notices::may_close(&mut h.app));
 }
 

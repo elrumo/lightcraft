@@ -515,6 +515,10 @@ fn enable(s: &mut Session, p: &Value) -> Result<Value> {
     }
     st.enabled = on;
     write_settings(&dir, &st)?;
+    if on {
+        // (switched on by the person: a scan they had stopped starts)
+        s.work_asked_for(crate::work::PEOPLE);
+    }
     // the background scan notices at once, not within the second it trusts its last look
     #[cfg(not(target_arch = "wasm32"))]
     {

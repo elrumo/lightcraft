@@ -358,7 +358,8 @@ impl Session {
         let want = settings.mode(mode);
         // the whole view's build follows its own row (Culling, or Library also while editing): its
         // switch and its "which photos"; the Editing row's scope is for the photos kept ready ahead
-        let wanted = want.previews && want.scope != Scope::OnScreen;
+        // (nor while the person has it paused or stopped)
+        let wanted = want.previews && want.scope != Scope::OnScreen && !self.work_held(crate::work::PREVIEWS);
         // the running build: re-aimed at the user, stopped when switched off
         if let Some(b) = self.prep.build.clone() {
             if b.running() {
@@ -449,6 +450,11 @@ impl Session {
     /// own. Saved at once.
     pub fn set_prep_settings(&mut self, settings: PrepSettings, library: bool) -> crate::Result<()> {
         let settings = settings.sanitized();
+        let builds = |p: &PrepSettings| [p.culling, p.library].iter().any(|m| m.previews && m.scope != Scope::OnScreen);
+        if builds(&settings) && !builds(&self.prep.settings()) {
+            // (switched on by the person: a build they had stopped may start)
+            self.work_asked_for(crate::work::PREVIEWS);
+        }
         if library {
             let previous = self.prep.library;
             self.prep.library = Some(settings);
