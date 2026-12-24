@@ -66,7 +66,7 @@ impl DeblurInput {
         let mut whole = s.clone();
         whole.crop = Default::default();
         whole.expand_fill = None;
-        let whole = crate::upright::resolve(src, info, &crate::profiles::effective(&whole)).into_owned();
+        let whole = crate::upright::resolve(src, info, &crate::profiles::effective(&whole, info)).into_owned();
         let frame = crate::frame_for(src, info, &whole, false);
         let (w, h) = (frame.ow as usize, frame.oh as usize);
         let to_px = Affine::scale(frame.ow, frame.oh);
