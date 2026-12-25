@@ -18,7 +18,7 @@
 //! tests everything; a `Cargo.lock` changed only in the working tree does not (in a checkout that
 //! several sessions share it is most often another's, or cargo's rewrite after a manifest change,
 //! which already counts for its package). `--only PKG[,PKG]` tests just the named packages, whatever
-//! else changed. The full `ci` (GitHub's CI on every PR) stays the merge gate.
+//! else changed. The full `ci` stays the merge gate.
 
 use std::collections::BTreeSet;
 use std::path::Path;

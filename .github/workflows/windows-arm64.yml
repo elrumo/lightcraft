@@ -5,17 +5,10 @@
 # on GitHub Actions' native windows-11-arm runner.
 name: Windows ARM64
 
-# Nightly on main and on pushes to `release` (dependency and runner-image drift shows up within a
-# day, and always before a release ships), and on PRs that change the Windows packaging itself.
+# By hand, and on pushes to `release` (maintainer decision, 2026-12-25: pull requests and the clock start nothing here).
 on:
-  schedule:
-    - cron: "3 5 * * *"
   push:
     branches: [release]
-  pull_request:
-    paths:
-      - .github/workflows/windows-arm64.yml
-      - packaging/windows/**
   workflow_dispatch:
 
 concurrency:

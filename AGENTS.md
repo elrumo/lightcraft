@@ -229,9 +229,9 @@ of it.
 - **Resolution independence:** settings use normalized image coordinates and relative radii; previews and exports must match.
 - **Time goes through `chrono`** (workspace dependency). Never hand-roll UTC/calendar conversion (days-to-date algorithms, leap-year math); a crate owns only its output format string. The one exception is range extension: past the years chrono can represent, shift the date by whole 400-year Gregorian cycles (146,097 days, after which the calendar repeats), let chrono compute the month and day, and add the cycles back to the year (splitting seconds into hours, minutes and seconds is plain arithmetic).
 - **Quality gates** before every commit: `cargo xtask ci --quick` (fmt, clippy -D warnings, the changed packages'
-  tests, layers, assets, roots, and heif / parity / wasm / ios when touched). The `ios` step is a type-check for `aarch64-apple-ios` (`rustup target add aarch64-apple-ios`); see `docs/ios.md`. GitHub runs the full `cargo xtask ci` on every PR
-  (`.github/workflows/ci.yml`); run the full one locally before merging branches (below) or when `--quick` can't see
-  the risk. One `ci` runs at a time per machine; others wait their turn (`xtask/src/ci_lock.rs`). In a checkout other
+  tests, layers, assets, roots, and heif / parity / wasm / ios when touched). The `ios` step is a type-check for `aarch64-apple-ios` (`rustup target add aarch64-apple-ios`); see `docs/ios.md`. GitHub checks nothing
+  by itself (maintainer decision, 2026-12-25; its workflows start by hand): run the full `cargo xtask ci` locally before merging
+  branches (below) or when `--quick` can't see the risk. One `ci` runs at a time per machine; others wait their turn (`xtask/src/ci_lock.rs`). In a checkout other
   sessions edit at the same time, `ci --quick --only <package>[,…]` runs fmt, clippy and the tests of your packages alone
   (their dirty files don't widen it; nor does a `Cargo.lock` changed only in the working tree, even without `--only`).
 - **Commits:** one task id per commit (`M2.3: local Laplacian highlights/shadows`). Only green states. End messages with the attribution line required by the environment.
@@ -364,7 +364,7 @@ evaluates it (`.github/workflows/nix.yml`), so the build may lag behind the work
 ## CI workflows
 - Workflows in `.github/workflows/` call the shared workflows in [`storytold/craft-common-actions`](https://github.com/storytold/craft-common-actions) at `@main`, with their inputs and secrets. No other jobs: if no shared workflow does what's needed, it doesn't go here.
 - Don't add or change CI in a feature or fix PR. If the existing workflows can't build or test a change, link an existing craft-common-actions issue or PR, or open a new issue, or a PR only for a small fix that is safe for every app and does not increase CI time.
-- `ci.yml` is the Linux gate, on every pull request. `ci-windows.yml` adds a Windows leg (clippy and tests of the crates with `cfg(windows)` code) when a pull request changes the paths it lists; add the `full-ci` label to run it on any other pull request. When you add `cfg(windows)` code in a new file, add the file to its `paths` in a CI PR.
+- In this fork the checks start by hand only (maintainer decision, 2026-12-25); don't start one, give it a trigger or wait for it. What releases still starts by itself: `release.yml`, `freebsd.yml` and `windows-arm64.yml` on pushes to `release`, `server.yml` on `server-v*` tags. `ci.yml` is the Linux gate, `ci-windows.yml` its Windows leg (clippy and tests of the crates with `cfg(windows)` code). When you add `cfg(windows)` code in a new file, add the file to its `paths` in a CI PR.
 - Some workflow files here still run their own jobs. Don't add to them. Moving a job into craft-common-actions is its own task, never part of another PR, and the job stays here until a shared workflow runs it.
 
 ## Shared libraries
