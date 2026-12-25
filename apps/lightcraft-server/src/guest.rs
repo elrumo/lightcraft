@@ -297,7 +297,7 @@ pub fn upload(st: &State, req: &mut Request, token: &str, user: &str, link: &Lin
     };
     for (hash, dest) in previews {
         if dest.is_file() {
-            st.folders.queue(&blobs, user, hash, dest);
+            st.folders.queue(st, user, hash, dest);
         }
     }
     // (an imports folder takes the new files)
@@ -325,6 +325,7 @@ fn describe(f: &Received, bytes: &[u8], now: &str, who: &str) -> Result<Photo, S
     p.as_shot_wb = info.as_shot_wb;
     p.content_hash = Some(f.hash.clone());
     p.embedded_lens = info.embedded_lens.map(Box::new);
+    p.converted_from = info.converted_from.map(Box::new);
     p.preview_only = info.preview_only;
     // the look a desktop import with the default settings gives (a raw's colour noise reduction), then the crop the file asks for by
     // itself (an Olympus body's aspect-ratio setting): both part of the import look, as on a desktop

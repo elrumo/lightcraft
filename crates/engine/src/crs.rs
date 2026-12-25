@@ -53,7 +53,7 @@ impl Target {
     }
     /// The target for a photo in the catalog.
     pub fn for_photo(p: &lightcraft_catalog::Photo) -> Target {
-        Target::for_file(p.kind, &p.format, p.preview_only.is_some(), &p.meta.camera)
+        Target::for_file(p.kind, p.camera_format(), p.preview_only.is_some(), &p.meta.camera)
     }
 }
 

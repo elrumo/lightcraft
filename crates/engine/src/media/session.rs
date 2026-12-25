@@ -872,14 +872,15 @@ impl crate::Session {
         // is binned while it is decoded, so a 4096 px export of a 48 MP photo never holds 48 MP of floats).
         if let (Some(p), SourceRef::File { max_edge, .. }) = (self.catalog.photo(id), &mut job.source) {
             let long = max_w.max(max_h);
-            let edge = if p.format.eq_ignore_ascii_case("DNG") {
+            let dng = p.camera_format().eq_ignore_ascii_case("DNG");
+            let edge = if dng {
                 export_source_edge(p, long)
             } else {
                 // a Bayer raw too big to demosaic whole on this device is binned like a preview (`export_binned_edge`)
                 export_binned_edge(self, p, long, max_w.saturating_mul(max_h))
             };
             // (only a read of the whole sensor is narrowed: a preview's keeps the edge its level gave it)
-            if let Some(edge) = edge.filter(|_| p.format.eq_ignore_ascii_case("DNG") || *max_edge == usize::MAX) {
+            if let Some(edge) = edge.filter(|_| dng || *max_edge == usize::MAX) {
                 *max_edge = edge;
             }
         }
@@ -1198,7 +1199,7 @@ pub(crate) fn export_source_pixels(p: &Photo, out_long: usize) -> usize {
         let decode = px.saturating_mul(if p.format.eq_ignore_ascii_case("JPEG") { 3 } else { 15 }) / 56;
         return fitted.max(decode).min(px);
     }
-    if !p.format.eq_ignore_ascii_case("DNG") {
+    if !p.camera_format().eq_ignore_ascii_case("DNG") {
         return px;
     }
     match export_source_edge(p, out_long) {
@@ -1216,7 +1217,7 @@ pub(crate) fn export_source_pixels(p: &Photo, out_long: usize) -> usize {
 fn mosaic_raw(p: &Photo) -> bool {
     ["ARW", "NEF", "NRW", "RW2", "RWL", "CR3", "CR2", "PEF", "SRW", "ORF", "ORI", "ERF", "MRW", "RAF"]
         .iter()
-        .any(|f| p.format.eq_ignore_ascii_case(f))
+        .any(|f| p.camera_format().eq_ignore_ascii_case(f))
 }
 
 /// The long edge the source of an export `out_long` pixels long (of `out_px` pixels) is read at, for a mosaic raw. Up to a
@@ -1245,7 +1246,7 @@ pub(crate) fn export_binned_edge(session: &crate::Session, p: &Photo, out_long: 
 pub(crate) fn export_binned_need(p: &Photo, edge: usize, out_px: usize) -> usize {
     let (w, h) = (p.width.max(1) as usize, p.height.max(1) as usize);
     let keep = edge.saturating_mul(9) / 10;
-    let blocks: &[usize] = if p.format.eq_ignore_ascii_case("RAF") { &[8, 6, 4, 3] } else { &[8, 6, 4, 2] };
+    let blocks: &[usize] = if p.camera_format().eq_ignore_ascii_case("RAF") { &[8, 6, 4, 3] } else { &[8, 6, 4, 2] };
     let Some(k) = blocks.iter().copied().find(|k| w.max(h) / k >= keep) else {
         return crate::memory::export_need(w.saturating_mul(h), out_px);
     };
@@ -1271,7 +1272,7 @@ fn at_camera_frame(p: &Photo) -> bool {
     defaults.crop.geometry.rect = look.crop.geometry.rect;
     // (the colour noise reduction import gave it is not a departure, as in `has_import_look`)
     defaults.detail.nr_color = look.detail.nr_color;
-    p.format.eq_ignore_ascii_case("RW2") && p.develop_is(defaults)
+    p.camera_format().eq_ignore_ascii_case("RW2") && p.develop_is(defaults)
 }
 
 /// A camera's embedded JPEG cut to the frame of the photo it belongs to (`aspect`, width over height). Some cameras show

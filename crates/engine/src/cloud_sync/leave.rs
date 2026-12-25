@@ -115,7 +115,7 @@ impl Session {
     /// are. Originals the server refused aren't counted.
     pub(super) fn unsent_originals(&self, st: &SyncState, now: Instant) -> usize {
         let later = now + Duration::from_secs(3600);
-        self.plan_blobs(st, later).iter().filter(|j| matches!(j, Job::Head { .. } | Job::Proxies { .. })).count()
+        self.plan_blobs(st, later).0.iter().filter(|j| matches!(j, Job::Head { .. } | Job::Proxies { .. })).count()
     }
 
     /// Is there nothing left to send? Called at the end of [`Session::sync_tasks`] while signing out; it also keeps

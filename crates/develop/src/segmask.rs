@@ -753,6 +753,7 @@ mod tests {
                 op: crate::MaskOp::Add,
                 invert: false,
                 shape: crate::MaskShape::Prompt { text: "x".into(), seg: None, detail: vec![SegMask::from_logits(4, &[1.0; 16]); 50], edge: 0.0 },
+                depth: None,
             }],
             ..Default::default()
         });

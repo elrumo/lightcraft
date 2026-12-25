@@ -284,7 +284,7 @@ pub(crate) fn starting_colour_tags(raw: &mut RawImage, bytes: &[u8]) -> Option<C
     dng_colour(&raw.color, &white, &t, look.as_ref())
 }
 
-/// Give a raw about to be written as a DNG of its own (Export as DNG, Convert / Copy as DNG) the colour it opens
+/// Give a raw about to be written as a DNG of its own (Export as DNG, Convert to DNG; an import's: `super::kept`) the colour it opens
 /// with, when the file has no colour matrices (issue #1745: a Z 9 NEF's DNG had no `ColorMatrix1`, and other raw
 /// converters refused it). The lens corrections stay in the DNG; only the fit sees the raw without them, as when
 /// the photo opens. A raw that opens with the vignetting its camera corrected in its JPEG ([`jpeg_vignetting`])
@@ -312,7 +312,7 @@ pub(crate) fn with_starting_colour(raw: &mut RawImage, bytes: &[u8]) {
 
 /// A vignette centred on `raw`'s default crop (as [`jpeg_vignetting`] gives it) as a DNG `FixVignetteRadial` of its
 /// active area: the opcode's radius is the farthest active-area corner (`files::embedded_lens` reads it back).
-fn vignette_opcode(raw: &RawImage, v: &lightcraft_develop::EmbeddedVignette) -> Option<lightcraft_raw::Opcode> {
+pub(super) fn vignette_opcode(raw: &RawImage, v: &lightcraft_develop::EmbeddedVignette) -> Option<lightcraft_raw::Opcode> {
     let a = raw.active_area;
     let c = raw.crop.clipped(a.width, a.height);
     let c = if c.width == 0 || c.height == 0 { lightcraft_raw::Rect::new(0, 0, a.width, a.height) } else { c };

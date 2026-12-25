@@ -375,7 +375,7 @@ fn api(st: &State, req: &mut Request, method: &Method, path: &str, q: &str) -> R
         (Method::Delete, ["index", "faces"]) => crate::vision::face_delete(st, &who.user),
         (Method::Post, ["index", "sensitive"]) => crate::sensitive::upload(st, req, &l, &who.user),
         // the colours of the photos are the server's own to make (no model): a user can have them made again
-        (Method::Delete, ["index", "colors"]) => match st.vision.colors.reset(&st.data, &who.user) {
+        (Method::Delete, ["index", "colors"]) => match st.vision.colors.reset(&st.data, &st.ledger, &who.user) {
             Ok(_) => {
                 st.vision.wake();
                 json(200, &serde_json::json!({}))
@@ -389,7 +389,7 @@ fn api(st: &State, req: &mut Request, method: &Method, path: &str, q: &str) -> R
                 "text" => crate::switch::Part::Text,
                 _ => crate::switch::Part::Sensitive,
             };
-            match st.vision.reset_results(&st.data, &who.user, part) {
+            match st.vision.reset_results(&st.data, &st.ledger, &who.user, part) {
                 Ok(_) => json(200, &serde_json::json!({})),
                 Err(e) => error(500, e),
             }
@@ -555,7 +555,7 @@ fn activity(st: &State, l: &Mutex<UserLib>, who: &Session) -> Resp {
         files: s.files as u64,
         eta_secs: s.eta_secs,
         last_scan: s.last_scan,
-        problems: (s.failed + s.errors.len() + s.preview_errors.len()) as u64,
+        problems: (s.failed + s.errors.len() + st.ledger.unable(&who.user, crate::ledger::Kind::Previews)) as u64,
     });
     let previews = proto::Progress { done: s.previews_done as u64, total: s.previews_total as u64, eta_secs: s.previews_eta_secs };
     let (search, text, faces) = crate::vision::progress(st, l, &who.user);
@@ -868,6 +868,7 @@ fn blob(st: &State, req: &mut Request, method: &Method, l: &Mutex<UserLib>, user
             }
             // `?previews=1` on an original: the device asks the server to build its previews
             let previews = kind == "original" && req.url().split_once('?').is_some_and(|(_, q)| query(q, "previews") == Some("1"));
+            let missing = matches!(kind, "smart" | "mini") && crate::folders::previews_missing(&dir, &hash);
             let resp = put_blob(st, req, &dir, kind, &path, if kind == "original" { Check::Hash } else { Check::Magic }, None);
             if resp.status_code().0 == 200 {
                 st.sizes.add(user, incoming);
@@ -876,15 +877,11 @@ fn blob(st: &State, req: &mut Request, method: &Method, l: &Mutex<UserLib>, user
                 // (an imports folder takes it)
                 st.writer.file_uploads(user);
             }
-            // (the mini preview goes last: the photo's previews are new now)
-            if kind == "mini"
-                && resp.status_code().0 == 200
-                && let Some(key) = lightcraft_vision::Key::from_hex(&hash)
-            {
-                st.vision.work.rebuilt(user, &key);
+            if matches!(kind, "smart" | "mini") && resp.status_code().0 == 200 {
+                st.folders.arrived(st, user, &hash, kind == "mini", missing);
             }
             if previews && resp.status_code().0 == 200 {
-                return json(200, &json!({"previews": st.folders.queue(&dir, user, hash, path).word()}));
+                return json(200, &json!({"previews": st.folders.queue(st, user, hash, path).word()}));
             }
             resp
         }
@@ -908,7 +905,7 @@ pub(crate) fn over_quota(st: &State, user: &str, incoming: u64) -> Option<Resp> 
 /// `None`: the server has no such original, so there is nothing to wait for.
 pub(crate) fn rush_preview(st: &State, l: &Mutex<UserLib>, user: &str, dir: &Path, hash: &str) -> Option<PreviewState> {
     let original = blob_path(dir, "original", hash).filter(|p| p.is_file()).or_else(|| folder_original_path(st, l, user, hash))?;
-    Some(st.folders.rush(dir, user, hash.to_string(), original))
+    Some(st.folders.rush(st, user, hash.to_string(), original))
 }
 
 /// The answer to a preview that isn't there yet: `404` as for any file the server doesn't have, and in the body, which

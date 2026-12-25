@@ -375,7 +375,7 @@ pub fn launch_path_until(
 /// probed now is checked against, so a file the library had before HB-532 keeps its old hash. `prefer_old`: new files
 /// get the old hash too ([`Session::new_files_get_old_hash`]).
 pub fn known_hashes(c: &lightcraft_catalog::Catalog, prefer_old: bool, keep: impl Fn(u64) -> bool) -> lightcraft_preview::KnownHashes {
-    let photos = c.photos().filter(|p| keep(p.file_size)).filter_map(|p| Some((p.file_size, p.content_hash.as_deref()?)));
+    let photos = c.photos().flat_map(|p| p.content_hashes()).filter(|(size, _)| keep(*size));
     lightcraft_preview::KnownHashes::new(photos, prefer_old)
 }
 
@@ -601,6 +601,7 @@ mod format_tests {
         let list = |k: &str| -> Vec<String> { r[k].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect() };
         assert_eq!(list("extensions"), EXTENSIONS);
         assert_eq!(list("raw"), RAW_EXTENSIONS);
+        assert!(r["convert"]["photos"].as_array().is_some_and(|a| a.contains(&serde_json::json!("jxl"))), "{r}");
         assert!(list("raw").iter().all(|e| list("extensions").contains(e)));
     }
 }
@@ -731,6 +732,7 @@ mod prepared_tests {
             sidecar: None,
             sidecar_file: None,
             placed: None,
+            made: Default::default(),
         };
         let mut prepared = Prepared {
             scanned: 2,

@@ -669,7 +669,7 @@
   "Find Similar Photos": "Tìm ảnh tương tự",
   "Find photos added to or missing from this folder on disk, and XMP sidecars changed by other apps": "Tìm ảnh được thêm hoặc thiếu trong thư mục trên đĩa, và sidecar XMP bị ứng dụng khác sửa",
   "Find tools and commands…": "Tìm công cụ và lệnh…",
-  "Finding faces": "Đang tìm khuôn mặt",
+  "Finding people": "Đang tìm người",
   "Find…": "Tìm…",
   "First": "Đầu tiên",
   "First commit": "Commit đầu tiên",
@@ -2807,5 +2807,11 @@
   "Silver Retained": "Giữ bạc",
   "Faded Reel": "Cuộn phim phai màu",
   "Film Effects": "Hiệu ứng phim",
-  "Film for Clips": "Phim cho clip"
+  "Film for Clips": "Phim cho clip",
+  "Pause": "Tạm dừng",
+  "Resume": "Tiếp tục",
+  "Paused": "Đã tạm dừng",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Máy chủ của bạn tìm người trong ảnh, nên máy tính này không tự tìm.",
+  "Look on this computer instead": "Tìm trên máy tính này",
+  "Leave it to the server": "Để máy chủ làm"
 }

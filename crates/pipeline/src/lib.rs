@@ -34,6 +34,7 @@ pub mod crystal;
 pub mod cull;
 pub mod curve;
 pub mod deblur;
+pub mod depth_follow;
 pub mod dust;
 pub mod expand;
 pub mod film;

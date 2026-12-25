@@ -27,6 +27,7 @@ fn preset_like() -> DevelopSettings {
             op: MaskOp::Add,
             invert: false,
             shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.5) },
+            depth: None,
         }],
         adjust: lightcraft_develop::LocalAdjustments { exposure: -0.6, ..Default::default() },
         ..Default::default()

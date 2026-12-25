@@ -262,10 +262,14 @@ and 25 looked at for faces per user, then the next user, so a big library being 
 line with a dot says what it is on now and when it last finished a photo (green while it works, orange when a turn has
 gone ten minutes without finishing one, or nothing was done for half an hour although photos are ready). Each user's bar
 says the time left at the pace of the last ten minutes (`perMinute`, counting the time spent on the other indexes and
-users), how many photos wait for their previews (`waiting`), how many couldn't be done (`failed`: tried again after a
-restart) and the last problem. A photo the model can't take is set aside on its own: it no longer fails its whole batch
-on every pass, which used to stop describing for good. `ready` is the photos left that have previews and weren't set
-aside; the time left is worked out from it. A native (non-Rust) frontend shows the same, from `host.admin.search` (the
+users), how many photos wait for their previews (`waiting`), how many couldn't be done (`failed`) and the last problem. A
+photo the model can't take is set aside on its own, with the reason: it is tried three times, further apart each time and
+after the photos that haven't failed, then listed until someone tries it again or skips it. When every photo of a run fails
+the model is taken to be broken, no photo is blamed, and it is tried again a few minutes later. The counts are over the
+photos of the library that aren't deleted, each content once (`apps/lightcraft-server/src/counts.rs`): `left` and `ready` are
+the ones that can be done now, and photos that wait for a preview, an original this server doesn't have, or a device are
+never "left". `GET /api/admin/work` says all of it for every kind of work, with the lists and the controls ([sync.md](sync.md),
+the route table). A native (non-Rust) frontend shows the same, from `host.admin.search` (the
 host works out what the numbers mean, `crates/apphost/src/host/admin/search.rs`, [engine-host.md](engine-host.md)),
 and sets each index's Pause and daily window as the web page does (`PUT search/schedule/<part>`, the times shown and
 picked in the admin's own time, sent in UTC).
@@ -295,14 +299,15 @@ shows only when its models are installed on that device). Then:
 2. it **fetches only their previews** (`GET /api/blobs/smart|mini/<hash>`) into a private scratch folder, renders each
    unedited, processes it in memory, and **deletes the preview** at once (the folder goes when the helper stops);
 3. it **sends the results** through the routes devices already use (`POST /api/index/embeddings|text|faces|sensitive`:
-   checked whole, only photos of that user's library are kept), **releases** the photos (`POST /api/work/release`; one
-   it can't process is marked failed so it isn't offered again) and takes the next batch. Nothing of the library stays
+   checked whole, only photos of that user's library are kept), **releases** the photos (`POST /api/work/release`, all of
+   them, also when the batch broke off; only a photo that is at fault itself is marked `failed`, with the `reason`, not one
+   whose preview the server didn't send or a model that doesn't work on this device) and takes the next batch. Nothing of the library stays
    on the device and it needs no copy of it. Editing never moves: it is always on the device.
 
 While a part is moved, the server's worker **skips it for that user** (`GET/PUT /api/work/settings`, kept in
 `<data>/users/<name>/offload.json`; a device adds and removes only its own parts), so a part with no device online
 waits instead of loading the NAS. Admin switches still rule: a part the admin turned off, or faces for a user who
-isn't allowed them, is refused (`refused` in the claim's answer), and so is a part the admin **paused** (or limited to hours): Pause on the admin page holds back the devices too. `vision.helperOnce {part}` takes a part up only until a claim comes back empty, then gives it back to the server by itself (Settings ▸ Sync ▸ Server Work ▸ Build Missing Previews Once; `once` in `vision.helper`). A device can pause its own part (`vision.setHelperPaused`, kept with the library: the part stays its, nothing is claimed) from Settings ▸ AI Models ▸ Server Work. What devices send counts in the admin page's pace and last-done time, and a user's row says a device does that part (`work.<part>.device.seenSecs`, `deviceSecs`). The helper is one thread, a row in the activity
+isn't allowed them, is refused (`refused` in the claim's answer), and so is a part the admin **paused** (or limited to hours): Pause on the admin page holds back the devices too. `vision.helperOnce {part}` takes a part up only until a claim comes back empty, then gives it back to the server by itself (Settings ▸ Sync ▸ Server Work ▸ Build Missing Previews Once; `once` in `vision.helper`). A device can pause its own part (`vision.setHelperPaused`, or `activity.pause` on its row; kept with the library: the part stays its, nothing is claimed) from Settings ▸ AI Models ▸ Server Work, and `activity.stop` on its row gives the part back to the server. What devices send counts in the admin page's pace and last-done time, and a user's row says a device does that part (`work.<part>.device.seenSecs`, `deviceSecs`). The helper is one thread, a row in the activity
 stack, started again after a sign-in or a failure, and ends on sign-out. `lightbites-server` needs no model for a part
 that is moved.
 
@@ -315,7 +320,7 @@ doesn't.
 
 ```text
 POST /api/work/claim      {parts: {search|text|faces|sensitive: engine}, max?} → {items: [{part, key, kind, photo}], refused, takenBack, ttl}
-POST /api/work/release    {items: [{part, key, failed?}]}
+POST /api/work/release    {items: [{part, key, failed?, reason?}]}
 GET  /api/work/settings   {moved: [part], takenBack: [part], helperSeen: seconds | null}
 PUT  /api/work/settings   {moved: [part]} | {add?: [part], remove?: [part], chosen?: bool}
 POST /api/index/sensitive scores a device computed (checked whole, like the others)

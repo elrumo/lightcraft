@@ -1903,7 +1903,7 @@
   "Reading Lightroom catalog": "Lettura del catalogo Lightroom",
   "Merging": "Unione",
   "Downloading model": "Download del modello",
-  "Finding faces": "Ricerca dei volti",
+  "Finding people": "Ricerca delle persone",
   "Synchronizing folder": "Sincronizzazione della cartella",
   "Looking for changes": "Ricerca delle modifiche",
   "This is a Lightroom catalog, not a LightCraft library. Import it into a LightCraft library instead?": "Questo è un catalogo di Lightroom, non una libreria di LightCraft. Vuoi importarlo in una libreria di LightCraft?",
@@ -2746,5 +2746,11 @@
   "Silver Retained": "Argento trattenuto",
   "Faded Reel": "Bobina sbiadita",
   "Film Effects": "Effetti pellicola",
-  "Film for Clips": "Pellicola per i clip"
+  "Film for Clips": "Pellicola per i clip",
+  "Pause": "Pausa",
+  "Resume": "Riprendi",
+  "Paused": "In pausa",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "È il tuo server a trovare le persone nelle foto, quindi questo computer non le cerca.",
+  "Look on this computer instead": "Cerca invece su questo computer",
+  "Leave it to the server": "Lascialo fare al server"
 }

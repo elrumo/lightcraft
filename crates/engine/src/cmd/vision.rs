@@ -67,6 +67,8 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |s, p| {
                 let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
+                // (asking for it is asking for it to run, however it was held)
+                s.work_asked_for(crate::work::INDEX);
                 s.vision_index(ids_param(p), wait).map_err(|e| bad("vision.index", e))
             }
         ),

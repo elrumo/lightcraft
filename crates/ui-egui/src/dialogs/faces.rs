@@ -255,6 +255,11 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         hint(ui, t, "Choose a model below (Use) to start.");
     } else if on && app.caches.faces_active {
         scan_progress(app, ui, t);
+    } else if on {
+        held_scan(app, ui, t);
+    }
+    if on && usable {
+        place_choice(app, ui, t);
     }
     let all: Vec<Value> = list["models"].as_array().cloned().unwrap_or_default();
     let downloads =
@@ -288,6 +293,39 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if let Some(d) = all.iter().find(|m| m["role"] == "detector") {
         ui.add_space(4.0);
         hint(ui, t, &format!("Faces are found by {} ({}, included).", d["name"].as_str().unwrap_or("the detector"), mb(d["sizeBytes"].as_u64())));
+    }
+}
+
+/// The scan was paused or stopped (from the activity stack): said here, with Resume.
+fn held_scan(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    use lightcraft_engine::work::{HeldState, PEOPLE};
+    let Some(held) = app.session.held_work().into_iter().find(|h| h.work == PEOPLE && h.state != HeldState::Server) else { return };
+    ui.horizontal(|ui| {
+        let said = if held.state == HeldState::Paused { "Paused" } else { "Stopped" };
+        ui.label(RichText::new(crate::i18n::tr(said)).color(t.text_dim));
+        let r = ui.button(crate::i18n::tr("Resume"));
+        register(ui, "faces:resume", r.rect);
+        if r.clicked() {
+            let _ = app.run("activity.resume", json!({"work": PEOPLE}));
+        }
+    });
+}
+
+/// With a sync server that finds the people, one of the two looks for them: which, and the other instead.
+fn place_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let Ok(place) = app.session.execute("faces.place", &json!({})) else { return };
+    let here = place["place"] == "device";
+    if place["signedIn"] != true || (here && place["serverFinds"] != true) {
+        return;
+    }
+    if !here {
+        hint(ui, t, "Your server finds the people in your photos, so this computer doesn't look for them itself.");
+    }
+    let (words, other) = if here { ("Leave it to the server", "server") } else { ("Look on this computer instead", "device") };
+    let r = ui.button(crate::i18n::tr(words));
+    register(ui, format!("faces:place:{other}"), r.rect);
+    if r.clicked() {
+        let _ = app.run("faces.setPlace", json!({"place": other}));
     }
 }
 

@@ -1634,7 +1634,7 @@
   "Reading Lightroom catalog": "Чтение каталога Lightroom",
   "Merging": "Слияние",
   "Downloading model": "Загрузка модели",
-  "Finding faces": "Поиск лиц",
+  "Finding people": "Поиск людей",
   "Quit Anyway": "Всё равно выйти",
   "Synchronizing folder": "Синхронизация папки",
   "Looking for changes": "Поиск изменений",
@@ -2915,5 +2915,11 @@
   "Silver Retained": "Сохранённое серебро",
   "Faded Reel": "Выцветшая плёнка",
   "Film Effects": "Эффекты плёнки",
-  "Film for Clips": "Плёнка для клипов"
+  "Film for Clips": "Плёнка для клипов",
+  "Pause": "Приостановить",
+  "Resume": "Возобновить",
+  "Paused": "Приостановлено",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Людей на ваших фото ищет сервер, поэтому этот компьютер сам их не ищет.",
+  "Look on this computer instead": "Искать на этом компьютере",
+  "Leave it to the server": "Оставить это серверу"
 }

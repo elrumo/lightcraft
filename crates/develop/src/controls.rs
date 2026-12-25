@@ -298,10 +298,57 @@ const COLOR_REFINE: ControlSpec = shape("refine", "Refine", 0.0, 100.0, 50.0, Tr
 const EDGE: ControlSpec = shape("edge", "Edge", -100.0, 100.0, 0.0, Track::Centered);
 /// A radial gradient's Feather: 0 is a hard edge at its outline, 100 fades from its centre.
 const FEATHER: ControlSpec = shape("feather", "Feather", 0.0, 100.0, 50.0, Track::Plain);
+/// A radial gradient's Roundness: 100 is the ellipse, 0 the rectangle around it.
+const ROUNDNESS: ControlSpec = shape("roundness", "Roundness", 0.0, 100.0, 100.0, Track::Plain);
 
-/// A mask part's own controls, with their values: a luminance range's bounds (percent) and
-/// smoothness, a colour range's refine, an AI selection's edge (−100 harder … 100 softer). Other
-/// shapes have none. Every UI shows these (`mask.shapeControls`).
+/// A drawn part that follows the photo's depth: how far in front of and behind its own depth it applies.
+const DEPTH_REACH: ControlSpec = shape("depth_reach", "Depth Reach", 0.0, 100.0, 30.0, Track::Plain);
+/// … how much its shape bends over the surface.
+const DEPTH_WRAP: ControlSpec = shape("depth_wrap", "Follow Surface", 0.0, 100.0, 40.0, Track::Plain);
+/// … how much less what is turned away from the light takes.
+const DEPTH_SHADING: ControlSpec = shape("depth_shading", "Shading", 0.0, 100.0, 75.0, Track::Plain);
+/// … and where that light comes from (degrees clockwise from the top).
+const DEPTH_ANGLE: ControlSpec = shape("depth_angle", "Light Angle", -180.0, 180.0, -60.0, Track::Centered);
+
+/// Everything a mask part has a slider for: its shape's ([`shape_controls`]) and, when it follows the photo's depth
+/// ([`crate::DepthFollow`]), those of that. Every UI shows these (`mask.shapeControls`).
+pub fn component_controls(c: &crate::MaskComponent) -> Vec<(ControlSpec, f64)> {
+    let mut out = shape_controls(&c.shape);
+    if let Some(d) = c.depth.filter(|_| crate::depth_follow::can_follow(&c.shape)) {
+        // (back to what a new part of this shape gets)
+        let new = crate::DepthFollow::for_new(&c.shape);
+        let at = |spec: ControlSpec, default: f64| ControlSpec { default, ..spec };
+        out.extend([
+            (at(DEPTH_REACH, new.reach), d.reach),
+            (at(DEPTH_WRAP, new.wrap), d.wrap),
+            (at(DEPTH_SHADING, new.shading), d.shading),
+            (at(DEPTH_ANGLE, new.angle), d.angle),
+        ]);
+    }
+    out
+}
+
+/// Sets the part's control `id` ([`component_controls`]) to `v`, clamped; `false` when it has no such control or `v` isn't
+/// a number.
+pub fn set_component_control(c: &mut crate::MaskComponent, id: &str, v: f64) -> bool {
+    if let Some(shape) = set_shape_control(&c.shape, id, v) {
+        c.shape = shape;
+        return true;
+    }
+    let Some(d) = c.depth.as_mut().filter(|_| v.is_finite() && crate::depth_follow::can_follow(&c.shape)) else { return false };
+    match id {
+        "depth_reach" => d.reach = v.clamp(0.0, 100.0),
+        "depth_wrap" => d.wrap = v.clamp(0.0, 100.0),
+        "depth_shading" => d.shading = v.clamp(0.0, 100.0),
+        "depth_angle" => d.angle = v.clamp(-180.0, 180.0),
+        _ => return false,
+    }
+    true
+}
+
+/// A mask part's shape's own controls, with their values: a luminance range's bounds (percent) and
+/// smoothness, a colour range's refine, a radial's feather and roundness, an AI selection's edge (−100 harder … 100 softer). Other
+/// shapes have none.
 pub fn shape_controls(shape: &MaskShape) -> Vec<(ControlSpec, f64)> {
     match shape {
         MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
@@ -312,7 +359,7 @@ pub fn shape_controls(shape: &MaskShape) -> Vec<(ControlSpec, f64)> {
         }
         MaskShape::ColorRange { refine, .. } => vec![(COLOR_REFINE, *refine)],
         MaskShape::Object { edge, .. } | MaskShape::Prompt { edge, .. } => vec![(EDGE, *edge)],
-        MaskShape::Radial { feather, .. } => vec![(FEATHER, *feather)],
+        MaskShape::Radial { feather, roundness, .. } => vec![(FEATHER, *feather), (ROUNDNESS, *roundness)],
         _ => Vec::new(),
     }
 }
@@ -337,6 +384,7 @@ pub fn set_shape_control(shape: &MaskShape, id: &str, v: f64) -> Option<MaskShap
         (MaskShape::ColorRange { refine, .. }, "refine") => *refine = v.clamp(0.0, 100.0),
         (MaskShape::Object { edge, .. } | MaskShape::Prompt { edge, .. }, "edge") => *edge = v.clamp(-100.0, 100.0),
         (MaskShape::Radial { feather, .. }, "feather") => *feather = v.clamp(0.0, 100.0),
+        (MaskShape::Radial { roundness, .. }, "roundness") => *roundness = v.clamp(0.0, 100.0),
         _ => return None,
     }
     Some(s)
@@ -1321,6 +1369,20 @@ mod tests {
         assert_eq!(feather, 0.5);
         let bad = MaskShape::DepthRange { lo: f64::NAN, hi: f64::NAN, feather: f64::NAN };
         assert!(set_shape_control(&bad, "lo", 50.0).is_some() && set_shape_control(&bad, "hi", 50.0).is_some());
+    }
+
+    /// A radial's Roundness (HB-1028) beside its Feather; what is stored at 100 is what was stored before there was one.
+    #[test]
+    fn a_radials_roundness_is_a_control_and_not_written_at_a_hundred() {
+        let old = serde_json::json!({"kind": "radial", "center": {"x": 0.5, "y": 0.5}, "rx": 0.2, "ry": 0.1, "angle": 0.0, "feather": 50.0, "invert": false});
+        let r: MaskShape = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(shape_controls(&r).iter().map(|(s, v)| (s.id, *v)).collect::<Vec<_>>(), [("feather", 50.0), ("roundness", 100.0)]);
+        assert_eq!(serde_json::to_value(&r).unwrap(), old);
+        let square = set_shape_control(&r, "roundness", -20.0).unwrap();
+        assert_eq!(serde_json::to_value(&square).unwrap()["roundness"], 0.0);
+        assert_eq!(serde_json::from_value::<MaskShape>(serde_json::to_value(&square).unwrap()).unwrap(), square);
+        assert_eq!(set_shape_control(&square, "roundness", 400.0), Some(r));
+        assert!(set_shape_control(&MaskShape::Sky, "roundness", 10.0).is_none());
     }
 
     /// The Kelvin temperature's track follows Lightroom's (positions measured in Lightroom Classic against

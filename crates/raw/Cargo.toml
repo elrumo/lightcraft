@@ -16,6 +16,7 @@ lightcraft-raster = { workspace = true }
 lightcraft-color = { workspace = true }
 lightcraft-geom = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
 rayon = { workspace = true }

@@ -413,13 +413,13 @@ pub(crate) fn sharing_proxies<T>(f: impl FnOnce() -> T) -> T {
 
 /// What a raw's colour fits gave at its decode ([`decode_fits`]).
 pub(super) struct Fits {
-    xy: Xy,
-    t: CameraTransform,
-    look: Option<CameraLook>,
-    matched: Option<CameraMatch>,
-    lens: Option<lightcraft_develop::EmbeddedLens>,
+    pub(super) xy: Xy,
+    pub(super) t: CameraTransform,
+    pub(super) look: Option<CameraLook>,
+    pub(super) matched: Option<CameraMatch>,
+    pub(super) lens: Option<lightcraft_develop::EmbeddedLens>,
     /// `raw.color` after [`starting_colour`] filled in the model's measured matrices (`None`: it did not).
-    color: Option<ColorData>,
+    pub(super) color: Option<ColorData>,
 }
 
 /// Raws' [`Fits`] by file ([`fingerprint`]) and decoded size (a linear raw binned while it is decoded is smaller and
@@ -494,7 +494,8 @@ pub(crate) fn decode_fits(
     lens: Option<lightcraft_develop::EmbeddedLens>,
     colour: u64,
 ) -> (Xy, CameraTransform, Option<CameraLook>, Option<CameraMatch>, Option<lightcraft_develop::EmbeddedLens>) {
-    let key = (fingerprint(bytes), raw.width, raw.height, crate::profile_db::generation(), lens_key(lens_geometry, lens.as_ref()), colour);
+    let lens_inputs = lens_key(lens_geometry, lens.as_ref());
+    let key = (fingerprint(bytes), raw.width, raw.height, crate::profile_db::generation(), lens_inputs, colour);
     let kept = fits_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).cloned();
     let fits = match kept {
         Some(fits) => {
@@ -505,13 +506,17 @@ pub(crate) fn decode_fits(
         }
         None => {
             let had_matrix = lightcraft_raw::color::has_matrix(&raw.color);
-            let fits = sharing_proxies(|| {
-                let (xy, t, look, matched) = starting_colour(raw, bytes, lens_geometry, lens.as_ref());
-                // (a ProRAW's Camera Matching: the colour of its own processed preview)
-                let matched = matched.or_else(|| super::look_fit::preview_colour_match(raw, bytes, &t));
-                let lens = lens.or_else(|| jpeg_vignetting(raw, bytes, &t));
-                let filled = !had_matrix && lightcraft_raw::color::has_matrix(&raw.color);
-                Fits { xy, t, look, matched, lens, color: filled.then(|| raw.color.clone()) }
+            // (a DNG an import made of a camera's raw brings the raw's own)
+            let kept = if colour == 0 { super::kept::kept_fits(raw, bytes, lens_inputs) } else { None };
+            let fits = kept.unwrap_or_else(|| {
+                sharing_proxies(|| {
+                    let (xy, t, look, matched) = starting_colour(raw, bytes, lens_geometry, lens.as_ref());
+                    // (a ProRAW's Camera Matching: the colour of its own processed preview)
+                    let matched = matched.or_else(|| super::look_fit::preview_colour_match(raw, bytes, &t));
+                    let lens = lens.or_else(|| jpeg_vignetting(raw, bytes, &t));
+                    let filled = !had_matrix && lightcraft_raw::color::has_matrix(&raw.color);
+                    Fits { xy, t, look, matched, lens, color: filled.then(|| raw.color.clone()) }
+                })
             });
             let fits = std::sync::Arc::new(fits);
             fits_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, fits.clone(), 1);
