@@ -17,7 +17,7 @@ where. Its library, saved on the device, starts with the procedural demo photos.
 
 `cargo xtask ios` runs `cargo check --target aarch64-apple-ios` for every L0–L5 crate (geometry, colour, raster, TIFF,
 sysmem, raw, codecs, meta, develop, scenes, pipeline, GPU, catalog, preview, merge, engine, MCP and `ui-egui`) and the
-app (`apps/lightcraft-ios`), and is part of `cargo xtask ci`. It needs only the Rust target (`rustup target add aarch64-apple-ios`), not Xcode, so it runs on
+app (`apps/lightcraft-ios`), and is part of `cargo xtask ci`. It needs only the Rust target (`rustup target add aarch64-apple-ios`; on a CI runner the step adds it itself), not Xcode, so it runs on
 Linux. It proves the dependency tree has no desktop-only crate on the iOS path (wgpu builds with its Metal backend).
 The update check (`craft-update`) is left out for that reason: its `ring` needs Xcode's tools to build for iOS, and an
 app there can't install its own update. Help has no Check for Updates… on iOS.
