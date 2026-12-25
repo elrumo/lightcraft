@@ -5,13 +5,15 @@
 //!
 //! AI shapes (Sky, Subject, Background, People) use the segmentation [`Mattes`] the source carries
 //! (DNG semantic masks, e.g. iPhone ProRAW's) when it has a matching one, else a heuristic. Depth
-//! Range uses the depth [`Mattes`] carries (the photo's own, or Lens Blur's estimate).
+//! Range uses the depth [`Mattes`] carries (the photo's own, or Lens Blur's estimate), as do the drawn parts that follow
+//! the photo's depth ([`crate::depth_follow`]).
 
 use lightcraft_develop::{BrushStroke, LocalAdjustments, Mask, MaskOp, MaskShape, SegMask};
 use lightcraft_geom::{Affine, Orientation, Point};
 use lightcraft_raster::{Image, Plane, Rgb32f};
 use std::sync::Arc;
 
+use crate::depth_follow::{Bend, component_alpha};
 use crate::for_rows;
 use crate::geometry::Frame;
 
@@ -277,7 +279,8 @@ pub fn reads(m: &Mask) -> (bool, bool) {
             MaskShape::LuminanceRange { .. } | MaskShape::ColorRange { .. } | MaskShape::Sky => (true, true),
             MaskShape::Subject | MaskShape::Background | MaskShape::People { .. } => (true, false),
         };
-        image |= i;
+        // (a Depth Reach snaps the depth in the same way)
+        image |= i || c.follows().is_some_and(|(d, _)| d.range().is_some());
         exposure |= e;
     }
     (image, exposure)
@@ -380,7 +383,7 @@ pub fn evaluate_one(m: &Mask, frame: &Frame, w: usize, h: usize, img: &Rgb32f, l
     let mut alpha = Plane::new(w, h);
     let mut first = true;
     for comp in &m.components {
-        let mut c = shape_alpha(&comp.shape, frame, w, h, img, log_l, ev, mattes);
+        let mut c = component_alpha(comp, frame, w, h, img, log_l, ev, mattes);
         if comp.invert {
             map_rows(&mut c, |v| *v = 1.0 - *v);
         }
@@ -473,14 +476,19 @@ pub fn shift_edge(alpha: &Plane, d: f32) -> Plane {
     out.unwrap_or_else(|| alpha.clone())
 }
 
-/// Per-pixel positions in long-edge units for output pixel centres.
-fn for_each_pos(frame: &Frame, w: usize, h: usize, out: &mut Plane, f: impl Fn(Point, usize) -> f32 + Sync + Send) {
+/// Per-pixel positions in long-edge units for output pixel centres, each moved by `bend` (a shape that lies over the
+/// photo's depth).
+fn for_each_pos(frame: &Frame, w: usize, h: usize, out: &mut Plane, bend: Option<&Bend>, f: impl Fn(Point) -> f32 + Sync + Send) {
     let m = frame.out_to_mask(w, h);
     let (ow, oh, l) = (frame.ow, frame.oh, frame.ow.max(frame.oh));
     for_rows(&mut out.data, w, |y, row| {
         for (x, v) in row.iter_mut().enumerate() {
             let n = m.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
-            *v = f(Point::new(n.x * ow / l, n.y * oh / l), y * w + x);
+            let p = Point::new(n.x * ow / l, n.y * oh / l);
+            *v = f(match bend {
+                Some(b) => b.long(p, y * w + x),
+                None => p,
+            });
         }
     });
 }
@@ -488,6 +496,22 @@ fn for_each_pos(frame: &Frame, w: usize, h: usize, out: &mut Plane, f: impl Fn(P
 /// The alpha plane of one component shape. AI shapes use the source's matching `mattes`, if any.
 #[allow(clippy::too_many_arguments)]
 pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Plane {
+    bent_alpha(shape, frame, w, h, img, log_l, ev, mattes, None)
+}
+
+/// [`shape_alpha`] with a drawn shape (brush, radial, linear) read at the places `bend` says.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bent_alpha(
+    shape: &MaskShape,
+    frame: &Frame,
+    w: usize,
+    h: usize,
+    img: &Rgb32f,
+    log_l: &Plane,
+    ev: f32,
+    mattes: Option<&Mattes>,
+    bend: Option<&Bend>,
+) -> Plane {
     let fitting = mattes.map(|m| m.for_shape(shape)).unwrap_or_default();
     if !fitting.is_empty() {
         return matte_alpha(&fitting, frame, w, h);
@@ -501,26 +525,33 @@ pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &R
             let (a, b) = (to_long(*start), to_long(*end));
             let d = b - a;
             let len2 = d.dot(d).max(1e-12);
-            for_each_pos(frame, w, h, &mut out, |p, _| {
+            for_each_pos(frame, w, h, &mut out, bend, |p| {
                 let t = ((p - a).dot(d) / len2) as f32;
                 1.0 - smooth(0.0, 1.0, t)
             });
         }
-        MaskShape::Radial { center, rx, ry, angle, feather, invert } => {
+        MaskShape::Radial { center, rx, ry, angle, feather, invert, roundness } => {
             let c = to_long(*center);
             let (s, co) = (-angle.to_radians()).sin_cos();
             let f = (*feather / 100.0).clamp(0.0, 1.0) as f32;
             let (rx, ry) = (rx.max(1e-6), ry.max(1e-6));
             let inv = *invert;
-            for_each_pos(frame, w, h, &mut out, |p, _| {
+            // (none at full roundness: the ellipse)
+            let fade = lightcraft_develop::radial::RadialFade::new(*roundness, *feather);
+            for_each_pos(frame, w, h, &mut out, bend, |p| {
                 let d = p - c;
                 let (x, y) = (d.x * co - d.y * s, d.x * s + d.y * co);
-                let r = ((x / rx).powi(2) + (y / ry).powi(2)).sqrt() as f32;
-                let a = 1.0 - smooth(1.0 - f.max(0.01), 1.0, r);
+                let a = match &fade {
+                    None => {
+                        let r = ((x / rx).powi(2) + (y / ry).powi(2)).sqrt() as f32;
+                        1.0 - smooth(1.0 - f.max(0.01), 1.0, r)
+                    }
+                    Some(q) => 1.0 - smooth(q.start as f32, 1.0, q.r(x / rx, y / ry) as f32),
+                };
                 if inv { 1.0 - a } else { a }
             });
         }
-        MaskShape::Brush { strokes } => rasterize_brush(strokes, frame, w, h, img, log_l, &mut out),
+        MaskShape::Brush { strokes } => rasterize_brush(strokes, frame, w, h, img, log_l, bend, &mut out),
         MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
             let (lo, hi, lf, hf) = (*lo as f32, *hi as f32, (*lo_feather as f32).max(1e-3), (*hi_feather as f32).max(1e-3));
             zip_rows(&mut out, log_l, |v, l| {
@@ -1206,7 +1237,7 @@ pub fn guided_cross(guide: &Plane, p: &Plane, sigma: f32, eps: f32) -> Plane {
 /// The coverage (0..1) of brush `strokes` at output resolution (Lens Blur's refine brushes).
 pub(crate) fn brush_alpha(strokes: &[BrushStroke], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane) -> Plane {
     let mut out = Plane::new(w, h);
-    rasterize_brush(strokes, frame, w, h, img, log_l, &mut out);
+    rasterize_brush(strokes, frame, w, h, img, log_l, None, &mut out);
     out
 }
 
@@ -1275,6 +1306,57 @@ pub fn brush_over_budget(strokes: &[BrushStroke], frame: &Frame, w: usize, h: us
     false
 }
 
+/// The coverage of one stroke read at `at(pixel centre, index)` for each output pixel: its dabs met in their order, as
+/// [`rasterize_brush`] meets them. A place may be off the output, where dabs were painted too, so they are found through
+/// tiles over everywhere they reach rather than by the rows of the output.
+fn bent_stroke(bd: &BrushDabs, at: &(impl Fn(Point, usize) -> Point + Sync), w: usize, h: usize) -> Plane {
+    let mut out = Plane::new(w, h);
+    let boxes: Vec<(Point, (f64, f64, f32))> = bd.dabs.iter().enumerate().map(|(k, d)| (*d, bd.dab(k))).collect();
+    let bounds = boxes.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, (d, (r, ..))| {
+        [b[0].min(d.x - r), b[1].min(d.y - r), b[2].max(d.x + r), b[3].max(d.y + r)]
+    });
+    // (tiles of the largest dab's radius: a dab is in 9 at most. A stroke far longer than the photo gets larger ones, so
+    // there are never more than BENT_TILES a side)
+    let side = (bounds[2] - bounds[0]).max(bounds[3] - bounds[1]);
+    if !(side.is_finite() && side > 0.0) {
+        return out;
+    }
+    let tile = bd.reach().max(16.0).max(side / BENT_TILES);
+    let cell = |x: f64, y: f64| (((x - bounds[0]) / tile).floor(), ((y - bounds[1]) / tile).floor());
+    let (cols, rows) = (((bounds[2] - bounds[0]) / tile).floor() as usize + 1, ((bounds[3] - bounds[1]) / tile).floor() as usize + 1);
+    let mut tiles: Vec<Vec<u32>> = vec![Vec::new(); cols * rows];
+    for (k, (d, (r, ..))) in boxes.iter().enumerate() {
+        let (a, b) = (cell(d.x - r, d.y - r), cell(d.x + r, d.y + r));
+        for ty in a.1.max(0.0) as usize..=(b.1.max(0.0) as usize).min(rows - 1) {
+            for tx in a.0.max(0.0) as usize..=(b.0.max(0.0) as usize).min(cols - 1) {
+                if let Some(t) = tiles.get_mut(ty * cols + tx) {
+                    t.push(k as u32);
+                }
+            }
+        }
+    }
+    for_rows(&mut out.data, w, |y, row| {
+        for (x, v) in row.iter_mut().enumerate() {
+            let p = at(Point::new(x as f64 + 0.5, y as f64 + 0.5), y * w + x);
+            let (tx, ty) = cell(p.x, p.y);
+            if !(tx >= 0.0 && ty >= 0.0 && tx < cols as f64 && ty < rows as f64) {
+                continue;
+            }
+            let Some(list) = tiles.get(ty as usize * cols + tx as usize) else { continue };
+            for (d, (r, hard, flow)) in list.iter().filter_map(|k| boxes.get(*k as usize)) {
+                let dd = p.dist(*d);
+                if dd <= *r {
+                    *v = accumulate(*v, dab_alpha(dd, *r, *hard), *flow, bd.density);
+                }
+            }
+        }
+    });
+    out
+}
+
+/// The most tiles a side [`bent_stroke`] sorts a stroke's dabs into.
+const BENT_TILES: f64 = 512.0;
+
 /// Stamp brush strokes into `out` (max-combine; erase strokes subtract). Auto Mask strokes weight
 /// each dab by [`auto_similarity`] to the pixel under its centre and are refined with
 /// [`guided_cross`] on log luminance.
@@ -1283,10 +1365,15 @@ pub fn brush_over_budget(strokes: &[BrushStroke], frame: &Frame, w: usize, h: us
 /// after the other would, so the coverage is the same, and only the box the dabs reach is combined
 /// into `out` (a stroke is a small part of a photo; a mask of many strokes was a pass over the whole
 /// photo per stroke, and the dabs of one stroke were painted on one core).
-fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, out: &mut Plane) {
+///
+/// With `bend` a stroke is read at the places it says ([`bent_stroke`]); an Auto Mask stroke stays where it was painted
+/// (it follows the photo's own colours there).
+#[allow(clippy::too_many_arguments)]
+fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, bend: Option<&Bend>, out: &mut Plane) {
     if w == 0 || h == 0 {
         return;
     }
+    let moved = bend.map(|b| b.in_px(frame, w, h));
     // one dab budget for the whole mask, as the GPU path keeps: a stroke's own cap alone let a
     // thousand far-flung two-point strokes build and stamp a billion dabs
     let mut room = MAX_STROKE_DABS;
@@ -1297,6 +1384,11 @@ fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, w: usize, h: usize, i
         let bd = brush_dabs_within(s, frame, w, h, room);
         room = room.saturating_sub(bd.dabs.len());
         let (dens, erase, auto) = (bd.density, bd.erase, bd.auto);
+        if let Some(at) = moved.as_ref().filter(|_| !auto) {
+            let stroke = bent_stroke(&bd, at, w, h);
+            zip_rows(out, &stroke, |o, a| *o = if erase { *o * (1.0 - a) } else { o.max(a) });
+            continue;
+        }
         // each dab: its radius, hard core and flow (pen pressure applied), the colour under its centre for Auto
         // Mask, and the columns and rows it reaches
         struct Dab {

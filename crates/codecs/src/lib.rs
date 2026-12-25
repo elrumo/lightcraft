@@ -24,10 +24,13 @@ pub mod depth;
 pub mod display;
 pub mod encode;
 pub mod exif;
+mod extras;
 pub mod gainmap;
 mod heif;
 pub mod icc;
 mod jpeg;
+#[cfg(feature = "jxl")]
+mod jpeg_jxl;
 #[cfg(feature = "jxl")]
 mod jxl;
 mod jxl_encode;
@@ -47,6 +50,9 @@ pub use encode::{
     ChromaSubsampling, EncodeImage, EncodeMeta, HDR_REFERENCE_WHITE_NITS, HLG_REFERENCE_PEAK_NITS, HdrTransfer, Samples, TiffCompression,
     encode_avif, encode_avif_hdr, encode_avif_pq, encode_jpeg, encode_png, encode_png_pq, encode_psd, encode_tiff, encode_webp_lossless, hlg_signal,
 };
+#[cfg(feature = "jxl")]
+pub use extras::{Extras, exif_with_orientation, extras};
+pub use jpeg_jxl::{jpeg_to_jxl, jxl_to_jpeg};
 pub use jxl_encode::{JxlColour, JxlEffort, JxlOptions, encode_jxl};
 pub use sniff::{Format, sniff};
 pub use space::{NamedSpace, SourceSpace, SpaceOrigin, Trc};

@@ -361,12 +361,13 @@ fn compact_pages_hold_the_same_photos() {
     edit.masks.push(Mask {
         id: 1,
         components: vec![
-            MaskComponent { name: Some("sky".into()), op: MaskOp::Add, invert: false, shape: MaskShape::Sky },
+            MaskComponent { name: Some("sky".into()), op: MaskOp::Add, invert: false, shape: MaskShape::Sky, depth: None },
             MaskComponent {
                 name: None,
                 op: MaskOp::Add,
                 invert: true,
                 shape: MaskShape::Prompt { text: "the car".into(), seg: None, detail: vec![], edge: 0.0 },
+                depth: None,
             },
         ],
         ..Default::default()

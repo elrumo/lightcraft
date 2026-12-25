@@ -57,10 +57,8 @@ pub(super) fn library_hashes<'a>(library: &lightcraft_catalog::Catalog, hashes: 
         return by_hash;
     }
     for p in library.photos() {
-        if let Some(h) = &p.content_hash
-            && wanted.contains(h.as_str())
-        {
-            by_hash.insert(h.clone(), p.id);
+        for (_, h) in p.content_hashes().filter(|(_, h)| wanted.contains(h)) {
+            by_hash.insert(h.to_string(), p.id);
         }
     }
     by_hash

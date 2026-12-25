@@ -50,6 +50,7 @@ mod negative;
 mod organize;
 pub mod packs;
 mod path;
+mod people_place;
 mod prefs;
 mod preset_files;
 pub mod previews;
@@ -240,6 +241,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(face_models::specs());
         v.extend(face_detect::specs());
         v.extend(face_recognize::specs());
+        v.extend(people_place::specs());
         v.extend(focus::specs());
         v.extend(activity::specs());
         v

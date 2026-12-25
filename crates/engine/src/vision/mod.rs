@@ -31,6 +31,7 @@ use lightcraft_vision::{Classifier, Embedder, EmbeddingIndex, FaceEngine, Hit, K
 use serde_json::{Value, json};
 
 use crate::media::{RenderJob, SourceLevel, content_key};
+use crate::people_place::PeoplePlace;
 use crate::{Session, guard, memory};
 
 mod colors;
@@ -333,7 +334,12 @@ impl Drop for Busy {
 struct CatchUp {
     checked: Option<Instant>,
     started: Option<(usize, u8)>,
+    /// The ready models at the last look (`None`: not looked yet).
+    parts: Option<u8>,
 }
+
+/// The faces' bit of [`Session::vision_ready_parts`].
+const FACES_PART: u8 = 1 << 2;
 
 /// How often [`Session::vision_catch_up`] looks (it checks the models' files on disk).
 const CATCH_UP_EVERY: Duration = Duration::from_secs(5);
@@ -470,6 +476,10 @@ pub struct Vision {
     pub helper_once: Vec<String>,
     /// How much of this device that work may take (`vision.setHelperUsage`; persisted likewise).
     pub helper_usage: HelperUsage,
+    /// Where people are found, when the person chose (`faces.setPlace`; persisted likewise; [`crate::people_place`]).
+    pub(crate) people_place: Option<crate::people_place::PeoplePlace>,
+    /// What the sync server last said of finding this user's people (persisted likewise).
+    pub(crate) server_people: Option<crate::people_place::ServerPeople>,
     /// What the front end last said of the device, for the `auto` usage (`vision.setHelperConditions`; not kept).
     pub helper_conditions: HelperConditions,
     /// This device runs none of the models even if this build could (a thin client; tests of one):
@@ -492,6 +502,9 @@ pub struct Vision {
     helper_error: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     helper_retry: Option<Instant>,
+    /// The running helper was ended because what it does changed: the next one starts at once, not after a retry's wait.
+    #[cfg(not(target_arch = "wasm32"))]
+    helper_changed: bool,
     /// The possibly sensitive photos, best first, and what they were worked out from.
     sensitive_list: Option<(sensitive::ListKey, Arc<Vec<(PhotoId, f32)>>, Arc<HashSet<PhotoId>>)>,
     /// What the person decided about single photos, by content hash: `true` marked sensitive, `false` marked not
@@ -506,6 +519,10 @@ pub struct Vision {
     job_reported: bool,
     /// The activity row of a run in the background, held while it runs ([`Session::vision_poll`] ends it).
     index_task: Option<crate::activity::TaskGuard>,
+    /// The last run was over every photo, not over some or those with pixels here ([`Session::vision_resume_index`]).
+    index_all: bool,
+    /// A run is to start as soon as none is going: the paused work was resumed (`true`: over every photo).
+    resume: Option<bool>,
     /// What [`Session::vision_catch_up`] last looked at and started a run for.
     catch_up: CatchUp,
     search_seq: u64,
@@ -561,6 +578,8 @@ impl Default for Vision {
             device_hold: Arc::default(),
             use_host_reader: false,
             helper_usage: HelperUsage::Auto,
+            people_place: None,
+            server_people: None,
             helper_conditions: HelperConditions::default(),
             thin: false,
             unfit: None,
@@ -576,6 +595,8 @@ impl Default for Vision {
             helper_error: None,
             #[cfg(not(target_arch = "wasm32"))]
             helper_retry: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            helper_changed: false,
             sensitive_list: None,
             sensitive_marks: std::collections::BTreeMap::new(),
             sensitive_marks_rev: 0,
@@ -585,6 +606,8 @@ impl Default for Vision {
             job: None,
             job_reported: true,
             index_task: None,
+            index_all: false,
+            resume: None,
             catch_up: CatchUp::default(),
             search_seq: 0,
             searching: Arc::new(AtomicUsize::new(0)),
@@ -1003,6 +1026,11 @@ impl Vision {
     /// The sync server finds the faces in this user's photos (so it can list the people).
     pub fn server_faces(&self) -> bool {
         self.remote.faces_enabled()
+    }
+
+    /// Whether the sync server answered when it was last asked what it can do (`None`: not asked yet).
+    pub(crate) fn server_answers(&self) -> Option<bool> {
+        self.remote.answers()
     }
 
     /// Changes whenever the people the server listed change (a view's cache key).
@@ -1794,6 +1822,13 @@ impl Session {
     /// Embed the library's photos that aren't in the index yet (`vision.index`): all of them, or
     /// `ids`. Runs on a thread (progress by [`IndexJob`], cancel by flag) or, with `wait`, here.
     pub fn vision_index(&mut self, ids: Option<Vec<PhotoId>>, wait: bool) -> std::result::Result<Value, String> {
+        // (when the person chose the server for the people, no run of this device's looks for them)
+        let faces = self.vision.people_place != Some(PeoplePlace::Server) || self.people_place() == PeoplePlace::Device;
+        self.vision_index_parts(ids, wait, faces)
+    }
+
+    /// [`Session::vision_index`]; `faces`: also with the face finder, when it is on.
+    fn vision_index_parts(&mut self, ids: Option<Vec<PhotoId>>, wait: bool, faces: bool) -> std::result::Result<Value, String> {
         self.sync_host_models();
         if self.vision.job.as_ref().is_some_and(|j| !j.finished.load(Ordering::Relaxed)) {
             return Err("photos are already being indexed".into());
@@ -1809,7 +1844,7 @@ impl Session {
         } else {
             Err(String::new())
         };
-        let faces = if self.vision.faces {
+        let faces = if self.vision.faces && faces {
             self.vision.finder_provider().map(|(p, engine)| (p, FaceSpec { path: self.vision_faces_path(&engine), engine }))
         } else {
             Err(String::new())
@@ -1848,6 +1883,7 @@ impl Session {
             None => HashSet::new(),
         };
         let mut seen_colors: HashSet<Key> = with_colors(&shared, &color_spec, |ix| ix.keys().collect())?;
+        let all = ids.is_none();
         let want: Vec<PhotoId> = match ids {
             Some(ids) => ids,
             None => self.catalog.photos().filter(|p| p.in_library()).map(|p| p.id).collect(),
@@ -1915,6 +1951,7 @@ impl Session {
         job.failed.store(failed, Ordering::Relaxed);
         self.vision.job = Some(job.clone());
         self.vision.job_reported = wait;
+        self.vision.index_all = all;
         let plan = Plan { semantic, text, faces, sensitive, embed, read, scan, check, colors: (color_spec, color) };
         if wait || !self.vision.background || cfg!(target_arch = "wasm32") {
             run_index(&shared, plan, &job);
@@ -1927,6 +1964,7 @@ impl Session {
             self.vision.index_task = (job.total > 0).then(|| {
                 let task = self.activity.start("index", "Indexing photos", crate::activity::Cancel::Flag(job.cancel.clone()));
                 task.progress(failed as u64, job.total as u64);
+                task.set_work(crate::work::INDEX);
                 task
             });
             let j = job.clone();
@@ -2171,6 +2209,7 @@ impl Session {
             out.messages.extend(said);
         }
         out.messages.append(&mut self.vision.messages);
+        self.vision_resume_poll();
         self.vision_server_poll(&mut out);
         self.vision_open_in_background();
         self.vision_unload_if_idle();
@@ -2205,14 +2244,24 @@ impl Session {
             return false;
         }
         self.vision.catch_up.checked = Some(Instant::now());
-        let ready = self.vision_ready_parts();
+        let mut ready = self.vision_ready_parts();
+        self.vision.catch_up.parts = Some(ready);
+        // (paused or stopped by the person: `activity.resume` starts it)
+        if self.work_held(crate::work::INDEX) {
+            return false;
+        }
+        // (the server finds the people, whether or not it answers now)
+        let faces = self.people_place() == PeoplePlace::Device;
+        if !faces {
+            ready &= !FACES_PART;
+        }
         let photos = self.catalog.photos().filter(|p| p.in_library()).count();
         if ready == 0 || photos == 0 || self.vision.catch_up.started == Some((photos, ready)) {
             return false;
         }
         self.vision.catch_up.started = Some((photos, ready));
         let here: Vec<PhotoId> = self.catalog.photos().filter(|p| p.in_library() && self.synced_tier(p) != Some(0)).map(|p| p.id).collect();
-        match self.vision_index(Some(here), false) {
+        match self.vision_index_parts(Some(here), false, faces) {
             Ok(_) => {
                 // (nothing was missing: no "Indexed 0 photos" to say)
                 if self.vision.job.as_ref().is_some_and(|j| j.total == 0) {
@@ -2224,6 +2273,53 @@ impl Session {
                 log::info!("vision: no run started: {e}");
                 false
             }
+        }
+    }
+
+    /// As if the few seconds between two looks of [`Session::vision_catch_up`] had passed.
+    #[cfg(test)]
+    pub(crate) fn vision_look_again(&mut self) {
+        self.vision.catch_up.checked = None;
+    }
+
+    /// Whether this device has models ready to look at photos with, as [`Session::vision_catch_up`] last saw it (`None`: it
+    /// hasn't looked).
+    pub(crate) fn vision_has_models(&self) -> Option<bool> {
+        self.vision.catch_up.parts.map(|p| p != 0)
+    }
+
+    /// The run going ends after the photo in hand, without a message: the person paused or stopped this work
+    /// ([`Session::work_hold`]).
+    pub(crate) fn vision_hold_index(&mut self) {
+        self.vision.resume = None;
+        if let Some(job) = self.vision.job.as_ref().filter(|j| !j.finished.load(Ordering::Relaxed)) {
+            job.cancel.store(true, Ordering::Relaxed);
+            self.vision.job_reported = true;
+        }
+        self.vision.index_task = None;
+    }
+
+    /// The work held by [`Session::vision_hold_index`] goes on with the photos still missing: over the whole library when
+    /// that is what was asked for, else over those with pixels here.
+    pub(crate) fn vision_resume_index(&mut self) {
+        self.vision.resume = Some(std::mem::take(&mut self.vision.index_all));
+        self.vision_resume_poll();
+    }
+
+    /// Starts the run [`Session::vision_resume_index`] asked for once the one before it has ended.
+    fn vision_resume_poll(&mut self) {
+        let Some(all) = self.vision.resume else { return };
+        if self.vision.job.as_ref().is_some_and(|j| !j.finished.load(Ordering::Relaxed)) {
+            return;
+        }
+        self.vision.resume = None;
+        self.vision.catch_up = CatchUp { parts: self.vision.catch_up.parts, ..CatchUp::default() };
+        if all {
+            if let Err(e) = self.vision_index(None, false) {
+                log::info!("vision: not resumed: {e}");
+            }
+        } else {
+            self.vision_catch_up();
         }
     }
 

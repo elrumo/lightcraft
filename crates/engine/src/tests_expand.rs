@@ -574,9 +574,13 @@ fn a_frontends_stable_diffusion_is_offered_downloaded_and_used_first() {
     // no frontend runs models: the engine's own copy needs 4 GB, which this phone may not use
     set_runner(None);
     assert!(!s.expand_available(ExpandModel::Sd15) && !choice(&s).available);
+    // (outside Apple's systems the conversion isn't in the list until a frontend offers it)
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    assert!(!s.enhancer.status().iter().any(|m| m.id == id) && !s.models().iter().any(|m| m.id == id));
     set_runner(Some(std::sync::Arc::new(|_: &Request<'_>| Err("not run here".to_string()))));
     // (the app's `hostModels` offers it)
     s.enhancer.host_models.insert(id.into(), Vec::new());
+    assert!(s.models().iter().any(|m| m.id == id && m.available));
     assert!(s.expand_available(ExpandModel::Sd15), "the accelerator's copy needs 2 GB, not 4");
     s.set_device(phone(1));
     assert!(!s.expand_available(ExpandModel::Sd15), "1 GB is too little even for it");
@@ -594,13 +598,6 @@ fn a_frontends_stable_diffusion_is_offered_downloaded_and_used_first() {
     std::fs::create_dir_all(&dir).unwrap();
     for f in lightcraft_enhance::models::SD15_COREML.files {
         std::fs::write(dir.join(f.name), b"x").unwrap();
-    }
-    if !crate::expand::HOST_MODELS_LISTED {
-        assert!(!s.expand_ready(ExpandModel::Sd15) && s.sd15_host_dir().is_none(), "not a model of this system: its files don't count");
-        set_runner(None);
-        let _ = std::fs::remove_dir_all(&root);
-        lightcraft_testkit::skip!(System, "the Core ML conversions are models of Apple's systems only");
-        return;
     }
     assert!(s.expand_ready(ExpandModel::Sd15) && choice(&s).ready);
     assert_eq!(s.sd15_host_dir(), Some(dir.clone()));
@@ -660,13 +657,6 @@ fn a_phone_never_loads_the_engines_own_stable_diffusion() {
     let models = s.models();
     let find = |id: &str| models.iter().find(|m| m.id == id).unwrap();
     assert!(!find(ExpandModel::Sd15.id()).available, "the engine's copy isn't offered");
-    if !crate::expand::HOST_MODELS_LISTED {
-        assert!(!models.iter().any(|m| m.id == host_id), "not a model of this system");
-        set_runner(None);
-        let _ = std::fs::remove_dir_all(&root);
-        lightcraft_testkit::skip!(System, "the Core ML conversions are models of Apple's systems only");
-        return;
-    }
     assert!(find(host_id).available, "the frontend's is");
     // once the frontend's copy is downloaded, that one is used
     let dir = root.join(host_id);

@@ -3,8 +3,9 @@
 //!
 //! - `host.admin.signIn {server, user, password}` — `POST /api/admin/login`; keeps the server, the
 //!   admin's token and the user in memory (never on disk). Answers `{user, server}`.
-//! - `host.admin.call {method, path: [segment…], body?, server?}` — any other admin route, the path
-//!   after `/api/admin/` given as segments (percent-encoded here: the frontend never builds a URL).
+//! - `host.admin.call {method, path: [segment…], query?: {name: value}, body?, server?}` — any other admin
+//!   route, the path after `/api/admin/` given as segments and what goes after its `?` as text and numbers
+//!   (percent-encoded here: the frontend never builds a URL).
 //!   Answers the server's JSON (`{}` when it sends none). Without a session only `state` and `setup`
 //!   work, against `server`.
 //! - `host.admin.search` — `GET /api/admin/search` with `progress` added: what its numbers mean for the
@@ -183,8 +184,8 @@ pub(super) fn plan(id: u64, method: &str, p: &Value, login: Option<&Login>) -> R
                 Some("DELETE") => "DELETE",
                 _ => return Err(bad(method, "`method` is GET, POST, PUT or DELETE")),
             };
-            let path = segments(method, p)?;
-            let first = path.split('/').next().unwrap_or_default().to_string();
+            let first = segments(method, p)?.split('/').next().unwrap_or_default().to_string();
+            let path = segments(method, p)? + &query(method, p)?;
             let body = match p.get("body") {
                 None | Some(Value::Null) => Body::Empty,
                 Some(b) => Body::Json(b.to_string()),
@@ -234,6 +235,27 @@ fn segments(method: &str, p: &Value) -> Result<String, ErrorBody> {
         return Err(bad(method, "`path` has an empty or dotted segment"));
     }
     Ok(segments.iter().map(|s| encode(s)).collect::<Vec<_>>().join("/"))
+}
+
+/// A call's `query` as the end of its URL (nothing when there is none); a `null` value is left out.
+fn query(method: &str, p: &Value) -> Result<String, ErrorBody> {
+    let fields = match p.get("query") {
+        None | Some(Value::Null) => return Ok(String::new()),
+        Some(Value::Object(fields)) => fields,
+        Some(_) => return Err(bad(method, "`query` is an object")),
+    };
+    let mut out = String::new();
+    for (name, value) in fields {
+        let value = match value {
+            Value::Null => continue,
+            Value::String(s) if s.len() <= 256 => encode(s),
+            Value::Number(n) => encode(&n.to_string()),
+            _ => return Err(bad(method, "`query` holds text and numbers")),
+        };
+        out.push(if out.is_empty() { '?' } else { '&' });
+        out.push_str(&format!("{}={value}", encode(name)));
+    }
+    Ok(out)
 }
 
 /// The answer to a request, and what it does to the session.
@@ -392,6 +414,19 @@ mod tests {
         assert_eq!(kind, Kind::Call { signed_in: true });
         assert_eq!(url_and_token(&task), ("http://nas:8080/api/admin/users/ann/folders/My%20Photos%2F2", "tok"));
         assert!(matches!(task, Task::Http { method: "PUT", body: Body::Json(ref b), .. } if b == r#"{"writable":true}"#));
+    }
+
+    // A page of a list: what goes after the `?` is encoded too, and can't add a field of its own
+    #[test]
+    fn a_query_is_encoded() {
+        let p =
+            json!({"method": "GET", "path": ["work", "previews", "failed"], "query": {"limit": 50, "offset": 100, "user": "ann&limit=9", "x": null}});
+        let (_, task) = sent(plan(7, "host.admin.call", &p, Some(&login())));
+        assert_eq!(url_and_token(&task).0, "http://nas:8080/api/admin/work/previews/failed?limit=50&offset=100&user=ann%26limit%3D9");
+        for bad in [json!([1]), json!({"a": {}}), json!({"a": "x".repeat(300)})] {
+            let p = json!({"method": "GET", "path": ["work"], "query": bad});
+            assert_eq!(plan(7, "host.admin.call", &p, Some(&login())).err().map(|e| e.code), Some("badParams".into()));
+        }
     }
 
     // The Limits page saves with `PUT limits`: `null` (automatic) stays in the body, so the server clears that limit

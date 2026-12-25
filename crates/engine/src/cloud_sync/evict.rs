@@ -20,10 +20,10 @@ use crate::Session;
 const LEAVE: u64 = 90;
 
 /// A downloaded original: `<originals>/<hash>/<name>`.
-struct Held {
+pub(super) struct Held {
     key: String,
     dir: PathBuf,
-    bytes: u64,
+    pub(super) bytes: u64,
     /// When it was last opened or downloaded.
     used: SystemTime,
 }
@@ -39,18 +39,23 @@ fn held(dir: &Path) -> Vec<Held> {
             if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) || !e.path().is_dir() {
                 return None;
             }
-            let (mut bytes, mut used) = (0u64, SystemTime::UNIX_EPOCH);
-            for f in std::fs::read_dir(e.path()).ok()?.flatten() {
-                let m = f.metadata().ok()?;
-                if !m.is_file() || f.file_name().to_string_lossy().ends_with(".part") {
-                    continue;
-                }
-                bytes = bytes.saturating_add(m.len());
-                used = used.max(m.modified().unwrap_or(SystemTime::UNIX_EPOCH));
-            }
-            (bytes > 0).then_some(Held { key, dir: e.path(), bytes, used })
+            held_in(&key, e.path())
         })
         .collect()
+}
+
+/// The downloaded original in `dir`, the folder of the content hash `key`, when it has one that is whole.
+pub(super) fn held_in(key: &str, dir: PathBuf) -> Option<Held> {
+    let (mut bytes, mut used) = (0u64, SystemTime::UNIX_EPOCH);
+    for f in std::fs::read_dir(&dir).ok()?.flatten() {
+        let m = f.metadata().ok()?;
+        if !m.is_file() || f.file_name().to_string_lossy().ends_with(".part") {
+            continue;
+        }
+        bytes = bytes.saturating_add(m.len());
+        used = used.max(m.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+    }
+    (bytes > 0).then(|| Held { key: key.to_string(), dir, bytes, used })
 }
 
 impl Session {
@@ -120,36 +125,10 @@ impl Session {
             if pinned.contains(&h.key) || !st.uploaded.contains(&h.key) || downloading {
                 continue;
             }
-            // the photos that point into this folder go back to being the server's
-            let back: Vec<(Op, String)> = self
-                .catalog
-                .photos()
-                .filter(|p| blob_key(p).as_deref() == Some(h.key.as_str()))
-                .filter_map(|p| match &p.source {
-                    Source::File { path } if Path::new(path).starts_with(&h.dir) => Some((
-                        Op::Relink { id: p.id, file_name: p.file_name.clone(), source: Source::File { path: content_path(p)? }, format: None },
-                        path.clone(),
-                    )),
-                    _ => None,
-                })
-                .collect();
-            if let Err(e) = std::fs::remove_dir_all(&h.dir) {
-                log::warn!("sync: can't remove the original {}: {e}", h.dir.display());
+            if !self.remove_original(st, &h) {
                 continue;
             }
             total = total.saturating_sub(h.bytes);
-            for (op, old) in back {
-                let id = match &op {
-                    Op::Relink { id, .. } => *id,
-                    _ => continue,
-                };
-                if self.catalog.apply(op.clone()).is_ok() {
-                    self.pending_log.push(op);
-                }
-                self.media.availability.forget(&old);
-                self.media.forget(id);
-            }
-            st.want_originals.remove(&h.key);
             gone += 1;
         }
         if gone > 0 {
@@ -157,5 +136,41 @@ impl Session {
             st.planned = None;
         }
         gone
+    }
+
+    /// Delete the downloaded original `h` (the server has it: the caller has made sure) and give the photos that point at
+    /// it back to the server. `false`: it could not be deleted and nothing changed.
+    pub(super) fn remove_original(&mut self, st: &mut SyncState, h: &Held) -> bool {
+        // the photos that point into this folder go back to being the server's
+        let back: Vec<(Op, String)> = self
+            .catalog
+            .photos()
+            .filter(|p| blob_key(p).as_deref() == Some(h.key.as_str()))
+            .filter_map(|p| match &p.source {
+                Source::File { path } if Path::new(path).starts_with(&h.dir) => Some((
+                    Op::Relink { id: p.id, file_name: p.file_name.clone(), source: Source::File { path: content_path(p)? }, format: None },
+                    path.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        if let Err(e) = std::fs::remove_dir_all(&h.dir) {
+            log::warn!("sync: can't remove the original {}: {e}", h.dir.display());
+            return false;
+        }
+        for (op, old) in back {
+            let id = match &op {
+                Op::Relink { id, .. } => *id,
+                _ => continue,
+            };
+            if self.catalog.apply(op.clone()).is_ok() {
+                self.pending_log.push(op);
+            }
+            st.sizes.remove(&old);
+            self.media.availability.forget(&old);
+            self.media.forget(id);
+        }
+        st.want_originals.remove(&h.key);
+        true
     }
 }

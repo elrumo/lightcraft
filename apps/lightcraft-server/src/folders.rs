@@ -43,6 +43,9 @@ use serde::{Deserialize, Serialize};
 use crate::State;
 use crate::accounts::{self, LibraryFolder};
 use crate::api::UserLib;
+use crate::counts::{Lens, Place};
+use crate::ledger::{Kind, Standing};
+use crate::switch::Pace;
 
 /// The index of a user's library folders, in their folder.
 pub const INDEX: &str = "folders.json";
@@ -68,6 +71,8 @@ const FILES_MAX: usize = 5_000_000;
 /// Files read before their changes go to the library.
 const BATCH: usize = 100;
 const BATCH_TIME: Duration = Duration::from_secs(10);
+/// How often the scanner's thread looks for something to do.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// How often the index is saved during a long scan.
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 /// Folders never descended into: NAS bookkeeping and recycle bins (and every hidden one).
@@ -257,6 +262,8 @@ pub struct Status {
     pub previews_paused: bool,
     /// The batch being built replaces previews that are there ([`Scanner::rebuild_all`]), not only the missing ones.
     pub previews_rebuilding: bool,
+    /// The photos are looked through for missing previews, or will be next ([`Scanner::sweep`]).
+    pub previews_sweeping: bool,
     pub previews_have: Option<usize>,
     pub previews_photos: Option<usize>,
     /// The last batch of previews that finished since the server started: how many, and when (unix seconds).
@@ -264,7 +271,7 @@ pub struct Status {
     pub previews_last_at: Option<u64>,
     /// The photo files being built right now (their paths).
     pub previews_building: Vec<String>,
-    /// The ones that couldn't be built.
+    /// The first few that couldn't be built (all of them, a page at a time: `GET /api/admin/work/previews/failed`).
     pub preview_errors: Vec<String>,
     /// When the last scan ended (unix seconds).
     pub last_scan: Option<u64>,
@@ -275,6 +282,19 @@ pub struct Status {
     #[serde(skip)]
     read_started: Option<Instant>,
 }
+
+/// `user`'s scan and previews ([`Scanner::status`]), with how many photos have their previews and which couldn't get any.
+pub(crate) fn status_of(st: &State, user: &str) -> Status {
+    let mut s = st.folders.status(user);
+    let t = crate::counts::tally(st, user, Kind::Previews);
+    (s.previews_have, s.previews_photos) = t.map(|t| (t.done, t.total())).unzip();
+    let failed = st.ledger.entries(user, Kind::Previews).into_iter().filter(|(_, e)| !e.skipped);
+    s.preview_errors = failed.take(ERRORS_LISTED).map(|(_, e)| format!("{}: {}", e.name, e.reason)).collect();
+    s
+}
+
+/// Previews that couldn't be built, named in [`Status::preview_errors`] at most.
+const ERRORS_LISTED: usize = 20;
 
 /// Seconds left at the rate so far, once there's enough to tell (a few items and a few seconds).
 fn eta(started: Instant, done: usize, total: usize) -> Option<u64> {
@@ -382,6 +402,7 @@ fn describe_info(file: &Found, hash: &str, info: lightcraft_engine::media::Probe
     p.as_shot_wb = info.as_shot_wb;
     p.content_hash = Some(hash.to_string());
     p.embedded_lens = info.embedded_lens.map(Box::new);
+    p.converted_from = info.converted_from.map(Box::new);
     p.preview_only = info.preview_only;
     p.server_path = Some(file.key.clone());
     // the look a desktop import with the default settings gives (a raw's colour noise reduction), then the crop the file asks for by
@@ -943,36 +964,27 @@ pub fn scan(
     Ok(s)
 }
 
-/// Every photo file of the library folders that is a photo in the library: its content hash and where it is
-/// (what has previews, or should).
-/// The previews of all of `lib`'s photos that can be built here: its library folders' files ([`preview_jobs`]), then the
-/// originals devices uploaded that no folder holds (kept in the user's photo files). Not clips: a device's upload has its
-/// poster.
+/// The previews of all of `lib`'s photos that can be built here: the content hash of each photo and where its original is, in a
+/// library folder or among the originals devices uploaded. Not of uploaded clips: the device made their poster.
 fn all_jobs(lib: &Mutex<UserLib>) -> Vec<(String, PathBuf)> {
-    let (mut jobs, uploads) = {
+    let (photos, blobs) = {
         let l = lock(lib);
-        let jobs = preview_jobs(&l);
-        let mut seen: HashSet<String> = jobs.iter().map(|j| j.0.clone()).collect();
-        let blobs = l.dir.join("blobs");
-        let uploads: Vec<(String, PathBuf)> = l
-            .core
-            .catalog()
-            .photos()
-            .filter(|p| p.in_library() && p.kind != MediaKind::Video)
-            .filter_map(|p| p.content_hash.clone())
-            .filter(|h| seen.insert(h.clone()))
-            .filter_map(|h| Some((crate::api::blob_path(&blobs, "original", &h)?, h)))
-            .map(|(path, h)| (h, path))
-            .collect();
-        (jobs, uploads)
+        (crate::vision::hashed(&l), l.dir.join("blobs"))
     };
-    // (looked for with the library let go: one file each)
-    jobs.extend(uploads.into_iter().filter(|(_, path)| path.is_file()));
-    jobs
+    // (looked for with the library let go: a file or two each)
+    photos
+        .into_iter()
+        .filter_map(|(_, p)| {
+            let hash = p.content_hash.clone()?;
+            let file = crate::counts::original(lib, &blobs, &hash)?;
+            (p.kind != MediaKind::Video || !file.starts_with(&blobs)).then_some((hash, file))
+        })
+        .collect()
 }
 
+/// The photo files of the library folders that are photos in the library: each one's content hash and where it is.
 fn preview_jobs(l: &UserLib) -> Vec<(String, PathBuf)> {
-    let in_library: HashSet<u64> = l.core.catalog().photos().map(|p| p.id.0).collect();
+    let in_library: HashSet<u64> = l.core.catalog().photos().filter(|p| p.in_library()).map(|p| p.id.0).collect();
     l.index
         .files
         .iter()
@@ -980,6 +992,18 @@ fn preview_jobs(l: &UserLib) -> Vec<(String, PathBuf)> {
         .filter(|(_, e)| e.photo.is_some_and(|id| in_library.contains(&id)))
         .filter_map(|(k, e)| Some((e.hash.clone(), l.index.path_of(k)?)))
         .collect()
+}
+
+/// What a preview is of, to say so and to build it: the photo's file name, and whether it is a clip.
+fn about(st: &State, user: &str, hash: &str, file: &Path) -> (String, bool) {
+    let blobs = accounts::user_dir(&st.data, user).join("blobs");
+    if !file.starts_with(&blobs) {
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        return (name, lightcraft_engine::files::is_video_file(file));
+    }
+    // (an uploaded original is kept by its content: the library knows the rest)
+    let photo = crate::api::lib(st, user).ok().and_then(|l| lock(&l).catalog().photos().find(|p| p.content_hash.as_deref() == Some(hash)).cloned());
+    photo.map_or_else(|| (hash.to_string(), false), |p| (p.file_name.clone(), p.kind == MediaKind::Video))
 }
 
 /// Build a photo file's smart and mini previews into the user's photo files (`blobs`), unless
@@ -991,6 +1015,10 @@ pub fn build_previews(blobs: &Path, hash: &str, file: &Path) -> Result<bool, Str
 /// [`build_previews`]; with `replace`, though they're there. The old ones stay until the new ones are written
 /// (each file is replaced whole), so a file that can't be read now costs a photo nothing.
 pub fn build_previews_as(blobs: &Path, hash: &str, file: &Path, replace: bool) -> Result<bool, String> {
+    build(blobs, hash, file, replace, lightcraft_engine::files::is_video_file(file))
+}
+
+fn build(blobs: &Path, hash: &str, file: &Path, replace: bool, clip: bool) -> Result<bool, String> {
     let (Some(smart), Some(mini)) = (crate::api::blob_path(blobs, "smart", hash), crate::api::blob_path(blobs, "mini", hash)) else {
         return Err(format!("not a content hash: {hash}"));
     };
@@ -999,6 +1027,16 @@ pub fn build_previews_as(blobs: &Path, hash: &str, file: &Path, replace: bool) -
     }
     for dir in [&smart, &mini].into_iter().filter_map(|p| p.parent()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    if clip {
+        // (never read whole, and an uploaded one has no ending to tell it by)
+        let (big, small) = lightcraft_engine::guard::catch("building a clip's previews", || {
+            lightcraft_engine::smart::encode_pair_video(&file.to_string_lossy(), lightcraft_engine::cloud_sync::MINI_EDGE)
+        })??;
+        for (path, bytes) in [(&smart, big), (&mini, small)] {
+            lightcraft_engine::catalog::safe_file::write_atomic(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        return Ok(true);
     }
     let (f, s, m) = (file.to_string_lossy().to_string(), smart.to_string_lossy().to_string(), mini.to_string_lossy().to_string());
     // a huge file (a scan, a PSB) is read whole and decoded: one at a time
@@ -1032,7 +1070,7 @@ pub(crate) enum PreviewState {
     Built,
     /// They will be.
     Queued,
-    /// They couldn't be built (and aren't tried again until the server restarts).
+    /// They couldn't be built (or an admin had the photo skipped): nothing builds them now.
     Failed,
 }
 
@@ -1175,6 +1213,16 @@ impl Jobs {
     }
 }
 
+/// A rebuild that was asked for, as kept in [`REBUILD`].
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default)]
+struct Kept {
+    /// When (unix seconds).
+    since: u64,
+    /// The previews it is about (not known until they are queued, nor in a file an older server wrote).
+    total: Option<usize>,
+}
+
 /// Scans and preview building in the background, for every user with library folders.
 pub struct Scanner {
     /// Scan every user's folders this often (`None`: only at start and on demand).
@@ -1194,13 +1242,14 @@ pub struct Scanner {
     rebuild_wanted: Mutex<BTreeSet<String>>,
     /// Users whose next scan reads every file ([`Scanner::request_full`]).
     full: Mutex<BTreeSet<String>>,
-    /// Per user, how many photos have previews and how many there are, as last counted (and the batch's `done` then); the users being counted.
-    coverage: Arc<Mutex<HashMap<String, (Instant, usize, usize, usize)>>>,
-    counting: Arc<Mutex<HashSet<String>>>,
+    /// Users whose photos are looked through for missing previews soon ([`Scanner::sweep`]).
+    sweeps: Mutex<BTreeSet<String>>,
+    /// Per user whose previews are all being built again, how many that is.
+    rebuilds: Mutex<HashMap<String, usize>>,
+    /// How fast previews are built, here and by devices.
+    pub(crate) pace: Pace,
     /// Per user, the last batch that finished: how many previews, and when (unix seconds).
     last_batch: Mutex<HashMap<String, (usize, u64)>>,
-    /// Previews that couldn't be built (user, hash): not tried again until the server restarts.
-    failed: Mutex<HashMap<(String, String), String>>,
     pub(crate) stop: AtomicBool,
 }
 
@@ -1219,9 +1268,9 @@ impl Scanner {
             all_wanted: Mutex::new(BTreeSet::new()),
             rebuild_wanted: Mutex::new(BTreeSet::new()),
             full: Mutex::new(BTreeSet::new()),
-            coverage: Arc::new(Mutex::new(HashMap::new())),
-            counting: Arc::new(Mutex::new(HashSet::new())),
-            failed: Mutex::new(HashMap::new()),
+            sweeps: Mutex::new(BTreeSet::new()),
+            rebuilds: Mutex::new(HashMap::new()),
+            pace: Pace::default(),
             stop: AtomicBool::new(false),
         }
     }
@@ -1243,98 +1292,188 @@ impl Scanner {
         self.jobs_wake.notify_all();
     }
 
-    /// Stop (or go on) taking previews to build; the ones being built finish. Until the server restarts.
+    /// Stop (or go on) taking previews to build; the ones being built finish. (The setting is kept by [`crate::switch`].)
     pub fn pause(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
         self.jobs_wake.notify_all();
     }
 
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
     /// Queue every preview of this user's photos that is missing, soon, and try the ones that failed again.
-    pub fn generate_all(&self, user: &str) {
-        lock(&self.failed).retain(|(u, _), _| u != user);
+    pub(crate) fn generate_all(&self, st: &State, user: &str) {
+        st.ledger.retry(user, Kind::Previews, None);
         lock(&self.all_wanted).insert(user.to_string());
         self.wake.notify_all();
     }
 
+    /// The scanner's thread looks for something to do now.
+    pub(crate) fn wake_scanner(&self) {
+        self.wake.notify_all();
+        self.jobs_wake.notify_all();
+    }
+
+    /// The previews `user` had left to their devices are this server's again: those that were to be built again too.
+    pub(crate) fn take_over(&self, st: &State, user: &str) {
+        if let Ok(lib) = crate::api::lib(st, user) {
+            let blobs = accounts::user_dir(&st.data, user).join("blobs");
+            for key in st.vision.work.take_rebuilds(user) {
+                let hash = key.to_hex();
+                if let Some(file) = crate::counts::original(&lib, &blobs, &hash) {
+                    self.queue_rebuild(user, hash, file);
+                }
+            }
+        }
+        lock(&self.all_wanted).insert(user.to_string());
+        self.wake.notify_all();
+    }
+
+    /// Look through this user's photos for missing previews soon.
+    pub(crate) fn sweep(&self, user: &str) {
+        lock(&self.sweeps).insert(user.to_string());
+        self.wake.notify_all();
+    }
+
+    /// Queue the previews `user`'s photos miss and can have; `grace`: not of originals that arrived this recently (the device
+    /// that sent one sends the previews it made after it).
+    fn queue_missing(&self, st: &State, user: &str, grace: Option<Duration>) {
+        let Ok(lib) = crate::api::lib(st, user) else { return };
+        let photos = crate::vision::hashed(&lock(&lib));
+        let lens = match Lens::new(st, user, Kind::Previews, &lib) {
+            Ok(l) => l.for_worker(),
+            Err(e) => {
+                log::warn!("{user}'s previews: {e}");
+                return;
+            }
+        };
+        let blobs = accounts::user_dir(&st.data, user).join("blobs");
+        let new = |file: &Path| {
+            let age = std::fs::metadata(file).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok());
+            file.starts_with(&blobs) && grace.is_some_and(|g| age.is_none_or(|a| a < g))
+        };
+        for (key, photo) in photos {
+            if self.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Place::Left { file, .. } = lens.place(&key, &photo)
+                && !new(&file)
+                && let Some(hash) = photo.content_hash.clone()
+            {
+                self.queue(st, user, hash, file);
+            }
+        }
+    }
+
+    /// Queue the previews that failed and are to be tried again now.
+    fn queue_due(&self, st: &State, user: &str) {
+        let now = accounts::now();
+        let due: Vec<_> = st.ledger.entries(user, Kind::Previews).into_iter().filter(|(_, e)| e.standing(now) == Standing::Due).collect();
+        if due.is_empty() {
+            return;
+        }
+        let Ok(lib) = crate::api::lib(st, user) else { return };
+        let blobs = accounts::user_dir(&st.data, user).join("blobs");
+        for (key, e) in due {
+            let hash = key.to_hex();
+            // (one whose original isn't here waits for it, on the list)
+            let Some(file) = crate::counts::original(&lib, &blobs, &hash) else { continue };
+            if previews_missing(&blobs, &hash) {
+                self.queue(st, user, hash, file);
+            } else if e.again {
+                self.queue_rebuild(user, hash, file);
+            } else {
+                st.ledger.forget(user, Kind::Previews, &key);
+            }
+        }
+    }
+
     /// Queue every preview of this user's photos, the ones there too, soon. A preview is replaced when its new one
     /// is built (never before), so a photo whose file can't be read any more keeps the preview it has. Kept in their
-    /// folder (`data`) until it is done, so a restart goes on with it.
-    pub fn rebuild_all(&self, data: &Path, user: &str) {
-        let since = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        if let Err(e) = accounts::write_private_json(&accounts::user_dir(data, user).join(REBUILD), &serde_json::json!({"since": since})) {
-            log::warn!("{user}'s previews: a restart won't go on with building them again ({e})");
-        }
-        lock(&self.failed).retain(|(u, _), _| u != user);
+    /// folder until it is done, so a restart goes on with it.
+    pub(crate) fn rebuild_all(&self, st: &State, user: &str) {
+        self.keep_rebuild(&st.data, user, accounts::now(), None);
+        st.ledger.start_over(user, Kind::Previews);
         lock(&self.rebuild_wanted).insert(user.to_string());
         self.wake.notify_all();
     }
 
-    /// Queue `user`'s previews to be built again ([`Scanner::rebuild_all`]); with `older_than` (a restart going on with one),
-    /// only those that are older or missing.
-    fn queue_rebuilds(&self, st: &State, user: &str, older_than: Option<std::time::SystemTime>) {
-        let Ok(lib) = crate::api::lib(st, user) else { return };
-        let blobs = accounts::user_dir(&st.data, user).join("blobs");
-        let built = |hash: &str| crate::api::blob_path(&blobs, "mini", hash).and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
-        for (hash, file) in all_jobs(&lib) {
-            if older_than.is_none_or(|t| built(&hash).is_none_or(|at| at < t)) {
-                self.queue_rebuild(user, hash, file);
-            }
+    fn keep_rebuild(&self, data: &Path, user: &str, since: u64, total: Option<usize>) {
+        let kept = serde_json::json!({"since": since, "total": total});
+        if let Err(e) = accounts::write_private_json(&accounts::user_dir(data, user).join(REBUILD), &kept) {
+            log::warn!("{user}'s previews: a restart won't go on with building them again ({e})");
         }
     }
 
-    /// The users whose previews are being built again ([`REBUILD`]), and since when.
-    fn rebuilds_kept(data: &Path) -> Vec<(String, std::time::SystemTime)> {
+    /// Queue `user`'s previews to be built again ([`Scanner::rebuild_all`]); with `kept` (a restart going on with one),
+    /// only those that are older or missing.
+    fn queue_rebuilds(&self, st: &State, user: &str, kept: Option<&Kept>) {
+        let Ok(lib) = crate::api::lib(st, user) else { return };
+        let blobs = accounts::user_dir(&st.data, user).join("blobs");
+        let built = |hash: &str| crate::api::blob_path(&blobs, "mini", hash).and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+        let failed = st.ledger.standings(user, Kind::Previews);
+        let jobs = all_jobs(&lib);
+        let total = kept.and_then(|k| k.total).unwrap_or(jobs.len());
+        let since = kept.map_or_else(accounts::now, |k| k.since);
+        self.keep_rebuild(&st.data, user, since, Some(total));
+        let older_than = kept.map(|k| UNIX_EPOCH + Duration::from_secs(k.since));
+        let to_do = jobs.into_iter().filter(|(hash, _)| {
+            let blocked = lightcraft_vision::Key::from_hex(hash).and_then(|k| failed.get(&k)).is_some_and(|s| s.blocks());
+            !blocked && older_than.is_none_or(|t| built(hash).is_none_or(|at| at < t))
+        });
+        let to_do: Vec<(String, PathBuf)> = to_do.collect();
+        // (all at once: what isn't queued yet would count as built, [`Scanner::again`])
+        let mut j = lock(&self.jobs);
+        lock(&self.rebuilds).insert(user.to_string(), total);
+        for (hash, file) in to_do {
+            self.push_rebuild(&mut j, user, hash, file);
+        }
+    }
+
+    /// The users whose previews are being built again ([`REBUILD`]).
+    fn rebuilds_kept(data: &Path) -> Vec<(String, Kept)> {
         let names: Vec<String> = accounts::read_users(data).map(|f| f.users.into_keys().collect()).unwrap_or_default();
-        names
-            .into_iter()
-            .filter_map(|u| {
-                let v: serde_json::Value = serde_json::from_slice(&std::fs::read(accounts::user_dir(data, &u).join(REBUILD)).ok()?).ok()?;
-                Some((u, UNIX_EPOCH + Duration::from_secs(v["since"].as_u64()?)))
-            })
-            .collect()
+        let read = |u: &str| -> Option<Kept> { serde_json::from_slice(&std::fs::read(accounts::user_dir(data, u).join(REBUILD)).ok()?).ok() };
+        names.into_iter().filter_map(|u| read(&u).map(|k| (u, k))).collect()
+    }
+
+    /// How many of `user`'s photos wait for their previews to be built again, here or by a device.
+    fn rebuilds_left(&self, st: &State, user: &str) -> usize {
+        let here = lock(&self.jobs).forced.iter().filter(|(u, _)| u == user).count();
+        here + st.vision.work.rebuilds_waiting(user)
+    }
+
+    /// Building all of `user`'s previews again: how many are done, and of how many (`None`: that isn't going on).
+    pub(crate) fn again(&self, st: &State, user: &str) -> Option<(usize, usize)> {
+        let total = *lock(&self.rebuilds).get(user)?;
+        let left = self.rebuilds_left(st, user);
+        (left > 0).then(|| (total.saturating_sub(left), total.max(left)))
+    }
+
+    /// Have `photo`'s previews built again: what is there can't be read.
+    pub(crate) fn mend(&self, st: &State, user: &str, photo: &Photo) {
+        let Some(hash) = photo.content_hash.clone() else { return };
+        let Ok(lib) = crate::api::lib(st, user) else { return };
+        if let Some(file) = crate::counts::original(&lib, &accounts::user_dir(&st.data, user).join("blobs"), &hash) {
+            log::info!("{user}: the previews of {} can't be read: built again", photo.file_name);
+            self.queue_rebuild(user, hash, file);
+        }
     }
 
     /// Forget a finished rebuild ([`REBUILD`]): nothing of `user`'s waits to be queued, built here or by a device.
     fn end_rebuild(&self, st: &State, user: &str) {
-        let waiting = lock(&self.rebuild_wanted).contains(user)
-            || lock(&self.jobs).forced.iter().any(|(u, _)| u == user)
-            || st.vision.work.rebuilds_waiting(user) > 0;
-        if !waiting {
+        if !lock(&self.rebuild_wanted).contains(user) && self.rebuilds_left(st, user) == 0 {
             let _ = std::fs::remove_file(accounts::user_dir(&st.data, user).join(REBUILD));
+            lock(&self.rebuilds).remove(user);
             st.vision.work.rebuilds_over(user);
         }
-    }
-
-    /// How many of this user's photos have their previews, and how many photos there are, as counted a few seconds ago
-    /// (a count runs in the background: `None` until the first is done).
-    pub(crate) fn coverage(&self, st: &State, user: &str) -> Option<(usize, usize)> {
-        // (what the batch built since the count is added: the count itself takes a while)
-        let built_now = lock(&self.runs).get(user).map_or(0, |r| r.1);
-        let cached =
-            lock(&self.coverage).get(user).map(|&(at, have, total, base)| (at.elapsed(), (have + built_now.saturating_sub(base)).min(total), total));
-        if cached.is_none_or(|(age, ..)| age >= Duration::from_secs(5)) && lock(&self.counting).insert(user.to_string()) {
-            let hashes: Option<Vec<String>> = crate::api::lib(st, user).ok().map(|l| preview_jobs(&lock(&l)).into_iter().map(|j| j.0).collect());
-            let base = built_now;
-            let (cov, counting, name) = (self.coverage.clone(), self.counting.clone(), user.to_string());
-            let blobs = accounts::user_dir(&st.data, user).join("blobs");
-            let count = move || {
-                let hashes = hashes.unwrap_or_default();
-                let have = hashes.iter().filter(|h| !previews_missing(&blobs, h)).count();
-                lock(&cov).insert(name.clone(), (Instant::now(), have, hashes.len(), base));
-                lock(&counting).remove(&name);
-            };
-            let counting = self.counting.clone();
-            let name = user.to_string();
-            if std::thread::Builder::new().name("lc-preview-count".into()).spawn(count).is_err() {
-                lock(&counting).remove(&name);
-            }
-        }
-        cached.map(|(_, have, total)| (have, total))
     }
 
     pub fn status(&self, user: &str) -> Status {
         let mut s = lock(&self.status).get(user).cloned().unwrap_or_default();
         s.previews_paused = self.paused.load(Ordering::SeqCst);
+        s.previews_sweeping = lock(&self.sweeps).contains(user);
         // (waiting or being built)
         {
             let j = lock(&self.jobs);
@@ -1342,7 +1481,7 @@ impl Scanner {
             let mut now: Vec<String> = j.building.iter().filter(|((u, _), _)| u == user).map(|(_, p)| p.to_string_lossy().into_owned()).collect();
             now.sort();
             s.previews_building = now;
-            s.previews_rebuilding = j.forced.iter().any(|(u, _)| u == user);
+            s.previews_rebuilding = lock(&self.rebuilds).contains_key(user) && j.forced.iter().any(|(u, _)| u == user);
         }
         if let Some(&(began, done, total, bytes)) = lock(&self.runs).get(user) {
             (s.previews_done, s.previews_total, s.previews_eta_secs) = (done, total, eta(began, done, total));
@@ -1360,26 +1499,34 @@ impl Scanner {
         if let Some(&(done, at)) = lock(&self.last_batch).get(user) {
             (s.previews_last_done, s.previews_last_at) = (Some(done), Some(at));
         }
-        s.preview_errors = lock(&self.failed).iter().filter(|((u, _), _)| u == user).map(|(_, e)| e.clone()).take(20).collect();
         s
     }
 
     /// Have a photo file's previews built again soon, though they are there ([`Scanner::rebuild_all`]).
     pub(crate) fn queue_rebuild(&self, user: &str, hash: String, file: PathBuf) {
-        let mut j = lock(&self.jobs);
+        self.push_rebuild(&mut lock(&self.jobs), user, hash, file);
+    }
+
+    fn push_rebuild(&self, j: &mut Jobs, user: &str, hash: String, file: PathBuf) {
         if j.push_forced((user.to_string(), hash, file)) {
             lock(&self.runs).entry(user.to_string()).or_insert_with(|| (Instant::now(), 0, 0, 0)).2 += 1;
             self.jobs_wake.notify_one();
         }
     }
 
-    /// Have a photo file's previews built soon (unless they are there, or failed before): what is now the case.
-    pub(crate) fn queue(&self, blobs: &Path, user: &str, hash: String, file: PathBuf) -> PreviewState {
-        if !previews_missing(blobs, &hash) {
-            return PreviewState::Built;
+    /// What keeps a photo's previews from being queued: they are there, or failed before.
+    fn settled(st: &State, user: &str, hash: &str) -> Option<PreviewState> {
+        if !previews_missing(&accounts::user_dir(&st.data, user).join("blobs"), hash) {
+            return Some(PreviewState::Built);
         }
-        if lock(&self.failed).contains_key(&(user.to_string(), hash.clone())) {
-            return PreviewState::Failed;
+        let standing = lightcraft_vision::Key::from_hex(hash).and_then(|k| st.ledger.standing(user, Kind::Previews, &k));
+        standing.filter(|s| s.blocks()).map(|_| PreviewState::Failed)
+    }
+
+    /// Have a photo file's previews built soon (unless they are there, or failed before): what is now the case.
+    pub(crate) fn queue(&self, st: &State, user: &str, hash: String, file: PathBuf) -> PreviewState {
+        if let Some(state) = Self::settled(st, user, &hash) {
+            return state;
         }
         let mut j = lock(&self.jobs);
         if j.push((user.to_string(), hash, file)) {
@@ -1391,12 +1538,9 @@ impl Scanner {
 
     /// Have a photo file's previews built before the others waiting (unless they are there, or failed
     /// before): a device asked for one and is showing the photo. What is now the case.
-    pub(crate) fn rush(&self, blobs: &Path, user: &str, hash: String, file: PathBuf) -> PreviewState {
-        if !previews_missing(blobs, &hash) {
-            return PreviewState::Built;
-        }
-        if lock(&self.failed).contains_key(&(user.to_string(), hash.clone())) {
-            return PreviewState::Failed;
+    pub(crate) fn rush(&self, st: &State, user: &str, hash: String, file: PathBuf) -> PreviewState {
+        if let Some(state) = Self::settled(st, user, &hash) {
+            return state;
         }
         let mut j = lock(&self.jobs);
         if j.rush((user.to_string(), hash, file)) {
@@ -1406,14 +1550,26 @@ impl Scanner {
         PreviewState::Queued
     }
 
-    /// Whether a photo's previews couldn't be built (here or by a device): they aren't offered again until a restart.
-    pub(crate) fn is_failed(&self, user: &str, hash: &str) -> bool {
-        lock(&self.failed).contains_key(&(user.to_string(), hash.to_string()))
-    }
-
-    /// Remember that a photo's previews can't be built.
-    pub(crate) fn mark_failed(&self, user: &str, hash: &str, why: &str) {
-        lock(&self.failed).insert((user.to_string(), hash.to_string()), why.to_string());
+    /// A device put a preview of `user`'s photo `hash` (`last`: the mini preview, which goes last: the photo's previews are new
+    /// now); `missing`: it had none before.
+    pub(crate) fn arrived(&self, st: &State, user: &str, hash: &str, last: bool, missing: bool) {
+        let Some(key) = lightcraft_vision::Key::from_hex(hash) else { return };
+        let complete = !previews_missing(&accounts::user_dir(&st.data, user).join("blobs"), hash);
+        if missing && complete {
+            st.ledger.done(user, Kind::Previews, &key);
+        }
+        if !last {
+            return;
+        }
+        if complete {
+            st.ledger.forget(user, Kind::Previews, &key);
+            st.ledger.previews_new(user, &key);
+        }
+        st.vision.work.rebuilt(user, &key);
+        if st.vision.work.previews_leased(user, &key) {
+            // (the time a device takes is the time since it last asked for photos)
+            self.pace.record(user, 1, st.vision.work.helper_seen(user).map_or(1.0, |d| d.as_secs_f64().clamp(1.0, 600.0)));
+        }
     }
 
     pub(crate) fn shut_down(&self) {
@@ -1436,9 +1592,12 @@ pub(crate) fn run_scanner(st: &Arc<State>) {
         sc.request(&u);
     }
     // (a rebuild the server stopped in: the previews not built again yet)
-    for (u, since) in Scanner::rebuilds_kept(&st.data) {
-        sc.queue_rebuilds(st, &u, Some(since));
+    for (u, kept) in Scanner::rebuilds_kept(&st.data) {
+        sc.queue_rebuilds(st, &u, Some(&kept));
     }
+    let everyone = || accounts::read_users(&st.data).map(|f| f.users.into_keys().collect::<Vec<_>>()).unwrap_or_default();
+    // (originals devices uploaded are in no scan: they are looked through for missing previews by themselves)
+    everyone().iter().for_each(|u| sc.sweep(u));
     while !sc.stop.load(Ordering::SeqCst) {
         for (u, _) in Scanner::rebuilds_kept(&st.data) {
             sc.end_rebuild(st, &u);
@@ -1456,15 +1615,13 @@ pub(crate) fn run_scanner(st: &Arc<State>) {
             for u in users_with_folders(&st.data) {
                 sc.request(&u);
             }
+            everyone().iter().for_each(|u| sc.sweep(u));
         }
+        everyone().iter().for_each(|u| sc.queue_due(st, u));
+        st.ledger.save(false);
         let all = lock(&sc.all_wanted).pop_first();
         if let Some(user) = all {
-            if let Ok(lib) = crate::api::lib(st, &user) {
-                let blobs = accounts::user_dir(&st.data, &user).join("blobs");
-                for (hash, file) in all_jobs(&lib) {
-                    sc.queue(&blobs, &user, hash, file);
-                }
-            }
+            sc.queue_missing(st, &user, None);
             continue;
         }
         // (taken off the list once queued: `end_rebuild` waits for both)
@@ -1476,8 +1633,16 @@ pub(crate) fn run_scanner(st: &Arc<State>) {
         }
         let next = lock(&sc.wanted).pop_first();
         let Some(user) = next else {
+            // (after the scans: what they found is queued as it is found)
+            // (taken off the list once queued: until then [`Status::previews_sweeping`])
+            let sweep = lock(&sc.sweeps).first().cloned();
+            if let Some(user) = sweep {
+                sc.queue_missing(st, &user, Some(st.ledger.first_wait()));
+                lock(&sc.sweeps).remove(&user);
+                continue;
+            }
             let w = lock(&sc.wanted);
-            let _ = sc.wake.wait_timeout(w, Duration::from_secs(5));
+            let _ = sc.wake.wait_timeout(w, LOOK_EVERY.min(st.ledger.first_wait()));
             continue;
         };
         let lib = match crate::api::lib(st, &user) {
@@ -1487,7 +1652,6 @@ pub(crate) fn run_scanner(st: &Arc<State>) {
                 continue;
             }
         };
-        let blobs = accounts::user_dir(&st.data, &user).join("blobs");
         let t = Instant::now();
         let scans = lock(&sc.status).get(&user).map_or(0, |s| s.scans);
         let reread = if lock(&sc.full).remove(&user) {
@@ -1509,7 +1673,7 @@ pub(crate) fn run_scanner(st: &Arc<State>) {
                     lock(&sc.status).insert(user.clone(), Status { scans, ..s.clone() });
                 },
                 &mut |hash, file| {
-                    sc.queue(&blobs, &user, hash, file);
+                    sc.queue(st, &user, hash, file);
                 },
             )
         });
@@ -1532,6 +1696,7 @@ pub(crate) fn run_scanner(st: &Arc<State>) {
                         s.errors.first().map(|e| format!("; {e}")).unwrap_or_default()
                     );
                 }
+                sc.sweep(&user);
                 lock(&sc.status).insert(user, s);
             }
             Err(e) => {
@@ -1542,6 +1707,67 @@ pub(crate) fn run_scanner(st: &Arc<State>) {
                 s.scans = scans + 1;
                 s.errors = vec![e];
             }
+        }
+    }
+}
+
+/// What became of a preview to build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Made {
+    Built,
+    Failed,
+    /// Not this server's to build now: a device does it, its original isn't here any more, or an admin had it skipped.
+    Elsewhere,
+}
+
+/// Build one photo's previews, unless they are a device's to build, and file what became of it.
+fn build_one(st: &State, user: &str, hash: &str, file: &Path, urgent: bool) -> Made {
+    let sc = &st.folders;
+    let blobs = accounts::user_dir(&st.data, user).join("blobs");
+    let Some(key) = lightcraft_vision::Key::from_hex(hash) else { return Made::Elsewhere };
+    if st.ledger.standing(user, Kind::Previews, &key).is_some_and(|s| s.blocks()) {
+        return Made::Elsewhere;
+    }
+    let (name, clip) = about(st, user, hash, file);
+    let replace = lock(&sc.jobs).forced.contains(&(user.to_string(), hash.to_string()));
+    // a device took building previews over (or has this one now): the scans' photos wait for it; a photo a device
+    // is showing is built here at once, and so is a clip's poster (a device isn't sent gigabytes for it)
+    if !urgent && !clip && (st.vision.work.previews_moved(user) || st.vision.work.previews_leased(user, &key)) {
+        // (a rebuild the device does: its photo is offered to it though its previews are there)
+        if replace {
+            st.vision.work.want_rebuild(user, key);
+        }
+        return Made::Elsewhere;
+    }
+    // (moved or unplugged since it was queued: it waits for its original, which is no failure)
+    let there = |f: &Path| std::fs::metadata(f).is_ok_and(|m| m.is_file());
+    let found =
+        if there(file) { Some(file.to_path_buf()) } else { crate::api::lib(st, user).ok().and_then(|l| crate::counts::original(&l, &blobs, hash)) };
+    let Some(file) = found else { return Made::Elsewhere };
+    let missing = previews_missing(&blobs, hash);
+    let _alone = st.ledger.alone(user, Kind::Previews, &key);
+    let _turn = st.ledger.begin(user, Kind::Previews, &[(key, &name)]);
+    let began = Instant::now();
+    match build(&blobs, hash, &file, replace, clip) {
+        Ok(_) => {
+            st.ledger.previews_new(user, &key);
+            if missing {
+                st.ledger.done(user, Kind::Previews, &key);
+            } else {
+                st.ledger.forget(user, Kind::Previews, &key);
+            }
+            sc.pace.record(user, 1, began.elapsed().as_secs_f64());
+            Made::Built
+        }
+        Err(_) if !there(&file) => Made::Elsewhere,
+        Err(e) => {
+            log::warn!("{user}: previews of {}: {e}", file.display());
+            if missing {
+                st.ledger.failed(user, Kind::Previews, key, &name, &e);
+            } else {
+                st.ledger.failed_again(user, key, &name, &e);
+            }
+            Made::Failed
         }
     }
 }
@@ -1567,52 +1793,31 @@ pub(crate) fn run_previews(st: &Arc<State>) {
             }
         };
         let ((user, hash, file), urgent) = job;
-        let blobs = accounts::user_dir(&st.data, &user).join("blobs");
-        let replace = lock(&sc.jobs).forced.contains(&(user.clone(), hash.clone()));
-        // a device took building previews over (or has this one now): the scans' photos wait for it; a photo a device
-        // is showing is built here at once
-        let device = !urgent
-            && (st.vision.work.previews_moved(&user)
-                || lightcraft_vision::Key::from_hex(&hash).is_some_and(|k| st.vision.work.previews_leased(&user, &k)));
-        // (a rebuild the device does: its photo is offered to it though its previews are there)
-        if device
-            && replace
-            && let Some(key) = lightcraft_vision::Key::from_hex(&hash)
-        {
-            st.vision.work.want_rebuild(&user, key);
-        }
-        let r = if device { Ok(false) } else { build_previews_as(&blobs, &hash, &file, replace) };
+        let made = build_one(st, &user, &hash, &file, urgent);
         lock(&sc.jobs).done(&user, &hash);
         // (a builder waiting for a place may take one now)
         sc.jobs_wake.notify_one();
-        if r.is_ok() {
+        if made != Made::Elsewhere {
             st.vision.wake();
         }
         {
             // one more done; the batch is over when all of it is
             let mut runs = lock(&sc.runs);
             if let Some(run) = runs.get_mut(&user) {
-                if device {
+                if made == Made::Elsewhere {
                     // (not this server's to build: it leaves the batch, so the batch's pace and time left stay its own)
                     run.2 = run.2.saturating_sub(1);
                 } else {
                     run.1 += 1;
-                    run.3 = run.3.saturating_add(preview_bytes(&blobs, &hash));
+                    run.3 = run.3.saturating_add(preview_bytes(&accounts::user_dir(&st.data, &user).join("blobs"), &hash));
                 }
                 if run.1 >= run.2 {
-                    let at = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
                     if run.1 > 0 {
-                        lock(&sc.last_batch).insert(user.clone(), (run.1, at));
+                        lock(&sc.last_batch).insert(user.clone(), (run.1, accounts::now()));
                     }
-                    // (the count of photos with previews is stale now)
-                    lock(&sc.coverage).remove(&user);
                     runs.remove(&user);
                 }
             }
-        }
-        if let Err(e) = r {
-            log::warn!("{user}: previews of {}: {e}", file.display());
-            lock(&sc.failed).insert((user, hash), format!("{}: {e}", file.display()));
         }
         lightcraft_engine::memory::release();
     }

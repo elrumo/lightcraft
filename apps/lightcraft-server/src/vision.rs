@@ -52,6 +52,7 @@ use std::time::{Duration, Instant};
 use crate::http::Request;
 use lightcraft_catalog::Photo;
 use lightcraft_engine::guard;
+use lightcraft_raster::Rgba8;
 use lightcraft_vision::faces::index::FaceIndex;
 use lightcraft_vision::{Embedder, EmbeddingIndex, Error as VisionError, FaceEngine, Key, TextIndex, TextReader};
 use serde_json::json;
@@ -59,7 +60,10 @@ use serde_json::json;
 use crate::State;
 use crate::accounts;
 use crate::api::{self, Resp, UserLib, error};
+use crate::counts::{self, Ready, Tally};
 use crate::folders::PreviewState;
+use crate::ledger::{Kind, Ledger};
+use crate::pass::{self, Look, Pass, Stop};
 use crate::switch::{Part, Switch};
 
 /// Long edge of the rendering a photo is embedded from.
@@ -88,6 +92,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A model that can't be loaded, or fails on every picture.
+struct Broken {
+    why: String,
+    /// When it is tried again, and how long that wait was.
+    until: Instant,
+    wait: Duration,
+}
+
+/// The longest a part whose model doesn't work waits before it is tried again.
+const BROKEN_MAX: Duration = Duration::from_secs(10 * 60);
+
 /// The search model, the users' indexes and the worker that fills them.
 pub struct Search {
     /// Where the model's files are (`<data>/models/siglip2`).
@@ -110,14 +125,10 @@ pub struct Search {
     wanted: Mutex<bool>,
     wake: Condvar,
     stop: AtomicBool,
-    /// Photos that could not be rendered or embedded (not retried until the server restarts).
-    failed: Mutex<HashSet<(String, Key)>>,
-    /// Photos whose text could not be read (likewise).
-    failed_text: Mutex<HashSet<(String, Key)>>,
-    /// Photos that could not be looked at for faces (likewise).
-    failed_faces: Mutex<HashSet<(String, Key)>>,
-    /// The last problem indexing a user's photos.
+    /// The last problem indexing a user's photos (the photos that couldn't be done are in the [`crate::ledger`]).
     problems: Mutex<HashMap<String, String>>,
+    /// The parts whose model doesn't work, until they are tried again.
+    broken: Mutex<HashMap<Part, Broken>>,
     /// Whether an admin turned search on, and the model download they started ([`switch`]).
     pub(crate) switch: Switch,
     /// Checking the photos for sensitive content ([`crate::sensitive`]).
@@ -149,19 +160,17 @@ impl Search {
             wanted: Mutex::new(false),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
-            failed: Mutex::new(HashSet::new()),
-            failed_text: Mutex::new(HashSet::new()),
-            failed_faces: Mutex::new(HashSet::new()),
             problems: Mutex::new(HashMap::new()),
+            broken: Mutex::new(HashMap::new()),
             switch: Switch::default(),
             work: crate::work::Work::default(),
         }
     }
 
-    /// Keeps the on/off setting in `data` (without it search is always on).
-    pub fn with_data(mut self, data: &Path) -> Search {
+    /// Keeps the on/off setting in `data` (without it search is always on); `patience`: [`crate::work::Work::new`].
+    pub fn with_data(mut self, data: &Path, patience: Option<Duration>) -> Search {
         self.switch = Switch::new(data);
-        self.work = crate::work::Work::new(data);
+        self.work = crate::work::Work::new(data, patience);
         self
     }
 
@@ -494,9 +503,9 @@ impl Search {
         Ok((files, bytes))
     }
 
-    /// Forget what `part` found for `user`: its results file goes, memory lets go of it and the photos it couldn't do are
-    /// tried again; the worker then does every photo again. The models stay. → whether there was a results file.
-    pub fn reset_results(&self, data: &Path, user: &str, part: Part) -> Result<bool, String> {
+    /// Forget what `part` found for `user`: its results file goes, memory lets go of it and the photos it couldn't do
+    /// (`ledger`) are tried again; the worker then does every photo again. The models stay. → whether there was a results file.
+    pub(crate) fn reset_results(&self, data: &Path, ledger: &Ledger, user: &str, part: Part) -> Result<bool, String> {
         let dir = accounts::user_dir(data, user).join("search");
         // (a worker holding the old index writes into a file nobody reads: its photos come up again as missing)
         let name = match part {
@@ -518,31 +527,55 @@ impl Search {
                 format!("sensitive-{}.bin", self.sensitive.engine())
             }
         };
-        self.mark_retry(user, part);
+        self.mended(part);
+        lock(&self.problems).remove(&problem_key(user, part));
         let path = dir.join(name);
         let existed = path.is_file();
         if existed {
             std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         }
+        ledger.start_over(user, Kind::Model(part));
         log::info!("{user}: {} results forgotten", part.what());
         self.wake();
         Ok(existed)
     }
 
-    /// Let the worker try `user`'s photos that `part` couldn't do again.
-    fn mark_retry(&self, user: &str, part: Part) {
-        lock(self.failed_set(part)).retain(|(u, _)| u != user);
-        lock(&self.problems).remove(&problem_key(user, part));
+    /// `part`'s model doesn't work: nothing is done with it for a while, longer each time (`first`: the first wait).
+    fn broke(&self, part: Part, why: String, first: Duration) {
+        let mut broken = lock(&self.broken);
+        let wait = broken.get(&part).map_or(first, |b| b.wait.saturating_mul(2)).clamp(Duration::from_millis(1), BROKEN_MAX);
+        if broken.get(&part).is_none_or(|b| b.why != why) {
+            log::warn!("{why}: tried again in {} s", wait.as_secs());
+        }
+        broken.insert(part, Broken { why, until: Instant::now() + wait, wait });
     }
 
-    /// The photos `part` couldn't do, by user.
-    fn failed_set(&self, part: Part) -> &Mutex<HashSet<(String, Key)>> {
-        match part {
-            Part::Search => &self.failed,
-            Part::Text => &self.failed_text,
-            Part::Faces => &self.failed_faces,
-            Part::Sensitive => self.sensitive.failed(),
-        }
+    /// `part`'s model works, or is to be tried now.
+    pub(crate) fn mended(&self, part: Part) {
+        lock(&self.broken).remove(&part);
+    }
+
+    /// Why `part`'s model doesn't work, and the seconds until it is tried again.
+    pub(crate) fn broken(&self, part: Part) -> Option<(String, u64)> {
+        lock(&self.broken).get(&part).map(|b| (b.why.clone(), b.until.saturating_duration_since(Instant::now()).as_secs()))
+    }
+
+    /// Whether `part` waits for its model to be tried again.
+    fn resting(&self, part: Part) -> bool {
+        lock(&self.broken).get(&part).is_some_and(|b| b.until > Instant::now())
+    }
+
+    /// `user`'s photos that have a result of `part`.
+    pub(crate) fn have(&self, data: &Path, user: &str, part: Part) -> Result<HashSet<Key>, String> {
+        Ok(match part {
+            Part::Search => {
+                let index = self.index(data, user)?;
+                lock(&index).keys().copied().collect()
+            }
+            Part::Text => self.text_index(data, user, false)?.map(|ix| lock(&ix).keys().copied().collect()).unwrap_or_default(),
+            Part::Faces => self.face_index(data, user, false)?.map(|ix| lock(&ix).keys().copied().collect()).unwrap_or_default(),
+            Part::Sensitive => self.sensitive.index(data, user, false)?.map(|ix| lock(&ix).keys().collect()).unwrap_or_default(),
+        })
     }
 
     /// The model's id and vector length (known without loading it).
@@ -660,7 +693,6 @@ impl Search {
     }
 }
 
-/// Distinct photos of `lib` that have a content hash, by key.
 /// A photo a device may be given to process.
 pub(crate) struct Pending {
     pub key: Key,
@@ -679,55 +711,25 @@ impl Search {
             Part::Sensitive => self.sensitive.engine(),
         }
     }
+}
 
-    /// Remember that `part` can't be done for this photo (the worker would not try it again either).
-    pub(crate) fn mark_failed(&self, user: &str, part: Part, key: Key) {
-        lock(self.failed_set(part)).insert((user.to_string(), key));
+/// Whether the server does `part` for `user` when it isn't paused: its model is here and an admin has it on.
+pub(crate) fn on(st: &State, user: &str, part: Part) -> bool {
+    let v = &st.vision;
+    match part {
+        Part::Search => v.installed(),
+        Part::Faces => v.faces_installed() && accounts::read_users(&st.data).is_ok_and(|f| f.users.get(user).is_some_and(|u| u.faces)),
+        Part::Text => v.text_installed(),
+        Part::Sensitive => v.sensitive_installed(),
     }
 }
 
-/// Up to `max` of `user`'s photos that have a preview and no result for `part`, are not failed and are not
+/// Up to `max` of `user`'s photos that have a preview and no result for `part`, aren't waiting for another try and are not
 /// with a device already: what a device may be given to process.
 pub(crate) fn pending(st: &State, user: &str, part: Part, max: usize) -> Result<Vec<Pending>, String> {
-    let v = &st.vision;
-    let lib = api::lib(st, user)?;
-    let (photos, blobs) = {
-        let l = lock(&lib);
-        (hashed(&l), l.dir.join("blobs"))
-    };
-    let (have, failed): (HashSet<Key>, HashSet<(String, Key)>) = match part {
-        Part::Search => {
-            let ix = v.index(&st.data, user)?;
-            (lock(&ix).keys().copied().collect(), lock(&v.failed).clone())
-        }
-        Part::Text => {
-            let ix = v.text_index(&st.data, user, true)?.ok_or("the text index is unavailable")?;
-            (lock(&ix).keys().copied().collect(), lock(&v.failed_text).clone())
-        }
-        Part::Faces => {
-            let ix = v.face_index(&st.data, user, true)?.ok_or("the face index is unavailable")?;
-            (lock(&ix).keys().copied().collect(), lock(&v.failed_faces).clone())
-        }
-        Part::Sensitive => {
-            let ix = v.sensitive.index(&st.data, user, true)?.ok_or("the sensitive-content scores are unavailable")?;
-            (lock(&ix).keys().collect(), lock(v.sensitive.failed()).clone())
-        }
-    };
     let kind = if part == Part::Search { "mini" } else { "smart" };
-    let mut out = Vec::new();
-    for (key, photo) in photos {
-        if out.len() >= max {
-            break;
-        }
-        if have.contains(&key) || failed.contains(&(user.to_string(), key)) || v.work.leased(user, part, &key) {
-            continue;
-        }
-        let there = photo.content_hash.as_deref().and_then(|h| api::blob_path(&blobs, kind, h)).is_some_and(|p| p.is_file());
-        if there {
-            out.push(Pending { key, photo, kind });
-        }
-    }
-    Ok(out)
+    let (ready, _) = counts::ready(st, user, Kind::Model(part), max)?;
+    Ok(ready.into_iter().map(|r| Pending { key: r.key, photo: r.photo, kind }).collect())
 }
 
 /// Up to `max` of `user`'s photos whose original is here and whose smart and mini previews are not: what a device may be
@@ -738,6 +740,7 @@ pub(crate) fn pending_previews(st: &State, user: &str, max: usize) -> Result<(Ve
         let l = lock(&lib);
         (hashed(&l), l.dir.join("blobs"))
     };
+    let blocked = st.ledger.standings(user, Kind::Previews);
     let mut out = Vec::new();
     for (key, photo) in photos {
         if out.len() >= max {
@@ -749,7 +752,7 @@ pub(crate) fn pending_previews(st: &State, user: &str, max: usize) -> Result<(Ve
             continue;
         }
         let wanted = st.vision.work.rebuild_wanted(user, &key) || crate::folders::previews_missing(&blobs, hash);
-        if !wanted || st.folders.is_failed(user, hash) || st.vision.work.previews_leased(user, &key) {
+        if !wanted || blocked.get(&key).is_some_and(|s| s.blocks()) || st.vision.work.previews_leased(user, &key) {
             continue;
         }
         let kept = api::blob_path(&blobs, "original", hash).is_some_and(|p| p.is_file()) || api::folder_original_path(st, &lib, user, hash).is_some();
@@ -757,9 +760,11 @@ pub(crate) fn pending_previews(st: &State, user: &str, max: usize) -> Result<(Ve
             out.push(Pending { key, photo, kind: "original" });
         }
     }
-    Ok((out, st.folders.coverage(st, user)))
+    // (what will never have previews doesn't keep the device's count one short of done)
+    Ok((out, counts::tally(st, user, Kind::Previews).map(|t| (t.done, t.done + t.coming()))))
 }
 
+/// Distinct photos of `lib` that have a content hash, by key.
 pub(crate) fn hashed(lib: &UserLib) -> Vec<(Key, Arc<Photo>)> {
     let mut seen = HashSet::new();
     lib.core
@@ -771,15 +776,23 @@ pub(crate) fn hashed(lib: &UserLib) -> Vec<(Key, Arc<Photo>)> {
         .collect()
 }
 
+/// How many photos `user`'s library has for the models (`None`: it can't be opened).
+pub(crate) fn photos(st: &State, user: &str) -> Option<usize> {
+    let lib = api::lib(st, user).ok()?;
+    let n = hashed(&lock(&lib)).len();
+    Some(n)
+}
+
 /// The worker thread: finds photos that have a mini preview and no vector, embeds them, and
 /// unloads the model when it has been idle.
 pub(crate) fn run(st: &Arc<State>) {
     let v = &st.vision;
+    let tick = TICK.min(st.ledger.first_wait());
     while !v.stop.load(Ordering::SeqCst) {
         {
             let mut w = lock(&v.wanted);
             if !*w {
-                w = v.wake.wait_timeout(w, TICK).unwrap_or_else(PoisonError::into_inner).0;
+                w = v.wake.wait_timeout(w, tick).unwrap_or_else(PoisonError::into_inner).0;
             }
             *w = false;
         }
@@ -818,6 +831,7 @@ pub(crate) fn run(st: &Arc<State>) {
             }
             v.switch.working(None);
         }
+        st.ledger.save(false);
         v.unload_if_idle();
     }
 }
@@ -826,282 +840,163 @@ pub(crate) fn run(st: &Arc<State>) {
 /// else whether there is more of it.
 fn run_part(st: &Arc<State>, user: &str, part: Part) -> Option<bool> {
     let v = &st.vision;
-    let report = |key: String, what: &str, r: Result<(), String>| match r {
-        Ok(()) => {
-            lock(&v.problems).remove(&key);
-        }
-        Err(e) => {
-            if lock(&v.problems).insert(key.clone(), e.clone()).as_deref() != Some(e.as_str()) {
-                log::warn!("{what} of {key}: {e}");
-            }
-        }
-    };
-    let installed = match part {
-        Part::Search => v.installed(),
-        Part::Faces => v.faces_installed() && accounts::read_users(&st.data).is_ok_and(|f| f.users.get(user).is_some_and(|u| u.faces)),
-        Part::Text => v.text_installed(),
-        Part::Sensitive => v.sensitive_installed(),
-    };
-    if !installed || !v.switch.may_run(part) || v.work.moved(user, part) || v.stop.load(Ordering::SeqCst) {
+    if v.stopping() || !on(st, user, part) || !v.switch.may_run(part) || v.work.moved(user, part) || v.resting(part) {
         return None;
     }
     v.switch.working(Some((part, user)));
-    // (more to do: come back after looking at new photos)
-    let (key, what, r) = match part {
-        Part::Search => (user.to_string(), "search index", index_user(st, user)),
-        Part::Faces => (format!("{user}:faces"), "face index", scan_user(st, user)),
-        Part::Text => (format!("{user}:text"), "text index", read_user(st, user)),
-        Part::Sensitive => (format!("{user}:sensitive"), "sensitive-content scores", crate::sensitive::check_user(st, user)),
+    let r = match part {
+        Part::Search => index_user(st, user),
+        Part::Faces => scan_user(st, user),
+        Part::Text => read_user(st, user),
+        Part::Sensitive => crate::sensitive::check_user(st, user),
     };
-    let more = r == Ok(true);
-    if more {
-        v.wake();
+    let key = problem_key(user, part);
+    match r {
+        Ok((done, more)) => {
+            lock(&v.problems).remove(&key);
+            if done > 0 {
+                v.mended(part);
+            }
+            // (more to do: come back after looking at new photos)
+            if more {
+                v.wake();
+            }
+            Some(more)
+        }
+        Err(Stop::Model(e)) => {
+            v.broke(part, e, TICK.min(st.ledger.first_wait()));
+            Some(false)
+        }
+        Err(Stop::User(e)) => {
+            if lock(&v.problems).insert(key.clone(), e.clone()).as_deref() != Some(e.as_str()) {
+                log::warn!("{} of {key}: {e}", part.what());
+            }
+            Some(false)
+        }
     }
-    report(key, what, r.map(|_| ()));
-    Some(more)
 }
+
+/// How many photos one turn did, and whether there are more to do.
+pub(crate) type Turned = Result<(usize, bool), Stop>;
 
 /// Looks for the faces in up to [`READ_CHUNK`] of a user's photos that have a smart preview and
-/// haven't been looked at. True when there are more.
-fn scan_user(st: &Arc<State>, user: &str) -> Result<bool, String> {
+/// haven't been looked at.
+fn scan_user(st: &Arc<State>, user: &str) -> Turned {
     let v = &st.vision;
-    let lib = api::lib(st, user)?;
-    let (photos, blobs) = {
-        let l = lock(&lib);
-        (hashed(&l), l.dir.join("blobs"))
-    };
-    if photos.is_empty() {
-        return Ok(false);
-    }
-    let index = v.face_index(&st.data, user, true)?.ok_or("the face index is unavailable")?;
-    let failed = lock(&v.failed_faces).clone();
-    let mut work: Vec<(Key, Arc<Photo>, PathBuf)> = Vec::new();
-    let mut waiting = 0;
-    {
-        let ix = lock(&index);
-        for (key, photo) in photos {
-            if ix.scanned(&key) || failed.contains(&(user.to_string(), key)) || v.work.leased(user, Part::Faces, &key) {
-                continue;
-            }
-            let Some(path) = photo.content_hash.as_deref().and_then(|h| api::blob_path(&blobs, "smart", h)).filter(|p| p.is_file()) else {
-                waiting += 1;
-                continue;
-            };
-            work.push((key, photo, path));
-        }
-    }
-    v.switch.set_waiting(Part::Faces, user, waiting);
+    let (work, more) = counts::ready(st, user, Kind::Model(Part::Faces), READ_CHUNK)?;
     if work.is_empty() {
-        return Ok(false);
+        return Ok((0, false));
     }
-    let more = work.len() > READ_CHUNK;
-    work.truncate(READ_CHUNK);
-    let finder = v.finder()?;
+    let index = v.face_index(&st.data, user, true)?.ok_or_else(|| "the face index is unavailable".to_string())?;
+    let finder = v.finder().map_err(Stop::Model)?;
     let started = Instant::now();
-    let (mut done, mut failures) = (0, 0);
-    for (key, photo, path) in &work {
-        if v.stop.load(Ordering::SeqCst) {
-            return Ok(false);
-        }
-        let one = Instant::now();
-        let found = lightcraft_engine::vision::neutral_from_preview(photo, path, TEXT_EDGE)
-            .and_then(|img| guard::catch("finding faces", || finder.faces(&img)).and_then(|t| t.map_err(|e| e.to_string())));
-        match found {
-            Ok(faces) => {
-                failures = 0;
-                if lock(&index).insert_photo(*key, &faces).is_ok() {
-                    done += 1;
-                    v.switch.record(Part::Faces, user, 1, one.elapsed().as_secs_f64());
-                } else {
-                    lock(&v.failed_faces).insert((user.to_string(), *key));
-                }
-            }
-            Err(e) => {
-                log::debug!("{user}: can't look for faces in {}: {e}", path.display());
-                lock(&v.failed_faces).insert((user.to_string(), *key));
-                failures += 1;
-                if failures >= 8 {
-                    // models that fail this often will keep failing
-                    return Err(format!("finding faces keeps failing: {e}"));
-                }
-            }
-        }
-        v.touch();
-    }
+    let look = Look {
+        part: Part::Faces,
+        edge: TEXT_EDGE,
+        look: &|img| guard::catch("finding faces", || finder.faces(img)).and_then(|t| t.map_err(|e| e.to_string())),
+        keep: &|key, faces| lock(&index).insert_photo(key, &faces).map(drop),
+    };
+    let done = pass::one_by_one(st, user, &work, &look)?;
     log::info!("{user}: faces found in {done} of {} photo(s) in {:.1} s", work.len(), started.elapsed().as_secs_f64());
     lightcraft_engine::memory::release();
-    Ok(more)
+    Ok((done, more))
 }
 
-/// Reads the text of up to [`READ_CHUNK`] of a user's photos that have a smart preview and no
-/// text yet. True when there are more.
-fn read_user(st: &Arc<State>, user: &str) -> Result<bool, String> {
+/// Reads the text of up to [`READ_CHUNK`] of a user's photos that have a smart preview (only that has the pixels small
+/// print needs) and no text yet.
+fn read_user(st: &Arc<State>, user: &str) -> Turned {
     let v = &st.vision;
-    let lib = api::lib(st, user)?;
-    let (photos, blobs) = {
-        let l = lock(&lib);
-        (hashed(&l), l.dir.join("blobs"))
-    };
-    if photos.is_empty() {
-        return Ok(false);
-    }
-    let index = v.text_index(&st.data, user, true)?.ok_or("the text index is unavailable")?;
-    let have: HashSet<Key> = lock(&index).keys().copied().collect();
-    let failed = lock(&v.failed_text).clone();
-    // (only a smart preview has the pixels small print needs)
-    let mut work: Vec<(Key, Arc<Photo>, PathBuf)> = Vec::new();
-    let mut waiting = 0;
-    for (key, photo) in photos {
-        if have.contains(&key) || failed.contains(&(user.to_string(), key)) || v.work.leased(user, Part::Text, &key) {
-            continue;
-        }
-        let Some(path) = photo.content_hash.as_deref().and_then(|h| api::blob_path(&blobs, "smart", h)).filter(|p| p.is_file()) else {
-            waiting += 1;
-            continue;
-        };
-        work.push((key, photo, path));
-    }
-    v.switch.set_waiting(Part::Text, user, waiting);
+    let (work, more) = counts::ready(st, user, Kind::Model(Part::Text), READ_CHUNK)?;
     if work.is_empty() {
-        return Ok(false);
+        return Ok((0, false));
     }
-    let more = work.len() > READ_CHUNK;
-    work.truncate(READ_CHUNK);
-    let reader = v.reader()?;
+    let index = v.text_index(&st.data, user, true)?.ok_or_else(|| "the text index is unavailable".to_string())?;
+    let reader = v.reader().map_err(Stop::Model)?;
     let started = Instant::now();
-    let (mut done, mut failures) = (0, 0);
-    for (key, photo, path) in &work {
-        if v.stop.load(Ordering::SeqCst) {
-            return Ok(false);
-        }
-        let one = Instant::now();
-        let read = lightcraft_engine::vision::neutral_from_preview(photo, path, TEXT_EDGE)
-            .and_then(|img| guard::catch("reading text", || reader.text(&img)).and_then(|t| t.map_err(|e| e.to_string())));
-        match read {
-            Ok(text) => {
-                failures = 0;
-                if lock(&index).insert(*key, &text).is_ok() {
-                    done += 1;
-                    v.switch.record(Part::Text, user, 1, one.elapsed().as_secs_f64());
-                } else {
-                    lock(&v.failed_text).insert((user.to_string(), *key));
-                }
-            }
-            Err(e) => {
-                log::debug!("{user}: can't read the text of {}: {e}", path.display());
-                lock(&v.failed_text).insert((user.to_string(), *key));
-                failures += 1;
-                if failures >= 8 {
-                    // a reader that fails this often will keep failing
-                    return Err(format!("reading text keeps failing: {e}"));
-                }
-            }
-        }
-        v.touch();
-    }
+    let look = Look {
+        part: Part::Text,
+        edge: TEXT_EDGE,
+        look: &|img| guard::catch("reading text", || reader.text(img)).and_then(|t| t.map_err(|e| e.to_string())),
+        keep: &|key, text| lock(&index).insert(key, &text).map(drop),
+    };
+    let done = pass::one_by_one(st, user, &work, &look)?;
     log::info!("{user}: text read from {done} of {} photo(s) in {:.1} s", work.len(), started.elapsed().as_secs_f64());
     lightcraft_engine::memory::release();
-    Ok(more)
+    Ok((done, more))
 }
 
 /// Embeds up to [`DESCRIBE_CHUNK`] of a user's photos that have a mini preview and no vector yet.
-/// True when there are more.
-fn index_user(st: &Arc<State>, user: &str) -> Result<bool, String> {
+fn index_user(st: &Arc<State>, user: &str) -> Turned {
     let v = &st.vision;
-    let lib = api::lib(st, user)?;
-    let (photos, blobs) = {
-        let l = lock(&lib);
-        (hashed(&l), l.dir.join("blobs"))
-    };
-    if photos.is_empty() {
-        return Ok(false);
+    let kind = Kind::Model(Part::Search);
+    let (work, more) = counts::ready(st, user, kind, DESCRIBE_CHUNK)?;
+    if work.is_empty() {
+        return Ok((0, false));
     }
     let index = v.index(&st.data, user)?;
-    let have: HashSet<Key> = lock(&index).keys().copied().collect();
-    let failed = lock(&v.failed).clone();
-    let mut work: Vec<(Key, Arc<Photo>, PathBuf)> = Vec::new();
-    let mut waiting = 0;
-    for (key, photo) in photos {
-        if have.contains(&key) || failed.contains(&(user.to_string(), key)) || v.work.leased(user, Part::Search, &key) {
-            continue;
-        }
-        let Some(path) = photo.content_hash.as_deref().and_then(|h| api::blob_path(&blobs, "mini", h)).filter(|p| p.is_file()) else {
-            waiting += 1;
-            continue;
-        };
-        work.push((key, photo, path));
-    }
-    v.switch.set_waiting(Part::Search, user, waiting);
-    if work.is_empty() {
-        return Ok(false);
-    }
-    let more = work.len() > DESCRIBE_CHUNK;
-    work.truncate(DESCRIBE_CHUNK);
-    let model = v.model()?;
+    let model = v.model().map_err(Stop::Model)?;
     let started = Instant::now();
-    let (mut done, mut failures) = (0, 0);
-    for chunk in work.chunks(BATCH) {
-        if v.stop.load(Ordering::SeqCst) {
-            return Ok(false);
+    let embed = |imgs: &[&Rgba8]| guard::catch("embedding photos", || model.encode_images(imgs)).and_then(|t| t.map_err(|e| e.to_string()));
+    let probe = || embed(&[&pass::grey()]).map(drop);
+    let mut pass = Pass::new(st, user, Part::Search, &probe);
+    let found = work.len();
+    // (a photo the server once died on goes by itself, after the others)
+    let (alone, together): (Vec<Ready>, Vec<Ready>) = work.into_iter().partition(|r| st.ledger.entry(user, kind, &r.key).is_some_and(|e| e.stopped));
+    for chunk in together.chunks(BATCH).chain(alone.chunks(1)) {
+        if !pass.goes_on() {
+            break;
         }
-        let batch = Instant::now();
-        let (mut keys, mut images) = (Vec::new(), Vec::new());
-        for (key, photo, path) in chunk {
-            match lightcraft_engine::vision::neutral_from_preview(photo, path, THUMB_EDGE) {
-                Ok(img) => {
-                    keys.push(*key);
-                    images.push(img);
-                }
-                Err(e) => {
-                    log::debug!("{user}: can't render {} for search: {e}", path.display());
-                    lock(&v.failed).insert((user.to_string(), *key));
-                }
-            }
-        }
-        if images.is_empty() {
-            continue;
-        }
-        let refs: Vec<&_> = images.iter().collect();
-        let embed = |imgs| guard::catch("embedding photos", || model.encode_images(imgs)).and_then(|t| t.map_err(|e| e.to_string()));
-        // (a photo the model can't take must not hold up the others, pass after pass: then they go one at a time)
-        let vectors: Vec<Result<Vec<f32>, String>> = match embed(refs.as_slice()) {
-            Ok(all) if all.len() == refs.len() => all.into_iter().map(Ok).collect(),
-            _ => {
-                refs.iter().map(|img| embed(std::slice::from_ref(img)).and_then(|mut one| one.pop().ok_or_else(|| "no vector".to_string()))).collect()
-            }
-        };
-        let mut added = 0;
-        let mut ix = lock(&index);
-        for (k, vec) in keys.iter().zip(vectors) {
-            match vec.and_then(|vec| ix.insert(*k, &vec).map_err(|e| e.to_string())) {
-                Ok(_) => {
-                    added += 1;
-                    failures = 0;
-                }
-                Err(e) => {
-                    log::debug!("{user}: can't describe a photo for search: {e}");
-                    lock(&v.failed).insert((user.to_string(), *k));
-                    failures += 1;
-                    if failures >= 8 {
-                        // a model that fails this often will keep failing
-                        return Err(format!("describing photos keeps failing: {e}"));
-                    }
-                }
-            }
-        }
-        drop(ix);
-        done += added;
-        v.switch.record(Part::Search, user, added, batch.elapsed().as_secs_f64());
-        v.touch();
+        describe(st, user, &mut pass, chunk, &embed, &index)?;
     }
-    log::info!("{user}: {done} of {} photo(s) indexed for search in {:.1} s", work.len(), started.elapsed().as_secs_f64());
+    let done = pass.finish()?;
+    log::info!("{user}: {done} of {found} photo(s) indexed for search in {:.1} s", started.elapsed().as_secs_f64());
     lightcraft_engine::memory::release();
-    Ok(more)
+    Ok((done, more))
+}
+
+type Embed<'a> = dyn Fn(&[&Rgba8]) -> Result<Vec<Vec<f32>>, String> + 'a;
+
+/// Embeds one batch of photos.
+fn describe(st: &State, user: &str, pass: &mut Pass, chunk: &[Ready], embed: &Embed, index: &Mutex<EmbeddingIndex>) -> Result<(), Stop> {
+    let _alone = match chunk {
+        [one] => st.ledger.alone(user, pass.kind(), &one.key),
+        _ => None,
+    };
+    let names: Vec<(Key, &str)> = chunk.iter().map(|r| (r.key, r.photo.file_name.as_str())).collect();
+    let _turn = st.ledger.begin(user, pass.kind(), &names);
+    let batch = Instant::now();
+    let mut images: Vec<(&Ready, Rgba8)> = Vec::new();
+    for r in chunk {
+        match lightcraft_engine::vision::neutral_from_preview(&r.photo, &r.file, THUMB_EDGE) {
+            Ok(img) => images.push((r, img)),
+            Err(e) => pass.unreadable(r, &e),
+        }
+    }
+    if images.is_empty() {
+        return Ok(());
+    }
+    let refs: Vec<&Rgba8> = images.iter().map(|(_, img)| img).collect();
+    // (a photo the model can't take must not hold up the others, pass after pass: then they go one at a time)
+    let vectors: Vec<Result<Vec<f32>, String>> = match embed(&refs) {
+        Ok(all) if all.len() == refs.len() => all.into_iter().map(Ok).collect(),
+        _ => refs.iter().map(|img| embed(&[img]).and_then(|mut one| one.pop().ok_or_else(|| "no vector".to_string()))).collect(),
+    };
+    let each = batch.elapsed().as_secs_f64() / images.len() as f64;
+    for ((r, _), vector) in images.iter().zip(vectors) {
+        match vector {
+            Ok(vector) => {
+                let kept = lock(index).insert(r.key, &vector).map(drop);
+                pass.keep(r, kept, each)?;
+            }
+            Err(e) => pass.failed(r, e)?,
+        }
+    }
+    Ok(())
 }
 
 /// The last problem the worker had with `user`'s photos for `part`.
 pub(crate) fn problem(st: &State, part: Part, user: &str) -> Option<String> {
-    lock(&st.vision.problems).get(&problem_key(user, part)).cloned()
+    st.vision.broken(part).map(|b| b.0).or_else(|| lock(&st.vision.problems).get(&problem_key(user, part)).cloned())
 }
 
 /// What the worker files `user`'s last problem with `part` under.
@@ -1114,13 +1009,8 @@ fn problem_key(user: &str, part: Part) -> String {
     }
 }
 
-/// `user`'s photos that `part` could not do (tried again when the server restarts).
-pub(crate) fn failed(st: &State, part: Part, user: &str) -> usize {
-    lock(st.vision.failed_set(part)).iter().filter(|(u, _)| u == user).count()
-}
-
 /// `%xx` and `+` decoded (a query string value).
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1147,9 +1037,11 @@ fn unavailable(msg: String) -> Resp {
 pub(crate) fn status(st: &State, l: &Mutex<UserLib>, user: &str) -> Resp {
     let v = &st.vision;
     let (model, dim) = v.spec();
-    let total = hashed(&lock(l)).len();
-    let indexed = v.index(&st.data, user).map(|ix| lock(&ix).len()).unwrap_or(0);
-    let read = v.text_index(&st.data, user, false).ok().flatten().map_or(0, |ix| lock(&ix).len());
+    let photos = hashed(&lock(l)).len();
+    // (each count is of the photos that will be done: the ones that can't be would keep a device's row one short for ever)
+    let of = |part: Part| counts::tally_or_guess(st, user, Kind::Model(part), photos);
+    let total = |t: Tally| t.done + t.coming();
+    let (search, text, faces, sensitive) = (of(Part::Search), of(Part::Text), of(Part::Faces), of(Part::Sensitive));
     api::json(
         200,
         &json!({
@@ -1160,14 +1052,17 @@ pub(crate) fn status(st: &State, l: &Mutex<UserLib>, user: &str) -> Resp {
             "installing": v.switch.status(Part::Search).running,
             "model": model,
             "dim": dim,
-            "indexed": indexed,
-            "total": total,
-            "problem": lock(&v.problems).get(user),
+            "indexed": search.done,
+            "total": total(search),
+            // (every photo with a file, also the ones a part can't do or that wait for their original)
+            "photos": photos,
+            "problem": problem(st, Part::Search, user),
             "text": {
                 "installed": v.text_installed(),
                 "engine": v.engine(),
-                "indexed": read,
-                "problem": lock(&v.problems).get(&format!("{user}:text")),
+                "indexed": text.done,
+                "total": total(text),
+                "problem": problem(st, Part::Text, user),
             },
             // (the colours of the photos: always on, no model; `engine` changes when the way they are worked out does)
             "colors": {
@@ -1179,29 +1074,28 @@ pub(crate) fn status(st: &State, l: &Mutex<UserLib>, user: &str) -> Resp {
             "sensitive": {
                 "enabled": v.sensitive_installed(),
                 "engine": v.sensitive.engine(),
-                "checked": v.sensitive.index(&st.data, user, false).ok().flatten().map_or(0, |ix| lock(&ix).len()),
-                "problem": lock(&v.problems).get(&format!("{user}:sensitive")),
+                "checked": sensitive.done,
+                "total": total(sensitive),
+                "problem": problem(st, Part::Sensitive, user),
             },
             // (finding people: whether an admin turned it on for this user, and how far it is)
             "faces": {
                 "enabled": accounts::read_users(&st.data).is_ok_and(|f| f.users.get(user).is_some_and(|u| u.faces)),
                 "installed": v.faces_installed(),
                 "engine": v.faces_engine(),
-                "photos": v.face_index(&st.data, user, false).ok().flatten().map_or(0, |ix| lock(&ix).photos()),
+                "photos": faces.done,
+                "total": total(faces),
+                "problem": problem(st, Part::Faces, user),
             },
         }),
     )
 }
 
-/// How many photos of the library the server's parts go over: every one it holds, those a part could not do included.
-pub(crate) fn photos(l: &Mutex<UserLib>) -> usize {
-    hashed(&lock(l)).len()
-}
-
 /// How far the user's photos are indexed for search by description, for the text in them and for the
 /// people in them (`GET /api/activity`): each `None` when the server doesn't do it for this user
-/// (the model isn't installed, or an admin hasn't turned finding people on). The photos a part could not do are left out
-/// of its total, as a failed video is of `video`'s: nothing works on them, and they would keep it one short of done.
+/// (the model isn't installed, or an admin hasn't turned finding people on). The photos nothing works on are left out of its
+/// total (they couldn't be done, were skipped, or have no original here), as a failed video is of `video`'s: they would keep
+/// it one short of done.
 pub(crate) fn progress(
     st: &State,
     l: &Mutex<UserLib>,
@@ -1212,18 +1106,14 @@ pub(crate) fn progress(
     Option<lightcraft_catalog::sync::proto::Progress>,
 ) {
     use lightcraft_catalog::sync::proto::Progress;
-    let v = &st.vision;
-    let photos = photos(l);
-    let of = |part: Part, done: usize| {
-        let total = photos.saturating_sub(failed(st, part, user)) as u64;
-        Progress { done: (done as u64).min(total), total, eta_secs: None }
+    let photos = hashed(&lock(l)).len();
+    let of = |part: Part| {
+        on(st, user, part).then(|| {
+            let t = counts::tally_or_guess(st, user, Kind::Model(part), photos);
+            Progress { done: t.done as u64, total: (t.done + t.coming()) as u64, eta_secs: None }
+        })
     };
-    let search = v.installed().then(|| of(Part::Search, v.index(&st.data, user).map(|ix| lock(&ix).len()).unwrap_or(0)));
-    let text = v.text_installed().then(|| of(Part::Text, v.text_index(&st.data, user, false).ok().flatten().map_or(0, |ix| lock(&ix).len())));
-    let faces_on = accounts::read_users(&st.data).is_ok_and(|f| f.users.get(user).is_some_and(|u| u.faces));
-    let faces = (faces_on && v.faces_installed())
-        .then(|| of(Part::Faces, v.face_index(&st.data, user, false).ok().flatten().map_or(0, |ix| lock(&ix).photos())));
-    (search, text, faces)
+    (of(Part::Search), of(Part::Text), of(Part::Faces))
 }
 
 /// `GET /api/search?q=…&limit=…`
@@ -1358,6 +1248,8 @@ pub(crate) fn upload(st: &State, req: &mut Request, l: &Mutex<UserLib>, user: &s
 pub(crate) fn device_added(st: &State, user: &str, part: Part, photos: usize) {
     let secs = st.vision.work.helper_seen(user).map_or(1.0, |d| d.as_secs_f64().clamp(1.0, 600.0));
     st.vision.switch.record(part, user, photos, secs);
+    st.vision.work.hear(user);
+    st.ledger.count_done(user, Kind::Model(part), photos);
 }
 
 /// `GET /api/index/text/keys`
@@ -1622,7 +1514,7 @@ pub(crate) fn face_delete(st: &State, user: &str) -> Resp {
         Err(e) => return error(500, e),
     };
     lock(&v.people).remove(user);
-    lock(&v.failed_faces).retain(|(u, _)| u != user);
+    st.ledger.start_over(user, Kind::Model(Part::Faces));
     api::json(200, &json!({"faces": faces, "photos": photos}))
 }
 

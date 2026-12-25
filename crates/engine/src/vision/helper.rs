@@ -39,6 +39,10 @@ const CLAIM: usize = 64;
 const IDLE: Duration = Duration::from_secs(30);
 /// How long it waits after the server couldn't be reached.
 const RETRY: Duration = Duration::from_secs(30);
+/// The longest reason a failure is given to the server with, in characters.
+const REASON_MAX: usize = 300;
+/// This many photos of a batch failing, and none working, may be the model's fault: it is tried on a plain picture.
+const DOUBT: usize = 8;
 
 /// The work a helper can take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +67,28 @@ impl HelperPart {
             HelperPart::Faces => "faces",
             HelperPart::Sensitive => "sensitive",
             HelperPart::Previews => "previews",
+        }
+    }
+
+    /// Its key among the device's work that can be paused and stopped ([`crate::work`]).
+    pub(crate) fn work(self) -> &'static str {
+        match self {
+            HelperPart::Search => "helper:search",
+            HelperPart::Text => "helper:text",
+            HelperPart::Faces => "helper:faces",
+            HelperPart::Sensitive => "helper:sensitive",
+            HelperPart::Previews => "helper:previews",
+        }
+    }
+
+    /// Its row's label in the activity stack.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            HelperPart::Search => "Describing photos for your server",
+            HelperPart::Text => "Reading text in photos for your server",
+            HelperPart::Faces => "Finding people for your server",
+            HelperPart::Sensitive => "Checking sensitive content for your server",
+            HelperPart::Previews => "Building previews for your server",
         }
     }
 
@@ -330,18 +356,12 @@ pub(super) fn run(shared: Arc<Shared>, cfg: Config, job: Arc<HelperJob>, guards:
             .unwrap_or_default();
         *lock(&job.taken_back) =
             reply["takenBack"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
-        // (how far each part is: the server's own counts, which every server has; the previews' come with the claim)
+        // (how far each part is: with the claim, the photos nothing works on left out; an older server sends only the previews'
+        // there, and says the rest in its own counts, which every server has)
         let status = call(&cfg, "GET", "/api/search/status", Body::Empty, None);
         let status: Value = if status.ok() { serde_json::from_str(&status.body).unwrap_or(Value::Null) } else { Value::Null };
         for (part, _) in &guards {
-            let (done, total) = match part {
-                HelperPart::Search => (&status["indexed"], &status["total"]),
-                HelperPart::Text => (&status["text"]["indexed"], &status["total"]),
-                HelperPart::Faces => (&status["faces"]["photos"], &status["total"]),
-                HelperPart::Sensitive => (&status["sensitive"]["checked"], &status["total"]),
-                HelperPart::Previews => (&reply["progress"]["previews"]["done"], &reply["progress"]["previews"]["total"]),
-            };
-            if let (Some(done), Some(total)) = (done.as_u64(), total.as_u64()) {
+            if let Some((done, total)) = counts_of(*part, &reply, &status) {
                 job.set_progress(*part, usize::try_from(done).unwrap_or(usize::MAX), usize::try_from(total).unwrap_or(usize::MAX));
             }
         }
@@ -404,6 +424,22 @@ pub(super) fn run(shared: Arc<Shared>, cfg: Config, job: Arc<HelperJob>, guards:
     drop(guards);
 }
 
+/// How many photos of how many the server says are done for `part`: with the claim (`reply`), or in its `status`.
+fn counts_of(part: HelperPart, reply: &Value, status: &Value) -> Option<(u64, u64)> {
+    let said = &reply["progress"][part.key()];
+    if let Some(both) = said["done"].as_u64().zip(said["total"].as_u64()) {
+        return Some(both);
+    }
+    let done = match part {
+        HelperPart::Search => &status["indexed"],
+        HelperPart::Text => &status["text"]["indexed"],
+        HelperPart::Faces => &status["faces"]["photos"],
+        HelperPart::Sensitive => &status["sensitive"]["checked"],
+        HelperPart::Previews => return None,
+    };
+    done.as_u64().zip(status["total"].as_u64())
+}
+
 /// Shows each part's progress in its activity row (the row works out the rate and the time left).
 fn publish(job: &HelperJob, guards: &[(HelperPart, TaskGuard)]) {
     for (part, guard) in guards {
@@ -451,48 +487,111 @@ fn par<T: Send>(job: &HelperJob, items: &[&Item], f: &(dyn Fn(&Item) -> T + Sync
 }
 
 /// Fetches one preview into the scratch folder, renders it and deletes the file.
-fn fetch_and_render(cfg: &Config, scratch: &Path, it: &Item, edge: usize) -> Result<Rgba8, String> {
-    let hash = it.photo.content_hash.clone().ok_or("the photo has no content hash")?;
+fn fetch_and_render(cfg: &Config, scratch: &Path, it: &Item, edge: usize) -> Result<Rgba8, Failure> {
+    let hash = it.photo.content_hash.clone().ok_or_else(|| Failure::Photo("the photo has no content hash".into()))?;
     let file: PathBuf = scratch.join(format!("{}-{}", it.part.key(), it.key.to_hex()));
     let got = call(cfg, "GET", &format!("/api/blobs/{}/{hash}", it.kind), Body::Empty, Some(file.to_string_lossy().into_owned()));
-    let rendered = if got.ok() { memory::in_background(|| neutral_from_preview(&it.photo, &file, edge)) } else { Err(why(&got)) };
+    let rendered = if got.ok() {
+        memory::in_background(|| neutral_from_preview(&it.photo, &file, edge)).map_err(|e| Failure::Photo(format!("its preview can't be read: {e}")))
+    } else {
+        Err(Failure::Server(why(&got)))
+    };
     let _ = std::fs::remove_file(&file);
     rendered
 }
 
-/// Processes `items` (all of one part) with `runner`, sends the results and releases the photos.
+/// What became of the photos of a batch. The ones in neither list are given back as they were.
+#[derive(Default)]
+struct Marks {
+    stored: Vec<Key>,
+    /// The photos this device can't do, and why.
+    failed: Vec<(Key, String)>,
+    /// The server couldn't be reached for some: no photo is at fault.
+    problem: Option<String>,
+}
+
+impl Marks {
+    fn fail(&mut self, key: Key, why: Failure) {
+        match why {
+            Failure::Photo(e) => self.failed.push((key, e)),
+            Failure::Server(e) => {
+                self.problem.get_or_insert(e);
+            }
+        }
+    }
+
+    /// Many photos failed and none worked: when `works` can't do a plain grey picture either, it is the model that doesn't
+    /// work, and no photo is marked.
+    fn doubt(&mut self, works: impl FnOnce(&Rgba8) -> Result<(), String>) -> Result<(), String> {
+        if !self.stored.is_empty() || self.failed.len() < DOUBT {
+            return Ok(());
+        }
+        let Err(e) = works(&Rgba8::filled(64, 64, [128, 128, 128, 255])) else { return Ok(()) };
+        self.failed.clear();
+        Err(format!("the model doesn't work on this device: {e}"))
+    }
+}
+
+/// Processes `items` (all of one part) with `runner` and sends the results. Whatever happens, every photo is the server's
+/// again afterwards: one kept would wait until its time with this device is up.
 fn work_part(shared: &Arc<Shared>, cfg: &Config, job: &HelperJob, scratch: &Path, runner: &Runner, items: &[&Item]) -> Result<(), String> {
     let _busy = Busy::new(shared);
     let part = runner.part();
-    let (mut stored, mut failed): (Vec<Key>, Vec<Key>) = (Vec::new(), Vec::new());
-    let cancelled = || job.cancel.load(Ordering::Relaxed);
-    let bytes = match runner {
+    let mut marks = Marks::default();
+    let sent = process(shared, cfg, job, scratch, runner, items, &mut marks).and_then(|bytes| {
+        if marks.stored.is_empty() {
+            return Ok(());
+        }
+        send(cfg, scratch, part, &bytes)?;
+        job.done[part.slot()].fetch_add(marks.stored.len(), Ordering::Relaxed);
+        Ok(())
+    });
+    job.failed.fetch_add(marks.failed.len(), Ordering::Relaxed);
+    release(cfg, part, items, &marks.failed);
+    sent.and(marks.problem.map_or(Ok(()), Err))
+}
+
+/// Puts the results of a batch on the server.
+fn send(cfg: &Config, scratch: &Path, part: HelperPart, bytes: &[u8]) -> Result<(), String> {
+    let file = scratch.join(format!("up-{}", next_id()));
+    std::fs::write(&file, bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+    let sent = call(cfg, "POST", part.upload(), Body::File(file.to_string_lossy().into_owned()), None);
+    let _ = std::fs::remove_file(&file);
+    if sent.ok() { Ok(()) } else { Err(why(&sent)) }
+}
+
+/// Runs `runner`'s model over `items`: the results as the server takes them, and in `marks` which photos they are of.
+fn process(
+    shared: &Arc<Shared>,
+    cfg: &Config,
+    job: &HelperJob,
+    scratch: &Path,
+    runner: &Runner,
+    items: &[&Item],
+    marks: &mut Marks,
+) -> Result<Vec<u8>, String> {
+    match runner {
         Runner::Search(provider, model, dim) => {
             let m = acquire(shared, provider)?;
             let mut ix = EmbeddingIndex::in_memory(model, *dim).map_err(|e| e.to_string())?;
+            let embed =
+                |imgs: &[&Rgba8]| crate::guard::catch("embedding photos", || m.encode_images(imgs)).and_then(|t| t.map_err(|e| e.to_string()));
             for chunk in items.chunks(BATCH) {
-                if cancelled() {
+                if job.cancel.load(Ordering::Relaxed) {
                     break;
                 }
                 let (mut keys, mut images) = (Vec::new(), Vec::new());
                 // (fetched and decoded a few at a time; the model takes them together)
-                let rendered = par(job, chunk, &|it| fetch_and_render(cfg, scratch, it, THUMB_EDGE));
-                for (it, r) in chunk.iter().zip(rendered) {
-                    match r.map(|r| r.and_then(|r| r)) {
-                        Some(Ok(img)) => {
-                            keys.push(it.key);
+                for (key, r) in each(cfg, job, scratch, chunk, THUMB_EDGE, &|img| Ok(img.clone())) {
+                    match r {
+                        Ok(img) => {
+                            keys.push(key);
                             images.push(img);
                         }
-                        Some(Err(e)) => {
-                            log::debug!("helper: can't render a photo for search: {e}");
-                            failed.push(it.key);
-                        }
-                        None => {}
+                        Err(e) => marks.fail(key, e),
                     }
                 }
                 let refs: Vec<&Rgba8> = images.iter().collect();
-                let embed =
-                    |imgs: &[&Rgba8]| crate::guard::catch("embedding photos", || m.encode_images(imgs)).and_then(|t| t.map_err(|e| e.to_string()));
                 // (a photo the model can't take must not fail the others: then they go one at a time)
                 let vectors: Vec<Result<Vec<f32>, String>> = match embed(&refs) {
                     Ok(all) if all.len() == refs.len() => all.into_iter().map(Ok).collect(),
@@ -501,68 +600,56 @@ fn work_part(shared: &Arc<Shared>, cfg: &Config, job: &HelperJob, scratch: &Path
                         .map(|img| embed(std::slice::from_ref(img)).and_then(|mut one| one.pop().ok_or_else(|| "no vector".to_string())))
                         .collect(),
                 };
-                for (k, v) in keys.into_iter().zip(vectors) {
-                    match v.and_then(|v| ix.insert(k, &v).map_err(|e| e.to_string())) {
-                        Ok(_) => stored.push(k),
-                        Err(_) => failed.push(k),
-                    }
-                }
+                let made = keys.into_iter().zip(vectors).map(|(k, v)| (k, v.map_err(Failure::Photo))).collect();
+                keep(made, HelperPart::Search, marks, |key, v| ix.insert(key, &v).map(|_| ()).map_err(|e| e.to_string()));
             }
-            ix.export(|_| false, usize::MAX)
+            marks.doubt(|grey| embed(&[grey]).map(drop))?;
+            Ok(ix.export(|_| false, usize::MAX))
         }
         Runner::Text(provider, engine) => {
             let reader = acquire_reader(shared, provider)?;
             let mut ix = TextIndex::in_memory(engine).map_err(|e| e.to_string())?;
-            let read = each(cfg, job, scratch, items, cfg.text_edge, &|img| {
-                crate::guard::catch("reading text", || reader.text(img)).and_then(|t| t.map_err(|e| e.to_string()))
-            });
-            keep(read, HelperPart::Text, &mut stored, &mut failed, |key, text| ix.insert(key, &text).map(|_| ()).map_err(|e| e.to_string()));
-            ix.export(|_| false, usize::MAX)
+            let read = |img: &Rgba8| crate::guard::catch("reading text", || reader.text(img)).and_then(|t| t.map_err(|e| e.to_string()));
+            let found = each(cfg, job, scratch, items, cfg.text_edge, &read);
+            keep(found, HelperPart::Text, marks, |key, text| ix.insert(key, &text).map(|_| ()).map_err(|e| e.to_string()));
+            marks.doubt(|grey| read(grey).map(drop))?;
+            Ok(ix.export(|_| false, usize::MAX))
         }
         Runner::Faces(provider, _) => {
             let finder = acquire_finder(shared, provider)?;
             let mut ix = FaceIndex::in_memory();
-            let found = each(cfg, job, scratch, items, cfg.text_edge, &|img| {
-                crate::guard::catch("finding faces", || finder.faces(img)).and_then(|t| t.map_err(|e| e.to_string()))
-            });
-            keep(found, HelperPart::Faces, &mut stored, &mut failed, |key, faces| {
-                ix.insert_photo(key, &faces).map(|_| ()).map_err(|e| e.to_string())
-            });
-            ix.export(|_| false, usize::MAX)
+            let find = |img: &Rgba8| crate::guard::catch("finding faces", || finder.faces(img)).and_then(|t| t.map_err(|e| e.to_string()));
+            let found = each(cfg, job, scratch, items, cfg.text_edge, &find);
+            keep(found, HelperPart::Faces, marks, |key, faces| ix.insert_photo(key, &faces).map(|_| ()).map_err(|e| e.to_string()));
+            marks.doubt(|grey| find(grey).map(drop))?;
+            Ok(ix.export(|_| false, usize::MAX))
         }
         Runner::Sensitive(provider, engine) => {
             let classifier = acquire_classifier(shared, provider)?;
             let mut ix = SensitiveIndex::in_memory(engine);
-            let scored = each(cfg, job, scratch, items, SENSITIVE_EDGE, &|img| {
-                crate::guard::catch("checking a photo", || classifier.score(img)).and_then(|t| t.map_err(|e| e.to_string()))
-            });
-            keep(scored, HelperPart::Sensitive, &mut stored, &mut failed, |key, score| ix.insert(key, score).map_err(|e| e.to_string()));
-            ix.export(|_| false, usize::MAX)
+            let check = |img: &Rgba8| crate::guard::catch("checking a photo", || classifier.score(img)).and_then(|t| t.map_err(|e| e.to_string()));
+            let scored = each(cfg, job, scratch, items, SENSITIVE_EDGE, &check);
+            keep(scored, HelperPart::Sensitive, marks, |key, score| ix.insert(key, score).map_err(|e| e.to_string()));
+            marks.doubt(|grey| check(grey).map(drop))?;
+            Ok(ix.export(|_| false, usize::MAX))
         }
         // (built by `work_previews`)
-        Runner::Previews => return Err("previews are built by their own worker".into()),
-    };
-    if !stored.is_empty() {
-        let file = scratch.join(format!("up-{}", next_id()));
-        std::fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
-        let sent = call(cfg, "POST", part.upload(), Body::File(file.to_string_lossy().into_owned()), None);
-        let _ = std::fs::remove_file(&file);
-        if !sent.ok() {
-            return Err(why(&sent));
-        }
-        job.done[part.slot()].fetch_add(stored.len(), Ordering::Relaxed);
+        Runner::Previews => Err("previews are built by their own worker".into()),
     }
-    job.failed.fetch_add(failed.len(), Ordering::Relaxed);
-    release(cfg, part, &stored, &failed);
-    Ok(())
 }
 
-/// The photos are the server's again; the ones this device can't do are not offered again.
-fn release(cfg: &Config, part: HelperPart, stored: &[Key], failed: &[Key]) {
-    let released: Vec<Value> = stored
+/// The photos of a batch are the server's again; the ones this device can't do (`failed`, with why) are counted as failed
+/// there, and tried again later or not at all.
+fn release(cfg: &Config, part: HelperPart, items: &[&Item], failed: &[(Key, String)]) {
+    let released: Vec<Value> = items
         .iter()
-        .map(|k| json!({"part": part.key(), "key": k.to_hex()}))
-        .chain(failed.iter().map(|k| json!({"part": part.key(), "key": k.to_hex(), "failed": true})))
+        .map(|it| match failed.iter().find(|(k, _)| *k == it.key) {
+            Some((k, why)) => {
+                let reason: String = why.chars().take(REASON_MAX).collect();
+                json!({"part": part.key(), "key": k.to_hex(), "failed": true, "reason": reason})
+            }
+            None => json!({"part": part.key(), "key": it.key.to_hex()}),
+        })
         .collect();
     let _ = call(cfg, "POST", "/api/work/release", Body::Json(json!({"items": released}).to_string()), None);
 }
@@ -578,8 +665,7 @@ fn work_previews(
     tick: &(dyn Fn() + Sync),
 ) -> Result<(), String> {
     let _busy = Busy::new(shared);
-    let (mut stored, mut failed): (Vec<Key>, Vec<Key>) = (Vec::new(), Vec::new());
-    let mut problem = None;
+    let mut marks = Marks::default();
     // (a few at a time: each waits on the network for its original, then decodes it)
     let built = par(job, items, &|it| {
         let r = build_and_put(cfg, scratch, it);
@@ -589,34 +675,24 @@ fn work_previews(
         }
         r
     });
-    let mut back = Vec::new();
     for (it, r) in items.iter().zip(built) {
         match r {
-            // (cancelled before it started: it stays with this device until its time is up)
-            None => {}
-            Some(Ok(Ok(()))) => stored.push(it.key),
-            // (the server can't be reached: the photo is not at fault, it is given back unmarked)
-            Some(Ok(Err(Failure::Server(e)))) => {
-                problem.get_or_insert(e);
-                back.push(it.key);
-            }
-            Some(Ok(Err(Failure::Photo(e))) | Err(e)) => {
-                log::debug!("helper: can't build the previews of {}: {e}", it.key.to_hex());
-                failed.push(it.key);
-            }
+            // (cancelled before it started, or done)
+            None | Some(Ok(Ok(()))) => {}
+            Some(Ok(Err(e))) => marks.fail(it.key, e),
+            Some(Err(e)) => marks.fail(it.key, Failure::Photo(e)),
         }
     }
-    job.failed.fetch_add(failed.len(), Ordering::Relaxed);
-    stored.extend(back);
-    release(cfg, HelperPart::Previews, &stored, &failed);
-    problem.map_or(Ok(()), Err)
+    job.failed.fetch_add(marks.failed.len(), Ordering::Relaxed);
+    release(cfg, HelperPart::Previews, items, &marks.failed);
+    marks.problem.map_or(Ok(()), Err)
 }
 
-/// Why a photo's previews weren't built here.
+/// Why a photo wasn't done here.
 enum Failure {
-    /// The server wouldn't give the original or take the previews.
+    /// The server wouldn't give the file or take the previews: the photo is not at fault.
     Server(String),
-    /// The original can't be read or decoded.
+    /// The file can't be read or decoded, or the model can't take it.
     Photo(String),
 }
 
@@ -651,19 +727,15 @@ fn build_and_put(cfg: &Config, scratch: &Path, it: &Item) -> Result<(), Failure>
 
 /// Puts what the photos came to in the results (in order, one thread), and sorts the photos into the ones that worked
 /// and the ones that did not.
-fn keep<T>(
-    results: Vec<(Key, Result<T, String>)>,
-    part: HelperPart,
-    stored: &mut Vec<Key>,
-    failed: &mut Vec<Key>,
-    mut put: impl FnMut(Key, T) -> Result<(), String>,
-) {
+fn keep<T>(results: Vec<(Key, Result<T, Failure>)>, part: HelperPart, marks: &mut Marks, mut put: impl FnMut(Key, T) -> Result<(), String>) {
     for (key, r) in results {
-        match r.and_then(|v| put(key, v)) {
-            Ok(()) => stored.push(key),
+        match r.and_then(|v| put(key, v).map_err(Failure::Photo)) {
+            Ok(()) => marks.stored.push(key),
             Err(e) => {
-                log::debug!("helper: can't process a photo for {}: {e}", part.key());
-                failed.push(key);
+                if let Failure::Photo(e) = &e {
+                    log::debug!("helper: can't process a photo for {}: {e}", part.key());
+                }
+                marks.fail(key, e);
             }
         }
     }
@@ -678,9 +750,9 @@ fn each<T: Send>(
     items: &[&Item],
     edge: usize,
     f: &(dyn Fn(&Rgba8) -> Result<T, String> + Sync),
-) -> Vec<(Key, Result<T, String>)> {
-    let done = par(job, items, &|it| fetch_and_render(cfg, scratch, it, edge).and_then(|img| f(&img)));
-    items.iter().zip(done).filter_map(|(it, r)| Some((it.key, r?.and_then(|r| r)))).collect()
+) -> Vec<(Key, Result<T, Failure>)> {
+    let done = par(job, items, &|it| fetch_and_render(cfg, scratch, it, edge).and_then(|img| f(&img).map_err(Failure::Photo)));
+    items.iter().zip(done).filter_map(|(it, r)| Some((it.key, r?.unwrap_or_else(|panic| Err(Failure::Photo(panic)))))).collect()
 }
 
 impl super::Vision {
@@ -745,6 +817,7 @@ impl crate::Session {
         if let Some(job) = &self.vision.helper {
             // (a running helper has the old choice: it ends, and the upkeep starts one with the new)
             job.cancel.store(true, Ordering::Relaxed);
+            self.vision.helper_changed = true;
         }
         self.vision.helper_retry = None;
         self.vision_helper_upkeep();
@@ -792,6 +865,7 @@ impl crate::Session {
         if let Some(job) = &self.vision.helper {
             // (the running helper has the old choice: it ends, and the upkeep starts one with the new)
             job.cancel.store(true, Ordering::Relaxed);
+            self.vision.helper_changed = true;
         }
         self.vision.helper_retry = None;
         self.vision_helper_upkeep();
@@ -870,7 +944,10 @@ impl crate::Session {
             if job.finished.load(Ordering::Relaxed) {
                 self.vision.helper_error = job.error();
                 self.vision.helper = None;
-                self.vision.helper_retry = Some(web_time::Instant::now() + RETRY * 2);
+                // (one that ended because the choice changed is followed at once by the next: pausing one kind of work
+                // doesn't hold the others back for a minute)
+                let changed = std::mem::take(&mut self.vision.helper_changed);
+                self.vision.helper_retry = (!changed).then(|| web_time::Instant::now() + RETRY * 2);
             } else if !wanted || job.server != server || job.token != token {
                 job.cancel.store(true, Ordering::Relaxed);
             }
@@ -916,14 +993,10 @@ impl crate::Session {
         let guards: Vec<(HelperPart, TaskGuard)> = parts
             .iter()
             .map(|p| {
-                let label = match p {
-                    HelperPart::Search => "Describing photos for your server",
-                    HelperPart::Text => "Reading text in photos for your server",
-                    HelperPart::Faces => "Finding people for your server",
-                    HelperPart::Sensitive => "Checking sensitive content for your server",
-                    HelperPart::Previews => "Building previews for your server",
-                };
-                (*p, self.activity.start("helper", label, crate::activity::Cancel::Flag(cancel.clone())))
+                let row = self.activity.start("helper", p.label(), crate::activity::Cancel::Flag(cancel.clone()));
+                // (paused or stopped, only its own part is: `activity.pause`, `activity.stop`)
+                row.set_work(p.work());
+                (*p, row)
             })
             .collect();
         let scratch = std::env::temp_dir().join(format!("lightcraft-helper-{}-{}", std::process::id(), next_id()));
@@ -994,5 +1067,129 @@ mod tests {
         let rate = job.per_second(p).expect("10 photos in 10 s, batch still running");
         assert!((0.9..1.1).contains(&rate), "{rate}");
         assert!(job.progress(p).and_then(|(_, _, eta)| eta).is_some_and(|e| (80..100).contains(&e)));
+    }
+
+    /// How far a part is comes with the claim, or on an older server from its counts.
+    #[test]
+    fn the_counts_with_the_claim_go_before_the_status() {
+        let status = json!({"indexed": 226_000, "total": 227_832, "text": {"indexed": 5}, "faces": {"photos": 6}, "sensitive": {"checked": 7}});
+        let reply = json!({"progress": {"search": {"done": 226_000, "total": 226_100}}});
+        assert_eq!(counts_of(HelperPart::Search, &reply, &status), Some((226_000, 226_100)), "what can't be done is no part of it");
+        let of = |p| counts_of(p, &json!({}), &status);
+        assert_eq!(of(HelperPart::Search), Some((226_000, 227_832)));
+        assert_eq!([of(HelperPart::Text), of(HelperPart::Faces), of(HelperPart::Sensitive)].map(|c| c.map(|c| c.0)), [Some(5), Some(6), Some(7)]);
+        assert_eq!(of(HelperPart::Previews), None);
+        assert_eq!(counts_of(HelperPart::Text, &Value::Null, &Value::Null), None);
+    }
+
+    /// A reader that doesn't work at all, or one that only stumbles on photos (a picture bigger than the plain grey one).
+    struct Stumbles {
+        always: bool,
+    }
+
+    impl lightcraft_vision::TextReader for Stumbles {
+        fn engine(&self) -> &str {
+            "stumbles"
+        }
+        fn text(&self, img: &Rgba8) -> Result<String, lightcraft_vision::Error> {
+            if self.always || img.width != img.height { Err(lightcraft_vision::Error::Model("no reading today".into())) } else { Ok(String::new()) }
+        }
+    }
+
+    /// A server with the previews of photos: `preview` answers for one (`None`: it fails), and what was released is kept.
+    fn server(preview: Option<Vec<u8>>, takes_results: bool) -> (String, Arc<Mutex<Vec<Value>>>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let kept = released.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let (mut head, mut b) = (Vec::new(), [0u8; 1]);
+                while !head.ends_with(b"\r\n\r\n") && c.read(&mut b).is_ok_and(|n| n == 1) {
+                    head.push(b[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let length = head.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+                let mut body = vec![0u8; length.and_then(|(_, n)| n.trim().parse().ok()).unwrap_or(0)];
+                let _ = c.read_exact(&mut body);
+                let (code, answer) = if head.starts_with("GET /api/blobs/") {
+                    preview.clone().map_or((503, Vec::new()), |p| (200, p))
+                } else if head.starts_with("POST /api/work/release") {
+                    let said: Value = serde_json::from_slice(&body).unwrap();
+                    lock(&kept).extend(said["items"].as_array().unwrap().iter().cloned());
+                    (200, b"{}".to_vec())
+                } else {
+                    (if takes_results { 200 } else { 500 }, b"{}".to_vec())
+                };
+                let _ = c.write_all(format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len()).as_bytes());
+                let _ = c.write_all(&answer);
+            }
+        });
+        (at, released)
+    }
+
+    /// A batch of `n` photos read by `reader`: how it ended, and what the server got back of them.
+    fn batch(n: u32, reader: Stumbles, server: (String, Arc<Mutex<Vec<Value>>>)) -> (Result<(), String>, Vec<Value>, usize) {
+        let scratch = std::env::temp_dir().join(format!("lc-helper-test-{}-{}", std::process::id(), next_id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let cfg = Config { server: server.0, token: "t".into(), runners: Vec::new(), text_edge: 192 };
+        let runner = Runner::Text(ReaderProvider { injected: Some(Arc::new(reader)), dir: None }, "stumbles".into());
+        let demo = crate::Session::with_demo();
+        let any = demo.catalog.photos().next().map(|p| Photo::clone(p)).unwrap();
+        let items: Vec<Item> = (1..=n)
+            .map(|i| {
+                let hash = format!("{i:032x}");
+                let photo = Photo { content_hash: Some(hash.clone()), ..any.clone() };
+                Item { part: HelperPart::Text, key: Key::from_hex(&hash).unwrap(), kind: "smart".into(), photo }
+            })
+            .collect();
+        let job = HelperJob::default();
+        let ended = work_part(&Arc::new(Shared::default()), &cfg, &job, &scratch, &runner, &items.iter().collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&scratch);
+        let back = lock(&server.1).clone();
+        (ended, back, job.done(HelperPart::Text))
+    }
+
+    /// Photos a device couldn't do for a reason that isn't theirs go back unmarked, and at once: the server used to count them
+    /// as failed until it restarted, or to wait ten minutes for them.
+    #[test]
+    fn a_photo_is_only_blamed_for_what_is_its_own_fault() {
+        let marked = |items: &[Value]| items.iter().filter(|i| i["failed"] == json!(true)).count();
+
+        let (ended, back, _) = batch(3, Stumbles { always: false }, server(None, true));
+        assert!(ended.is_err(), "the server didn't give the previews");
+        assert_eq!((back.len(), marked(&back)), (3, 0), "{back:?}");
+
+        // the file is no picture: that is the photo's
+        let (ended, back, _) = batch(3, Stumbles { always: false }, server(Some(b"not a picture".to_vec()), true));
+        assert_eq!((ended, back.len(), marked(&back)), (Ok(()), 3, 3));
+        assert!(back[0]["reason"].as_str().is_some_and(|r| r.contains("preview")), "with why: {back:?}");
+
+        let png = |w: u32, h: u32| {
+            let dir = std::env::temp_dir().join(format!("lc-helper-preview-{}-{w}x{h}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let [original, smart, mini] = ["a.png", "smart", "mini"].map(|n| dir.join(n).to_string_lossy().into_owned());
+            let px = vec![90u8; (w * h * 3) as usize];
+            let img = lightcraft_codecs::EncodeImage::new(w, h, 3, lightcraft_codecs::Samples::U8(&px));
+            std::fs::write(&original, lightcraft_codecs::encode_png(&img, &Default::default()).unwrap()).unwrap();
+            cloud_sync::build_proxies(&original, &smart, &mini, Some((w, h))).unwrap();
+            let made = std::fs::read(&smart).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            Some(made)
+        };
+        // a model that doesn't work here blames no photo, one that stumbles on these photos does
+        let (ended, back, _) = batch(10, Stumbles { always: true }, server(png(90, 60), true));
+        assert!(ended.is_err_and(|e| e.contains("no reading today")));
+        assert_eq!((back.len(), marked(&back)), (10, 0));
+        let (ended, back, _) = batch(10, Stumbles { always: false }, server(png(90, 60), true));
+        assert_eq!((ended, back.len(), marked(&back)), (Ok(()), 10, 10));
+
+        // done, but the server didn't take the results: theirs to do again
+        let (ended, back, done) = batch(2, Stumbles { always: false }, server(png(60, 60), false));
+        assert!(ended.is_err());
+        assert_eq!((back.len(), marked(&back), done), (2, 0, 0));
+        let (ended, back, done) = batch(2, Stumbles { always: false }, server(png(60, 60), true));
+        assert_eq!((ended, back.len(), marked(&back), done), (Ok(()), 2, 0, 2));
     }
 }

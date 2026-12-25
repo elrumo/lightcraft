@@ -123,3 +123,26 @@ fn each_person_and_the_rule_has_a_chip_that_takes_just_it_off() {
     let labels: Vec<String> = chips(&mut s).into_iter().map(|(l, _)| l).collect();
     assert_eq!(labels, ["Person: Ana"]);
 }
+
+/// A person narrows together with every other kind of filter, each with a chip of its own that takes just it off.
+#[test]
+fn a_person_goes_with_the_other_filters() {
+    let mut s = session();
+    s.execute("library.select", &json!({"ids": [2, 3]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    s.execute("library.select", &json!({"ids": [2]})).unwrap();
+    s.execute("photo.flag", &json!({"flag": "pick"})).unwrap();
+    s.execute("library.filter", &json!({"person": null, "people": ["Bo"]})).unwrap();
+    assert_eq!(shown(&mut s), [2, 3, 4]);
+    s.execute("library.filter", &json!({"rating": 3})).unwrap();
+    assert_eq!(shown(&mut s), [2, 3], "Bo's photos with three stars or more");
+    s.execute("library.filter", &json!({"flag": "pick", "kind": "image", "edited": false})).unwrap();
+    assert_eq!(shown(&mut s), [2]);
+    assert_eq!(chips(&mut s).len(), 5, "{:?}", chips(&mut s));
+    s.execute("library.filter", &json!({"kind": "raw"})).unwrap();
+    assert_eq!(shown(&mut s), Vec::<u64>::new());
+    // the others taken off again, Bo stays
+    s.execute("library.filter", &json!({"rating": 0, "flag": null, "kind": null, "edited": null})).unwrap();
+    assert_eq!(shown(&mut s), [2, 3, 4]);
+    assert_eq!(chips(&mut s).len(), 1);
+}

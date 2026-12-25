@@ -1,9 +1,11 @@
-//! `activity.list` / `activity.cancel` / `activity.external`: the background tasks in flight (see [`crate::activity`]).
+//! `activity.list` / `activity.cancel` / `activity.external`: the background tasks in flight (see [`crate::activity`]), and
+//! `activity.pause` / `activity.stop` / `activity.resume` for the work the device does by itself (see [`crate::work`]).
 
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
 use crate::activity::{Cancel, Unit};
+use crate::{Result, Session};
 
 /// Most rows an app may hold at once through `activity.external` (it reports few things).
 const MAX_EXTERNAL: usize = 8;
@@ -15,9 +17,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Background Tasks",
             [],
             None,
-            "{} → {tasks: [{id, kind, label, done, total, unit: count|bytes|percent, detail, cancellable, cancelling, ageMs, photo?}]} — the long-running tasks in flight (imports, exports, preview builds, downloads, the face scan…), oldest first; total 0 = not known yet; photo = the id of the photo it works on (AI Remove, Denoise, Expand, depth), when it is on one",
+            "{} → {tasks: [{id, kind, label, done, total, unit: count|bytes|percent, detail, cancellable, cancelling, ageMs, photo?, work?}], held: [{work, kind, label, state: paused|stopped|server, done, total}]} — the long-running tasks in flight (imports, exports, preview builds, downloads, finding people…), oldest first; total 0 = not known yet; photo = the id of the photo it works on (AI Remove, Denoise, Expand, depth), when it is on one; work = the device's own work it belongs to, which activity.pause and activity.stop take. held = that work while it is paused or stopped (activity.resume starts it again), or `server`: finding people is the sync server's and it doesn't answer, so this device waits for it (faces.place)",
             always,
-            |s, _| Ok(json!({"tasks": s.activity.list()}))
+            |s, _| Ok(json!({"tasks": s.activity.list(), "held": s.held_work()}))
         ),
         cmd!(
             "activity.cancel",
@@ -34,6 +36,50 @@ pub fn specs() -> Vec<CommandSpec> {
                 let id = p.get("id").and_then(Value::as_u64).ok_or_else(|| bad(C, "id or all"))?;
                 s.activity.cancel(id).map_err(|e| bad(C, e))?;
                 Ok(json!({"cancelled": 1}))
+            }
+        ),
+        cmd!(
+            "activity.pause",
+            "Pause Background Work",
+            [],
+            None,
+            "{id} | {work: people|index|previews|focus|helper:<part>} → {held} — pause the device's own work: finding people, indexing photos, preparing previews, reading focus points, or a kind of work it does for its server (helper:search|text|faces|sensitive|previews). It ends after the photo in hand, keeps everything it found and stays paused, after a restart too, until activity.resume. A task that isn't such work (no `work` in activity.list) is an error",
+            always,
+            |s, p| {
+                const C: &str = "activity.pause";
+                let work = work_param(s, p, C)?.ok_or_else(|| bad(C, "this task can't be paused"))?;
+                s.work_hold(&work, false).map_err(|e| bad(C, e))?;
+                Ok(json!({"held": s.held_work()}))
+            }
+        ),
+        cmd!(
+            "activity.stop",
+            "Stop Background Work",
+            [],
+            None,
+            "{id} | {work} → {held} — as activity.pause, but meant to last: the work is listed as stopped and nothing starts it but the person (activity.resume, or asking for it: vision.index, faces.enable). Work done for the server is given back to it (vision.setHelper without the part). With the id of any other task it is activity.cancel",
+            always,
+            |s, p| {
+                const C: &str = "activity.stop";
+                match work_param(s, p, C)? {
+                    Some(work) => s.work_hold(&work, true).map_err(|e| bad(C, e))?,
+                    None => s.activity.cancel(p.get("id").and_then(Value::as_u64).unwrap_or_default()).map_err(|e| bad(C, e))?,
+                }
+                Ok(json!({"held": s.held_work()}))
+            }
+        ),
+        cmd!(
+            "activity.resume",
+            "Resume Background Work",
+            [],
+            None,
+            "{work} → {held} — take up work that was paused, or start work that was stopped, with the photos still missing. Nothing happens when it is neither",
+            always,
+            |s, p| {
+                const C: &str = "activity.resume";
+                let work = work_param(s, p, C)?.ok_or_else(|| bad(C, "missing `work`"))?;
+                s.work_resume(&work).map_err(|e| bad(C, e))?;
+                Ok(json!({"held": s.held_work()}))
             }
         ),
         cmd!(
@@ -90,6 +136,16 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
     ]
+}
+
+/// The work `p` names: by `work`, or by the `id` of its row (`None`: that row isn't the device's own work).
+fn work_param(s: &Session, p: &Value, c: &str) -> Result<Option<String>> {
+    if let Some(work) = p.get("work").and_then(Value::as_str) {
+        return Ok(Some(work.to_string()));
+    }
+    let id = p.get("id").and_then(Value::as_u64).ok_or_else(|| bad(c, "id or work"))?;
+    let task = s.activity.task(id).ok_or_else(|| bad(c, format!("no task {id}")))?;
+    Ok(task.work.map(str::to_string))
 }
 
 #[cfg(test)]

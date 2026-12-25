@@ -97,7 +97,7 @@ too: they show on its poster frame like on a photo and are applied to every pict
 - `video.frame {time?, edits?}`: one picture; with `edits` as an export shows it (develop settings and crop applied, and
   the clip's own film kinds drawn by its time), without as recorded. No `time` is the poster frame the clip was given, else the library's pick; the answer's `time` says which, so a
   frontend that draws a paused clip itself shows the same picture.
-- `video.export {id?, path, maxEdge?, quality?, edits?, trim?, wait?}`: the clip written again as an H.264 MP4 in the
+- `video.export {id?, path, maxEdge?, quality?, fps?, sound?, edits?, trim?, wait?}`: the clip written again as an H.264 MP4 in the
   background (a row in the activity stack; cancelling leaves no file; written as `.part` and renamed; never over an
   original). Each picture is decoded once, in order (`Clip::for_each_frame`), goes through the same pipeline as a still
   (`media::develop`, on the GPU when there is one) with its own grain and film marks (`DevelopSettings::at_clip_time`, by its
@@ -106,12 +106,13 @@ too: they show on its poster frame like on a photo and are applied to every pict
   (`Mp4Encoder`: constant quality 28 / 23 / 19 for smaller / balanced / better, two B pictures, key frames every two seconds).
   The kept part's sound is copied sample for sample, not decoded. `video.exportStatus` reads the progress.
   Speed and frame rate: each picture is shown at its time into the part kept over the speed and, when either is not the clip's
-  own, put on a grid of the clip's rate or the frame rate it was given (`video_export::output_time`): a picture that lands where
+  own, put on a grid of the clip's rate or the frame rate it was given (`fps` gives this file one of its own, the clip's setting
+  left as it is; `video_export::output_time`): a picture that lands where
   the last one did is dropped, a gap holds the last one longer, and one rounded onto the line at the very end is dropped (it would
   make the clip longer). No picture is made between two (`smooth`) and none is blurred
   (`motion_blur`): those are a frontend's, as steadying and temporal noise reduction are, and the answer's `notApplied`
   names them too when set (`motionBlur`, and `smooth` while the clip is slowed: at its own speed or faster there is nothing
-  to make). The sound is left out at volume 0 or at another speed, and copied as recorded at any
+  to make). The sound is left out at volume 0, at another speed or with `sound: false`, and copied as recorded at any
   other volume (it is not decoded, so this encoder can neither retime nor level it; a frontend's writer can).
 
 A native (non-Rust) frontend does not have to call `video.export` for every clip. The edit (trim, poster frame, develop
@@ -236,8 +237,11 @@ downloads at a fraction of the size. The original is never touched. Admins turn 
   `X-LightCraft-Digest` ([sync.md](sync.md#protocol)).
 - **The queue** is every video in a user's library (not in Recently Deleted, not a virtual copy), existing and new,
   with no copy and no mark. The admin page shows how many are done of how many, how many are left, the time that takes
-  at the pace so far, what is failing and why (`unsupported`, `unreadable`, `encoder`), and can pause, resume, try the
-  failed ones again, and make the copies again that were made with other settings (**Encode existing videos now**).
+  at the pace so far, what failed and why (`unsupported`, `unreadable`, `encoder`), and can pause, resume, try the
+  failed ones again or skip them, make the copies again that were made with other settings (**Encode existing videos now**)
+  or all of them, and stop waiting for a Mac (*Processing, what a card says* in [sync.md](sync.md#the-admin-page)). A video
+  that failed is tried twice more, further apart each time and after the others; one of a kind that can't be read here is
+  not. A video that was being made when the server went down counts as tried once.
   Devices see it in `GET /api/activity` (`video`). A video whose original the server does not have yet (a device has not
   uploaded it) waits and is not counted as left.
 - **Who encodes.** A Mac helper claims videos (`video::Videos::next_job`, `fail`, `finish`: the Rust surface; the claim
@@ -518,6 +522,7 @@ Photo movies) have not been tried.
 
 | Date | Change |
 |---|---|
+| 2026-12-24 | `video.export` takes `fps` (this file's frame rate, the clip's setting left as it is) and `sound: false`. |
 | 2026-12-22 | A frontend's decoder (`files::set_host_clip_decoder`): clips only the system reads (4:2:2 HEVC, ProRes, 10-bit and interlaced H.264) get pictures, previews and the export; `video.info` names the format (`format`), and so does every refusal. |
 | 2026-12-20 | `video.stream`: where a native frontend's player streams a synced clip's original from the sync server. |
 | 2026-12-10 | `notApplied` also names `motionBlur` and a slowed clip's `smooth`. |

@@ -510,6 +510,7 @@ fn section_bypass_and_local_adjustments_keep_v2_behavior() {
             op: lightcraft_develop::MaskOp::Add,
             invert: false,
             shape: lightcraft_develop::MaskShape::Linear { start: lightcraft_geom::Point::new(0.2, 0.0), end: lightcraft_geom::Point::new(0.8, 1.0) },
+            depth: None,
         }],
         adjust: lightcraft_develop::LocalAdjustments { contrast: 40.0, whites: 60.0, blacks: -30.0, ..Default::default() },
         ..Default::default()

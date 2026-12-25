@@ -1887,7 +1887,7 @@
   "Reading Lightroom catalog": "Lecture du catalogue Lightroom",
   "Merging": "Fusion en cours",
   "Downloading model": "Téléchargement du modèle",
-  "Finding faces": "Recherche des visages",
+  "Finding people": "Recherche des personnes",
   "Synchronizing folder": "Synchronisation du dossier",
   "Looking for changes": "Recherche des modifications",
   "Arrange Panel": "Modifier le panneau",
@@ -3892,5 +3892,11 @@
   "Silver Retained": "Argent conservé",
   "Faded Reel": "Bobine délavée",
   "Film Effects": "Effets film",
-  "Film for Clips": "Film pour les clips"
+  "Film for Clips": "Film pour les clips",
+  "Pause": "Mettre en pause",
+  "Resume": "Reprendre",
+  "Paused": "En pause",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Votre serveur trouve les personnes dans vos photos : cet ordinateur ne les cherche donc pas lui-même.",
+  "Look on this computer instead": "Chercher plutôt sur cet ordinateur",
+  "Leave it to the server": "Laisser le serveur s'en charger"
 }

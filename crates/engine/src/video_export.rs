@@ -86,7 +86,8 @@ pub struct Prepared {
     long_edge: usize,
     quality: Quality,
     apply_edits: bool,
-    /// No sound is written: the clip is muted or at volume 0, or plays at another speed (`VideoEdit`, with the edits).
+    /// No sound is written: it was asked for without (`sound: false`), or the clip is muted or at volume 0, or plays at another speed
+    /// (`VideoEdit`, with the edits).
     muted: bool,
     /// How fast the part kept plays (`VideoEdit::rate`, with the edits; 1: as recorded).
     speed: f64,
@@ -97,14 +98,14 @@ pub struct Prepared {
     pub frames: u64,
     pub width: u32,
     pub height: u32,
-    /// Pictures a second written: the clip's own, or the frame rate it was given.
+    /// Pictures a second written: the clip's own, the frame rate it was given, or the one asked for this file (`fps`).
     pub fps: f64,
     /// The clip's edits it leaves out ([`not_applied`]; none when it is written without its edits).
     pub not_applied: Vec<&'static str>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Prepare the export `p` asks for (`id?`, `path`, `maxEdge?`, `quality?`, `edits?`, `trim?`).
+/// Prepare the export `p` asks for (`id?`, `path`, `maxEdge?`, `quality?`, `fps?`, `sound?`, `edits?`, `trim?`).
 pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
     let path = p.get("path").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()).ok_or("missing `path`")?;
     if !path.to_lowercase().ends_with(".mp4") {
@@ -139,6 +140,19 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
             e as usize
         }
     };
+    // (this file's own frame rate, in place of the one the clip was given; the clip's settings keep theirs)
+    let own_fps = match p.get("fps").filter(|v| !v.is_null()) {
+        None => None,
+        Some(f) => {
+            let range = lightcraft_develop::VideoEdit::FPS;
+            let wrong = || format!("`fps` must be between {} and {}", range.start(), range.end());
+            Some(f.as_f64().filter(|f| f.is_finite() && range.contains(f)).ok_or_else(wrong)?)
+        }
+    };
+    let sound = match p.get("sound").filter(|v| !v.is_null()) {
+        None => true,
+        Some(on) => on.as_bool().ok_or("`sound` must be true or false")?,
+    };
     let trim = p.get("trim").and_then(Value::as_bool).unwrap_or(true);
     let apply_edits = p.get("edits").and_then(Value::as_bool).unwrap_or(true);
     let edit = photo.develop.video.filter(|_| trim).unwrap_or_default();
@@ -151,7 +165,7 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
     // (speed, frame rate and sound level are edits: an export without the edits writes the clip as recorded)
     let timing = photo.develop.video.filter(|_| apply_edits).unwrap_or_default();
     let speed = timing.rate();
-    let rate = timing.fps.filter(|f| f.is_finite() && lightcraft_develop::VideoEdit::FPS.contains(f)).unwrap_or(fps);
+    let set_fps = own_fps.or(timing.fps.filter(|f| f.is_finite() && lightcraft_develop::VideoEdit::FPS.contains(f)));
     // (the output is the size the crop and the long edge give; the first picture says exactly)
     let scale = (long_edge as f64 / f64::from(v.width.max(v.height)).max(1.0)).min(1.0);
     s.check_write_target(path)?;
@@ -165,14 +179,14 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
         long_edge,
         quality,
         apply_edits,
-        muted: timing.level() <= 0.0 || (speed - 1.0).abs() > 1e-6,
+        muted: !sound || timing.level() <= 0.0 || (speed - 1.0).abs() > 1e-6,
         speed,
-        retimed: (speed - 1.0).abs() > 1e-6 || timing.fps.is_some(),
+        retimed: (speed - 1.0).abs() > 1e-6 || set_fps.is_some(),
         guard: s.original_guard(),
         frames: ((end - start) * fps).round().max(1.0) as u64,
         width: (f64::from(v.width) * scale).round() as u32,
         height: (f64::from(v.height) * scale).round() as u32,
-        fps: rate,
+        fps: set_fps.unwrap_or(fps),
         not_applied: if apply_edits { not_applied(&photo.develop.video.unwrap_or_default()) } else { Vec::new() },
     })
 }

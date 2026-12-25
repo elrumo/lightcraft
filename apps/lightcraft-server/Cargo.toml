@@ -14,6 +14,7 @@ workspace = true
 
 [dependencies]
 lightcraft-catalog = { workspace = true }
+lightcraft-raster = { workspace = true }
 lightcraft-preview = { workspace = true }
 # reading photos found in library folders: describing them, their XMP sidecars, their previews
 lightcraft-engine = { workspace = true }
@@ -47,6 +48,5 @@ lightcraft-codecs = { workspace = true }
 # synthetic Olympus files (tests/folders.rs, tests/shares.rs)
 lightcraft-engine = { workspace = true, features = ["testdata"] }
 lightcraft-vision = { workspace = true, features = ["siglip", "onnx", "testing"] }
-lightcraft-raster = { workspace = true }
 # the square around a face (tests/vision.rs)
 lightcraft-geom = { workspace = true }

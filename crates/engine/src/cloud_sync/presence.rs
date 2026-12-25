@@ -532,6 +532,7 @@ mod tests {
             age_ms: 4000,
             photo: Some(5),
             failed: vec![1],
+            work: None,
         };
         let tasks = vec![
             row("sync", "Uploading photos", "", false),

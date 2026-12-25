@@ -626,7 +626,7 @@
   "Find Similar Photos": "Najít podobné fotografie",
   "Find photos added to or missing from this folder on disk, and XMP sidecars changed by other apps": "Najít fotografie přidané do této složky na disku nebo v ní chybějící a přidružené soubory XMP změněné jinými aplikacemi",
   "Find tools and commands…": "Najít nástroje a příkazy…",
-  "Finding faces": "Hledání obličejů",
+  "Finding people": "Hledání osob",
   "Find…": "Najít…",
   "First": "První",
   "First commit": "První commit",
@@ -2626,5 +2626,11 @@
   "Silver Retained": "Zachované stříbro",
   "Faded Reel": "Vybledlý film",
   "Film Effects": "Filmové efekty",
-  "Film for Clips": "Film pro klipy"
+  "Film for Clips": "Film pro klipy",
+  "Pause": "Pozastavit",
+  "Resume": "Pokračovat",
+  "Paused": "Pozastaveno",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Osoby na vašich fotkách hledá server, takže je tento počítač sám nehledá.",
+  "Look on this computer instead": "Hledat raději v tomto počítači",
+  "Leave it to the server": "Nechat to na serveru"
 }

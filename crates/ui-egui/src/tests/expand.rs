@@ -3,7 +3,7 @@
 //! yes), and Generate running in the background into one undo step. Classic needs no model, so
 //! this runs everywhere.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lightcraft_engine::Session;
 use lightcraft_engine::expand::ExpandModel;
@@ -61,16 +61,21 @@ fn settings(h: &Headless) -> lightcraft_develop::DevelopSettings {
     (*h.app.session.develop_of(id).unwrap()).clone()
 }
 
-/// Click Generate and run frames until the background fill is stored (or failed): what the app says then. Read before
-/// settling, because the message goes after 1.4 s of the simulated clock, and that clock also runs, frame by frame, while a
-/// busy machine is still drawing the new picture.
+/// Click Generate and let it finish. What the app said then: watched for from the click on, as a slow machine takes more
+/// frames to draw the photo anew than the message stays.
 fn generate(h: &mut Headless) -> String {
     h.app.ui.toast = None;
     let r = h.request("ui.clickWidget", json!({"id": "button:cropGenerate"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    let done = h.step_until(SETTLE, |h| h.app.ui.expand_pending.is_none() && h.app.session.expand_running().is_none() && h.app.ui.toast.is_some());
-    assert!(done, "Generate never finished");
-    let said = h.app.ui.toast.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+    let t = Instant::now();
+    let said = loop {
+        if let Some((text, _, _)) = &h.app.ui.toast {
+            break text.clone();
+        }
+        assert!(t.elapsed() < Duration::from_secs(120), "Generate never finished");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    };
     h.settle(SETTLE);
     said
 }
@@ -128,7 +133,7 @@ fn desktop_expand_drags_past_the_photo_and_generate_fills_it() {
     let d = settings(&h);
     assert_eq!(d.expand_fill.as_ref().map(|f| f.model.as_str()), Some("classic"), "status {}", h.app.ui.status);
     assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
-    assert!(said.contains("Classic"), "{said}");
+    assert!(said.contains("Classic"), "{said:?}");
     // turning Expand off takes the crop back inside the photo
     click(&mut h, "check:cropExpand");
     let d = settings(&h);

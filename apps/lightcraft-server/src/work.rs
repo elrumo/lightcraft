@@ -5,8 +5,8 @@
 //! exactly as it keeps its own ([`crate::vision`]); editing never moves, it stays on the device.
 //!
 //! ```text
-//! POST /api/work/claim      {parts: {search|text|faces|sensitive: engine, previews: any}, max?} → {items: [{part, key, kind, photo}], refused: {part: why}, progress: {previews: {done, total}}, ttl}
-//! POST /api/work/release    {items: [{part, key, failed?}]}   photos the device can't do (failed: don't offer them again)
+//! POST /api/work/claim      {parts: {search|text|faces|sensitive: engine, previews: any}, max?} → {items: [{part, key, kind, photo}], refused: {part: why}, progress: {part: {done, total}}, ttl}
+//! POST /api/work/release    {items: [{part, key, failed?, reason?}]}   photos the device is done with or gives back (failed: it can't do them, and why)
 //! GET  /api/work/settings   {moved: [part], helperSeen: seconds | null}
 //! PUT  /api/work/settings   {moved: [part]} | {add?: [part], remove?: [part]}   the parts this server leaves to the user's devices
 //! ```
@@ -18,11 +18,16 @@
 //! (the admin's "Rebuild All") goes to the device too: those photos are offered like missing ones until a device
 //! puts a new mini preview, and the claim's `progress` counts them as not done.
 //!
+//! The `progress` of each part asked for counts the photos that will be done (`total`) and those that are: when they are the
+//! same, nothing is left for the device. A photo a device couldn't do is filed with its reason and offered again later, a
+//! bounded number of times ([`crate::ledger`]).
+//!
 //! A claimed photo is the device's for [`TTL`] (so another device, or this server, doesn't repeat it);
 //! the results go through the routes devices already use for them (`POST /api/index/embeddings`,
 //! `/text`, `/faces`, `/sensitive`), which keep only photos in the user's library and refuse a damaged
 //! or other-model upload whole. A part the user moved is skipped by this server's own worker for that
-//! user: it waits for a device, and [`Work::helper_seen`] says when one last came.
+//! user: it waits for a device, and [`Work::helper_seen`] says when one last came. An admin can take it back
+//! ([`Work::take_back`]): the photos the device has are this server's again at once.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -36,6 +41,7 @@ use crate::State;
 use crate::accounts;
 use crate::api::{self, Resp, error};
 use crate::http::Request;
+use crate::ledger::Kind;
 use crate::switch::Part;
 
 /// How long a claimed photo is the device's.
@@ -59,25 +65,29 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 pub struct Work {
     data: Option<PathBuf>,
-    leases: Mutex<HashMap<(String, Part, Key), Instant>>,
-    /// The same for previews (a photo's key is its content hash).
-    preview_leases: Mutex<HashMap<(String, Key), Instant>>,
+    /// Since when, and after how long without a word a user's devices count as away.
+    began: Option<Instant>,
+    patience: Option<Duration>,
+    leases: Mutex<HashMap<(String, Kind, Key), Instant>>,
     /// Photos whose previews are there and are to be built again by a device ([`Work::want_rebuild`]).
     rebuilds: Mutex<HashSet<(String, Key)>>,
     /// Per user, how many of those a device has built since the rebuild began ([`Work::rebuilt`]).
     rebuilds_done: Mutex<HashMap<String, usize>>,
+    /// When each user's devices last claimed photos, and last sent anything about them.
     seen: Mutex<HashMap<String, Instant>>,
+    heard: Mutex<HashMap<String, Instant>>,
 }
 
 impl Work {
-    pub fn new(data: &Path) -> Work {
-        Work { data: Some(data.to_path_buf()), ..Work::default() }
+    /// `patience`: how long a user's devices may be quiet before their work waits for them (`None`: [`IDLE`]).
+    pub fn new(data: &Path, patience: Option<Duration>) -> Work {
+        Work { data: Some(data.to_path_buf()), began: Some(Instant::now()), patience, ..Work::default() }
     }
 
-    /// Whether a device has `user`'s photo `key` to process for `part` now.
-    pub fn leased(&self, user: &str, part: Part, key: &Key) -> bool {
+    /// Whether a device has `user`'s photo `key` for this work now.
+    pub fn held(&self, user: &str, kind: Kind, key: &Key) -> bool {
         let mut leases = lock(&self.leases);
-        let k = (user.to_string(), part, *key);
+        let k = (user.to_string(), kind, *key);
         match leases.get(&k) {
             Some(at) if at.elapsed() < TTL => true,
             Some(_) => {
@@ -88,12 +98,28 @@ impl Work {
         }
     }
 
-    fn lease(&self, user: &str, part: Part, key: Key) {
-        lock(&self.leases).insert((user.to_string(), part, key), Instant::now());
+    /// How many of `user`'s photos devices have for this work now.
+    pub fn with_devices(&self, user: &str, kind: Kind) -> usize {
+        lock(&self.leases).iter().filter(|((u, k, _), at)| u == user && *k == kind && at.elapsed() < TTL).count()
     }
 
-    fn release(&self, user: &str, part: Part, key: Key) {
-        lock(&self.leases).remove(&(user.to_string(), part, key));
+    fn lease(&self, user: &str, kind: Kind, key: Key) {
+        lock(&self.leases).insert((user.to_string(), kind, key), Instant::now());
+    }
+
+    fn release(&self, user: &str, kind: Kind, key: Key) {
+        lock(&self.leases).remove(&(user.to_string(), kind, key));
+    }
+
+    /// A device of `user`'s sent something about its work.
+    pub(crate) fn hear(&self, user: &str) {
+        lock(&self.heard).insert(user.to_string(), Instant::now());
+    }
+
+    /// Whether `user` left this work to their devices and none has come lately: it waits for one.
+    pub fn away(&self, user: &str, name: &str) -> bool {
+        let quiet = lock(&self.heard).get(user).copied().or(self.began).map(|t| t.elapsed());
+        quiet.is_none_or(|d| d > self.patience.unwrap_or(IDLE)) && self.moved_names(user).iter().any(|n| n == name)
     }
 
     fn file(&self, user: &str) -> Option<PathBuf> {
@@ -141,24 +167,7 @@ impl Work {
 
     /// Whether a device has `user`'s photo `key` to build previews of now.
     pub fn previews_leased(&self, user: &str, key: &Key) -> bool {
-        let mut leases = lock(&self.preview_leases);
-        let k = (user.to_string(), *key);
-        match leases.get(&k) {
-            Some(at) if at.elapsed() < TTL => true,
-            Some(_) => {
-                leases.remove(&k);
-                false
-            }
-            None => false,
-        }
-    }
-
-    pub(crate) fn lease_previews(&self, user: &str, key: Key) {
-        lock(&self.preview_leases).insert((user.to_string(), key), Instant::now());
-    }
-
-    fn release_previews(&self, user: &str, key: Key) {
-        lock(&self.preview_leases).remove(&(user.to_string(), key));
+        self.held(user, Kind::Previews, key)
     }
 
     /// Have a device build `user`'s photo `key`'s previews again, though they are there (this server left them to it).
@@ -181,6 +190,14 @@ impl Work {
     /// `user`'s photo `key` waits no more (a device couldn't build it: it keeps the previews it has). Whether it did.
     pub fn forget_rebuild(&self, user: &str, key: &Key) -> bool {
         lock(&self.rebuilds).remove(&(user.to_string(), *key))
+    }
+
+    /// The photos of `user`'s that wait for a device to build their previews again wait no more: which they were.
+    pub fn take_rebuilds(&self, user: &str) -> Vec<Key> {
+        let mut all = lock(&self.rebuilds);
+        let mine: Vec<Key> = all.iter().filter(|(u, _)| u == user).map(|(_, k)| *k).collect();
+        all.retain(|(u, _)| u != user);
+        mine
     }
 
     /// How many of `user`'s photos a device has built again since the rebuild began.
@@ -209,15 +226,17 @@ impl Work {
         accounts::write_private_json(&file, &json!({"moved": moved, "takenBack": taken}))
     }
 
-    /// Takes `part` back from `user`'s devices: this server's worker does it for them again, and their devices are told
-    /// to stop claiming it (they leave it off until the person chooses it again).
-    pub fn take_back(&self, user: &str, part: Part) -> Result<(), String> {
+    /// Takes this work back from `user`'s devices: this server does it for them again, the photos a device has included, and
+    /// their devices are told to stop claiming it (they leave it off until the person chooses it again).
+    pub fn take_back(&self, user: &str, kind: Kind) -> Result<(), String> {
         let (mut moved, mut taken) = self.read(user);
-        moved.retain(|n| n != part.key());
-        if !taken.iter().any(|n| n == part.key()) {
-            taken.push(part.key().to_string());
+        moved.retain(|n| n != kind.key());
+        if !taken.iter().any(|n| n == kind.key()) {
+            taken.push(kind.key().to_string());
         }
-        self.write(user, &moved, &taken)
+        self.write(user, &moved, &taken)?;
+        lock(&self.leases).retain(|(u, k, _), _| u != user || *k != kind);
+        Ok(())
     }
 
     /// `take_back` for each user whose devices have not claimed photos for [`IDLE`] (or since this server started) and
@@ -225,7 +244,8 @@ impl Work {
     pub fn take_back_idle(&self, users: &[String], part: Part) -> Vec<String> {
         let mut back = Vec::new();
         for user in users {
-            if self.moved(user, part) && self.helper_seen(user).is_none_or(|d| d > IDLE) && self.take_back(user, part).is_ok() {
+            let idle = self.helper_seen(user).is_none_or(|d| d > IDLE);
+            if idle && self.moved(user, part) && self.take_back(user, Kind::Model(part)).is_ok() {
                 back.push(user.clone());
             }
         }
@@ -289,17 +309,23 @@ pub(crate) fn claim(st: &State, req: &mut Request, user: &str) -> Resp {
     let previews = asked.contains_key(PREVIEWS);
     let per = max.div_ceil((wanted.len() + usize::from(previews)).max(1));
     let (mut items, mut refused, mut progress) = (Vec::new(), serde_json::Map::new(), serde_json::Map::new());
-    if previews {
+    let work = &st.vision.work;
+    let taken = work.taken_back(user);
+    if previews && taken.iter().any(|n| n == PREVIEWS) {
+        refused.insert(PREVIEWS.into(), json!("this server took it back"));
+    } else if previews && st.folders.is_paused() {
+        refused.insert(PREVIEWS.into(), json!("previews is paused on this server"));
+    } else if previews {
         match crate::vision::pending_previews(st, user, per) {
             Ok((list, covered)) => {
                 if let Some((done, total)) = covered {
                     // (a photo waiting to be built again is not done, though it has previews)
-                    let done = done.saturating_sub(st.vision.work.rebuilds_waiting(user));
+                    let done = done.saturating_sub(work.rebuilds_waiting(user));
                     progress.insert(PREVIEWS.into(), json!({"done": done, "total": total}));
                 }
                 for p in list {
                     let Ok(photo) = serde_json::to_value(&*p.photo) else { continue };
-                    st.vision.work.lease_previews(user, p.key);
+                    work.lease(user, Kind::Previews, p.key);
                     items.push(json!({"part": PREVIEWS, "key": p.key.to_hex(), "kind": p.kind, "photo": photo}));
                 }
             }
@@ -308,7 +334,6 @@ pub(crate) fn claim(st: &State, req: &mut Request, user: &str) -> Resp {
             }
         }
     }
-    let taken = st.vision.work.taken_back(user);
     for (part, engine) in wanted {
         if taken.iter().any(|n| n == part.key()) {
             refused.insert(part.key().into(), json!("this server took it back"));
@@ -320,9 +345,12 @@ pub(crate) fn claim(st: &State, req: &mut Request, user: &str) -> Resp {
         }
         match crate::vision::pending(st, user, part, per) {
             Ok(list) => {
+                if let Some(t) = crate::counts::tally(st, user, Kind::Model(part)) {
+                    progress.insert(part.key().into(), json!({"done": t.done, "total": t.done + t.coming()}));
+                }
                 for p in list {
                     let Ok(photo) = serde_json::to_value(&*p.photo) else { continue };
-                    st.vision.work.lease(user, part, p.key);
+                    work.lease(user, Kind::Model(part), p.key);
                     items.push(json!({"part": part.key(), "key": p.key.to_hex(), "kind": p.kind, "photo": photo}));
                 }
             }
@@ -331,9 +359,26 @@ pub(crate) fn claim(st: &State, req: &mut Request, user: &str) -> Resp {
             }
         }
     }
-    lock(&st.vision.work.seen).insert(user.to_string(), Instant::now());
+    lock(&work.seen).insert(user.to_string(), Instant::now());
+    if work.moved_names(user).iter().any(|n| work.away(user, n)) {
+        // (they are back: what waited for them is counted anew)
+        st.ledger.touch(user);
+    }
+    work.hear(user);
     let taken: Vec<&String> = taken.iter().filter(|n| asked.contains_key(n.as_str())).collect();
     api::json(200, &json!({"items": items, "refused": refused, "progress": progress, "ttl": TTL.as_secs(), "takenBack": taken}))
+}
+
+/// The kind of work a device's item names.
+fn work_of(name: &str) -> Option<Kind> {
+    if name == PREVIEWS { Some(Kind::Previews) } else { Part::from_key(name).map(Kind::Model) }
+}
+
+/// The file names of some of `user`'s photos.
+pub(crate) fn names_of(st: &State, user: &str, keys: &HashSet<Key>) -> HashMap<Key, String> {
+    let Ok(lib) = api::lib(st, user) else { return HashMap::new() };
+    let photos = crate::vision::hashed(&lib.lock().unwrap_or_else(PoisonError::into_inner));
+    photos.into_iter().filter(|(k, _)| keys.contains(k)).map(|(k, p)| (k, p.file_name.clone())).collect()
 }
 
 /// `POST /api/work/release`
@@ -343,25 +388,32 @@ pub(crate) fn release(st: &State, req: &mut Request, user: &str) -> Resp {
         Err(r) => return r,
     };
     let Some(items) = body["items"].as_array() else { return error(400, "`items` is a list of {part, key}") };
+    let work = &st.vision.work;
+    work.hear(user);
     let mut released = 0;
-    for it in items {
-        if it["part"].as_str() == Some(PREVIEWS) {
-            let Some(key) = it["key"].as_str().and_then(Key::from_hex) else { continue };
-            st.vision.work.release_previews(user, key);
-            if it["failed"].as_bool() == Some(true) {
-                st.folders.mark_failed(user, &key.to_hex(), "a device couldn't build its previews");
-                // (it keeps the previews it has)
-                st.vision.work.forget_rebuild(user, &key);
-            }
+    let failed: Vec<(Kind, Key, &str)> = {
+        let mut failed = Vec::new();
+        for it in items {
+            let (Some(kind), Some(key)) = (it["part"].as_str().and_then(work_of), it["key"].as_str().and_then(Key::from_hex)) else { continue };
+            work.release(user, kind, key);
             released += 1;
-            continue;
+            if it["failed"].as_bool() == Some(true) {
+                failed.push((kind, key, it["reason"].as_str().unwrap_or("a device couldn't do it")));
+            }
         }
-        let (Some(part), Some(key)) = (it["part"].as_str().and_then(Part::from_key), it["key"].as_str().and_then(Key::from_hex)) else { continue };
-        st.vision.work.release(user, part, key);
-        if it["failed"].as_bool() == Some(true) {
-            st.vision.mark_failed(user, part, key);
+        failed
+    };
+    if !failed.is_empty() {
+        let names = names_of(st, user, &failed.iter().map(|f| f.1).collect());
+        for (kind, key, why) in failed {
+            let name = names.get(&key).map_or("", String::as_str);
+            // (it keeps the previews it has)
+            if kind == Kind::Previews && work.forget_rebuild(user, &key) {
+                st.ledger.failed_again(user, key, name, why);
+            } else {
+                st.ledger.failed(user, kind, key, name, why);
+            }
         }
-        released += 1;
     }
     api::json(200, &json!({"released": released}))
 }
@@ -402,10 +454,18 @@ pub(crate) fn set_settings(st: &State, req: &mut Request, user: &str) -> Resp {
         Err(e) => return error(400, e),
     };
     let taken: Vec<String> = taken.into_iter().filter(|t| !(chosen && parts.contains(t))).collect();
-    match w.write(user, &parts, &taken) {
-        Ok(()) => settings(st, user),
-        Err(e) => error(500, e),
+    if let Err(e) = w.write(user, &parts, &taken) {
+        return error(500, e);
     }
+    if parts != moved {
+        // (work that changes hands is counted anew, and what came back to this server starts here at once)
+        st.ledger.touch(user);
+        if moved.iter().any(|m| m == PREVIEWS) && !parts.iter().any(|p| p == PREVIEWS) {
+            st.folders.take_over(st, user);
+        }
+        st.vision.wake();
+    }
+    settings(st, user)
 }
 
 #[cfg(test)]
@@ -416,28 +476,33 @@ mod tests {
     fn a_lease_lasts_until_released_and_moved_parts_are_remembered() {
         let dir = std::env::temp_dir().join(format!("lc-server-work-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let w = Work::new(&dir);
+        let w = Work::new(&dir, Some(Duration::ZERO));
         let key = Key([7; 16]);
-        assert!(!w.leased("ann", Part::Text, &key));
-        w.lease("ann", Part::Text, key);
-        assert!(w.leased("ann", Part::Text, &key) && !w.leased("bob", Part::Text, &key) && !w.leased("ann", Part::Faces, &key));
-        w.release("ann", Part::Text, key);
-        assert!(!w.leased("ann", Part::Text, &key));
+        let (text, search) = (Kind::Model(Part::Text), Kind::Model(Part::Search));
+        assert!(!w.held("ann", text, &key));
+        w.lease("ann", text, key);
+        assert!(w.held("ann", text, &key) && !w.held("bob", text, &key) && !w.held("ann", Kind::Previews, &key));
+        assert_eq!((w.with_devices("ann", text), w.with_devices("ann", search)), (1, 0));
+        w.release("ann", text, key);
+        assert!(!w.held("ann", text, &key));
 
         assert!(w.moved_parts("ann").is_empty(), "nothing moved until the user says so");
         w.set_moved("ann", &["sensitive".to_string(), "search".to_string()]).unwrap();
         assert_eq!(w.moved_parts("ann"), [Part::Search, Part::Sensitive]);
         assert!(w.moved("ann", Part::Search) && !w.moved("ann", Part::Text) && !w.moved("bob", Part::Search));
         assert!(!w.previews_moved("ann"));
-        w.take_back("ann", Part::Search).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(w.away("ann", "search") && !w.away("ann", "text"), "no device came: that work waits for one");
+        assert!(!Work::new(&dir, None).away("ann", "search"), "right after a start they have time to come");
+        w.lease("ann", search, key);
+        w.take_back("ann", search).unwrap();
         assert_eq!(w.moved_parts("ann"), [Part::Sensitive], "only that part comes back");
+        assert!(!w.held("ann", search, &key), "with the photos the device had");
         w.set_moved("ann", &["previews".to_string()]).unwrap();
         assert!(w.previews_moved("ann") && !w.previews_moved("bob") && w.moved_parts("ann").is_empty());
+        w.take_back("ann", Kind::Previews).unwrap();
+        assert!(!w.previews_moved("ann") && w.taken_back("ann").contains(&"previews".to_string()));
         w.set_moved("ann", &["sensitive".to_string(), "search".to_string()]).unwrap();
-        w.lease_previews("ann", key);
-        assert!(w.previews_leased("ann", &key) && !w.previews_leased("bob", &key));
-        w.release_previews("ann", key);
-        assert!(!w.previews_leased("ann", &key));
         std::fs::write(accounts::user_dir(&dir, "ann").join(FILE), b"{damaged").unwrap();
         assert!(w.moved_parts("ann").is_empty(), "a damaged file means nothing moved");
         let _ = std::fs::remove_dir_all(&dir);
@@ -455,6 +520,9 @@ mod tests {
         assert_eq!((w.rebuilds_waiting("ann"), w.rebuilds_done("ann"), w.rebuilds_done("bob")), (0, 1, 0), "built once, the failure not");
         w.rebuilds_over("ann");
         assert_eq!(w.rebuilds_done("ann"), 0, "the next rebuild counts from 0");
+        w.want_rebuild("ann", a);
+        w.want_rebuild("bob", b);
+        assert_eq!((w.take_rebuilds("ann"), w.rebuilds_waiting("ann"), w.rebuilds_waiting("bob")), (vec![a], 0, 1), "taken back");
     }
 
     #[test]

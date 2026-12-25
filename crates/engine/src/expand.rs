@@ -124,12 +124,6 @@ const MAX_PICTURE_BYTES: u64 = 64 << 20;
 #[cfg_attr(not(feature = "enhance"), allow(dead_code))] // (its tests need the engine's own models)
 pub(crate) static HOST_RUNNER_TEST: Mutex<()> = Mutex::new(());
 
-/// Whether the Core ML conversions a frontend runs are among this system's models (`lightcraft_enhance::models::ALL` has
-/// them on Apple's systems only): elsewhere none can be listed, downloaded or ready, with a runner or without.
-#[cfg(test)]
-#[cfg_attr(not(feature = "enhance"), allow(dead_code))]
-pub(crate) const HOST_MODELS_LISTED: bool = cfg!(any(target_os = "macos", target_os = "ios"));
-
 /// The id of the frontend's Core ML Stable Diffusion 1.5 among the downloads.
 const SD15_HOST_ID: &str = "sd15-inpaint-coreml";
 

@@ -60,6 +60,8 @@ struct Fake {
     whole_snapshot: bool,
     /// Photos (by hash) whose previews the server is still making: asked for, it says so (`404`, `previews: "queued"`).
     building: std::collections::HashSet<String>,
+    /// Photos (by hash) whose previews the server can't make (`404`, `previews: "failed"`).
+    unmakeable: std::collections::HashSet<String>,
     requests: Vec<String>,
     /// Every signed-in request answers `401`: the server signed this device out (an admin, or it was removed).
     revoked: bool,
@@ -80,6 +82,7 @@ struct Fake {
 }
 
 mod content_hash;
+mod downloads;
 mod keep_in_place;
 mod old_builds;
 mod presence;
@@ -117,6 +120,7 @@ impl Fake {
             page: 3,
             whole_snapshot: false,
             building: Default::default(),
+            unmakeable: Default::default(),
             requests: vec![],
             revoked: false,
             format: None,
@@ -308,6 +312,9 @@ impl Fake {
                     },
                     "GET" if kind != "original" && self.building.contains(hash) => {
                         status(404, json!({"error": "the server is making this preview", "previews": "queued"}))
+                    }
+                    "GET" if kind != "original" && self.unmakeable.contains(hash) => {
+                        status(404, json!({"error": "the server can't make this preview", "previews": "failed"}))
                     }
                     "GET" => match self.blobs.get(&k) {
                         Some(b) => {
@@ -923,7 +930,7 @@ fn the_open_photo_downloads_its_original_after_its_smart_preview() {
             Task::Proxies { .. } => None,
         })
         .collect();
-    assert_eq!(asked, [format!("smart/{key}")], "the smart preview alone first");
+    assert_eq!(asked, [format!("mini/{key}"), format!("smart/{key}")], "something to show first, then the smart preview, and not the original yet");
     assert_eq!(b.original_status(ids[0]).unwrap()["state"], "loading", "the photo screen's pill");
     // any photo's is in photo.inspect, which an export that waits for originals reads (HB-1022)
     let inspected = |s: &mut Session, id: PhotoId| s.execute("photo.inspect", &json!({"id": id.0})).unwrap()["originalStatus"].clone();
@@ -2136,7 +2143,9 @@ fn an_offline_album_reports_its_progress_and_a_photo_can_leave_it() {
     b.selection = crate::Selection::default();
     sync(&mut b, &mut f);
     let status = |b: &mut Session| b.execute("sync.offline", &json!({})).unwrap();
-    assert_eq!(status(&mut b), json!({"albums": [], "ready": [], "waiting": []}));
+    let s = status(&mut b);
+    assert_eq!((&s["albums"], &s["ready"], &s["waiting"], &s["photos"]), (&json!([]), &json!([]), &json!([]), &Value::Null), "{s}");
+    let one = |s: &Value| (s["albums"][0]["id"].as_u64(), s["albums"][0]["total"].as_u64(), s["albums"][0]["done"].as_u64());
 
     // asked for: the photos wait for their smart previews, then have them
     b.execute("album.makeAvailableOffline", &json!({"id": album, "on": true})).unwrap();
@@ -2147,14 +2156,14 @@ fn an_offline_album_reports_its_progress_and_a_photo_can_leave_it() {
     assert_eq!(s["waiting"], json!(want));
     sync(&mut b, &mut f);
     let s = status(&mut b);
-    assert_eq!(s["albums"], json!([{"id": album, "total": 2, "done": 2}]), "{s}");
+    assert_eq!(one(&s), (Some(album), Some(2), Some(2)), "{s}");
     assert_eq!(s["ready"], json!(want));
 
     // one photo taken out: the album keeps the other
     b.execute("photo.makeAvailableOffline", &json!({"ids": [ids[0].0], "on": false})).unwrap();
     assert!(!b.sync_is_offline(ids[0]) && b.sync_is_offline(ids[1]));
     let s = status(&mut b);
-    assert_eq!(s["albums"], json!([{"id": album, "total": 1, "done": 1}]), "{s}");
+    assert_eq!(one(&s), (Some(album), Some(1), Some(1)), "{s}");
     assert_eq!(s["ready"], json!([ids[1].0]));
     // (it stays out through a sync, and the toggle that follows asks for it again)
     sync(&mut b, &mut f);

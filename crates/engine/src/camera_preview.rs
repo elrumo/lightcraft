@@ -19,6 +19,7 @@ use lightcraft_raw::{
 
 mod colour;
 mod hue_sat;
+mod kept;
 mod look_fit;
 mod mono;
 mod pairs;
@@ -35,6 +36,7 @@ pub(crate) use colour::{
 pub(crate) use hue_sat::HueSat;
 #[cfg(test)]
 use hue_sat::{MIN_LUMINANCE_KEPT, NO_LUMINANCE_KEPT, fit_hue_sat, hue_saturation, restore_weight};
+pub(crate) use kept::with_kept_look;
 #[cfg(test)]
 pub(crate) use look_fit::fit_preview;
 #[cfg(test)]
@@ -113,7 +115,7 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 27: the EOS RP's neutral look gets its own table, exposure and contrast the same way.
 pub const LOOK_VERSION: u32 = 27;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CameraLook {
     pub matrix: Mat3,
     pub tone: CameraTone,
