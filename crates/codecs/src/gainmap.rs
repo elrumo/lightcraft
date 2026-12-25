@@ -198,7 +198,7 @@ pub fn apple_stops(exif: &[u8]) -> Option<f32> {
         let e = tags.iter().find(|e| e.tag == tag && e.typ == 10 && e.count == 1)?;
         let at = n.u32_at(e.value_pos)? as usize;
         let (num, den) = (n.u32_at(at)? as i32, n.u32_at(at.checked_add(4)?)? as i32);
-        (den != 0).then(|| num as f32 / den as f32)
+        (den != 0).then_some(num as f32 / den as f32)
     };
     let (headroom, gain) = (rational(33)?, rational(48)?);
     let stops = match (headroom < 1.0, gain <= 0.01) {

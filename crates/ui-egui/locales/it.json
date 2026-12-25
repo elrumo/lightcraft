@@ -1917,7 +1917,6 @@
   "Reading Lightroom catalog": "Lettura del catalogo Lightroom",
   "Merging": "Unione",
   "Downloading model": "Download del modello",
-  "Finding faces": "Ricerca dei volti",
   "Synchronizing folder": "Sincronizzazione della cartella",
   "Looking for changes": "Ricerca delle modifiche",
   "This is a Lightroom catalog, not a LightCraft library. Import it into a LightCraft library instead?": "Questo è un catalogo di Lightroom, non una libreria di LightCraft. Vuoi importarlo in una libreria di LightCraft?",
@@ -2825,5 +2824,12 @@
   "A group can't go inside itself": "Un gruppo non può stare dentro se stesso",
   "Can't go inside itself": "Non può andare dentro se stessa",
   "No setting matches what is typed.": "Nessuna impostazione corrisponde al testo digitato.",
-  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "Gli album smart si aggiornano da soli: cambia le loro regole, oppure usa Foto → Elimina foto"
+  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "Gli album smart si aggiornano da soli: cambia le loro regole, oppure usa Foto → Elimina foto",
+  "Finding people": "Ricerca delle persone",
+  "Pause": "Pausa",
+  "Resume": "Riprendi",
+  "Paused": "In pausa",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "È il tuo server a trovare le persone nelle foto, quindi questo computer non le cerca.",
+  "Look on this computer instead": "Cerca invece su questo computer",
+  "Leave it to the server": "Lascialo fare al server"
 }

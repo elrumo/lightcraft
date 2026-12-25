@@ -37,6 +37,8 @@ use crate::media::ProbeInfo;
 
 mod auto_read;
 mod commit;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod convert;
 mod defaults;
 mod files;
 mod job;
@@ -54,6 +56,10 @@ pub(crate) use commit::start_from_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use commit::workers;
 pub use commit::{ImportCleanup, batch_size, civil, commit_batch, commit_prepared, local_civil, local_instant, system_clock};
+pub(crate) use convert::dng_of;
+pub use convert::{
+    Convert, Converted, DEFAULT_QUALITY, HeicEncoder, PhotoFormat, PhotosTo, RawTo, Unconverted, WhyKept, photo_formats, set_heic_encoder,
+};
 pub use defaults::{
     CameraDefault, DEFAULT_COLOR_NOISE_REDUCTION, ImportDefaults, apply_default_crop, apply_import_defaults, apply_import_look,
     apply_plain_look as apply_default_look, has_import_look, import_defaults,

@@ -35,7 +35,8 @@ const XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="htt
 fn scanned(server: &Server, after: u64) -> folders::Status {
     for _ in 0..1200 {
         let s = server.folder_status("ann");
-        if s.scans > after && !s.scanning && s.previews == 0 {
+        // (the look for missing previews after the first scan would build again what a test takes away)
+        if s.scans > after && !s.scanning && !s.previews_sweeping && s.previews == 0 {
             return s;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -907,8 +908,11 @@ fn rebuilding_previews_replaces_the_ones_there_and_generating_does_not() {
     assert_eq!(admin_post(&url, &token, "previews/resume").1["previews"]["paused"], false);
     assert_eq!(admin_post(&url, &token, "previews/nonsense").0, 404);
 
-    // c.png can't be read now (the index still thinks it can: no scan ran): its preview must stay
-    std::fs::write(photos.join("c.png"), b"gone bad").unwrap();
+    // c.png can't be read now (damaged by the disk: as long and as old as before, so it is still the photo the index knows):
+    // its preview must stay. (A file that was replaced is another photo, which the next scan reads.)
+    let (c, was) = (photos.join("c.png"), std::fs::metadata(photos.join("c.png")).unwrap());
+    std::fs::write(&c, vec![0x5a; was.len() as usize]).unwrap();
+    std::fs::File::options().write(true).open(&c).unwrap().set_modified(was.modified().unwrap()).unwrap();
     let (status, _) = admin_post(&url, &token, "users/ann/previews/rebuild");
     assert_eq!(status, 200);
     let mut st = server.folder_status("ann");

@@ -777,7 +777,16 @@ fn masked_sky(hue: f64, saturation: f64, color_sat: f64, exposure: f64) -> Sessi
         name: None,
         op: MaskOp::Add,
         invert: false,
-        shape: MaskShape::Radial { center: lightcraft_geom::Point::new(0.5, 0.1), rx: 0.25, ry: 0.25, angle: 0.0, feather: 0.0, invert: false },
+        shape: MaskShape::Radial {
+            center: lightcraft_geom::Point::new(0.5, 0.1),
+            rx: 0.25,
+            ry: 0.25,
+            angle: 0.0,
+            feather: 0.0,
+            invert: false,
+            roundness: 100.0,
+        },
+        depth: None,
     });
     mask.adjust.hue = hue;
     mask.adjust.saturation = saturation;

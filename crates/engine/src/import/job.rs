@@ -1,4 +1,4 @@
-use super::commit::{How, Plan, Slot, Transfer, commit_prepared, name_family, run_transfers, system_clock};
+use super::commit::{Conversion, How, Plan, Slot, Tools, Transfer, commit_prepared, name_family, run_transfers, system_clock};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
@@ -543,9 +543,28 @@ pub(super) struct ReadyFile {
     /// The measurement of the scan, when the settings the file is predicted to end with convert a negative without one
     /// ([`super::negative_read`]).
     pub(super) scan: Option<super::negative_read::ScanRead>,
+    pub(super) made: Made,
+}
+
+/// What became of a file an import was to convert ([`super::convert`]).
+#[derive(Clone, Debug, Default)]
+pub(super) enum Made {
+    /// It wasn't to be converted.
+    #[default]
+    AsItWas,
+    /// It couldn't be, and why.
+    Kept(super::WhyKept, String),
+    /// [`ReadyFile::stored`] was made from it; where the original is in the library's folder, when it is.
+    From(Box<lightcraft_catalog::ConvertedFrom>, Option<String>),
 }
 
 impl ReadyFile {
+    /// The contents the photo will be known by: its file's, and the original's when that was converted.
+    pub(super) fn hashes(&self) -> impl Iterator<Item = &String> {
+        let original = if let Made::From(c, _) = &self.made { Some(&c.hash).filter(|h| !h.is_empty()) } else { None };
+        self.info.content_hash.iter().chain(&self.input_hash).chain(original)
+    }
+
     /// Remove what this import put on disk for the file, each only while it is still the file this import wrote: a
     /// Move's placed copy, a Copy's photo, the backup copies made.
     pub(super) fn undo_disk(&self) {
@@ -622,9 +641,7 @@ impl Prepared {
             if let Some(path) = photo.kept_path() {
                 paths.insert(normalize_import_path(path), photo.id);
             }
-            if let Some(hash) = &photo.content_hash {
-                hashes.insert(hash.clone(), photo.id);
-            }
+            hashes.extend(photo.content_hashes().map(|(_, hash)| (hash.to_string(), photo.id)));
         }
         let mut items = Vec::with_capacity(self.items.len());
         for item in std::mem::take(&mut self.items) {
@@ -632,25 +649,11 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile {
-                path,
-                stored,
-                info,
-                input_hash,
-                copy,
-                generated_dng,
-                raw_left,
-                sidecar,
-                sidecar_file,
-                placed,
-                backup,
-                written,
-                auto_read,
-                scan,
-            } = *ready;
-            let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
-            let existing_hash = info.content_hash.iter().chain(&input_hash).find_map(|hash| hashes.get(hash).copied());
+            let find = |path: &str| paths.get(&normalize_import_path(path)).copied();
+            let existing_path = find(&ready.stored).or_else(|| find(&ready.path));
+            let existing_hash = ready.hashes().find_map(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
+                let ReadyFile { path, info, sidecar, placed, .. } = *ready;
                 if let Some(placed) = &placed {
                     crate::import_move::rollback(placed);
                 }
@@ -671,22 +674,7 @@ impl Prepared {
                     })),
                 });
             } else {
-                items.push(PreparedItem::Ready(Box::new(ReadyFile {
-                    path,
-                    stored,
-                    info,
-                    input_hash,
-                    copy,
-                    generated_dng,
-                    raw_left,
-                    sidecar,
-                    sidecar_file,
-                    placed,
-                    backup,
-                    written,
-                    auto_read,
-                    scan,
-                })));
+                items.push(PreparedItem::Ready(ready));
             }
         }
         self.items = items;
@@ -907,7 +895,7 @@ fn import_sidecar(
     skip_sidecar: bool,
 ) -> (Option<crate::sidecar::SidecarData>, bool) {
     let raw = info.kind == MediaKind::Raw;
-    let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
+    let target = crate::crs::Target::for_file(info.kind, info.camera_format(), info.preview_only.is_some(), &info.meta.camera);
     info.reframe_regions(frame);
     let sidecar = if skip_sidecar {
         None
@@ -1096,7 +1084,9 @@ impl ImportJob {
             if (!p.local || self.photo_library.contains(&p.id))
                 && let Some(h) = &p.content_hash
             {
-                if let Some(raw) = p.imported_raw_hash() {
+                // (a deleted photo an import converted, its file gone: the original can't stand in for it, and is a new photo)
+                let gone = p.deleted && p.dng_origin.is_none() && p.converted_from.is_some() && p.kept_path().is_some_and(|f| !Path::new(f).exists());
+                if let Some(raw) = p.imported_raw_hash().filter(|_| !gone) {
                     self.by_hash.entry(raw.to_owned()).or_insert(Some(p.id));
                 }
                 // Restoring a deleted master updates its same-source virtual copies too.
@@ -1371,6 +1361,8 @@ impl ImportJob {
                 let t = crate::sidecar::modified(&f);
                 (f, t)
             });
+            // (the file itself says when it was taken, not its sidecar)
+            let dated = info.captured.is_some();
             let skip_sidecar = duplicate_of.is_some() && info.captured.is_some() && !opts.read_duplicates;
             let found_sidecar = sidecar_file.as_ref().map(|(f, _)| f.as_path());
             let (sidecar, has_capture) = import_sidecar(&path, &mut info, found_sidecar, self.region_frame, skip_sidecar);
@@ -1453,11 +1445,16 @@ impl ImportJob {
                     };
                     // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
                     let dng = opts.convert_dng && mode == ImportMode::Copy && info.kind == MediaKind::Raw && !info.format.eq_ignore_ascii_case("DNG");
+                    let convert = Some(opts.convert).filter(|c| c.concerns(&info)).map(|convert| Conversion {
+                        convert,
+                        dated,
+                        live: opts.motions.contains_key(&path),
+                    });
                     plan.slots.push(Slot::Transfer);
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
                     plan.pending_hashes.extend(info.content_hash.clone());
-                    plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, backup });
+                    plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, convert, backup });
                     continue;
                 }
                 (ImportMode::Move, _) => {
@@ -1491,6 +1488,7 @@ impl ImportJob {
                 written: Vec::new(),
                 auto_read: None,
                 scan: None,
+                made: Made::AsItWas,
             }))));
         }
         self.run_plan(&mut plan, &mut out, cancel);
@@ -1687,7 +1685,8 @@ impl ImportJob {
     fn run_plan(&mut self, plan: &mut Plan, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
         plan.pending_hashes.clear();
         plan.pending_families.clear();
-        let mut done = run_transfers(std::mem::take(&mut plan.transfers), self.file_bytes.as_ref(), cancel, &self.done).into_iter();
+        let with = Tools { file_bytes: self.file_bytes.as_ref(), known: &self.known, cancel };
+        let mut done = run_transfers(std::mem::take(&mut plan.transfers), with, &self.done).into_iter();
         for slot in std::mem::take(&mut plan.slots) {
             let item = match slot {
                 Slot::Item(it) => it,
@@ -1700,7 +1699,7 @@ impl ImportJob {
                 },
             };
             if let PreparedItem::Ready(r) = &item {
-                for h in r.info.content_hash.iter().chain(&r.input_hash) {
+                for h in r.hashes() {
                     self.by_hash.entry(h.clone()).or_insert(None);
                 }
             }
@@ -1729,6 +1728,7 @@ impl Session {
             p.embedded_lens = info.embedded_lens.map(Box::new);
             p.proraw_local_tone = info.proraw_local_tone;
             p.preview_only = info.preview_only.clone();
+            p.converted_from = info.converted_from.clone().map(Box::new);
         }
         p.develop = std::sync::Arc::new(p.import_defaults());
         let edge = edge.clamp(64, 1024);

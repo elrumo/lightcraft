@@ -1013,7 +1013,7 @@ fn mask_handles_grab_and_drag() {
     assert_eq!(s.execute("mask.grab", &json!({"at": [0.02, 0.02], "reach": 0.01})).unwrap(), json!(null));
 }
 
-/// Handle 6 draws a radial anew: centred where the drag began, or from corner to corner; its feather stays.
+/// Handle 7 draws a radial anew: centred where the drag began, or from corner to corner; its feather stays.
 #[test]
 fn a_drag_draws_a_radial_mask() {
     let mut s = Session::with_demo();
@@ -1024,7 +1024,7 @@ fn a_drag_draws_a_radial_mask() {
     let (lx, ly) = (long[0].as_f64().unwrap(), long[1].as_f64().unwrap());
     let drag = |s: &mut Session, alt: bool| {
         let to = [0.3 + 0.2 * lx, 0.4 + 0.1 * ly];
-        s.execute("mask.drag", &json!({"component": 0, "handle": 6, "shape": start, "from": [0.3, 0.4], "to": to, "alt": alt})).unwrap();
+        s.execute("mask.drag", &json!({"component": 0, "handle": 7, "shape": start, "from": [0.3, 0.4], "to": to, "alt": alt})).unwrap();
         let d = shape(s);
         let n = |v: &serde_json::Value| v.as_f64().unwrap();
         assert_eq!(d["feather"], start["feather"], "{d}");

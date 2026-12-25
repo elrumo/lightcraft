@@ -217,7 +217,15 @@ fn focus_with(
         // a fixed shape: where it was moved to, else the middle of the crop (in photo
         // coordinates, so it stays put in a zoomed view)
         (None, Some(area)) => {
-            let shape = MaskShape::Radial { center: area.center, rx: area.rx, ry: area.ry, angle: 0.0, feather: SHAPE_FEATHER, invert: false };
+            let shape = MaskShape::Radial {
+                center: area.center,
+                rx: area.rx,
+                ry: area.ry,
+                angle: 0.0,
+                feather: SHAPE_FEATHER,
+                invert: false,
+                roundness: 100.0,
+            };
             masks::shape_alpha_with(&shape, frame, w, h, guide, 0.0, mattes)?
         }
         (None, None) if let Some(est) = subject => est.sample(frame, w, h),
@@ -233,7 +241,7 @@ fn focus_with(
     let b = &s.lens_blur;
     let brush = |strokes: &[BrushStroke]| -> Option<Plane> {
         let mut alpha = Plane::new(w, h);
-        masks::rasterize_brush(strokes, frame, guide, &mut alpha)?;
+        masks::rasterize_brush(strokes, frame, guide, None, &mut alpha)?;
         Some(alpha)
     };
     if !b.focus.is_empty() {
@@ -884,7 +892,8 @@ mod tests {
             name: None,
             op: MaskOp::Add,
             invert: false,
-            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: r, ry: r, angle: 0.0, feather: 0.0, invert: false },
+            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: r, ry: r, angle: 0.0, feather: 0.0, invert: false, roundness: 100.0 },
+            depth: None,
         });
         m
     }
@@ -1207,7 +1216,7 @@ mod tests {
         let mut s = on(100.0);
         let mut m = Mask { id: 9, ..Mask::default() };
         let pending = MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0, people: None };
-        m.components.push(MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: pending });
+        m.components.push(MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: pending, depth: None });
         assert!(awaiting_ai(&m));
         s.masks.push(m);
         s.lens_blur.focus_mask = Some(9);
@@ -1269,6 +1278,7 @@ mod tests {
             op: MaskOp::Add,
             invert: false,
             shape: MaskShape::Linear { start: Point::new(0.45, 0.5), end: Point::new(0.55, 0.5) },
+            depth: None,
         });
         m.adjust.lens_blur = 100.0;
         s.masks.push(m);
@@ -1311,6 +1321,7 @@ mod tests {
             op: MaskOp::Add,
             invert: false,
             shape: MaskShape::Linear { start: Point::new(0.30, 0.5), end: Point::new(0.34, 0.5) },
+            depth: None,
         });
         m.adjust.lens_blur = 100.0;
         m.adjust.lens_blur_outside = true;

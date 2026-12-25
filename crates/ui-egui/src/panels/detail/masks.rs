@@ -817,7 +817,7 @@ fn moved_shape(shape: &MaskShape, handle: u8, from: Point, at: Point, map: &Canv
     match (shape, handle) {
         (MaskShape::Radial { angle, feather, invert, .. }, 6) => {
             let (center, rx, ry) = mask_handles::drawn_radial(from, at, frame_long_norm(map), alt, shift);
-            MaskShape::Radial { center, rx, ry, angle: *angle, feather: *feather, invert: *invert }
+            MaskShape::Radial { center, rx, ry, angle: *angle, feather: *feather, invert: *invert, roundness: 100.0 }
         }
         (MaskShape::Linear { .. }, 7) => {
             let (start, end) = drawn_linear(from, at, map, alt, shift);

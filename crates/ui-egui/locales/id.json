@@ -737,7 +737,6 @@
   "Find Similar Photos": "Cari foto serupa",
   "Find photos added to or missing from this folder on disk, and XMP sidecars changed by other apps": "Cari foto yang baru masuk ke atau hilang dari folder ini di disk, serta file sidecar XMP yang diubah oleh aplikasi lain",
   "Find tools and commands…": "Cari alat dan perintah…",
-  "Finding faces": "Mencari wajah",
   "Find…": "Cari…",
   "First": "Pertama",
   "First commit": "Commit pertama",
@@ -2570,5 +2569,12 @@
   "A group can't go inside itself": "Grup tidak dapat dimasukkan ke dalam dirinya sendiri",
   "Can't go inside itself": "Tidak dapat dimasukkan ke dalam dirinya sendiri",
   "No setting matches what is typed.": "Tidak ada pengaturan yang cocok dengan yang diketik.",
-  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "Album pintar diperbarui secara otomatis: ubah aturannya, atau gunakan Foto → Hapus foto"
+  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "Album pintar diperbarui secara otomatis: ubah aturannya, atau gunakan Foto → Hapus foto",
+  "Finding people": "Mencari orang",
+  "Pause": "Jeda",
+  "Resume": "Lanjutkan",
+  "Paused": "Dijeda",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Server Anda menemukan orang di foto Anda, jadi komputer ini tidak mencarinya sendiri.",
+  "Look on this computer instead": "Cari di komputer ini saja",
+  "Leave it to the server": "Serahkan ke server"
 }

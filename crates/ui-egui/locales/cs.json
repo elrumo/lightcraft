@@ -634,7 +634,6 @@
   "Find Similar Photos": "Najít podobné fotografie",
   "Find photos added to or missing from this folder on disk, and XMP sidecars changed by other apps": "Najít fotografie přidané do této složky na disku nebo v ní chybějící a přidružené soubory XMP změněné jinými aplikacemi",
   "Find tools and commands…": "Najít nástroje a příkazy…",
-  "Finding faces": "Hledání obličejů",
   "Find…": "Najít…",
   "First": "První",
   "First commit": "První commit",
@@ -2707,5 +2706,12 @@
   "A group can't go inside itself": "Skupinu nelze vložit do sebe samé",
   "Can't go inside itself": "Nemůže jít samo do sebe",
   "No setting matches what is typed.": "Zadanému textu neodpovídá žádné nastavení.",
-  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "Inteligentní alba se aktualizují automaticky: změňte jejich pravidla nebo použijte Fotografie → Odstranit fotografii"
+  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "Inteligentní alba se aktualizují automaticky: změňte jejich pravidla nebo použijte Fotografie → Odstranit fotografii",
+  "Finding people": "Hledání osob",
+  "Pause": "Pozastavit",
+  "Resume": "Pokračovat",
+  "Paused": "Pozastaveno",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Osoby na vašich fotkách hledá server, takže je tento počítač sám nehledá.",
+  "Look on this computer instead": "Hledat raději v tomto počítači",
+  "Leave it to the server": "Nechat to na serveru"
 }

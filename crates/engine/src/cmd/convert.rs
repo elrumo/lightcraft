@@ -61,6 +61,8 @@ pub(crate) enum CopyDngError {
 
 /// The path of a verified raw copy may have been reused. Only give the resulting DNG the
 /// original raw's alias if the bytes supplied to the encoder really have that hash.
+/// (It doesn't say which file it is made of, neither the name nor [`crate::import::dng_of`]'s `from`: a raw copied
+/// again under another name has to give the same bytes, which is how the import finds the photo it made before.)
 pub(crate) fn write_dng_with(
     file_bytes: Option<&crate::merge::ByteReader>,
     path: &str,
@@ -70,7 +72,7 @@ pub(crate) fn write_dng_with(
     if expected.is_some_and(|h| !hash.is(h)) {
         return Err(CopyDngError::Changed);
     }
-    let (dng, _) = encode_verified_dng(bytes, path, String::new()).map_err(CopyDngError::Conversion)?;
+    let dng = encode_verified_dng(bytes, path, None, String::new()).map_err(CopyDngError::Conversion)?;
     write_verified_dng(path, &dng).map_err(CopyDngError::Conversion)
 }
 
@@ -86,7 +88,9 @@ fn write_or_find_dng_for(
 ) -> std::result::Result<(WrittenDng, bool, ContentHasher, DngImage), String> {
     let file_bytes = s.media.file_bytes.as_ref();
     let (bytes, input_hash) = raw_input(file_bytes, path)?;
-    let (dng, decoded) = encode_verified_dng(bytes, path, packet)?;
+    let name = Path::new(path).file_name().map(|n| n.to_string_lossy());
+    let dng = encode_verified_dng(bytes, path, name.as_deref(), packet)?;
+    let decoded = lightcraft_raw::decode(&dng).map_err(|e| format!("{path}: the DNG written for it doesn't decode ({e}); the raw is kept"))?;
     let image = DngImage::of(&decoded);
     if let Some((existing, info)) = find_same_dng(file_bytes, path, &decoded, taken) {
         let file = crate::read_file::open_regular(&existing).map_err(|e| format!("{existing}: {e}"))?;
@@ -253,17 +257,12 @@ fn raw_input(file_bytes: Option<&crate::merge::ByteReader>, path: &str) -> std::
     Ok((bytes, input_hash))
 }
 
-fn encode_verified_dng(bytes: Vec<u8>, path: &str, packet: String) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
-    let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    crate::camera_preview::with_starting_colour(&mut raw, &bytes);
-    drop(bytes);
-    let dng = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
-        .map_err(|e| e.to_string())?;
-    let back = lightcraft_raw::decode(&dng).map_err(|e| format!("{path}: the DNG written for it doesn't decode ({e}); the raw is kept"))?;
-    if !same_raw_samples(&back, &raw) {
-        return Err(format!("{path}: the DNG written for it doesn't hold the same raw data; the raw is kept"));
-    }
-    Ok((dng, back))
+/// The DNG of the raw `bytes` read from `path`, with everything the raw says of itself, checked to hold the same raw data
+/// ([`crate::import::dng_of`]). `name`: the file name it records. `packet`: its develop settings, or empty.
+fn encode_verified_dng(bytes: Vec<u8>, path: &str, name: Option<&str>, packet: String) -> std::result::Result<Vec<u8>, String> {
+    let raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    crate::import::dng_of(raw, &bytes, name, crate::import::RawTo::Lossless.compression(), Some(packet).filter(|p| !p.is_empty()), None)
+        .map_err(|e| format!("{path}: {e}; the raw is kept"))
 }
 
 /// Keep the relinks and any Local removals together until the batch's final verification.
@@ -1158,7 +1157,7 @@ pub(crate) fn lens_ops(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog:
 
 /// Evaluate white balance using the source classification the same batch will apply.
 pub(crate) fn reload_wb_op(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo, camera: &str, same_path: bool) -> Option<Op> {
-    let (kind, format) = if info.format.is_empty() { (ph.kind, ph.format.as_str()) } else { (info.kind, info.format.as_str()) };
+    let (kind, format) = if info.format.is_empty() { (ph.kind, ph.camera_format()) } else { (info.kind, info.camera_format()) };
     let (wb, mode) = if kind == lightcraft_catalog::MediaKind::Raw && info.preview_only.is_none() {
         let same_source = match (super::missing::stored_hash(ph), info.content_hash.as_deref()) {
             (Some(old), Some(new)) => old == new,
@@ -1167,7 +1166,7 @@ pub(crate) fn reload_wb_op(ph: &lightcraft_catalog::Photo, info: &crate::media::
         let inferred = lightcraft_catalog::relative_wb_camera(format, camera);
         let relative = if !info.meta.camera.is_empty() {
             lightcraft_catalog::relative_wb_camera(format, &info.meta.camera)
-        } else if same_source && format.eq_ignore_ascii_case(&ph.format) {
+        } else if same_source && format.eq_ignore_ascii_case(ph.camera_format()) {
             ph.source_relative_wb.unwrap_or(inferred)
         } else {
             inferred

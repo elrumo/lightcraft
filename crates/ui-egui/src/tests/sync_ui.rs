@@ -1004,6 +1004,8 @@ mod sign_out {
         assert!(h.app.session.catalog.is_empty());
         assert!(has(&h, "field:syncServer"), "the sign-in form");
 
+        // (its files are deleted in the background, and nobody signs in until they are)
+        assert!(h.step_until(T, |h| h.app.session.activity.list().iter().all(|r| r.kind != "signOut")), "the library is emptied");
         // another account signs in to the emptied library: it has nothing of the first one's
         run(&mut h, "sync.signIn", json!({"server": "http://fake", "user": "bob", "password": "pw", "device": "test"}));
         assert!(h.step_until(T, |h| state(h) == "idle"), "{}", state(&h));

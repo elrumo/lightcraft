@@ -92,13 +92,17 @@ pub fn normalize_estimate(p: &mut Plane) {
 }
 
 /// Whether a render of `s` reads depth: Lens Blur, Relight, Flash or Depth Map is on, or a visible mask has a
-/// Depth Range.
+/// Depth Range or a part that follows the depth.
 pub fn wants_depth(s: &DevelopSettings) -> bool {
     s.lens_blur.active()
         || crate::relight::relights(s)
         || crate::flash::flashes(s)
         || crate::relight::draws_depth(s)
-        || s.masks.iter().filter(|m| m.visible).flat_map(|m| &m.components).any(|c| matches!(c.shape, MaskShape::DepthRange { .. }))
+        || s.masks
+            .iter()
+            .filter(|m| m.visible)
+            .flat_map(|m| &m.components)
+            .any(|c| matches!(c.shape, MaskShape::DepthRange { .. }) || c.follows().is_some())
 }
 
 /// The scene data a render of `s` uses: the source's `mattes`, with Lens Blur's stored depth

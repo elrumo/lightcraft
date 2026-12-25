@@ -313,6 +313,32 @@ fn v24_keeps_the_original_of_a_stand_in() {
     assert!(!serde_json::to_string(&photo(&mut Catalog::new())).unwrap().contains("stand_in_for"));
 }
 
+/// A photo an import converted keeps what its file was made from, through the log, the snapshot and the sync protocol, and is known
+/// by both contents.
+#[test]
+fn v25_keeps_what_a_photo_was_converted_from() {
+    let m = MemStore::new();
+    let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
+    let Op::AddPhoto { photo: mut added } = photo(&mut c) else { panic!("photo() adds a photo") };
+    let id = added.id;
+    let from = ConvertedFrom { hash: "aa11".into(), size: 25_000_000, name: "IMG_1.CR3".into(), format: "CR3".into() };
+    (added.content_hash, added.file_size, added.converted_from) = (Some("bb22".into()), 15_000_000, Some(Box::new(from.clone())));
+    let add = Op::AddPhoto { photo: added };
+    c.apply(add.clone()).unwrap();
+    j.append(std::slice::from_ref(&add)).unwrap();
+    drop(j);
+    let (mut j, from_log, _) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(from_log.photo(id).unwrap().converted_from.as_deref(), Some(&from), "from the log");
+    j.snapshot(&from_log).unwrap();
+    drop(j);
+    let (_, from_snapshot, _) = Journal::open(Box::new(m.clone())).unwrap();
+    let p = from_snapshot.photo(id).unwrap();
+    assert_eq!(p.converted_from.as_deref(), Some(&from), "from the snapshot");
+    assert_eq!(p.content_hashes().collect::<Vec<_>>(), [(15_000_000, "bb22"), (25_000_000, "aa11")]);
+    assert_eq!(crate::sync::portable(p).converted_from.as_deref(), Some(&from), "sent to the server");
+    assert!(!serde_json::to_string(&photo(&mut Catalog::new())).unwrap().contains("converted_from"), "nothing for another photo");
+}
+
 /// Before upstream's own format 9 (the preview-only stamp), this fork wrote `SetServerPath` as format 9:
 /// such a library opens with its server paths and is rewritten as format 10.
 #[test]
@@ -1090,7 +1116,7 @@ fn op_variants_are_versioned() {
     /// `Catalog.grids` / `SegMask.grid` and upstream's Lens Blur fields. Before it, v12 carried `DevelopSettings.video`,
     /// a clip's trim and poster frame, v13 wrote the snapshot's settings as what differs from its `defaults`
     /// (`crate::compact`), v14 carried `Photo.origin`, v16 `ExposureLayer.text` / `behind` and v17 `ExposureLayer.shape` /
-    /// `drawing`, v18 `LayerText`'s type options, v19 `ExposureLayer.style`, v20 `ExposureLayer.subject` and `name`, v21 `ExposureLayer.group` and `parent` and v23 `ExposureLayer.edits`: none has an op of its own
+    /// `drawing`, v18 `LayerText`'s type options, v19 `ExposureLayer.style`, v20 `ExposureLayer.subject` and `name`, v21 `ExposureLayer.group` and `parent` and v23 `ExposureLayer.edits`, v25 `Photo.converted_from`: none has an op of its own
     /// (v9 was upstream's `Photo.preview_checked`).
     const NEWEST_FIELDS: u32 = 28;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
@@ -1103,7 +1129,7 @@ fn op_variants_are_versioned() {
     let order = Op::SetAlbumPhotoOrder { id: AlbumId(1), order: vec![] };
     assert!(crate::sync::key_of(&order).is_some());
     let newest_synced = since(&order);
-    /// The newest version whose ops or fields go over the sync protocol (v28's are listed above, v23's layer edits, v21's layer groups, v20's layer subjects and names, v19's layer styles, v18's type options, v17's shape and drawing layers, v16's text and behind-the-subject layers; v13
+    /// The newest version whose ops or fields go over the sync protocol (v28's are listed above, v25's originals of converted photos, v23's layer edits, v21's layer groups, v20's layer subjects and names, v19's layer styles, v18's type options, v17's shape and drawing layers, v16's text and behind-the-subject layers; v13
     /// is only how `catalog.snap` is written, and so is v15's shared grid table).
     const NEWEST_SYNCED_FIELDS: u32 = 28;
     assert_eq!(newest_synced.max(NEWEST_SYNCED_FIELDS), crate::journal::SYNC_VERSION, "a new op or synced field raises SYNC_VERSION");
@@ -2146,7 +2172,7 @@ fn as_upstream(json: &str) -> String {
 
 /// A library as upstream wrote it in its formats 16 to 27 opens with everything those formats added, from its snapshot
 /// and from its log, and is upgraded with its files kept. An edit with denoise and no model there stays so: upstream
-/// names the model of each edit as it is made. (The numbers 16 to 24 are formats of this fork too; the snapshot's
+/// names the model of each edit as it is made. (The numbers 16 to 25 are formats of this fork too; the snapshot's
 /// header says which it is.)
 #[test]
 fn upstream_v16_to_v27_library_keeps_its_fields_and_is_upgraded() {
@@ -2209,12 +2235,12 @@ fn upstream_v16_to_v27_library_keeps_its_fields_and_is_upgraded() {
     }
 }
 
-/// A library of this fork's formats 15 to 24 says nowhere which model its denoise edits were made with, so the upgrade
+/// A library of this fork's formats 15 to 25 says nowhere which model its denoise edits were made with, so the upgrade
 /// names the one before, whether it was compacted (its snapshot names the `defaults`) or is all in its log since it was
 /// made; its own negative conversion stays what it is. Upstream's library that is all in its log names a model in the
 /// edits it made, and is left as it is.
 #[test]
-fn fork_v15_to_v24_library_pins_its_denoise_edits_and_keeps_its_negatives() {
+fn fork_v15_to_v25_library_pins_its_denoise_edits_and_keeps_its_negatives() {
     let pin = DenoiseModelPin { id: "before".into(), version: "1".into(), sha256: None };
     let mut c = Catalog::new();
     let Op::AddPhoto { photo: mut p } = photo(&mut c) else { panic!("photo() adds a photo") };
@@ -2233,7 +2259,7 @@ fn fork_v15_to_v24_library_pins_its_denoise_edits_and_keeps_its_negatives() {
         m.set(LOG, log.into_bytes());
         m
     };
-    for v in 15..=24 {
+    for v in 15..=25 {
         let compacted = MemStore::new();
         compacted.set(SNAPSHOT, fork_snap(v, &c));
         for (what, m) in [("compacted", compacted), ("never compacted", never_compacted(v, &[&add]))] {

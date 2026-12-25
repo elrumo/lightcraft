@@ -2,9 +2,10 @@
 
 Everything that takes a while runs off the UI thread and shows up in **one** place: the activity stack in the
 top-left corner under the top bar (issue #345). Each task has a row with its name, a progress bar (a sweep while
-the amount of work isn't known), the count and what it's working on, and ✕ if it can stop. Quitting asks first while
-a task that can stop is running. Agents see the same list through `activity.list` / `activity.cancel`, and
-`ui.inspect` reports it as `activity`.
+the amount of work isn't known), the count and what it's working on, ✕ if it can stop, and a pause button for the work
+the device takes up by itself (*Pause, stop and resume* below). Quitting asks first while a task that can stop is
+running. Agents see the same list through `activity.list` / `activity.cancel`, and `ui.inspect` reports it as `activity`
+(and what is held as `heldWork`).
 
 The registry is `lightcraft_engine::activity` (`crates/engine/src/activity.rs`, `Session::activity`). The stack is
 `crates/ui-egui/src/panels/activity.rs`. Every job that can last more than a moment uses it; **don't add a progress
@@ -51,6 +52,9 @@ guard.detail(&file_name);
   - `Cancel::Yes`: the job polls `guard.is_cancelled()` itself.
   - `Cancel::No`: the job can't stop; it gets no ✕ and doesn't make Quit ask.
   - `set_cancellable(false)` for a phase that has to finish once started (a Lightroom import adding its photos).
+- **Work the device takes up by itself** (finding people, indexing, preparing previews, reading focus points, the work for
+  the server) also says what it is: `guard.set_work(work::PEOPLE)`. That is what makes it something to pause and stop; see
+  *Pause, stop and resume* below.
 - **Speed and time left:** every row reports `rate` (units a second, from half-second steps of its progress; the first
   jump after it starts is not counted, so a download that resumes from what is on disk doesn't look fast) and `etaMs`
   (the time left at that rate). Both are empty while not known, and the rate is dropped after 3 s without progress.
@@ -83,6 +87,34 @@ A lane keeps only the request and plans the work when it starts, and drops it on
 an ordinary row (`kind: "export"`, label "Waiting to export", `waiting: false`) that the activity stack draws with its
 ✕; `export.queued` in `ui.inspect` counts them. At most `MAX_WAITING` exports wait; one more is refused. Print to PDF
 and contact sheets are refused while an export runs or waits.
+## Pause, stop and resume
+
+✕ on an export ends that export. Work a device takes up by itself is different: it starts again whenever photos are
+missing something, for hours on a big library, so ending one run of it stops nothing. A row with a `work` key belongs to
+such work (`lightcraft_engine::work`), and the person can hold it back:
+
+| Command | Does |
+|---|---|
+| `activity.pause {id}` or `{work}` | it ends after the photo in hand and waits until it is resumed |
+| `activity.stop {id}` or `{work}` | the same, meant to last: nothing starts it but the person. On a row without a `work` key, `activity.cancel` |
+| `activity.resume {work}` | it goes on, also when it was stopped. The photos that are still missing are done; nothing is done twice |
+| `activity.list` | `held`: what is held, `[{work, kind, label, state, done, total}]` |
+
+- **`work`** is `people` (the recognition scan, `faces.pump`), `index` (`vision.index`), `previews` (`previews.prep`), `focus`
+  (`focus.pump`) or `helper:<part>` (what this device does for its server).
+- **`state`** is `paused`, `stopped`, or `server`: nobody held it, the sync server is the one to do it and doesn't answer
+  (`docs/faces.md` → *On this device or on the server*).
+- **Held work has no row.** It isn't running, so nothing sweeps, nothing keeps a device awake and nothing counts it as busy;
+  frontends draw `held` beside the rows. The host sends both in one event (`activity {tasks, held}`).
+- **It is kept with the library** (`prefs.json` → `work_held`), so it holds after a restart, and what was found stays.
+- **Asking for the work ends the hold:** switching it on in Settings (`faces.enable`, `faces.setPlace {place: device}`,
+  previews in `previews.prep.set`) or running it (`vision.index`, `focus.pump` with photos).
+- **For the server**, pausing keeps the part this device's (`vision.setHelperPaused`) and stopping gives it back to the server
+  (`vision.setHelper` without it): stopped on this device, the server still has to do it.
+
+A new kind of work: a key in `work.rs` (`OWN`), `set_work` on its row, `work_held(key)` where it would start **and** between its
+photos, `work_end_run` to end the run in hand, and `work_asked_for(key)` where the person asks for it. A job that is over
+once it ends (an import, an export, a download) needs none of it.
 
 ## Examples in the code
 
@@ -95,7 +127,8 @@ and contact sheets are refused while an export runs or waits.
 | Folder metadata save / read | `crates/engine/src/cmd/folder_metadata.rs` | a job that needs the session, so a per-frame pump (`folder.metadataPump`) does a few photos at a time and the row's flag stops it |
 | Model downloads | `crates/engine/src/face_download.rs` | report progress through a `TaskHandle` in shared state |
 | Lightroom catalog import | `crates/ui-egui/src/lightroom_import.rs` | stop being cancellable for a phase that must finish |
-| Face scan, AI Denoise | `crates/engine/src/cmd/face_recognize.rs`, `crates/engine/src/denoise.rs` | a continuous job with no ✕, kept in session state |
+| Finding people | `crates/engine/src/cmd/face_recognize.rs` | a continuous job kept in session state: `Cancel::No`, and `set_work`, so it is paused and stopped instead |
+| AI Denoise | `crates/engine/src/denoise.rs` | a job that can't stop (`Cancel::No`, no `work`: no buttons) |
 | Find Missing Photos (also on Other Drives) | `crates/ui-egui/src/tasks.rs` | a generic background task with a row (`kind: Some(..)`) |
 | Show in File Manager, Open Log Folder, a sidebar folder's Show in File Manager (Linux) | `crates/ui-egui/src/menus/files.rs` | a generic background task (`tasks::spawn`, kind `revealFiles`, `Cancel::No`) around a blocking D-Bus call and opener; the row ends when the reveal helper returns (D-Bus answered, or the opener exited or outlived a short grace); only failures the helper reports in that time are toasted, and so is a fallback that opened one folder while other photos are elsewhere |
 | Sign out (the wait, the clean-up) | `crates/engine/src/cloud_sync/leave.rs` | a row made by a state machine that has no job of its own (held in `SyncState`, created when the wait is first seen, also after a relaunch); ✕ until the point of no return, then `set_cancellable(false)` and the flag read again; a second row, `Cancel::No`, for the thread that removes the files |

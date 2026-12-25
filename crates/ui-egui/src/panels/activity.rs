@@ -1,13 +1,15 @@
 //! The activity stack (issue #345): every long-running task in one place, floating in the top-left corner under the
 //! top bar while something runs — a row each with its name, a progress bar, what it is working on, and ✕ for the ones
 //! that can be cancelled. The tasks come from the engine's registry ([`lightcraft_engine::activity`]); ✕ runs
-//! `activity.cancel` like any other frontend would.
+//! `activity.stop` like any other frontend would. The device's own work ([`lightcraft_engine::work`]) also has a pause
+//! button; paused, it stays in the stack with Resume and ✕, until it is one or the other.
 
 use craft::ui::buttons::{IconButton, Link};
 use craft::ui::contract::{Props as _, Show as _};
 use craft::ui::primitives::IconSpec;
 use egui::{Align, Layout, Margin, RichText, Sense, Stroke, pos2, vec2};
 use lightcraft_engine::activity::{TaskInfo, Unit};
+use lightcraft_engine::work::{HeldState, HeldWork};
 use serde_json::json;
 
 use crate::LightcraftApp;
@@ -83,9 +85,11 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     let all: Vec<TaskInfo> = app.session.activity.list().into_iter().filter(|t| !t.waiting).collect();
     // a scan that finished in the background and waits to be looked at
     let ready = app.sync_ready.clone();
+    // (stopped work leaves the stack: it is started again where it is set up)
+    let paused: Vec<HeldWork> = app.session.held_work().into_iter().filter(|h| h.state == HeldState::Paused).collect();
     if all.is_empty() {
         app.activity_expanded = false;
-        if ready.is_none() {
+        if ready.is_none() && paused.is_empty() {
             return;
         }
     } else {
@@ -93,13 +97,13 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         ctx.request_repaint_after(BACKGROUND_REFRESH);
     }
     let tasks: Vec<&TaskInfo> = all.iter().filter(|t| t.age_ms >= SHOW_AFTER_MS).collect();
-    if tasks.is_empty() && ready.is_none() {
+    if tasks.is_empty() && ready.is_none() && paused.is_empty() {
         return;
     }
     let t = Tokens::get(ctx);
     let shown = if app.activity_expanded { tasks.len() } else { tasks.len().min(MAX_ROWS) };
     let hidden = tasks.len().saturating_sub(shown);
-    let mut cancel = None;
+    let mut action = None;
     let mut toggle = false;
     let mut notice = None;
     let frame = egui::Frame::NONE.fill(t.chrome).stroke(Stroke::new(1.0, t.field_border)).corner_radius(6).inner_margin(Margin::same(MARGIN));
@@ -138,7 +142,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 egui::ScrollArea::vertical().max_height(max_scroll_h).min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, |ui| {
                     if let Some(ready) = &ready {
                         notice = scan_notice(ui, &t, ready, inner);
-                        if !tasks.is_empty() {
+                        if !tasks.is_empty() || !paused.is_empty() {
                             ui.add_space(gap.stack);
                         }
                     }
@@ -147,9 +151,15 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                             ui.add_space(gap.stack);
                         }
                         let (clicked, hovered) = row_with_hover(ui, &t, task, inner);
-                        if clicked {
-                            cancel = Some(task.id);
+                        action = clicked.or(action.take());
+                        interactive_hovered |= hovered;
+                    }
+                    for (i, held) in paused.iter().enumerate() {
+                        if i > 0 || shown > 0 {
+                            ui.add_space(gap.stack);
                         }
+                        let (clicked, hovered) = paused_row(ui, &t, held, inner);
+                        action = clicked.or(action.take());
                         interactive_hovered |= hovered;
                     }
                 });
@@ -172,8 +182,12 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     } else if area_resp.response.hovered() {
         ctx.set_cursor_icon(egui::CursorIcon::Grab);
     }
-    if let Some(id) = cancel {
-        self::cancel(app, id);
+    match action {
+        Some(Action::Stop(id)) => self::cancel(app, id),
+        Some(Action::Pause(id)) => run(app, "activity.pause", json!({"id": id})),
+        Some(Action::Resume(work)) => run(app, "activity.resume", json!({"work": work})),
+        Some(Action::StopPaused(work)) => run(app, "activity.stop", json!({"work": work})),
+        None => {}
     }
     match notice {
         Some(Notice::Review) => crate::sync::review(app),
@@ -186,9 +200,24 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
 }
 
 /// ✕ on task `id`'s row. The task may have just finished or stopped being cancellable: nothing to tell the user then,
-/// so the command goes to the engine directly (`LightcraftApp::run` would put its error in the status bar).
+/// so the command goes to the engine directly (`LightcraftApp::run` would put its error in the status bar). The device's
+/// own work (a [`TaskInfo::work`]) stops for good, any other task is cancelled.
 pub(crate) fn cancel(app: &mut LightcraftApp, id: u64) {
-    let _ = app.session.execute("activity.cancel", &json!({"id": id}));
+    run(app, "activity.stop", json!({"id": id}));
+}
+
+fn run(app: &mut LightcraftApp, command: &str, params: serde_json::Value) {
+    if let Err(e) = app.session.execute(command, &params) {
+        log::debug!("{command}: {e}");
+    }
+}
+
+/// What a row's buttons ask for.
+enum Action {
+    Stop(u64),
+    Pause(u64),
+    Resume(String),
+    StopPaused(String),
 }
 
 /// What was done with a notice.
@@ -243,24 +272,64 @@ fn scan_notice(ui: &mut egui::Ui, t: &Tokens, ready: &crate::sync::SyncReady, wi
     reviewed.then_some(Notice::Review)
 }
 
-/// One task: name and ✕, the bar, the detail line. Returns `(cancel_clicked, cross_hovered)`.
-fn row_with_hover(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) -> (bool, bool) {
-    let mut clicked = false;
-    let mut cross_hovered = false;
+/// A row's button: the icon, its words and its widget id.
+type RowButton = (&'static str, &'static str, String);
+
+/// A row's first line: its name, then its buttons at the right edge. The one that was clicked, and whether the pointer is
+/// over one.
+fn head(ui: &mut egui::Ui, t: &Tokens, label: &str, width: f32, buttons: &[RowButton]) -> (Option<usize>, bool) {
+    let (mut clicked, mut over) = (None, false);
+    ui.horizontal(|ui| {
+        let label_w = width - buttons.len() as f32 * (CROSS + 6.0);
+        ui.allocate_ui_with_layout(vec2(label_w, 18.0), Layout::left_to_right(Align::Center), |ui| {
+            // the whole width, so the buttons land at the right edge however short the name
+            ui.set_width(label_w);
+            ui.add(egui::Label::new(RichText::new(tr(label)).font(Tokens::role(ui, TypeRole::Body)).color(t.text)).truncate());
+        });
+        for (i, (icon, words, id)) in buttons.iter().enumerate() {
+            let (hit, hovered) = row_button(ui, icon, tr(words), id);
+            if hit {
+                clicked = Some(i);
+            }
+            over |= hovered;
+        }
+    });
+    (clicked, over)
+}
+
+/// Paused work: its name with Resume and ✕, and how far it was. What was clicked, and whether the pointer is over a button.
+fn paused_row(ui: &mut egui::Ui, t: &Tokens, held: &HeldWork, width: f32) -> (Option<Action>, bool) {
+    let mut out = (None, false);
     let r = ui.vertical(|ui| {
         ui.set_width(width);
-        ui.horizontal(|ui| {
-            let cross = task.cancellable && !task.cancelling;
-            let label_w = if cross { width - CROSS - 6.0 } else { width };
-            ui.allocate_ui_with_layout(vec2(label_w, 18.0), Layout::left_to_right(Align::Center), |ui| {
-                // the whole width, so the cross lands at the right edge however short the name
-                ui.set_width(label_w);
-                ui.add(egui::Label::new(RichText::new(tr(&task.label)).font(Tokens::role(ui, TypeRole::Body)).color(t.text)).truncate());
-            });
-            if cross {
-                (clicked, cross_hovered) = cancel_control(ui, task.id);
-            }
-        });
+        let buttons = [("play", "Resume", format!("activity:resume:{}", held.work)), ("close", "Stop", format!("activity:stop:{}", held.work))];
+        out = head(ui, t, held.label, width, &buttons);
+        let mut line = tr("Paused").to_string();
+        if held.total > 0 {
+            line = format!("{line} · {}", tr_format!("{done} of {total}", done = held.done, total = held.total));
+        }
+        ui.add(egui::Label::new(RichText::new(line).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim)).truncate());
+    });
+    register(ui, format!("activity:held:{}", held.work), r.response.rect);
+    let (clicked, over) = out;
+    (clicked.map(|i| if i == 0 { Action::Resume(held.work.clone()) } else { Action::StopPaused(held.work.clone()) }), over)
+}
+
+/// One task: name, pause (the device's own work) and ✕, the bar, the detail line. What was clicked, and whether the
+/// pointer is over a button.
+fn row_with_hover(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) -> (Option<Action>, bool) {
+    let mut out = (None, false);
+    let r = ui.vertical(|ui| {
+        ui.set_width(width);
+        let mut buttons: Vec<RowButton> = Vec::new();
+        if task.work.is_some() && !task.cancelling {
+            buttons.push(("pause", "Pause", format!("activity:pause:{}", task.id)));
+            buttons.push(("close", "Stop", format!("activity:cancel:{}", task.id)));
+        } else if task.cancellable && !task.cancelling {
+            buttons.push(("close", "Cancel", format!("activity:cancel:{}", task.id)));
+        }
+        let (clicked, over) = head(ui, t, &task.label, width, &buttons);
+        out = (clicked.map(|i| if i + 1 < buttons.len() { Action::Pause(task.id) } else { Action::Stop(task.id) }), over);
         bar(ui, task, width);
         let line = detail_line(task);
         if !line.is_empty() {
@@ -270,22 +339,21 @@ fn row_with_hover(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) ->
     if !measuring(ui) {
         register(ui, format!("activity:row:{}", task.id), r.response.rect);
     }
-    (clicked, cross_hovered)
+    out
 }
 
-/// Per-task ids, not labels, identify both the sensed SDK control and the cancel command.
-fn cancel_control(ui: &mut egui::Ui, task_id: u64) -> (bool, bool) {
-    let widget = format!("activity:cancel:{task_id}");
+/// A small button at a row's right edge: whether it was clicked, and whether the pointer is over it.
+fn row_button(ui: &mut egui::Ui, icon: &'static str, words: &'static str, widget: &str) -> (bool, bool) {
     let measuring = measuring(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(CROSS, CROSS), Sense::hover());
-    let shown = IconButton::new(IconSpec::svg(craft::behavior::IconId::new("close")))
-        .label(tr("Cancel"))
-        .tooltip(tr("Cancel"))
-        .id(egui::Id::unique(("activity-cancel", task_id)))
+    let shown = IconButton::new(IconSpec::svg(craft::behavior::IconId::new(icon)))
+        .label(words)
+        .tooltip(words)
+        .id(egui::Id::unique(("activity-button", widget)))
         .enabled(ui.is_enabled() && !measuring)
         .show_at(ui, rect);
     if !measuring {
-        crate::widgets::register_response(widget, rect, &shown.response);
+        crate::widgets::register_response(widget.to_owned(), rect, &shown.response);
     }
     (!measuring && shown.clicked(), !measuring && shown.response.hovered())
 }
@@ -310,7 +378,7 @@ fn more_control_with_hover(ui: &mut egui::Ui, t: &Tokens, text: &str) -> (bool, 
 
 #[cfg(test)]
 fn row(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) -> bool {
-    row_with_hover(ui, t, task, width).0
+    row_with_hover(ui, t, task, width).0.is_some()
 }
 
 #[cfg(test)]

@@ -37,6 +37,7 @@ fn settings_with_seg(seg: SegMask, exposure: f64) -> DevelopSettings {
                 edge: 0.0,
                 people: None,
             },
+            depth: None,
         }],
         ..Default::default()
     });
@@ -59,6 +60,7 @@ fn object_mask(id: u32, seg: SegMask) -> Mask {
                 edge: 0.0,
                 people: None,
             },
+            depth: None,
         }],
         ..Default::default()
     }

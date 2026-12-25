@@ -1865,9 +1865,10 @@ mod tests {
         let plain = crate::render(&src, &SourceInfo::default(), &settings, &req);
         use lightcraft_develop::{Mask, MaskComponent, MaskShape};
         let shape = MaskShape::Linear { start: lightcraft_geom::Point::new(0.1, 0.5), end: lightcraft_geom::Point::new(0.9, 0.5) };
-        settings
-            .masks
-            .push(Mask { components: vec![MaskComponent { name: None, op: Default::default(), invert: false, shape }], ..Default::default() });
+        settings.masks.push(Mask {
+            components: vec![MaskComponent { name: None, op: Default::default(), invert: false, shape, depth: None }],
+            ..Default::default()
+        });
         let masked = crate::render(&src, &SourceInfo::default(), &settings, &req);
         assert_eq!(plain.image, masked.image);
         let bits = |deep: Option<crate::DeepImage>| match deep.map(|image| image.samples) {
@@ -2022,7 +2023,16 @@ mod tests {
                 name: None,
                 op: MaskOp::Add,
                 invert: false,
-                shape: MaskShape::Radial { center: lightcraft_geom::Point::new(0.5, 0.5), rx: 4.0, ry: 4.0, angle: 0.0, feather: 0.0, invert: false },
+                shape: MaskShape::Radial {
+                    center: lightcraft_geom::Point::new(0.5, 0.5),
+                    rx: 4.0,
+                    ry: 4.0,
+                    angle: 0.0,
+                    feather: 0.0,
+                    invert: false,
+                    roundness: 100.0,
+                },
+                depth: None,
             }],
             adjust: LocalAdjustments { exposure: 0.001, ..Default::default() },
             ..Default::default()
@@ -2045,7 +2055,16 @@ mod tests {
                 name: None,
                 op: MaskOp::Add,
                 invert: false,
-                shape: MaskShape::Radial { center: lightcraft_geom::Point::new(0.5, 0.5), rx: 4.0, ry: 4.0, angle: 0.0, feather: 0.0, invert: false },
+                shape: MaskShape::Radial {
+                    center: lightcraft_geom::Point::new(0.5, 0.5),
+                    rx: 4.0,
+                    ry: 4.0,
+                    angle: 0.0,
+                    feather: 0.0,
+                    invert: false,
+                    roundness: 100.0,
+                },
+                depth: None,
             }],
             adjust: LocalAdjustments { exposure: -1.5, ..Default::default() },
             ..Default::default()
@@ -2116,7 +2135,9 @@ mod tests {
                         angle: 0.0,
                         feather: 0.0,
                         invert: false,
+                        roundness: 100.0,
                     },
+                    depth: None,
                 }],
                 adjust: LocalAdjustments { exposure: 1.5, ..Default::default() },
                 ..Default::default()

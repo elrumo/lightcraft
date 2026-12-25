@@ -1648,7 +1648,6 @@
   "Reading Lightroom catalog": "Чтение каталога Lightroom",
   "Merging": "Слияние",
   "Downloading model": "Загрузка модели",
-  "Finding faces": "Поиск лиц",
   "Quit Anyway": "Всё равно выйти",
   "Synchronizing folder": "Синхронизация папки",
   "Looking for changes": "Поиск изменений",
@@ -2996,5 +2995,12 @@
   "A group can't go inside itself": "Группу нельзя поместить внутрь самой себя",
   "Can't go inside itself": "Нельзя поместить внутрь себя",
   "No setting matches what is typed.": "Нет настроек, соответствующих введённому.",
-  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "Смарт-альбомы обновляются сами: измените их правила или выберите Фото → Удалить фото"
+  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "Смарт-альбомы обновляются сами: измените их правила или выберите Фото → Удалить фото",
+  "Finding people": "Поиск людей",
+  "Pause": "Приостановить",
+  "Resume": "Возобновить",
+  "Paused": "Приостановлено",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Людей на ваших фото ищет сервер, поэтому этот компьютер сам их не ищет.",
+  "Look on this computer instead": "Искать на этом компьютере",
+  "Leave it to the server": "Оставить это серверу"
 }

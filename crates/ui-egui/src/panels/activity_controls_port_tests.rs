@@ -196,7 +196,7 @@ fn activity_controls_port_natural_tab_space_enter_cancel_only_selected_duplicate
         h.key(egui::Key::Tab);
         h.key(egui::Key::Tab);
         let focused = craft::ui::runtime::focus::focused_rec(&h.view.ctx).expect("Tab reaches the second task");
-        assert_eq!(focused.stop.id, egui::Id::unique(("activity-cancel", guards[1].id())));
+        assert_eq!(focused.stop.id, egui::Id::unique(("activity-button", format!("activity:cancel:{}", guards[1].id()))));
         h.key(key);
         assert!(!guards[0].is_cancelled() && guards[1].is_cancelled(), "{key:?} affects only its focused task");
     }
@@ -255,7 +255,7 @@ fn inert_owner(mode: Pass, link: bool) {
     } else {
         (
             format!("activity:cancel:{}", tasks[0].id()),
-            egui::Id::unique(("activity-cancel", tasks[0].id())),
+            egui::Id::unique(("activity-button", format!("activity:cancel:{}", tasks[0].id()))),
             egui::accesskit::Role::Button,
             crate::i18n::tr("Cancel").to_string(),
         )
@@ -349,7 +349,7 @@ fn activity_controls_port_sdk_owns_controls_and_progress_helpers_are_unchanged()
     for g in &guards[..MAX_ROWS] {
         h.check_owner(
             &format!("activity:cancel:{}", g.id()),
-            egui::Id::unique(("activity-cancel", g.id())),
+            egui::Id::unique(("activity-button", format!("activity:cancel:{}", g.id()))),
             egui::accesskit::Role::Button,
             crate::i18n::tr("Cancel"),
             true,
@@ -368,7 +368,7 @@ fn activity_controls_port_stale_cancel_is_quiet_without_touching_other_tasks() {
     let guards = h.tasks(1);
     let id = stale.id();
     let old = format!("activity:cancel:{id}");
-    let old_id = egui::Id::unique(("activity-cancel", id));
+    let old_id = egui::Id::unique(("activity-button", format!("activity:cancel:{}", id)));
     h.visible();
     h.check_owner(&old, old_id, egui::accesskit::Role::Button, crate::i18n::tr("Cancel"), true);
     let at = h.rect(&old).center();

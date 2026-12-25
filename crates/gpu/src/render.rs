@@ -1720,19 +1720,24 @@ fn masks(
             let mut aux: Vec<f32> = Vec::new();
             let mut shape_kernel = "shape";
             let mut own: Option<Buf> = None;
+            // a part that follows the photo's depth has no kernel here: the CPU's is the reference
+            let follows = comp.follows().is_some() && plan.mattes.as_deref().is_some_and(|m| m.depth().is_some());
             let kind = match &comp.shape {
-                _ if warped => None,
+                _ if warped || follows => None,
                 MaskShape::Linear { start, end } => {
                     let (a, b) = (frame.norm_to_long(*start), frame.norm_to_long(*end));
                     let d = b - a;
                     p.extend(f32s(&[a.x, a.y, d.x, d.y, d.dot(d).max(1e-12)]));
                     Some(0)
                 }
-                MaskShape::Radial { center, rx, ry, angle, feather, invert } => {
+                MaskShape::Radial { center, rx, ry, angle, feather, invert, roundness } => {
                     let c = frame.norm_to_long(*center);
                     let (sn, co) = (-angle.to_radians()).sin_cos();
                     p.extend(f32s(&[c.x, c.y, co, sn, rx.max(1e-6), ry.max(1e-6), (*feather / 100.0).clamp(0.0, 1.0)]));
                     p.push(*invert as u32);
+                    // Roundness below 100: core, scale (0: the ellipse), mu and where the fade starts
+                    let q = lightcraft_develop::radial::RadialFade::new(*roundness, *feather);
+                    p.extend(f32s(&q.map_or([0.0; 4], |q| [q.core, q.scale, q.mu, q.start])));
                     Some(1)
                 }
                 MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
@@ -1810,10 +1815,11 @@ fn masks(
                 None => {
                     // no kernel: evaluate on the CPU
                     let mattes = plan.mattes.as_deref();
-                    let mut v = cpu_masks::shape_alpha_without_guide(&comp.shape, frame, w, h, ev, mattes).unwrap_or_else(|| {
-                        let (img, l) = host.mask_guide(cx, lin, &prep.log_l, w, h);
-                        cpu_masks::shape_alpha(&comp.shape, frame, w, h, img, l, ev, mattes)
-                    });
+                    let mut v =
+                        lightcraft_pipeline::depth_follow::component_alpha_without_guide(comp, frame, w, h, ev, mattes).unwrap_or_else(|| {
+                            let (img, l) = host.mask_guide(cx, lin, &prep.log_l, w, h);
+                            lightcraft_pipeline::depth_follow::component_alpha(comp, frame, w, h, img, l, ev, mattes)
+                        });
                     if comp.invert {
                         v.data.iter_mut().for_each(|x| *x = 1.0 - *x);
                     }
@@ -1920,7 +1926,7 @@ mod tests {
                 .enumerate()
                 .map(|(id, strokes)| Mask {
                     id: id as u32,
-                    components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes } }],
+                    components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes }, depth: None }],
                     ..Default::default()
                 })
                 .collect(),
@@ -1979,7 +1985,7 @@ mod tests {
             let visible = Mask {
                 id: 1,
                 invert: invert_mask,
-                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: invert_component, shape }],
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: invert_component, shape, depth: None }],
                 ..Default::default()
             };
             let hidden = Mask { id: 2, visible: false, refine, ..visible.clone() };

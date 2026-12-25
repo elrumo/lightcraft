@@ -87,12 +87,12 @@ fn with_masks(refine: bool) -> DevelopSettings {
     let mut s = typical();
     let mask = |id: u32, shape: MaskShape, exposure: f64, refine: f64| Mask {
         id,
-        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None }],
         adjust: LocalAdjustments { exposure, clarity: 10.0, ..Default::default() },
         refine,
         ..Default::default()
     };
-    let radial = MaskShape::Radial { center: Point::new(0.45, 0.5), rx: 0.3, ry: 0.2, angle: 15.0, feather: 60.0, invert: false };
+    let radial = MaskShape::Radial { center: Point::new(0.45, 0.5), rx: 0.3, ry: 0.2, angle: 15.0, feather: 60.0, invert: false, roundness: 100.0 };
     let strokes = (0..3)
         .map(|i| BrushStroke {
             points: (0..40).map(|k| Point::new(0.1 + k as f64 * 0.02, 0.2 + i as f64 * 0.25 + (k as f64 * 0.3).sin() * 0.05)).collect(),

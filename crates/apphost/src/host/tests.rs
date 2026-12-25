@@ -782,6 +782,57 @@ fn a_zoomed_view_gets_a_window_of_what_is_on_screen() {
     assert!(n(&main["width"]).max(n(&main["height"])) <= 512 && main["window"].is_null(), "{main}");
 }
 
+// The window over a zoomed photo says which edit it shows, as the picture under it does: a drag redraws that picture alone, and a
+// frontend that kept the window on top showed the photo with a patch of the edit before in its middle
+#[test]
+fn a_zoom_window_and_the_picture_under_it_say_which_edit_they_show() {
+    let h = demo();
+    let first = h.call(&req(1, "engine.execute", json!({"command": "catalog.query", "params": {"limit": 1}})), Duration::from_secs(30));
+    let photo = first["result"]["photos"][0]["id"].as_u64().unwrap();
+    h.call(&req(2, "engine.execute", json!({"command": "library.select", "params": {"ids": [photo]}})), Duration::from_secs(30));
+    // (on a wide-gamut screen, where a render's key is not the one its job was made with: the window came without its place and was never drawn)
+    h.call(&req(10, "render.displaySpace", json!({"space": "displayP3"})), Duration::from_secs(30));
+    let zoom = json!({"drawn": 1200, "visible": [0.333, 0.333, 0.667, 0.667]});
+    let view = |id: u64, draft: bool| req(id, "render.view", json!({"width": 400, "height": 300, "draft": draft, "zoom": zoom}));
+    // the picture `render.view` answers for: the slots' events in whatever order they come
+    let shown = |id: u64, draft: bool| {
+        let r = h.call(&view(id, draft), Duration::from_secs(30));
+        let key = r["result"]["key"].as_str().unwrap().parse::<u64>().unwrap();
+        h.wait_for(|e| e["kind"] == "image" && e["slot"] == "main" && e["key"].as_u64() == Some(key))["edit"].as_u64().unwrap()
+    };
+    let expose = |id: u64, ev: f64| {
+        let r = h.call(
+            &req(id, "engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": ev}})),
+            Duration::from_secs(30),
+        );
+        assert!(r["error"].is_null(), "{r}");
+    };
+    let before = shown(3, false);
+    let window = h.wait_for(|e| e["kind"] == "image" && e["slot"] == "region");
+    assert_eq!(window["edit"].as_u64(), Some(before), "{window}");
+    assert!(window["window"].is_object(), "{window}");
+    // a drag: the picture alone is drawn again, and it is of another edit than the window left over it
+    expose(4, 1.0);
+    let drafted = shown(5, true);
+    assert_ne!(drafted, before);
+    // the sharp render after it is of the draft's edit, and so is its window
+    assert_eq!(shown(6, false), drafted);
+    let window = h.wait_for(|e| e["kind"] == "image" && e["slot"] == "region" && e["edit"].as_u64() != Some(before));
+    assert_eq!(window["edit"].as_u64(), Some(drafted), "{window}");
+}
+
+// A photo as high as a wide canvas is drawn from a picture only as long as the canvas is high: magnified past that it needs a window,
+// though it is not longer than the canvas is wide yet
+#[test]
+fn a_photo_narrower_than_the_canvas_gets_its_window_as_soon_as_it_is_magnified() {
+    let h = demo();
+    let first = h.call(&req(1, "engine.execute", json!({"command": "catalog.query", "params": {"limit": 1}})), Duration::from_secs(30));
+    let photo = first["result"]["photos"][0]["id"].as_u64().unwrap();
+    let zoom = json!({"drawn": 1200, "visible": [0.2, 0.2, 0.8, 0.8]});
+    h.submit(&req(2, "render.view", json!({"photo": photo, "width": 1200, "height": 300, "zoom": zoom}))).unwrap();
+    h.wait_for(|e| e["kind"] == "image" && e["slot"] == "region");
+}
+
 // Zoomed to 1:1, the original the windows are cut from stays decoded while the view is zoomed, over the
 // cache budget (a 48 MP one is 560 MB, more than a phone's share): before, every pan decoded it again.
 // Zoomed out, it goes.
@@ -1585,6 +1636,37 @@ fn an_activity_row_that_starts_or_ends_is_sent_at_once() {
     drop(task);
     let ended = tick(&mut e);
     assert!(ended.last().is_some_and(|tasks| !exporting(tasks)), "its end is sent at once: {ended:?}");
+    drop(e);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Paused work isn't running, so it has no row: the frontend hears of it beside the rows, at once, and again when it is
+/// resumed.
+#[test]
+fn paused_work_is_sent_beside_the_rows() {
+    let root = std::env::temp_dir().join(format!("lc-host-held-{}-{}", std::process::id(), lightcraft_preview::next_tick()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (mut e, events) = engine_at_home(&root, Profile::Mobile);
+    let tick = |e: &mut Engine| -> Vec<Value> {
+        e.tick();
+        events.poll(Duration::from_millis(5)).into_iter().filter(|ev| ev["kind"] == "activity").collect()
+    };
+    let first = tick(&mut e);
+    assert!(first.iter().all(|ev| ev["held"] == json!([])), "{first:?}");
+    let row = e.session.activity.start("focus", "Reading focus points", lightcraft_engine::activity::Cancel::No);
+    row.set_work("focus");
+    row.progress(3, 9);
+    let started = tick(&mut e);
+    assert!(started.last().is_some_and(|ev| ev["tasks"][0]["work"] == "focus"), "{started:?}");
+    e.dispatch("engine.execute", &json!({"command": "activity.pause", "params": {"id": row.id()}})).unwrap();
+    drop(row);
+    let paused = tick(&mut e);
+    let said = json!([{"work": "focus", "kind": "focus", "label": "Reading focus points", "state": "paused", "done": 3, "total": 9}]);
+    assert!(paused.last().is_some_and(|ev| ev["tasks"] == json!([]) && ev["held"] == said), "{paused:?}");
+    assert!(tick(&mut e).is_empty(), "said once");
+    e.dispatch("engine.execute", &json!({"command": "activity.resume", "params": {"work": "focus"}})).unwrap();
+    let resumed = tick(&mut e);
+    assert!(resumed.last().is_some_and(|ev| ev["held"] == json!([])), "{resumed:?}");
     drop(e);
     let _ = std::fs::remove_dir_all(&root);
 }

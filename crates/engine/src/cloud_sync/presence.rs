@@ -535,6 +535,7 @@ mod tests {
             place: 0,
             lane: None,
             failed: vec![1],
+            work: None,
         };
         let tasks = vec![
             row("sync", "Uploading photos", "", false),

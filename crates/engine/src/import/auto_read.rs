@@ -438,6 +438,7 @@ mod tests {
             copy: None,
             generated_dng: false,
             raw_left: None,
+            made: Default::default(),
             written: Vec::new(),
             auto_read: None,
             scan: None,

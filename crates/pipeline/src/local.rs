@@ -164,7 +164,7 @@ pub fn typical_green() -> Option<[f64; 3]> {
 fn camera_green(adapted: &lightcraft_color::Mat3) -> Option<f64> {
     let (grey, green) = (adapted.apply([1.0; 3]), typical_green()?);
     let kept = green[0] * grey[0] + green[1] * grey[1] + green[2] * grey[2];
-    (kept.is_finite() && (0.05..20.0).contains(&kept)).then(|| 1.0 / kept)
+    (kept.is_finite() && (0.05..20.0).contains(&kept)).then_some(1.0 / kept)
 }
 
 /// Keep the negative half of the sensor noise until the joint colour filter has averaged it.
@@ -1836,7 +1836,7 @@ mod tests {
         use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
         use lightcraft_geom::Point;
         let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
-        let component = MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+        let component = MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None };
         let mut s = DevelopSettings::default();
         s.masks.push(Mask {
             visible: false,
@@ -1853,6 +1853,7 @@ mod tests {
             op: MaskOp::Add,
             invert: false,
             shape: MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) },
+            depth: None,
         });
         assert!(plane_sigmas(&s, 2000.0, Quality::Full, false).base.is_some());
     }

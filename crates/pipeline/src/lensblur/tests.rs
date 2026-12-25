@@ -248,6 +248,7 @@ fn a_depth_range_mask_selects_by_depth() {
             op: MaskOp::Add,
             invert: false,
             shape: MaskShape::DepthRange { lo: 0.5, hi: 1.0, feather: 0.05 },
+            depth: None,
         }],
         ..Default::default()
     });

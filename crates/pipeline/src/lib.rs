@@ -44,6 +44,7 @@ pub mod deblur;
 pub mod default_tone;
 #[rustfmt::skip]
 mod default_tone_model;
+pub mod depth_follow;
 pub mod dust;
 pub mod expand;
 pub mod film;

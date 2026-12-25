@@ -1901,7 +1901,6 @@
   "Reading Lightroom catalog": "Lecture du catalogue Lightroom",
   "Merging": "Fusion en cours",
   "Downloading model": "Téléchargement du modèle",
-  "Finding faces": "Recherche des visages",
   "Synchronizing folder": "Synchronisation du dossier",
   "Looking for changes": "Recherche des modifications",
   "Arrange Panel": "Modifier le panneau",
@@ -3971,5 +3970,12 @@
   "A group can't go inside itself": "Un groupe ne peut pas se placer dans lui-même",
   "Can't go inside itself": "Ne peut pas aller dans lui-même",
   "No setting matches what is typed.": "Aucun réglage ne correspond à la saisie.",
-  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "Les albums intelligents se mettent à jour d'eux-mêmes : modifiez leurs règles ou utilisez Photo → Supprimer la photo"
+  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "Les albums intelligents se mettent à jour d'eux-mêmes : modifiez leurs règles ou utilisez Photo → Supprimer la photo",
+  "Finding people": "Recherche des personnes",
+  "Pause": "Mettre en pause",
+  "Resume": "Reprendre",
+  "Paused": "En pause",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Votre serveur trouve les personnes dans vos photos : cet ordinateur ne les cherche donc pas lui-même.",
+  "Look on this computer instead": "Chercher plutôt sur cet ordinateur",
+  "Leave it to the server": "Laisser le serveur s'en charger"
 }

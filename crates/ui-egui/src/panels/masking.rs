@@ -1520,8 +1520,12 @@ pub(super) fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: u
                 slider(app, ui, id);
             }
         }
-        // Feather: a hard edge at the outline (0) … a fade from the centre (100)
-        MaskShape::Radial { .. } => slider(app, ui, "feather"),
+        // Feather: a hard edge at the outline (0) … a fade from the centre (100); Roundness: the rectangle around it (0) …
+        // the ellipse (100)
+        MaskShape::Radial { .. } => {
+            slider(app, ui, "feather");
+            slider(app, ui, "roundness");
+        }
         MaskShape::Object { .. } | MaskShape::Prompt { .. } => {
             // Edge: how crisp the selection's border is (−100 hard … 0 as computed … 100 soft)
             slider(app, ui, "edge");

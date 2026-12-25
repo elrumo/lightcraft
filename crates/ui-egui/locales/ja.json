@@ -2068,7 +2068,6 @@
   "Reading Lightroom catalog": "Lightroom カタログを読み取り中",
   "Merging": "合成中",
   "Downloading model": "モデルをダウンロード中",
-  "Finding faces": "顔を検索中",
   "Synchronizing folder": "フォルダを同期中",
   "Looking for changes": "変更を確認中",
   "This is a Lightroom catalog, not a LightCraft library. Import it into a LightCraft library instead?": "これは Lightroom カタログで、LightCraft ライブラリではありません。代わりに LightCraft ライブラリに読み込みますか?",
@@ -2930,5 +2929,12 @@
   "A group can't go inside itself": "グループを自分自身の中に入れることはできません",
   "Can't go inside itself": "自分の中には入れられません",
   "No setting matches what is typed.": "入力に一致する設定はありません。",
-  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "スマートアルバムは自動で更新されます。ルールを変更するか、写真 → 写真を削除を使ってください"
+  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "スマートアルバムは自動で更新されます。ルールを変更するか、写真 → 写真を削除を使ってください",
+  "Finding people": "人物を検索中",
+  "Pause": "一時停止",
+  "Resume": "再開",
+  "Paused": "一時停止中",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "写真の人物はサーバーが探すため、このコンピュータでは探しません。",
+  "Look on this computer instead": "このコンピュータで探す",
+  "Leave it to the server": "サーバーに任せる"
 }

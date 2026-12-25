@@ -3,6 +3,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lightcraft_codecs::{EncodeImage, EncodeMeta};
+use lightcraft_develop::depth_follow::{DepthFollow, can_follow};
 use lightcraft_develop::{
     BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, PeopleSource, RedEye, Spot,
     SpotMode, controls, mask_handles,
@@ -73,6 +74,17 @@ fn shape_from(kind: &str, p: &Value, c: &str, shown: Option<&Shown>) -> Result<M
             angle: f64_or(p, "angle", 0.0),
             feather: f64_or(p, "feather", 50.0),
             invert: bool_or(p, "invert", false),
+            roundness: f64_or(p, "roundness", 100.0).clamp(0.0, 100.0),
+        },
+        // a soft-edged strip: a radial with the corners of a rectangle, long and thin
+        "line" => MaskShape::Radial {
+            center: point(p, "center").unwrap_or_else(|| here(0.5, 0.5)),
+            rx: f64_or(p, "rx", 0.34 * k),
+            ry: f64_or(p, "ry", 0.07 * k),
+            angle: f64_or(p, "angle", 0.0),
+            feather: f64_or(p, "feather", 60.0),
+            invert: bool_or(p, "invert", false),
+            roundness: f64_or(p, "roundness", 0.0).clamp(0.0, 100.0),
         },
         // New sky selections use SAM 3's concept mask. Keep MaskShape::Sky's legacy
         // renderer unchanged so opening an existing edit never changes its appearance.
@@ -114,7 +126,7 @@ fn shape_from(kind: &str, p: &Value, c: &str, shown: Option<&Shown>) -> Result<M
             return Err(bad(
                 c,
                 format!(
-                    "unknown mask kind `{other}` (brush|linear|radial|sky|subject|background|luminanceRange|depthRange|colorRange|object|prompt)"
+                    "unknown mask kind `{other}` (brush|linear|radial|line|sky|subject|background|luminanceRange|depthRange|colorRange|object|prompt)"
                 ),
             ));
         }
@@ -175,6 +187,7 @@ fn add_sam_subject(s: &mut Session, kind: &str, p: &Value, into: Option<(u32, Ma
         op: into.map_or(MaskOp::Add, |(_, op)| op),
         invert: false,
         shape: MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0, people: None },
+        depth: None,
     };
     let (mask, comp, mut out) = match into {
         None => {
@@ -210,6 +223,51 @@ fn add_sam_subject(s: &mut Session, kind: &str, p: &Value, into: Option<(u32, Ma
     out["pending"] = json!(s.segmenter.background);
     out["subject"] = json!(from);
     Ok(out)
+}
+
+/// `depth` of a new part of `shape`: `true` for a new part's own settings ([`DepthFollow::for_new`]), or an object of the
+/// ones to change (`at: [x, y]`, `reach`, `wrap`, `shading`, `angle`); absent, `null` or `false`: the plain shape.
+fn depth_param(p: &Value, shape: &MaskShape, c: &str) -> Result<Option<DepthFollow>> {
+    let v = match p.get("depth") {
+        None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
+        Some(v) => v,
+    };
+    if !can_follow(shape) {
+        return Err(bad(c, "only a brush, linear or radial part can follow depth"));
+    }
+    let mut d = DepthFollow::for_new(shape);
+    if v.is_object() {
+        set_depth(&mut d, v, c)?;
+    } else if v.as_bool() != Some(true) {
+        return Err(bad(c, "`depth` is true or {at?, reach?, wrap?, shading?, angle?}"));
+    }
+    Ok(Some(d))
+}
+
+/// The fields of `v` onto `d` (`at: null` goes back to the part's own pin), each clamped.
+fn set_depth(d: &mut DepthFollow, v: &Value, c: &str) -> Result<()> {
+    if let Some(at) = v.get("at") {
+        d.at = match at {
+            Value::Null => None,
+            _ => Some(point(v, "at").map(on_photo).ok_or_else(|| bad(c, "`at` is [x, y] or null"))?),
+        };
+    }
+    for (key, field, lo, hi) in [
+        ("reach", &mut d.reach, 0.0, 100.0),
+        ("wrap", &mut d.wrap, 0.0, 100.0),
+        ("shading", &mut d.shading, 0.0, 100.0),
+        ("angle", &mut d.angle, -180.0, 180.0),
+    ] {
+        if let Some(x) = v.get(key) {
+            *field = x.as_f64().filter(|x| x.is_finite()).ok_or_else(|| bad(c, format!("`{key}` is a number")))?.clamp(lo, hi);
+        }
+    }
+    Ok(())
+}
+
+/// `p` held on the photo: a depth point off it has no depth.
+fn on_photo(p: Point) -> Point {
+    Point::new(p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0))
 }
 
 /// `[[x, y], …]` normalized points under `key`.
@@ -534,7 +592,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create New Mask",
             [],
             None,
-            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|depthRange|colorRange|object|prompt, invert?: bool (the part is taken inverted: Select Background from an object selection), ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; depthRange: lo/hi 0 near … 1 far, feather, needs the photo's depth (its own or Lens Blur's estimate); object: points/exclude [[x,y],…]; prompt: text; sky/object/prompt: seg? a stored segmentation, or bitmap? {width, height, data} a system segmenter's coverage picture, no model needed; object: people? {person?, parts: [name, …]}, what a native frontend's people models selected, kept so a paste can make it again), name?, interaction?: number} — sky uses SAM 3 when installed or configured remotely, otherwise legacy sky detection and the result has legacySky: true; subject / background (the same selection, inverted) find the photo's subject with SAM 3 as lensBlur.findSubject does (→ {pending, subject: camera|photo}), otherwise the legacy estimate and legacySubject: true; object/prompt need the model; in the app a text selection returns {pending} and the mask appears when found",
+            "{kind: brush|linear|radial|line (a soft strip: a radial of roundness 0, long and thin)|sky|subject|background|luminanceRange|depthRange|colorRange|object|prompt, invert?: bool (the part is taken inverted: Select Background from an object selection), ...shape params (start/end, center/rx/ry/angle/feather/roundness (0 a rectangle … 100 an ellipse), lo/hi…; depthRange: lo/hi 0 near … 1 far, feather, needs the photo's depth (its own or Lens Blur's estimate); object: points/exclude [[x,y],…]; prompt: text; sky/object/prompt: seg? a stored segmentation, or bitmap? {width, height, data} a system segmenter's coverage picture, no model needed; object: people? {person?, parts: [name, …]}, what a native frontend's people models selected, kept so a paste can make it again), depth?: true | {at?, reach?, wrap?, shading?, angle?} (brush, linear, radial, line: the part follows the photo's depth, see mask.setDepth), name?, interaction?: number} — sky uses SAM 3 when installed or configured remotely, otherwise legacy sky detection and the result has legacySky: true; subject / background (the same selection, inverted) find the photo's subject with SAM 3 as lensBlur.findSubject does (→ {pending, subject: camera|photo}), otherwise the legacy estimate and legacySubject: true; object/prompt need the model; in the app a text selection returns {pending} and the mask appears when found",
             has_active,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("radial").to_string();
@@ -543,6 +601,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let mut shape = new_shape(s, &kind, p, "mask.add", Shown::of(s).as_ref())?;
                 let legacy = legacy_key(&shape);
+                let depth = depth_param(p, &shape, "mask.add")?;
                 let later = resolve_ai(s, &mut shape, "mask.add")?;
                 let name = str_param(p, "name").map(str::to_string);
                 if let Later::Text(text) = &later {
@@ -561,7 +620,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     masks.push(Mask {
                         id: next,
                         name: name.unwrap_or_else(|| format!("Mask {next}")),
-                        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: bool_or(p, "invert", false), shape }],
+                        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: bool_or(p, "invert", false), shape, depth }],
                         adjust,
                         ..Default::default()
                     });
@@ -576,7 +635,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add/Subtract/Intersect Mask",
             [],
             None,
-            "{id?: maskId, op: add|subtract|intersect, kind, ...shape params, interaction?: number}",
+            "{id?: maskId, op: add|subtract|intersect, kind, ...shape params, depth? as mask.add, interaction?: number}",
             has_active,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("brush").to_string();
@@ -593,6 +652,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let mut shape = new_shape(s, &kind, p, "mask.addComponent", Shown::of(s).as_ref())?;
                 let legacy = legacy_key(&shape);
+                let depth = depth_param(p, &shape, "mask.addComponent")?;
                 let later = resolve_ai(s, &mut shape, "mask.addComponent")?;
                 if let Later::Text(text) = &later {
                     let op = p.get("op").and_then(Value::as_str).unwrap_or("add");
@@ -604,7 +664,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     let i = find(masks, mid, "mask.addComponent")?;
                     // (the new part acts on what the photo shows: an inverted mask's parts carry the inversion)
                     masks[i].fold_invert();
-                    masks[i].components.push(MaskComponent { name: None, op, invert: bool_or(p, "invert", false), shape });
+                    masks[i].components.push(MaskComponent { name: None, op, invert: bool_or(p, "invert", false), shape, depth });
                     comp = masks[i].components.len() - 1;
                     Ok(())
                 })?;
@@ -713,6 +773,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             op: MaskOp::Add,
                             invert: false,
                             shape: MaskShape::Brush { strokes: vec![stroke] },
+                            depth: None,
                         });
                     }
                     Ok(())
@@ -728,7 +789,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mask Handles",
             [],
             None,
-            "{} → {long: [x, y] (normalized units per long-edge unit), grips: [{mask, component, handle, kind: radial|linear|brush|…, at: [x,y]}], outlines: [[[x,y]…]]} what the photo shows of the masks: every component's pin (handle 0), the selected mask's handles (a radial's edges 1–4 and rotation grip 5, a linear gradient's start 1 and end 2) and its radials' outlines",
+            "{} → {long: [x, y] (normalized units per long-edge unit), grips: [{mask, component, handle, kind: radial|linear|brush|…, at: [x,y]}], outlines: [[[x,y]…]]} what the photo shows of the masks: every component's pin (handle 0), the selected mask's handles (a radial's edges 1–4 and rotation grip 5, a linear gradient's start 1 and end 2, a part's own depth point 6 with kind `depth`) and its radials' outlines",
             has_active,
             |s, _| {
                 let c = "mask.handles";
@@ -738,7 +799,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 let kind = |shape: &MaskShape| serde_json::to_value(shape).ok().and_then(|v| v.get("kind").cloned()).unwrap_or(Value::Null);
                 let grips: Vec<Value> = mask_handles::all_grips(&d.masks, s.active_mask, long, true)
                     .into_iter()
+                    .chain(mask_handles::depth_grips(&d.masks, s.active_mask))
                     .map(|g| {
+                        if g.handle == mask_handles::DEPTH_POINT {
+                            return json!({"mask": g.mask, "component": g.component, "handle": g.handle, "kind": "depth", "at": pt(g.at)});
+                        }
                         let shape = d.masks.iter().find(|m| m.id == g.mask).and_then(|m| m.components.get(g.component)).map(|c| kind(&c.shape));
                         json!({"mask": g.mask, "component": g.component, "handle": g.handle, "kind": shape, "at": pt(g.at)})
                     })
@@ -760,7 +825,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Grab Mask",
             [],
             None,
-            "{at: [x,y], reach: long-edge units, pins?: true, body?: true} → {mask, component, handle, shape} | null what a drag starting at `at` takes: a grip within `reach` (the selected mask's first), else (with `body`) the selected mask's radial under it, else its linear gradient",
+            "{at: [x,y], reach: long-edge units, pins?: true, body?: true} → {mask, component, handle, at: where that handle is, shape} | null what a drag starting at `at` takes: a grip within `reach` (the selected mask's first), else (with `body`) the selected mask's radial under it, else its linear gradient",
             has_active,
             |s, p| {
                 let c = "mask.grab";
@@ -770,14 +835,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 let d = s.develop_of(id).unwrap_or_default();
                 let reach = f64_or(p, "reach", 0.03);
                 let pins = bool_or(p, "pins", true);
-                let g = if bool_or(p, "body", true) {
+                let mut grips = mask_handles::all_grips(&d.masks, s.active_mask, long, pins);
+                grips.extend(mask_handles::depth_grips(&d.masks, s.active_mask));
+                let g = if let Some(g) = mask_handles::grip_at(&grips, s.active_mask, at, reach, long) {
+                    Some(g)
+                } else if bool_or(p, "body", true) {
                     mask_handles::grab(&d.masks, s.active_mask, at, reach, long, pins)
                 } else {
-                    mask_handles::grip_at(&mask_handles::all_grips(&d.masks, s.active_mask, long, pins), s.active_mask, at, reach, long)
+                    None
                 };
                 Ok(g.and_then(|g| {
                     let shape = d.masks.iter().find(|m| m.id == g.mask)?.components.get(g.component)?.shape.clone();
-                    Some(json!({"mask": g.mask, "component": g.component, "handle": g.handle, "shape": shape}))
+                    Some(json!({"mask": g.mask, "component": g.component, "handle": g.handle, "at": pt(g.at), "shape": shape}))
                 })
                 .unwrap_or(Value::Null))
             }
@@ -831,7 +900,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Drag Mask",
             [],
             None,
-            "{id, component, handle, from: [x,y], to: [x,y], shape: the component's shape when the drag began (`mask.grab`), alt?: keep a radial's proportions} moves a mask component, or a handle of it (`mask.handles`; 6 draws a radial anew, centred where the drag began, with alt from corner to corner), as a drag from `from` to `to` (wrap in develop.beginInteraction / endInteraction for one undo step)",
+            "{id, component, handle, from: [x,y], to: [x,y], shape: the component's shape when the drag began (`mask.grab`), alt?: keep a radial's proportions, grip?: [x,y] where the handle was (`mask.grab`'s `at`; a depth point goes along with the pointer instead of to it)} moves a mask component, or a handle of it (`mask.handles`; 7 draws a radial anew, centred where the drag began, with alt from corner to corner), as a drag from `from` to `to` (wrap in develop.beginInteraction / endInteraction for one undo step)",
             has_active,
             |s, p| {
                 let c = "mask.drag";
@@ -841,10 +910,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 let comp = p.get("component").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let mid = mask_id(p, s.active_mask, c)?;
                 let shape = mask_handles::moved(&start, handle, from, to, long_of(s, c)?, bool_or(p, "alt", false));
+                // (the depth point: it moves by the drag from where it was, and the shape stays)
+                let grip = point(p, "grip").unwrap_or(from);
+                let depth_at = on_photo(Point::new(grip.x + to.x - from.x, grip.y + to.y - from.y));
                 masks_edit(s, c, "Edit Mask", |masks, active| {
                     let i = find(masks, mid, c)?;
                     let comp = masks[i].components.get_mut(comp).ok_or_else(|| bad(c, "no such component"))?;
-                    comp.shape = shape;
+                    if handle == mask_handles::DEPTH_POINT {
+                        comp.depth.as_mut().ok_or_else(|| bad(c, "that part doesn't follow depth"))?.at = Some(depth_at);
+                    } else {
+                        mask_handles::set_moved(comp, shape, handle);
+                    }
                     *active = Some(mid);
                     Ok(())
                 })
@@ -1248,11 +1324,48 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, _| Ok(json!({"cancelled": s.segmenter.cancel_download()}))
         ),
         cmd!(
+            "mask.setDepth",
+            "Follow Depth",
+            [],
+            None,
+            "{id?, component?: index (0), on?: bool (true), at?: [x,y] | null, reach?: 0..100, wrap?: 0..100, shading?: 0..100, angle?: -180..180} a drawn part (brush, linear, radial) follows the photo's depth: it stays on the surface at `at` (a point on the photo; null, the default: the part's own pin), within `reach` in front of and behind it (100: every depth); `wrap` bends the shape over that surface as light from `angle` (degrees clockwise from the top) falls on it, and `shading` takes it off what is turned away. A part that didn't follow depth starts from a new part's settings; `on: false` makes it the plain shape again. Needs the photo's depth (its own or lensBlur.estimate's), and is the plain shape until there is one → {activeMask, depth, hasDepth}",
+            has_active,
+            |s, p| {
+                let c = "mask.setDepth";
+                let mid = mask_id(p, s.active_mask, c)?;
+                let k = optional_index(p, "component", c)?.unwrap_or(0);
+                let on = bool_or(p, "on", true);
+                let mut now = None;
+                let mut out = masks_edit(s, c, "Follow Depth", |masks, _| {
+                    let i = find(masks, mid, c)?;
+                    let part = masks[i].components.get_mut(k).ok_or_else(|| bad(c, "no such component"))?;
+                    if !can_follow(&part.shape) {
+                        return Err(bad(c, "only a brush, linear or radial part can follow depth"));
+                    }
+                    part.depth = if on {
+                        let mut d = part.depth.unwrap_or_else(|| DepthFollow::for_new(&part.shape));
+                        set_depth(&mut d, p, c)?;
+                        Some(d)
+                    } else {
+                        None
+                    };
+                    now = part.depth;
+                    Ok(())
+                })?;
+                let has = s.active().is_some_and(|id| s.depth_source(id).is_some());
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("depth".into(), json!(now));
+                    o.insert("hasDepth".into(), json!(has));
+                }
+                Ok(out)
+            }
+        ),
+        cmd!(
             query "mask.shapeControls",
             "Mask Shape Controls",
             [],
             None,
-            "{id?} → {refine: Refine Edges, mask: [Refine Edges, Shift Edge, Feather], components: [{component, kind, controls}]} the mask's own controls besides its adjustments (each a control spec with its `value`): the whole mask's Refine Edges, Shift Edge (−100 shrinks … 100 grows) and Feather, a luminance range's bounds and smoothness, a colour range's refine, an AI selection's edge; `mask.setShapeControl` sets them",
+            "{id?} → {refine: Refine Edges, mask: [Refine Edges, Shift Edge, Feather], components: [{component, kind, controls, canFollowDepth: a drawn part, depth: null or how it follows the photo's depth}]} the mask's own controls besides its adjustments (each a control spec with its `value`): the whole mask's Refine Edges, Shift Edge (−100 shrinks … 100 grows) and Feather, a luminance range's bounds and smoothness, a colour range's refine, an AI selection's edge, a part's Depth Reach, Follow Surface, Shading and Light Angle while it follows depth (`mask.setDepth`); `mask.setShapeControl` sets them",
             has_active,
             |s, p| {
                 let c = "mask.shapeControls";
@@ -1272,8 +1385,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     .enumerate()
                     .map(|(k, part)| {
                         let kind = serde_json::to_value(&part.shape).ok().and_then(|v| v.get("kind").cloned()).unwrap_or(Value::Null);
-                        let controls: Vec<Value> = controls::shape_controls(&part.shape).iter().map(|(sp, v)| spec(sp, *v)).collect();
-                        json!({"component": k, "kind": kind, "controls": controls})
+                        let controls: Vec<Value> = controls::component_controls(part).iter().map(|(sp, v)| spec(sp, *v)).collect();
+                        json!({"component": k, "kind": kind, "controls": controls, "canFollowDepth": can_follow(&part.shape), "depth": part.depth})
                     })
                     .collect();
                 let whole: Vec<Value> = controls::mask_controls(m).iter().map(|(sp, v)| spec(sp, *v)).collect();
@@ -1304,8 +1417,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                         Some(k) => {
                             let part = m.components.get_mut(k).ok_or_else(|| bad(c, "no such component"))?;
-                            part.shape = controls::set_shape_control(&part.shape, &control, v)
-                                .ok_or_else(|| bad(c, format!("this part has no control `{control}`")))?;
+                            if !controls::set_component_control(part, &control, v) {
+                                return Err(bad(c, format!("this part has no control `{control}`")));
+                            }
                         }
                     }
                     Ok(())

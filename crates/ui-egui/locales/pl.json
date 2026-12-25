@@ -1904,7 +1904,6 @@
   "Reading Lightroom catalog": "Odczytywanie katalogu Lightroom",
   "Merging": "Scalanie",
   "Downloading model": "Pobieranie modelu",
-  "Finding faces": "Wyszukiwanie twarzy",
   "Synchronizing folder": "Synchronizowanie folderu",
   "Looking for changes": "Wyszukiwanie zmian",
   "\"saved in memory but not written to disk\", the top bar shows a warning, and LightCraft keeps retrying until the": "„zapisano w pamięci, ale nie na dysku”, na górnym pasku pojawia się ostrzeżenie, a LightCraft ponawia próby, dopóki",
@@ -2587,5 +2586,12 @@
   "It tests itself: change its rules (Edit Smart Album…)": "Sprawdza samego siebie: zmień jego reguły (Edytuj album inteligentny…)",
   "A group can't go inside itself": "Grupa nie może znaleźć się wewnątrz samej siebie",
   "Can't go inside itself": "Nie może trafić do siebie samego",
-  "No setting matches what is typed.": "Żadne ustawienie nie pasuje do wpisanego tekstu."
+  "No setting matches what is typed.": "Żadne ustawienie nie pasuje do wpisanego tekstu.",
+  "Finding people": "Wyszukiwanie osób",
+  "Pause": "Wstrzymaj",
+  "Resume": "Wznów",
+  "Paused": "Wstrzymano",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Osoby na zdjęciach znajduje serwer, więc ten komputer sam ich nie szuka.",
+  "Look on this computer instead": "Szukaj na tym komputerze",
+  "Leave it to the server": "Zostaw to serwerowi"
 }

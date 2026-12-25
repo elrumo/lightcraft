@@ -478,6 +478,7 @@ impl Session {
     fn enhance_entries(&self) -> Vec<Entry> {
         let e = &self.enhancer;
         Enhancer::models()
+            .filter(|m| e.lists(m.id))
             .map(|m| {
                 let dir = e.model_dir(m.id);
                 Facts {

@@ -512,9 +512,9 @@ pub struct Photo {
     /// settings, metadata and history).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_of: Option<PhotoId>,
-    /// Virtual copies' name ("Copy 1").
+    /// Virtual copies' name ("Copy 1"). (`Box<str>`: the record is held to a small allocation.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub copy_name: Option<String>,
+    pub copy_name: Option<Box<str>>,
     /// The settings import gave the photo when a user default (a raw/JPEG default preset, see
     /// the engine's import defaults) changed them from [`Photo::camera_defaults`]. They count as
     /// unedited, and Reset returns to them.
@@ -574,6 +574,26 @@ pub struct Photo {
     /// ([`crate::sync::portable`]). (Boxed: the record is held to a small allocation, see the catalog's tests.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stand_in_for: Option<Box<String>>,
+    /// The file an import made this photo's file from, when it converted it (a DNG from a CR3, a JPEG XL from a JPEG). The photo's
+    /// own [`Photo::content_hash`], size and format are the converted file's; this is what tells that the original, met again, is
+    /// this photo ([`Photo::content_hashes`]). `None` for every other photo. Set when the photo is added (catalog format 25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converted_from: Option<Box<ConvertedFrom>>,
+}
+
+/// The file a photo's file was converted from ([`Photo::converted_from`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConvertedFrom {
+    /// Hash of the original's bytes, as [`Photo::content_hash`] is of the photo's file.
+    pub hash: String,
+    /// The original's size in bytes.
+    #[serde(default)]
+    pub size: u64,
+    /// The original's file name and format, as the import found it.
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub format: String,
 }
 
 /// Where the original of a photo kept where it is lives ([`Photo::origin`]).
@@ -648,6 +668,11 @@ pub fn relative_wb_format(format: &str) -> bool {
 /// its own presets. The engine's render path (`files.rs`) decides the same way from the file; both must agree.
 pub fn relative_wb_camera(format: &str, camera: &str) -> bool {
     relative_wb_format(format) && lightcraft_raw::spectral::find_camera(camera).is_none() && !lightcraft_raw::kelvin_presets::covers_camera(camera)
+}
+
+/// [`Photo::camera_format`] of a photo's `format` and what its file was converted from.
+pub fn camera_format<'a>(format: &'a str, from: Option<&'a ConvertedFrom>) -> &'a str {
+    from.map(|c| c.format.as_str()).filter(|f| !f.is_empty() && format.eq_ignore_ascii_case("DNG")).unwrap_or(format)
 }
 
 /// Exif makes of more than one word whose models don't repeat them (a model that does, like `NIKON CORPORATION`'s
@@ -753,10 +778,12 @@ pub fn preview_stamp_for(format: &str, preview_only: &Option<String>) -> String 
 }
 
 impl Photo {
-    /// An alias for finding the converted photo. Restore must still verify the DNG itself.
+    /// An alias for finding the converted photo: the hash of the raw its DNG was made of ([`Photo::dng_origin`]), or of the original an
+    /// import converted ([`Photo::converted_from`]). Restore must still verify the photo's own file itself.
     pub fn imported_raw_hash(&self) -> Option<&str> {
-        let (raw, output) = self.dng_origin.as_deref()?;
-        (self.copy_of.is_none() && self.content_hash.as_ref() == Some(output)).then_some(raw)
+        let dng = self.dng_origin.as_deref().filter(|(_, output)| self.content_hash.as_ref() == Some(output)).map(|(raw, _)| raw);
+        let original = dng.or_else(|| self.converted_from.as_deref().map(|c| &c.hash));
+        original.filter(|h| self.copy_of.is_none() && !h.is_empty()).map(String::as_str)
     }
 
     /// Keep the newest [`HISTORY_LIMIT`](crate::HISTORY_LIMIT) History steps, plus an Import step
@@ -824,7 +851,14 @@ impl Photo {
             server_path: None,
             origin: None,
             stand_in_for: None,
+            converted_from: None,
         }
+    }
+    /// The contents this photo is known by, each with the size of the file: its own file's, and that of the original an import
+    /// converted it from ([`Photo::converted_from`]). A file with one of them is this photo again.
+    pub fn content_hashes(&self) -> impl Iterator<Item = (u64, &str)> {
+        let own = self.content_hash.as_deref().map(|h| (self.file_size, h));
+        own.into_iter().chain(self.converted_from.as_deref().map(|c| (c.size, c.hash.as_str())).filter(|(_, h)| !h.is_empty()))
     }
     /// The file that is this photo for the folder it is in: the original a stand-in was developed from, else the photo's own
     /// file. `None` for a demo scene. (Where the pixels are read from, and whether the disk is there, go by [`Photo::source`].)
@@ -863,7 +897,7 @@ impl Photo {
     /// WB multipliers, no colour matrices in the file; RWL and RAW are Leica's and the oldest Panasonic bodies'
     /// names for RW2 files). The engine's `camera_preview::file_local_look` covers the same formats.
     pub fn fitted_look(&self) -> bool {
-        self.develops_raw() && relative_wb_format(&self.format)
+        self.develops_raw() && relative_wb_format(self.camera_format())
     }
     /// White balance relative to the camera's as-shot look, as for rendered photographs: a
     /// [`Photo::fitted_look`] raw whose camera has no colour matrices measured either
@@ -871,7 +905,13 @@ impl Photo {
     /// read of the file ([`Photo::source_relative_wb`], set by Reload and Relink) overrides that
     /// rule of format and camera.
     pub fn relative_wb(&self) -> bool {
-        self.develops_raw() && self.source_relative_wb.unwrap_or_else(|| relative_wb_camera(&self.format, &self.meta.camera))
+        self.develops_raw() && self.source_relative_wb.unwrap_or_else(|| relative_wb_camera(self.camera_format(), &self.meta.camera))
+    }
+    /// The raw format this photo is developed as: its file's, but for a DNG an import made of a camera's raw, which stays that raw (the
+    /// decoder reads it as one, `lightcraft_raw::made_from`). Whatever goes by the maker's format goes by this; [`Photo::format`] is
+    /// what the file is.
+    pub fn camera_format(&self) -> &str {
+        camera_format(&self.format, self.converted_from.as_deref())
     }
     /// Every settings holder of this photo that can carry segmentation grids: the develop
     /// settings, the versions', the history steps' and the import look. A snapshot's shared grid
@@ -922,7 +962,7 @@ impl Photo {
         if self.develops_raw() && !relative {
             d.wb.scale = lightcraft_develop::WbScale::Kelvin;
         }
-        if self.embedded_lens.is_some() || (self.develops_raw() && self.format.eq_ignore_ascii_case("CR3")) {
+        if self.embedded_lens.is_some() || (self.develops_raw() && self.camera_format().eq_ignore_ascii_case("CR3")) {
             d.optics.lens_profile = true;
         }
         if self.proraw_local_tone && self.develops_raw() {
@@ -1278,6 +1318,29 @@ mod edited_tests {
         let back: Photo = serde_json::from_str(&json).unwrap();
         assert!(!back.proraw_local_tone);
         assert!(serde_json::from_str::<Photo>(&serde_json::to_string(&p).unwrap()).unwrap().proraw_local_tone, "kept when true");
+    }
+
+    #[test]
+    fn a_raw_converted_to_dng_stays_that_raw() {
+        let raw = |format: &str, from: Option<&str>| {
+            let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a", format, 10, 10, "2026-10-01T00:00:00");
+            p.kind = MediaKind::Raw;
+            p.meta.camera = "Pentax K-1".into();
+            p.as_shot_wb = Some((5200.0, 4.0));
+            p.converted_from = from.map(|f| Box::new(ConvertedFrom { hash: "ab".into(), size: 9, name: "a".into(), format: f.into() }));
+            p
+        };
+        for format in ["NEF", "CR3", "RAF"] {
+            let (was, is) = (raw(format, None), raw("DNG", Some(format)));
+            assert_eq!((is.camera_format(), is.format.as_str()), (format, "DNG"));
+            assert_eq!((is.relative_wb(), is.fitted_look()), (was.relative_wb(), was.fitted_look()), "{format}");
+            assert_eq!(is.camera_defaults(), was.camera_defaults(), "{format}: the lens switch of a CR3 too");
+        }
+        // any other DNG is a DNG, and only a DNG stands for the raw it was made of
+        for p in [raw("DNG", None), raw("DNG", Some("")), raw("DNG", Some("DNG"))] {
+            assert!(!p.relative_wb() && !p.fitted_look() && p.camera_format() == "DNG");
+        }
+        assert_eq!(raw("JXL", Some("JPEG")).camera_format(), "JXL");
     }
 
     #[test]

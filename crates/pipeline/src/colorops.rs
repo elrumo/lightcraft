@@ -1293,7 +1293,8 @@ mod tests {
                 name: None,
                 op: MaskOp::Add,
                 invert: false,
-                shape: MaskShape::Radial { center: pos, rx: 0.4, ry: 0.4, angle: 0.0, feather: 0.0, invert: false },
+                shape: MaskShape::Radial { center: pos, rx: 0.4, ry: 0.4, angle: 0.0, feather: 0.0, invert: false, roundness: 100.0 },
+                depth: None,
             });
             mask.adjust.hue = hue;
             mask.adjust.saturation = local;

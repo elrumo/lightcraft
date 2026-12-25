@@ -106,10 +106,19 @@ impl Enhancer {
         self.dir.as_ref().map(|d| d.join(id))
     }
 
-    /// The enhancement models (not SAM 3, which has its own commands).
+    /// The enhancement models (not SAM 3, which has its own commands), the ones only a frontend runs included
+    /// ([`Enhancer::lists`] says which of them this session shows).
     #[cfg(feature = "enhance")]
     pub fn models() -> impl Iterator<Item = &'static lightcraft_enhance::models::ModelSpec> {
-        lightcraft_enhance::models::ALL.iter().copied()
+        use lightcraft_enhance::models::{ALL, HOST_SPECS};
+        let more = HOST_SPECS.iter().filter(|m| !ALL.iter().any(|a| a.id == m.id));
+        ALL.iter().chain(more).copied()
+    }
+
+    /// Whether model `id` is in this session's list: this system's models, and any a frontend offers to run itself.
+    #[cfg(feature = "enhance")]
+    pub fn lists(&self, id: &str) -> bool {
+        lightcraft_enhance::models::find(id).is_some() || self.host_models.contains_key(id)
     }
 
     #[cfg(feature = "enhance")]
@@ -211,6 +220,7 @@ impl Enhancer {
         {
             let fetching = self.last_fetched();
             Self::models()
+                .filter(|m| self.lists(m.id))
                 .map(|m| ModelStatus {
                     id: m.id.into(),
                     label: m.label.into(),

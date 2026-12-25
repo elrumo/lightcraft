@@ -103,6 +103,7 @@ mod msgpack;
 pub mod open_path;
 pub mod originals;
 mod pdf;
+mod people_place;
 #[cfg(not(target_arch = "wasm32"))]
 mod person_suggestions;
 pub mod photo_library;
@@ -152,6 +153,7 @@ pub mod video_export;
 mod view;
 pub mod vision;
 pub mod walk;
+pub mod work;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -938,6 +940,8 @@ pub struct Session {
     /// Work the app does by itself and reports (`activity.external`: a native frontend's Apple model
     /// download), by the id of its row; dropping a guard removes the row.
     pub(crate) external_tasks: std::collections::BTreeMap<u64, activity::TaskGuard>,
+    /// The device's own work the person paused or stopped (`activity.pause`, `activity.stop`; saved with the library).
+    pub(crate) holds: work::Holds,
     /// The last (or running) slideshow export (`slideshow.export`).
     pub slideshow_export: Option<std::sync::Arc<slideshow_export::ExportRun>>,
     /// The video export running or last run (`video.export`).
@@ -1182,6 +1186,7 @@ impl Session {
             folder_changes: None,
             detector_region_edits: Default::default(),
             activity: Default::default(),
+            holds: Default::default(),
             external_tasks: Default::default(),
             preview_build: None,
             prep: Default::default(),

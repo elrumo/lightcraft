@@ -15,6 +15,7 @@ fn settings() -> DevelopSettings {
                 op: MaskOp::Add,
                 invert: false,
                 shape: MaskShape::Prompt { text: "person".into(), seg: Some(source.clone()), detail: vec![source.clone()], edge: 24.0 },
+                depth: None,
             },
             MaskComponent {
                 name: Some("Object".into()),
@@ -28,12 +29,14 @@ fn settings() -> DevelopSettings {
                     edge: -12.0,
                     people: None,
                 },
+                depth: None,
             },
             MaskComponent {
                 name: Some("Manual".into()),
                 op: MaskOp::Intersect,
                 invert: false,
                 shape: MaskShape::Linear { start: Point::new(0.1, 0.2), end: Point::new(0.7, 0.8) },
+                depth: None,
             },
         ],
         ..Default::default()

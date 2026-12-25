@@ -675,7 +675,6 @@
   "Find Similar Photos": "Tìm ảnh tương tự",
   "Find photos added to or missing from this folder on disk, and XMP sidecars changed by other apps": "Tìm ảnh được thêm hoặc thiếu trong thư mục trên đĩa, và sidecar XMP bị ứng dụng khác sửa",
   "Find tools and commands…": "Tìm công cụ và lệnh…",
-  "Finding faces": "Đang tìm khuôn mặt",
   "Find…": "Tìm…",
   "First": "Đầu tiên",
   "First commit": "Commit đầu tiên",
@@ -2883,5 +2882,12 @@
   "It tests itself: change its rules (Edit Smart Album…)": "Album này tự kiểm tra chính nó: hãy đổi quy tắc của nó (Chỉnh sửa album thông minh…)",
   "A group can't go inside itself": "Nhóm không thể nằm trong chính nó",
   "Can't go inside itself": "Không thể đặt vào chính nó",
-  "No setting matches what is typed.": "Không có cài đặt nào khớp với nội dung đã nhập."
+  "No setting matches what is typed.": "Không có cài đặt nào khớp với nội dung đã nhập.",
+  "Finding people": "Đang tìm người",
+  "Pause": "Tạm dừng",
+  "Resume": "Tiếp tục",
+  "Paused": "Đã tạm dừng",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Máy chủ của bạn tìm người trong ảnh, nên máy tính này không tự tìm.",
+  "Look on this computer instead": "Tìm trên máy tính này",
+  "Leave it to the server": "Để máy chủ làm"
 }

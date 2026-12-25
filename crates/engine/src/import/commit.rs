@@ -1,8 +1,11 @@
 use super::defaults::{apply_default_crop, apply_import_defaults_with, keeps_whole_sensor};
 use super::files::copy_into;
-use super::job::{CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp};
+use super::job::{
+    CopyOutput, Made, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp,
+};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportMode, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
+use lightcraft_catalog::ConvertedFrom;
 
 /// A batch's items in file order while its transfers are pending ([`ImportJob::run_plan`]).
 #[derive(Default)]
@@ -31,8 +34,28 @@ pub(super) struct Transfer {
     pub(super) how: How,
     /// Copy as DNG.
     pub(super) dng: bool,
+    /// Convert it on the way.
+    pub(super) convert: Option<Conversion>,
     /// [`ImportOptions::backup`]: the backup folder.
     pub(super) backup: Option<PathBuf>,
+}
+
+/// What a transfer that converts needs besides ([`super::convert`]).
+#[derive(Clone, Copy)]
+pub(super) struct Conversion {
+    pub(super) convert: super::Convert,
+    /// The file itself says when it was taken (not a sidecar).
+    pub(super) dated: bool,
+    /// A Live Photo's still, its clip imported with it.
+    pub(super) live: bool,
+}
+
+/// What every transfer of a batch works with.
+#[derive(Clone, Copy)]
+pub(super) struct Tools<'a> {
+    pub(super) file_bytes: Option<&'a crate::merge::ByteReader>,
+    pub(super) known: &'a lightcraft_preview::KnownHashes,
+    pub(super) cancel: &'a std::sync::atomic::AtomicBool,
 }
 
 pub(super) enum How {
@@ -46,8 +69,8 @@ pub(super) enum How {
 }
 
 /// The names a file called `name` could end up with, as one key: the transfers number a taken name
-/// `IMG-1.JPG`, `IMG-2.JPG`…, and Copy as DNG names its DNG `IMG.dng`, `IMG-2.dng`…, so `IMG.JPG`,
-/// `IMG-1.jpg` and `img.dng` are all `img` (case-insensitive: so are some file systems).
+/// `IMG-1.JPG`, `IMG-2.JPG`…, and so do Copy as DNG (`IMG.dng`, `IMG-2.dng`…) and a conversion (`IMG.dng`, `IMG-1.dng`…), so
+/// `IMG.JPG`, `IMG-1.jpg` and `img.dng` are all `img` (case-insensitive: so are some file systems).
 pub(super) fn name_family(name: &str) -> String {
     let mut stem = match name.rsplit_once('.') {
         Some((s, _)) if !s.is_empty() => s,
@@ -84,23 +107,18 @@ pub fn batch_size() -> usize {
 }
 
 /// Run `transfers` (several at once where threads exist); their outcomes in order, `None` for one
-/// not started because `cancel` was set. `done` counts each one finished.
-pub(super) fn run_transfers(
-    transfers: Vec<Transfer>,
-    file_bytes: Option<&crate::merge::ByteReader>,
-    cancel: &std::sync::atomic::AtomicBool,
-    done: &std::sync::atomic::AtomicUsize,
-) -> Vec<Option<PreparedItem>> {
+/// not started, or stopped while it was converted, because `cancel` was set. `done` counts each one finished.
+pub(super) fn run_transfers(transfers: Vec<Transfer>, with: Tools, done: &std::sync::atomic::AtomicUsize) -> Vec<Option<PreparedItem>> {
     use std::sync::atomic::Ordering::Relaxed;
     let one = |t: Transfer| {
-        if cancel.load(Relaxed) {
+        if with.cancel.load(Relaxed) {
             return None;
         }
         let path = t.path.clone();
         // last-resort guard: a panic is this file's failure, not the import's
-        let item = crate::guard::catch("import", || run_transfer(t, file_bytes)).unwrap_or_else(|e| PreparedItem::TransferFailed(path, e));
-        done.fetch_add(1, Relaxed);
-        Some(item)
+        let item = crate::guard::catch("import", || run_transfer(t, with)).unwrap_or_else(|e| Some(PreparedItem::TransferFailed(path, e)));
+        done.fetch_add(usize::from(item.is_some()), Relaxed);
+        item
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -143,45 +161,144 @@ pub(super) fn run_transfers(
     transfers.into_iter().map(one).collect()
 }
 
-/// Copy or move one planned file (and Copy as DNG); its item.
-fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
-    let Transfer { path, mut info, sidecar, root, dir, how, dng, backup } = t;
+/// Copy, move or convert one planned file (and Copy as DNG); its item (`None`: stopped by `cancel` while it was converted).
+fn run_transfer(t: Transfer, with: Tools) -> Option<PreparedItem> {
+    let mut made = Made::AsItWas;
+    match convert(&t, with) {
+        None => {}
+        Some(Ok(new)) => return Some(converted(t, new)),
+        Some(Err(super::convert::No::Cancelled)) => return None,
+        Some(Err(super::convert::No::Kept(why, detail))) => {
+            log::info!("import {}: not converted: {detail}", t.path);
+            made = Made::Kept(why, detail);
+        }
+    }
+    Some(transferred(t, with.file_bytes, made))
+}
+
+/// Make the file `t` asks for of the one it transfers, which is only read; `None` when it asks for none.
+fn convert(t: &Transfer, with: Tools) -> Option<Result<super::convert::Written, super::convert::No>> {
+    let c = t.convert?;
+    let name = match &t.how {
+        How::Place { name, .. } => Some(name.as_str()),
+        How::Copy { name } => name.as_deref(),
+        How::Watched { .. } => None,
+    };
+    let job = super::convert::Job {
+        path: &t.path,
+        info: &t.info,
+        convert: c.convert,
+        dated: c.dated,
+        live: c.live,
+        dir: &t.dir,
+        name,
+        file_bytes: with.file_bytes,
+        known: with.known,
+        cancel: with.cancel,
+    };
+    Some(job.run())
+}
+
+/// The item of a file that was converted to `new`, with its original beside it when that is kept.
+fn converted(t: Transfer, new: super::convert::Written) -> PreparedItem {
+    let Transfer { path, mut info, sidecar, root, dir, how, convert, backup, .. } = t;
+    let mut written: Vec<_> = crate::import_move::Written::of(Path::new(&new.path)).into_iter().collect();
+    let (mut original, mut placed) = (None, None);
+    if convert.is_some_and(|c| c.convert.keep_original) {
+        match transfer(&path, &info, &root, &dir, how) {
+            Ok(kept) => {
+                // (a Move's is taken back by its placement)
+                if kept.placed.is_none() {
+                    written.extend(crate::import_move::Written::of(Path::new(&kept.path)));
+                }
+                (original, placed) = (Some(kept.path), kept.placed);
+            }
+            Err(e) => {
+                // (the converted file is this import's own, and no photo's yet)
+                crate::import_move::remove_written(&written);
+                return PreparedItem::TransferFailed(path, e);
+            }
+        }
+    }
+    let backup = backup.map(|to| {
+        let copy = back_up(&path, &new.path, None, &root, &to, new.info.content_hash.as_deref(), &mut written)?;
+        if let Some(original) = &original {
+            back_up(&path, original, placed.as_ref(), &root, &to, info.content_hash.as_deref(), &mut written)?;
+        }
+        Ok(copy)
+    });
+    let copy = crate::read_file::open_regular(&new.path).ok().map(|file| CopyOutput::new(file, None, &new.path));
+    let from = ConvertedFrom {
+        hash: info.content_hash.take().unwrap_or_default(),
+        size: info.file_size,
+        name: Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        format: std::mem::take(&mut info.format),
+    };
+    PreparedItem::Ready(Box::new(ReadyFile {
+        path,
+        stored: new.path,
+        info: new.info,
+        input_hash: None,
+        copy,
+        generated_dng: false,
+        raw_left: None,
+        sidecar,
+        sidecar_file: None,
+        placed,
+        backup,
+        written,
+        auto_read: None,
+        scan: None,
+        made: Made::From(Box::new(from), original),
+    }))
+}
+
+/// Where a file a transfer copied or placed is now, what a Move has yet to finish, and a copy as it was written.
+struct Stored {
+    path: String,
+    placed: Option<crate::import_move::Placed>,
+    copy: Option<std::fs::File>,
+}
+
+/// Copy or place the file at `path`.
+fn transfer(path: &str, info: &ProbeInfo, root: &Path, dir: &Path, how: How) -> Result<Stored, String> {
+    let hash = info.content_hash.as_deref();
+    match how {
+        How::Place { name, owns_stem } => {
+            let placed = crate::import_move::place(Path::new(path), dir, &name, owns_stem)?;
+            Ok(Stored { path: placed.dst.to_string_lossy().to_string(), placed: Some(placed), copy: None })
+        }
+        How::Watched { previous, calendar } => {
+            let path = super::watch::copy(path, root, dir, previous, hash, calendar)?;
+            Ok(Stored { path, placed: None, copy: None })
+        }
+        How::Copy { name } => copy_into(dir, path, name.as_deref(), hash).map(|(path, file)| Stored { path, placed: None, copy: Some(file) }),
+    }
+}
+
+/// The item of a file copied or moved as it is, or copied as DNG.
+fn transferred(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>, made: Made) -> PreparedItem {
+    let Transfer { path, mut info, sidecar, root, dir, how, dng, backup, .. } = t;
     let mut input_hash = None;
-    let mut placed = None;
-    let mut copy = None;
     let mut generated_dng = false;
     let mut raw_left = None;
     let copied = matches!(how, How::Copy { .. });
-    let mut stored = match how {
-        How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
-            Ok(pl) => {
-                let dst = pl.dst.to_string_lossy().to_string();
-                placed = Some(pl);
-                dst
-            }
-            Err(e) => return PreparedItem::TransferFailed(path, e),
-        },
-        How::Watched { previous, calendar } => match super::watch::copy(&path, &root, &dir, previous, info.content_hash.as_deref(), calendar) {
-            Ok(p) => p,
-            Err(e) => return PreparedItem::TransferFailed(path, e),
-        },
-        How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref()) {
-            Ok((p, file)) => {
-                // Copy as DNG may remove this raw after conversion. Ordinary transfers
-                // only need to establish that the copy holds the source bytes.
-                #[cfg(windows)]
-                if dng && let Err(e) = lightcraft_catalog::safe_file::require_new_output_id(Path::new(&p), &file) {
-                    return PreparedItem::TransferFailed(path, e.to_string());
-                }
-                // copy_into already verified the bytes. Bind a second readback to a
-                // stamp only for conversion. Other copies are rechecked on demand.
-                let expected = if dng { info.content_hash.as_deref() } else { None };
-                copy = Some(CopyOutput::new(file, expected, &p));
-                p
-            }
-            Err(e) => return PreparedItem::TransferFailed(path, e),
-        },
+    let Stored { path: mut stored, placed, copy } = match transfer(&path, &info, &root, &dir, how) {
+        Ok(stored) => stored,
+        Err(e) => return PreparedItem::TransferFailed(path, e),
     };
+    // Copy as DNG may remove this raw after conversion. Ordinary transfers
+    // only need to establish that the copy holds the source bytes.
+    #[cfg(windows)]
+    if dng
+        && let Some(file) = &copy
+        && let Err(e) = lightcraft_catalog::safe_file::require_new_output_id(Path::new(&stored), file)
+    {
+        return PreparedItem::TransferFailed(path, e.to_string());
+    }
+    // copy_into already verified the bytes. Bind a second readback to a
+    // stamp only for conversion. Other copies are rechecked on demand.
+    let mut copy = copy.map(|file| CopyOutput::new(file, info.content_hash.as_deref().filter(|_| dng), &stored));
     if dng {
         // decoding the raw twice and encoding it takes several times the file's size in memory
         let weight = usize::try_from(info.file_size).unwrap_or(usize::MAX).saturating_mul(6);
@@ -245,6 +362,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         written,
         auto_read: None,
         scan: None,
+        made,
     }))
 }
 
@@ -765,9 +883,7 @@ fn fresh_replacement_targets(s: &Session, on_deleted: OnDeleted) -> (HashMap<Str
     let (mut hashes, mut paths) = (HashMap::new(), HashMap::new());
     if on_deleted == OnDeleted::Fresh {
         for photo in s.catalog.photos().filter(|p| p.deleted) {
-            if let Some(hash) = &photo.content_hash {
-                hashes.insert(hash.clone(), photo.id);
-            }
+            hashes.extend(photo.content_hashes().map(|(_, hash)| (hash.to_string(), photo.id)));
             if let Source::File { path } = &photo.source {
                 paths.insert(path.clone(), photo.id);
             }
@@ -832,8 +948,8 @@ fn restore_by_origin(s: &Session, ready: ReadyFile, id: PhotoId, cleanup: &mut V
 fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
     let mut index = HashMap::new();
     for photo in s.catalog.photos().filter(|p| !p.local) {
-        if let Some(hash) = &photo.content_hash {
-            index.entry(hash.clone()).or_insert(photo.id);
+        for (_, hash) in photo.content_hashes() {
+            index.entry(hash.to_string()).or_insert(photo.id);
         }
     }
     index
@@ -1066,7 +1182,8 @@ pub fn commit_batch(
             PreparedItem::Cancelled => {}
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, input_hash, sidecar, sidecar_file, placed: pl, backup, auto_read, scan, .. } = *r;
+                let hashes: Vec<String> = r.hashes().cloned().collect();
+                let ReadyFile { path, stored, info, input_hash, sidecar, sidecar_file, placed: pl, backup, auto_read, scan, made, .. } = *r;
                 let motion = opts.motions.get(&path).cloned();
                 // added in place: a later change to its sidecar is read when its folder is browsed
                 if let Some((f, t)) = sidecar_file.filter(|_| stored == path) {
@@ -1078,10 +1195,8 @@ pub fn commit_batch(
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
                 placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
-                for h in info.content_hash.iter().chain(&input_hash) {
-                    batch.owners.insert(h.clone(), id);
-                }
-                for old in info.content_hash.iter().chain(&input_hash).filter_map(|h| trash_hash.get(h)).chain(trash_path.get(&stored)) {
+                batch.owners.extend(hashes.iter().map(|h| (h.clone(), id)));
+                for old in hashes.iter().filter_map(|h| trash_hash.get(h)).chain(trash_path.get(&stored)) {
                     if purged.insert(*old) {
                         purge.push(*old);
                     }
@@ -1094,6 +1209,7 @@ pub fn commit_batch(
                 });
                 let mut p = Photo::new(id, Source::File { path: stored }, &name, &info.format, info.width, info.height, &now);
                 p.origin = origin.map(Box::new);
+                p.converted_from = report_made(&mut report, opts.mode, made, &p, &path, info.file_size).or(info.converted_from.map(Box::new));
                 p.kind = info.kind;
                 p.duration = info.duration;
                 p.file_size = info.file_size;
@@ -1239,6 +1355,36 @@ pub fn commit_batch(
     }
     s.save_sidecar_times();
     Ok(report)
+}
+
+/// Note in the report what became of the file at `path` the import was to convert, for its photo `p` of `size` bytes; what the photo was
+/// made from.
+fn report_made(report: &mut ImportReport, mode: ImportMode, made: Made, p: &Photo, path: &str, size: u64) -> Option<Box<ConvertedFrom>> {
+    match made {
+        Made::AsItWas => None,
+        Made::Kept(reason, detail) => {
+            report.unconverted.push(super::Unconverted { path: path.to_string(), reason, detail });
+            None
+        }
+        Made::From(from, original) => {
+            if mode == ImportMode::Move && original.is_none() {
+                let reason = "converted: the photo has a file of its own, and the original stays where it is";
+                report.kept.push(Kept { path: path.to_string(), reason: reason.into() });
+            }
+            let to = if let Source::File { path } = &p.source { path.clone() } else { String::new() };
+            report.converted.push(super::Converted {
+                id: p.id.0,
+                from: path.to_string(),
+                to,
+                from_format: from.format.clone(),
+                format: p.format.clone(),
+                original_size: from.size,
+                size,
+                original,
+            });
+            Some(from)
+        }
+    }
 }
 
 /// Which of a new photo's settings hold an Auto white balance that a preset brought: the numbers of the photo the preset
@@ -1801,6 +1947,7 @@ mod tests {
                     written: Vec::new(),
                     auto_read: None,
                     scan: None,
+                    made: Made::AsItWas,
                 }))
             };
             let mut items =

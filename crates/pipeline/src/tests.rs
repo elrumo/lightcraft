@@ -164,7 +164,8 @@ fn mask_brightens_only_inside() {
             name: None,
             op: MaskOp::Add,
             invert: false,
-            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 10.0, invert: false },
+            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 10.0, invert: false, roundness: 100.0 },
+            depth: None,
         }],
         adjust: lightcraft_develop::LocalAdjustments { exposure: 2.0, ..Default::default() },
         ..Default::default()
@@ -377,7 +378,7 @@ fn drafts_keep_wide_planes_across_a_noise_reduction_change_and_full_renders_do_n
 fn masked_edits() -> DevelopSettings {
     use lightcraft_develop::{BrushStroke, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
     use lightcraft_geom::Point;
-    let comp = |op: MaskOp, shape: MaskShape| MaskComponent { name: None, op, invert: false, shape };
+    let comp = |op: MaskOp, shape: MaskShape| MaskComponent { name: None, op, invert: false, shape, depth: None };
     let mask = |id: u32, components: Vec<MaskComponent>, refine: f64| Mask {
         id,
         components,
@@ -396,7 +397,10 @@ fn masked_edits() -> DevelopSettings {
         mask(
             1,
             vec![
-                comp(MaskOp::Add, MaskShape::Radial { center: Point::new(0.4, 0.5), rx: 0.3, ry: 0.2, angle: 10.0, feather: 50.0, invert: false }),
+                comp(
+                    MaskOp::Add,
+                    MaskShape::Radial { center: Point::new(0.4, 0.5), rx: 0.3, ry: 0.2, angle: 10.0, feather: 50.0, invert: false, roundness: 100.0 },
+                ),
                 comp(MaskOp::Subtract, MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(0.0, 0.4) }),
             ],
             0.0,
@@ -516,7 +520,8 @@ fn mask_alphas_are_reused_until_what_they_read_changes() {
     s.wb.temp = 4000.0;
     assert_eq!(step(&s), [true, false, false]);
     // a shape moves: that mask only
-    s.masks[0].components[0].shape = MaskShape::Radial { center: Point::new(0.6, 0.5), rx: 0.3, ry: 0.2, angle: 10.0, feather: 50.0, invert: false };
+    s.masks[0].components[0].shape =
+        MaskShape::Radial { center: Point::new(0.6, 0.5), rx: 0.3, ry: 0.2, angle: 10.0, feather: 50.0, invert: false, roundness: 100.0 };
     assert_eq!(step(&s), [false, true, true]);
     // the frame changes (a flip: same size): all of them
     s.crop.flip_h = true;
@@ -539,10 +544,10 @@ fn stage_cache_bytes_count_mask_alphas_and_the_chroma_plane() {
     let info = SourceInfo { raw: true, ..Default::default() };
     let cache = StageCache::default();
     let mut s = DevelopSettings::default();
-    let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.3, angle: 0.0, feather: 50.0, invert: false };
+    let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.3, angle: 0.0, feather: 50.0, invert: false, roundness: 100.0 };
     s.masks.push(Mask {
         id: 1,
-        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None }],
         adjust: LocalAdjustments { noise: 40.0, ..Default::default() },
         ..Default::default()
     });
@@ -598,6 +603,7 @@ fn color_range_sampling_respects_disabled_sections() {
                 op: lightcraft_develop::MaskOp::Add,
                 invert: false,
                 shape: lightcraft_develop::MaskShape::ColorRange { samples: vec![sample], refine: 0.0 },
+                depth: None,
             }],
             ..Default::default()
         });
@@ -1653,7 +1659,7 @@ fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
     s.masks.push(Mask {
         id: 100,
         visible: false,
-        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone(), depth: None }],
         ..Default::default()
     });
     s.masks.push(Mask { id: 101, visible: true, components: Vec::new(), ..Default::default() });
@@ -1661,7 +1667,7 @@ fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
         s.masks.push(Mask {
             id,
             visible: true,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone(), depth: None }],
             ..Default::default()
         });
     }

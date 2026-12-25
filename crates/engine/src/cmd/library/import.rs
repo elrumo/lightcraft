@@ -257,6 +257,8 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
                 .ok_or_else(|| bad("library.import", "this Auto Import batch is no longer available"))?,
         ),
     };
+    // (with a choice of its own, `convert` goes before Copy as DNG)
+    let convert = crate::import::Convert::parse(p.get("convert")).map_err(|e| bad("library.import", e))?;
     let opts = crate::import::ImportOptions {
         watch,
         on_deleted,
@@ -270,7 +272,8 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         rename: rename.map(str::to_string),
         rename_start,
         metadata_preset,
-        convert_dng: bool_or(p, "dng", false),
+        convert_dng: convert.is_off() && bool_or(p, "dng", false),
+        convert,
         backup,
         local: bool_or(p, "local", false),
         motions: motions_param(p)?,

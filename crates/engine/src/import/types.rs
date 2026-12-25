@@ -71,8 +71,11 @@ pub struct ImportOptions {
     pub rename_start: usize,
     /// A metadata preset (by name) applied to every imported photo.
     pub metadata_preset: Option<String>,
-    /// Copy: raws are copied as DNG (Copy as DNG).
+    /// Copy: raws are copied as DNG (Copy as DNG); [`ImportOptions::convert`] goes before it.
     pub convert_dng: bool,
+    /// Copy, Move: raws and pictures are converted on the way in ([`super::Convert`]; nothing by default). A file added where it is
+    /// never is.
+    pub convert: super::Convert,
     /// Live Photos: a still's path (as the import is given it) → its motion clip, kept with the photo the still
     /// becomes, or with the library photo it turns out to be ([`crate::live_photo`]). The clips themselves are not
     /// imported as videos.
@@ -288,6 +291,11 @@ pub struct ImportReport {
     /// imported (from its copy, or in place).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<Kept>,
+    /// Photos whose file was converted, and files that were to be and were imported as they are ([`ImportOptions::convert`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub converted: Vec<super::Converted>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unconverted: Vec<super::Unconverted>,
     /// (path, error)
     pub failed: Vec<(String, String)>,
     /// [`ImportOptions::backup`]: the backup copies made.

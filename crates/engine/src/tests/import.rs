@@ -2546,7 +2546,7 @@ fn smart_previews_keep_the_decoder_facts_offline_edits_need() {
     // an AI mask uses the mattes that came with the file
     let mut sky = DevelopSettings::default();
     sky.masks.push(Mask {
-        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Sky }],
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Sky, depth: None }],
         adjust: LocalAdjustments { exposure: 2.0, ..Default::default() },
         ..Default::default()
     });
@@ -7307,11 +7307,9 @@ fn copy_as_dng_compares_a_replaced_browsed_file_using_its_fresh_hash() {
         crate::camera_preview::with_starting_colour(&mut changed, &sensor);
         changed.orientation = lightcraft_geom::Orientation::Rotate90;
         let mut different = lightcraft_raw::write_dng(&changed, &Default::default()).unwrap();
-        if same_size {
-            assert_eq!(different.len(), dng.len());
-        } else {
-            different.resize(different.len().max(dng.len()) + 16, 0);
-        }
+        // (the import's DNG also carries the raw's metadata: zeros after the end change nothing about the picture)
+        assert!(different.len() <= dng.len());
+        different.resize(dng.len() + if same_size { 0 } else { 16 }, 0);
         assert_ne!(different, dng);
         let (before, after) = if updated_matches { (&different, &dng) } else { (&dng, &different) };
         let local_path = dir.join("browsed.dng").to_string_lossy().into_owned();
@@ -7713,9 +7711,11 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
             let mut image = lightcraft_raw::decode(&raw).unwrap();
             crate::camera_preview::with_starting_colour(&mut image, &raw);
             image.orientation = lightcraft_geom::Orientation::Rotate90;
-            let changed = lightcraft_raw::write_dng(&image, &Default::default()).unwrap();
+            let mut changed = lightcraft_raw::write_dng(&image, &Default::default()).unwrap();
+            // (the import's DNG also carries the raw's metadata: zeros after the end change nothing about the picture)
+            assert!(changed.len() <= output.len());
+            changed.resize(output.len(), 0);
             assert_ne!(changed, output);
-            assert_eq!(changed.len(), output.len());
             assert_eq!(lightcraft_raw::decode(&changed).unwrap().orientation, image.orientation);
             changed
         });

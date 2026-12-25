@@ -733,7 +733,6 @@
   "Find Similar Photos": "Etsi samankaltaisia kuvia",
   "Find photos added to or missing from this folder on disk, and XMP sidecars changed by other apps": "Etsi tähän kansioon levyllä lisätyt tai siitä puuttuvat kuvat sekä muiden sovellusten muuttamat XMP-sivutiedostot",
   "Find tools and commands…": "Etsi työkaluja ja komentoja…",
-  "Finding faces": "Etsitään kasvoja",
   "Find…": "Etsi…",
   "First": "Ensimmäinen",
   "First commit": "Ensimmäinen commit",
@@ -2556,5 +2555,12 @@
   "A group can't go inside itself": "Ryhmää ei voi siirtää itsensä sisään",
   "Can't go inside itself": "Ei voi siirtää itsensä sisään",
   "No setting matches what is typed.": "Mikään asetus ei vastaa kirjoitettua.",
-  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "Älyalbumit päivittyvät automaattisesti: muuta niiden sääntöjä tai käytä Kuva → Poista kuva"
+  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "Älyalbumit päivittyvät automaattisesti: muuta niiden sääntöjä tai käytä Kuva → Poista kuva",
+  "Finding people": "Etsitään henkilöitä",
+  "Pause": "Keskeytä",
+  "Resume": "Jatka",
+  "Paused": "Keskeytetty",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Palvelimesi etsii henkilöt kuvistasi, joten tämä tietokone ei etsi niitä itse.",
+  "Look on this computer instead": "Etsi sen sijaan tällä tietokoneella",
+  "Leave it to the server": "Jätä palvelimelle"
 }

@@ -136,7 +136,7 @@ fn virtual_copies(s: &mut Session, targets: &[PhotoId], name: Option<&str>) -> R
         let mut copy = (*orig).clone();
         copy.id = id;
         copy.copy_of = Some(orig.copy_of.unwrap_or(src));
-        copy.copy_name = Some(name);
+        copy.copy_name = Some(name.into());
         copy.versions.clear();
         copy.history = vec![HistoryStep { label: "Virtual Copy".into(), settings: copy.develop.clone(), at: Some((s.clock)()), start: false }];
         copy.deleted = false;

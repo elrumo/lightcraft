@@ -142,7 +142,7 @@ fn assert_only_the_sample_imported(s: &crate::Session, r: &Value, with_copy: boo
     assert!(matches!(&master.source, Source::File { path } if path == "/missing/test.ARW"), "{:?}", master.source);
     assert_eq!(master.rating, 5, "the master's catalog data arrived");
     let copies: Vec<_> = s.catalog.photos().filter(|p| p.copy_of == Some(master.id)).map(|p| (p.copy_name.clone(), p.rating)).collect();
-    let expected = if with_copy { vec![(Some("Mono".to_string()), 2)] } else { Vec::new() };
+    let expected = if with_copy { vec![(Some("Mono".into()), 2)] } else { Vec::new() };
     assert_eq!(copies, expected, "{r}");
     assert!(
         s.catalog.photos().all(|p| !matches!(&p.source, Source::File { path } if path.ends_with("far.ARW"))),

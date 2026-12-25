@@ -3,6 +3,7 @@
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_engine::activity::TaskInfo;
+use lightcraft_engine::work::HeldWork;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -207,6 +208,11 @@ pub enum Event {
         /// from and where it goes in it.
         #[serde(skip_serializing_if = "Option::is_none")]
         window: Option<Value>,
+        /// For `main` and `region`: the edit the picture shows, the same number for the two (and for a draft and the sharp
+        /// render after it) while the photo looks the same. A window is drawn over `main` only while they are equal: a
+        /// drag redraws `main` alone, and the window it leaves is of the edit before.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        edit: Option<u64>,
         /// For `main` and `region` of an HDR edit on a display that can show it
         /// (`render.hdrDisplay`): `{token, width, height, peak}`, the same picture as float pixels:
         /// `token`'s lease is RGBA16F (half floats, 8 bytes a pixel, Display P3 encoded with the sRGB
@@ -223,8 +229,9 @@ pub enum Event {
     RenderFailed { slot: String, photo: PhotoId, key: u64, error: String },
     /// The library or the view changed.
     State { state: HostState },
-    /// The background tasks (import, export, sync…), as `activity.list` gives them.
-    Activity { tasks: Vec<TaskInfo> },
+    /// The background tasks (import, export, sync…) and the device's own work that is paused, stopped or left to the
+    /// sync server, as `activity.list` gives them.
+    Activity { tasks: Vec<TaskInfo>, held: Vec<HeldWork> },
     /// Something to tell the user (English: the key the frontend translates).
     Message { text: String, level: String },
     /// Put `text` on the clipboard (a share link just made).

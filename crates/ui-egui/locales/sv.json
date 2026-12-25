@@ -793,7 +793,6 @@
   "Find photos added to or missing from this folder on disk, and XMP sidecars changed by other apps": "Sök efter foton som lagts till i eller saknas i den här mappen på disken, och XMP-sidofiler som ändrats av andra appar",
   "Find Similar Photos": "Sök efter likartade foton",
   "Find tools and commands…": "Sök verktyg och kommandon…",
-  "Finding faces": "Söker efter ansikten",
   "Find…": "Sök…",
   "First": "Första",
   "First commit": "Första commit",
@@ -3986,5 +3985,12 @@
   "In a long section, the header stays at the top of the sidebar while you scroll through its rows, so you always see": "I ett långt avsnitt stannar rubriken överst i sidofältet medan du rullar genom dess rader, så att du alltid ser",
   "(issue #256): the correction the camera records in the file is applied under Lens Corrections ▸ Enable Profile": "(ärende #256): korrigeringen som kameran registrerar i filen tillämpas under Objektivkorrigeringar → Aktivera profil",
   "Text fields": "Textfält",
-  "Cycle Tool Overlay": "Växla verktygsöverlägg"
+  "Cycle Tool Overlay": "Växla verktygsöverlägg",
+  "Finding people": "Söker efter personer",
+  "Pause": "Pausa",
+  "Resume": "Återuppta",
+  "Paused": "Pausad",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Din server hittar personerna i dina foton, så den här datorn letar inte själv.",
+  "Look on this computer instead": "Leta på den här datorn i stället",
+  "Leave it to the server": "Låt servern göra det"
 }

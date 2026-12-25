@@ -2066,7 +2066,6 @@
   "Reading Lightroom catalog": "正在讀取 Lightroom 目錄",
   "Merging": "正在合併",
   "Downloading model": "正在下載模型",
-  "Finding faces": "正在尋找臉孔",
   "Synchronizing folder": "正在同步資料夾",
   "Looking for changes": "正在尋找變更",
   "This is a Lightroom catalog, not a LightCraft library. Import it into a LightCraft library instead?": "這是 Lightroom 目錄，不是 LightCraft 照片庫。要改為將其匯入 LightCraft 照片庫嗎？",
@@ -2931,5 +2930,12 @@
   "A group can't go inside itself": "群組不能放進它自己裡面",
   "Can't go inside itself": "不能放入自身",
   "No setting matches what is typed.": "沒有符合輸入內容的設定。",
-  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "智慧型相簿會自動更新：請變更其規則，或使用「照片 → 刪除照片」"
+  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "智慧型相簿會自動更新：請變更其規則，或使用「照片 → 刪除照片」",
+  "Finding people": "正在尋找人物",
+  "Pause": "暫停",
+  "Resume": "繼續",
+  "Paused": "已暫停",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "您的伺服器會尋找照片中的人物，因此這部電腦不會自行尋找。",
+  "Look on this computer instead": "改在這部電腦上尋找",
+  "Leave it to the server": "交給伺服器"
 }

@@ -121,7 +121,7 @@ fn sample(img: &Rgba8) -> Vec<[u8; 3]> {
                 }
             }
             if let Some(n) = std::num::NonZeroU64::new(n) {
-                out.push(sum.map(|s| ((s + n.get() / 2) / n.get()) as u8));
+                out.push(sum.map(|s| ((s + n.get() / 2) / n) as u8));
             }
         }
     }

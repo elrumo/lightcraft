@@ -1,11 +1,15 @@
 //! JPEG XL tiles for a DNG (compression 52546), written with the pure-Rust `jixel` encoder.
 //!
-//! Only three-sample 16-bit linear data (Apple ProRAW and the other `LinearRaw` DNGs) is tiled: `jixel` codes a
-//! one-plane image as three channels, so a mosaic tile would only grow. [`crate::DngCompression::Jxl`] is lossless
-//! for `distance: None`. For `Some(distance)` (a butteraugli distance; 1 is visually lossless) the samples are first
-//! put on a gamma curve and a 65536-entry `LinearizationTable` maps the decoded codes back to linear: lossy coding of
-//! linear values would spend its error budget on the highlights and wreck the shadows. The reader
-//! (`craft_raw::jxl`) returns a lossy tile's samples as stored, so the table is applied on top, as for lossy JPEG.
+//! Three-sample 16-bit linear data (Apple ProRAW and the other `LinearRaw` DNGs) is tiled as it is. A mosaic (one
+//! sample a pixel) is first split into its colour planes, stored side by side in the one raster
+//! (`RowInterleaveFactor` / `ColumnInterleaveFactor`, DNG 1.7.1): neighbours of the same colour predict each other, those of a
+//! mosaic don't. The mosaic stays a mosaic: every sensor value is there, and the reader puts them back in their places.
+//!
+//! [`crate::DngCompression::Jxl`] is lossless for `distance: None`. For `Some(distance)` (a butteraugli distance; 1 is
+//! visually lossless) the samples are first put on a gamma curve and a 65536-entry `LinearizationTable` maps the decoded
+//! codes back to linear: lossy coding of linear values would spend its error budget on the highlights and wreck the
+//! shadows. The curve spans the values the sensor gives ([`Curve::of`]). The reader (`craft_raw::jxl`) returns a lossy tile's
+//! samples as stored, so the table is applied on top, as for lossy JPEG.
 
 use crate::{RawError, Result};
 use rayon::prelude::*;
@@ -69,62 +73,135 @@ pub(crate) fn clean_distance(distance: f32) -> Result<f32> {
     }
 }
 
-/// Linear sample (0..=65535) → lossy code.
-fn code_of(v: u16) -> u16 {
-    ((f64::from(v) / 65535.0).powf(1.0 / GAMMA) * 65535.0).round().clamp(0.0, 65535.0) as u16
+/// The gamma curve of a lossy tile DNG: the samples `lo..=hi` spread over the 16-bit codes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Curve {
+    lo: u16,
+    hi: u16,
 }
 
-/// The `LinearizationTable` of a lossy tile DNG: code → linear sample.
-pub(crate) fn linearization() -> Vec<u16> {
-    (0..=65535u32).map(|c| ((f64::from(c) / 65535.0).powf(GAMMA) * 65535.0).round().clamp(0.0, 65535.0) as u16).collect()
+impl Curve {
+    /// The whole 16-bit range.
+    const FULL: Self = Self { lo: 0, hi: u16::MAX };
+
+    /// The curve of an image's samples. Data that uses the top of the 16-bit range (ProRAW) gets the whole of it; a 12- or 14-bit
+    /// sensor's values are spread over all the codes, from the darkest sample that is not a stray (one in ten thousand may lie below
+    /// it: dead pixels) to the brightest, so the noise below the black level is kept (cutting it off there would lift the shadows).
+    pub(crate) fn of(samples: &[u16]) -> Self {
+        let mut counts = vec![0u32; 65536];
+        for &v in samples {
+            if let Some(c) = counts.get_mut(usize::from(v)) {
+                *c = c.saturating_add(1);
+            }
+        }
+        let stray = samples.len() / 10_000;
+        let mut seen = 0usize;
+        let lo = counts.iter().position(|&c| {
+            seen = seen.saturating_add(c as usize);
+            seen > stray
+        });
+        let hi = counts.iter().rposition(|&c| c > 0);
+        match (lo.and_then(|v| u16::try_from(v).ok()), hi.and_then(|v| u16::try_from(v).ok())) {
+            (Some(lo), Some(hi)) if lo < hi && hi < 0x8000 => Self { lo, hi },
+            _ => Self::FULL,
+        }
+    }
+
+    /// Sample → code.
+    fn code(self, v: u16) -> u16 {
+        let t = f64::from(v.saturating_sub(self.lo)) / f64::from(self.hi.saturating_sub(self.lo).max(1));
+        (t.min(1.0).powf(1.0 / GAMMA) * 65535.0).round().clamp(0.0, 65535.0) as u16
+    }
+
+    /// The `LinearizationTable`: code → sample.
+    pub(crate) fn linearization(self) -> Vec<u16> {
+        let (lo, span) = (f64::from(self.lo), f64::from(self.hi.saturating_sub(self.lo)));
+        (0..=65535u32).map(|c| (lo + (f64::from(c) / 65535.0).powf(GAMMA) * span).round().clamp(0.0, 65535.0) as u16).collect()
+    }
 }
 
-/// One tile (`edge × edge` RGB samples, 16-bit) as a JPEG XL codestream.
+/// How many rows and columns apart a mosaic's samples of one colour are, as the interleave of its planes: the CFA's repeat, for the
+/// repeats a sensor has (2×2 Bayer, 6×6 X-Trans, up to 8). 1×1 (no split) for any other.
+pub(crate) fn planes_of(cfa: &crate::Cfa) -> (usize, usize) {
+    let fits = |n: usize| (1..=8).contains(&n);
+    if fits(cfa.height) && fits(cfa.width) { (cfa.height, cfa.width) } else { (1, 1) }
+}
+
+/// The `w × h` one-sample raster stored with `rows` × `cols` interleaved fields: field `g` holds the lines `g, g + n, g + 2n, …` and
+/// the fields follow each other (the last are a line short when the size is not a multiple), as DNG 1.7.1 describes.
+pub(crate) fn interleaved(samples: &[u16], w: usize, h: usize, (rows, cols): (usize, usize)) -> Vec<u16> {
+    let order = |len: usize, n: usize| -> Vec<usize> { (0..n.max(1)).flat_map(|g| (g..len).step_by(n.max(1))).collect() };
+    let columns = order(w, cols);
+    let mut out = Vec::with_capacity(samples.len());
+    for y in order(h, rows) {
+        let line = y.checked_mul(w).and_then(|at| samples.get(at..at + w)).unwrap_or_default();
+        out.extend(columns.iter().map(|&x| line.get(x).copied().unwrap_or(0)));
+    }
+    out
+}
+
+/// One tile (`edge × edge` pixels of 1 or 3 16-bit samples) as a JPEG XL codestream.
 #[cfg(not(target_arch = "wasm32"))]
-fn encode_tile(buf: &[u16], edge: usize, distance: Option<f32>, slow: bool) -> Result<Vec<u8>> {
+fn encode_tile(buf: &[u16], edge: usize, cpp: usize, distance: Option<f32>, slow: bool) -> Result<Vec<u8>> {
     use jixel::{ColorEncoding, EncodeConfig, Speed};
+    // (one plane is declared grey by the encoder's grey entry points; its slow search of a lossless one writes streams jxl-oxide
+    // can't read, jixel 0.3.4, so a mosaic takes the fast one, which is within 1 % of its size)
+    let slow = slow && cpp != 1;
     let config = EncodeConfig::default().with_color_encoding(ColorEncoding::srgb()).with_speed(if slow { Speed::Slow } else { Speed::Fast });
     let config = match distance {
         None => config.with_lossless(true),
         Some(d) => config.with_distance(d),
     };
     // the encoder is a dependency: an escaped panic becomes an error, as in craft-jxl
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| jixel::encode_image_16bit(buf, edge, edge, &config)))
-        .map_err(|_| RawError::Corrupt("the JPEG XL encoder failed on a tile".into()))?
-        .map_err(|e| RawError::Corrupt(format!("JPEG XL tile: {e}")))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if cpp == 1 { jixel::encode_image_gray_16bit(buf, edge, edge, &config) } else { jixel::encode_image_16bit(buf, edge, edge, &config) }
+    }))
+    .map_err(|_| RawError::Corrupt("the JPEG XL encoder failed on a tile".into()))?
+    .map_err(|e| RawError::Corrupt(format!("JPEG XL tile: {e}")))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn encode_tile(_: &[u16], _: usize, _: Option<f32>, _: bool) -> Result<Vec<u8>> {
+fn encode_tile(_: &[u16], _: usize, _: usize, _: Option<f32>, _: bool) -> Result<Vec<u8>> {
     Err(RawError::Unsupported("JPEG XL tiles are not available on this target".into()))
 }
 
-/// The tiles of `w × h` interleaved RGB `samples`, row-major, the last row and column of tiles padded by
-/// replicating the edge (as the other tile writers do). `distance` `Some`: the samples are coded on the gamma curve.
-pub(crate) fn encode_tiles(samples: &[u16], w: usize, h: usize, tile: usize, distance: Option<f32>, slow: bool) -> Result<Vec<Vec<u8>>> {
-    let (ta, td) = (w.div_ceil(tile), h.div_ceil(tile));
+/// How the tiles of one image are coded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Tiling {
+    /// Samples per pixel (1 or 3).
+    pub cpp: usize,
+    /// Tile edge ([`fit_tile`]).
+    pub tile: usize,
+    /// `Some`: lossy, the samples coded on the curve.
+    pub lossy: Option<(f32, Curve)>,
+    pub slow: bool,
+}
+
+/// The tiles of the `w × h` `samples` (`cpp` a pixel), row-major, the last row and column of tiles padded by replicating the edge (as
+/// the other tile writers do).
+pub(crate) fn encode_tiles(samples: &[u16], w: usize, h: usize, how: Tiling) -> Result<Vec<Vec<u8>>> {
+    let Tiling { cpp, tile, lossy, slow } = how;
+    let (ta, td) = (w.div_ceil(tile.max(1)), h.div_ceil(tile.max(1)));
     let count = ta.checked_mul(td).ok_or(RawError::Limit("too many tiles"))?;
-    let expected = w.checked_mul(h).and_then(|n| n.checked_mul(3)).ok_or(RawError::Limit("image too large"))?;
-    if w == 0 || h == 0 || samples.len() < expected {
+    let expected = w.checked_mul(h).and_then(|n| n.checked_mul(cpp)).ok_or(RawError::Limit("image too large"))?;
+    if w == 0 || h == 0 || tile == 0 || !matches!(cpp, 1 | 3) || samples.len() < expected {
         return Err(RawError::Corrupt("JPEG XL tiles: the samples do not fill the image".into()));
     }
-    let codes: Option<Vec<u16>> = distance.map(|_| (0..=65535u32).map(|v| code_of(v as u16)).collect());
+    let codes: Option<Vec<u16>> = lossy.map(|(_, curve)| (0..=u16::MAX).map(|v| curve.code(v)).collect());
+    let coded = |v: u16| codes.as_ref().and_then(|c| c.get(usize::from(v)).copied()).unwrap_or(v);
     (0..count)
         .into_par_iter()
         .map(|i| {
             let (tx, ty) = (i % ta * tile, i / ta * tile);
-            let mut buf = Vec::with_capacity(tile * tile * 3);
+            let mut buf = Vec::with_capacity(tile * tile * cpp);
             for y in 0..tile {
                 let sy = (ty + y).min(h - 1);
                 for x in 0..tile {
-                    let at = (sy * w + (tx + x).min(w - 1)) * 3;
-                    for s in 0..3 {
-                        let v = samples.get(at + s).copied().unwrap_or(0);
-                        buf.push(codes.as_ref().and_then(|c| c.get(usize::from(v)).copied()).unwrap_or(v));
-                    }
+                    let at = (sy * w + (tx + x).min(w - 1)) * cpp;
+                    buf.extend((0..cpp).map(|s| coded(samples.get(at + s).copied().unwrap_or(0))));
                 }
             }
-            encode_tile(&buf, tile, distance, slow)
+            encode_tile(&buf, tile, cpp, lossy.map(|(d, _)| d), slow)
         })
         .collect()
 }

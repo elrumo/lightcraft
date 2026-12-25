@@ -21,6 +21,8 @@
 //! <data>/users/<name>/devices.json        signed-in devices (token hashes, id spaces)
 //! <data>/users/<name>/folders.json        the user's library folders as last scanned
 //! <data>/users/<name>/shares.json         album links (tokens, passwords' hashes)
+//! <data>/users/<name>/processing.json     photos the server couldn't work on: why, how often it tried, the skipped ones
+//! <data>/processing/                      the photos being worked on right now (what a crash was on)
 //! ```
 //!
 //! **Album links** ([`shares`]): a page of an album for anyone with its link, no account — by day, a page per
@@ -45,6 +47,7 @@ pub mod brand;
 pub mod colors;
 pub mod companions;
 pub mod cors;
+mod counts;
 pub mod discovery;
 pub mod docs;
 pub mod folders;
@@ -52,9 +55,12 @@ pub mod gc;
 pub mod guest;
 pub mod http;
 pub mod integrity;
+pub mod ledger;
 pub mod limits;
 pub mod multipart;
+mod pass;
 pub mod presence;
+mod processing;
 pub mod render;
 pub mod sensitive;
 pub mod server_presets;
@@ -120,6 +126,11 @@ pub struct Config {
     /// The server's own video encoding runs at the lowest priority (default). A thread at the lowest priority gets almost
     /// no time on a machine other work has saturated, so tests that need an encode to finish there turn it off.
     pub video_low_priority: bool,
+    /// How long a photo that couldn't be worked on waits for its second and its third try ([`ledger`]).
+    pub retry_after: [std::time::Duration; 2],
+    /// A user's devices that do work for the server and haven't asked for any for this long count as away (`None`: ten
+    /// minutes, see [`work`]).
+    pub device_away: Option<std::time::Duration>,
     /// Where the anonymous heartbeat goes, and how long the first one waits (`None`: [`telemetry::endpoint`], which is
     /// nowhere in a build that isn't official or when the owner set `LIGHTCRAFT_TELEMETRY=0`, and a minute). Tests.
     pub telemetry_url: Option<String>,
@@ -148,6 +159,8 @@ impl Config {
             cors_origins: Vec::new(),
             video_encoder: None,
             video_low_priority: true,
+            retry_after: ledger::WAITS,
+            device_away: None,
             telemetry_url: None,
             telemetry_first: None,
         }
@@ -195,6 +208,12 @@ pub struct State {
     pub(crate) checker: integrity::Checker,
     /// The lighter copies of videos: settings, queue, the server's own encoding ([`video`]).
     pub(crate) video: video::Videos,
+    /// The photos that couldn't be worked on, and the ones being worked on now ([`ledger`]).
+    pub(crate) ledger: ledger::Ledger,
+    /// How far each kind of work is with each user's photos, as last counted ([`counts`]).
+    pub(crate) surveys: counts::Surveys,
+    /// When the server started.
+    pub(crate) began: std::time::Instant,
     /// Which of a user's devices shows which photo ([`presence`]).
     pub(crate) presence: presence::Presence,
     /// Short-lived encrypted AI jobs waiting for a paired Mac.
@@ -238,7 +257,7 @@ impl Server {
         let data_dir = cfg.data.clone();
         let state = Arc::new(State {
             vision: vision::Search::new(vision_dir, cfg.embedder)
-                .with_data(&cfg.data)
+                .with_data(&cfg.data, cfg.device_away)
                 .with_reader(cfg.text_reader)
                 .with_finder(cfg.face_finder)
                 .with_classifier(cfg.classifier),
@@ -264,8 +283,14 @@ impl Server {
             checker: integrity::Checker::default(),
             video: video::Videos::new(&data_dir, cfg.video_encoder, cfg.video_low_priority),
             presence: presence::Presence::new(&data_dir),
+            ledger: ledger::Ledger::new(&data_dir, cfg.retry_after),
+            surveys: counts::Surveys::default(),
+            began: std::time::Instant::now(),
             ai: ai::Jobs::default(),
         });
+        // (paused before the restart: still paused)
+        state.folders.pause(state.vision.switch.work_paused(ledger::Kind::Previews.key()));
+        state.video.pause(state.vision.switch.work_paused(ledger::Kind::Video.key()));
         // (counted now, so the admin page has the numbers by the time anyone opens it)
         state.sizes.refresh(&state.data);
         let st = state.clone();
@@ -279,6 +304,8 @@ impl Server {
         workers.push(std::thread::Builder::new().name("lc-writeback".into()).spawn(move || writeback::run(&s)).map_err(|e| e.to_string())?);
         let s = state.clone();
         workers.push(std::thread::Builder::new().name("lc-video".into()).spawn(move || video::run(&s)).map_err(|e| e.to_string())?);
+        let s = state.clone();
+        workers.push(std::thread::Builder::new().name("lc-count".into()).spawn(move || counts::run(&s)).map_err(|e| e.to_string())?);
         state.usage.sample();
         let s = state.clone();
         workers.push(std::thread::Builder::new().name("lc-usage".into()).spawn(move || s.usage.run()).map_err(|e| e.to_string())?);
@@ -314,7 +341,7 @@ impl Server {
 
     /// What the last (or current) scan of a user's library folders did (tests, the admin page).
     pub fn folder_status(&self, user: &str) -> folders::Status {
-        self.state.folders.status(user)
+        folders::status_of(&self.state, user)
     }
 
     /// Scan a user's library folders soon.
@@ -360,8 +387,10 @@ impl Drop for Server {
         self.state.usage.shut_down();
         self.state.checker.shut_down();
         self.state.video.shut_down();
+        self.state.surveys.shut_down();
         for t in self.workers.drain(..) {
             let _ = t.join();
         }
+        self.state.ledger.save(true);
     }
 }

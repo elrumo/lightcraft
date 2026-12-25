@@ -2096,7 +2096,6 @@
   "Reading Lightroom catalog": "Читання каталогу Lightroom",
   "Merging": "Об’єднання",
   "Downloading model": "Завантаження моделі",
-  "Finding faces": "Пошук облич",
   "Synchronizing folder": "Синхронізація папки",
   "Looking for changes": "Пошук змін",
   "Arrange Panel": "Розташувати панель",
@@ -2785,5 +2784,12 @@
   "A group can't go inside itself": "Групу не можна помістити саму в себе",
   "Can't go inside itself": "Не можна помістити всередину себе",
   "No setting matches what is typed.": "Немає налаштувань, що відповідають введеному.",
-  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "Розумні альбоми оновлюються самі: змініть їхні правила або виберіть Фото → Видалити фото"
+  "Smart albums update automatically: change their rules, or use Photo → Delete Photo": "Розумні альбоми оновлюються самі: змініть їхні правила або виберіть Фото → Видалити фото",
+  "Finding people": "Пошук людей",
+  "Pause": "Призупинити",
+  "Resume": "Відновити",
+  "Paused": "Призупинено",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Людей на ваших фото шукає сервер, тому цей комп'ютер сам їх не шукає.",
+  "Look on this computer instead": "Шукати на цьому комп'ютері",
+  "Leave it to the server": "Залишити це серверу"
 }

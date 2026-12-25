@@ -1620,38 +1620,217 @@ const toUtcMin = (local) => (((local + new Date().getTimezoneOffset()) % 1440) +
 const parseMin = (v) => (/^\d\d:\d\d$/.test(v) ? +v.slice(0, 2) * 60 + +v.slice(3) : null);
 
 const pace = (perMinute) => (perMinute >= 10 ? n(Math.round(perMinute)) + ' a minute' : n(Math.round(perMinute * 60)) + ' an hour');
-const etaOf = (photos, perMinute) => 'About ' + dur(Math.max(1, Math.round((photos / perMinute) * 60))) + ' left';
 
-/** Whether the worker is at one kind of index, for the line with the dot: what it is on, and how long ago it last finished a photo. */
-function liveState(p, c) {
-  if (!c.left || c.paused || !c.runsNow) return null;
-  const what = { sr: 'Describing ', tx: 'Reading the words in ', fc: 'Looking for faces in ', sn: 'Checking ' }[p] + (c.now ? c.now.user + "'s photos" : 'photos');
-  const last = c.lastSecs;
-  const lastly = last === null ? '' : ' · last one ' + (last < 5 ? 'just now' : dur(last) + ' ago');
-  // (each turn finishes a photo every few seconds: ten minutes on one without any means something hangs)
-  if (c.now && c.now.secs > 600 && (last === null || last > 600)) {
-    return { kind: 'stuck', text: what + ' for ' + dur(c.now.secs) + ' without finishing one. It may be stuck: restarting the server starts it again.' };
+/** Each card's kind of work in `/api/admin/work`, and how it is spoken of. */
+const WORK = {
+  pv: { key: 'previews', now: 'Building the previews of ' },
+  vd: { key: 'video', now: 'Making a lighter copy of ', unit: 'video' },
+  sr: { key: 'search', now: 'Describing ' },
+  tx: { key: 'text', now: 'Reading the words in ' },
+  sn: { key: 'sensitive', now: 'Checking ' },
+  fc: { key: 'faces', now: 'Looking for people in ' },
+};
+const things = (p, x) => plural(x, WORK[p].unit || 'photo', (WORK[p].unit || 'photo') + 's');
+const lastly = (w) => (w.lastSecs === null ? '' : ' The last one was done ' + ago(Date.now() / 1000 - w.lastSecs) + '.');
+
+/** What a kind of work is doing: the chip's colour and word, and a sentence with what it is on or waits for. */
+function workState(p, w) {
+  const troubles = w.failed + w.kept;
+  const kind = { working: 'on', paused: 'paused', stuck: 'stuck', off: 'off', finished: 'idle', problems: 'wait', waiting: 'wait' }[w.state] || 'wait';
+  const say = (label, text) => ({ kind, label, text });
+  switch (w.state) {
+    case 'off':
+      return say('Off', '');
+    case 'paused':
+      return say('Paused', 'Paused' + (w.left ? ' with ' + things(p, w.left) + ' to go' : '') + (p === 'pv' ? ': the ones being built finish, then it waits.' : '.'));
+    case 'working': {
+      const on = w.now[0];
+      const what = on
+        ? WORK[p].now + on.name + ' (' + on.user + ')' + (on.total ? ', ' + Math.floor((100 * on.done) / on.total) + '%' : '') + (w.running > 1 ? ' and ' + n(w.running - 1) + ' more' : '')
+        : w.devices
+          ? 'A device is working on ' + things(p, w.devices)
+          : 'Working';
+      return say(w.again ? 'Rebuilding' : 'Working', what + (w.etaSecs ? '. About ' + dur(w.etaSecs) + ' left' + (w.perMinute ? ', ' + pace(w.perMinute) : '') : '') + '.');
+    }
+    case 'stuck':
+      return say('May be stuck', (w.problem ? sentence(w.problem) : 'Nothing has been done for ' + dur(w.lastSecs || 0)) + '.' + (w.retrySecs !== null ? (w.retrySecs > 0 ? ' It is tried again in ' + dur(w.retrySecs) + '.' : ' It is being tried again now.') : ' Restarting the server starts it again.'));
+    case 'finished':
+      return say('Up to date', 'Everything is done.' + lastly(w));
+    case 'problems':
+      return say('Finished', 'Finished, but ' + things(p, troubles) + " couldn't be done. See why below." + lastly(w));
+    default:
+      return say(...waitingFor(p, w));
   }
-  if (c.now) return { kind: 'on', text: what + lastly + (c.first ? ' · put first' : '') };
-  if (c.first) return { kind: 'on', text: 'Put first: starting now' };
-  // (devices that do a part for their users: the worker here leaves those photos to them)
-  if (c.deviceSecs !== null && c.deviceSecs !== undefined) {
-    const seen = c.deviceSecs < 5 ? 'just now' : dur(c.deviceSecs) + ' ago';
-    return c.deviceSecs < 600 ? { kind: 'on', text: 'A device is processing photos for this · last asked for more ' + seen + lastly } : { kind: 'idle', text: 'Devices do this for their users, and none has asked for more since ' + seen + '. Open the app.' };
-  }
-  // (the three take turns, a few minutes each on a slow server)
-  if (c.perMinute) return { kind: 'on', text: 'Working, in turn with the others' + lastly };
-  if (!c.ready) return { kind: 'idle', text: 'Nothing to do until the photos left have their previews.' };
-  if (last !== null && last > 1800) return { kind: 'stuck', text: 'Nothing done for ' + dur(last) + '.' };
-  return { kind: 'idle', text: 'Waiting for its turn' + lastly + '.' };
 }
 
-/** Time left, pause and the daily window of one kind of index, in the box `<p>Sched`. */
-function showSched(p, c) {
+const sentence = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+
+/** What a kind of work waits for: a word or two, and the whole of it. */
+function waitingFor(p, w) {
+  const done = 'Everything that can be done here is done. ';
+  switch (w.waitingFor) {
+    case 'hours':
+      return ['Outside its hours', things(p, w.left) + ' to go. It goes on in its hours.'];
+    case 'device':
+      return ['Waiting for a device', things(p, w.waits.device) + " left to a device that hasn't asked for any lately. Open the app there, or press Continue here to do them on this server."];
+    case 'previews':
+      return ['Waiting for previews', things(p, w.waits.preview) + ' can only be done once their previews are built.'];
+    case 'retry':
+      return ['Trying again later', done + things(p, w.waits.retry) + " couldn't be done and are tried again later by themselves."];
+    case 'originals':
+      return ['Waiting for originals', done + things(p, w.waits.original) + ' have no original on this server: no device has uploaded it, or its folder is not there.'];
+    case 'helper':
+      return ['Waiting for a Mac', things(p, w.waits.device) + ' to go, and no Mac has asked for any lately.'];
+    case 'nothing':
+      return ['Nothing makes them', things(p, w.waits.device) + ' to go: turn on the Mac helper or let the server make them, below.'];
+    default:
+      return ['Waiting', things(p, w.left + (w.again ? w.again.total - w.again.done : 0)) + ' to go. Waiting for its turn.'];
+  }
+}
+
+/** Every photo of a count that isn't done, in words. */
+function countLine(w) {
+  return [
+    [w.left, 'to go'],
+    [w.waits.preview, 'waiting for previews'],
+    [w.waits.device, 'left to a device'],
+    [w.waits.original, 'without an original here'],
+    [w.waits.retry, 'to try again later'],
+    [w.failed, "couldn't be done"],
+    [w.kept, "couldn't be built again"],
+    [w.skipped, 'skipped'],
+  ]
+    .filter(([x]) => x)
+    .map(([x, what]) => n(x) + ' ' + what)
+    .join(' · ');
+}
+
+/** The line with the dot, the counts and the lists of one kind of work, in the box `<p>Work`. */
+function showWork(p, w) {
+  const box = $(p + 'Work');
+  if (!box.firstChild) {
+    box.append(
+      el('p', { class: 'live', role: 'status' }, el('span', { class: 'dot', 'aria-hidden': 'true' }), el('span', {})),
+      el('p', { class: 'counts' }),
+      ...Object.keys(LISTS).map((list) => workList(p, list)),
+    );
+  }
+  const [live, counts, ...lists] = box.children;
+  const s = workState(p, w);
+  live.hidden = !s.text;
+  live.className = 'live ' + s.kind;
+  // (announced when it changes, not every time the page looks)
+  if (live.lastChild.textContent !== s.text) live.lastChild.textContent = s.text;
+  counts.textContent = w.on ? (w.counting ? 'Counting…' : countLine(w)) : '';
+  for (const l of lists) l.show(w);
+  return w.state === 'working' || w.waitingFor === 'turn' || w.counting;
+}
+
+/** The lists of photos that need a look: what each counts and is called, and what can be done to all of it. */
+const LISTS = {
+  failed: {
+    of: (w) => w.failed + w.kept + w.waits.retry,
+    title: (p, x) => things(p, x) + " that couldn't be done",
+    all: [
+      ['retry', 'Try them all again', 'Trying them again.'],
+      ['skip', 'Skip them all', 'Skipped. They no longer count as problems.'],
+    ],
+    each: [['retry', 'Try again'], ['skip', 'Skip']],
+  },
+  waiting: {
+    of: (w) => w.waiting - w.waits.retry,
+    title: (p, x) => things(p, x) + ' waiting for something',
+    all: [['skip', 'Skip the ones without an original', 'Skipped. They are done after all if you take them up again.', (w) => w.waits.original]],
+    each: [['skip', 'Skip']],
+  },
+  skipped: {
+    of: (w) => w.skipped,
+    title: (p, x) => things(p, x) + ' skipped',
+    all: [['unskip', 'Take them all up again', 'Back in the queue.']],
+    each: [['unskip', 'Take up again']],
+  },
+};
+const WHY = { preview: 'No preview yet', original: 'No original here', device: 'Left to a device', retry: 'Tried again later', failed: 'Failed', skipped: 'Skipped' };
+const LIST_PAGE = 20;
+
+/** One list, folded; its photos are fetched when it is opened, and again when their number changes. */
+function workList(p, list) {
+  const L = LISTS[list];
+  const path = 'work/' + WORK[p].key + '/';
+  const title = el('span', {});
+  const all = el('div', { class: 'btn-row' });
+  const rows = el('ul', { class: 'building failures' });
+  const more = el('button', { type: 'button', class: 'btn quiet', hidden: true }, 'Show more');
+  const box = el('details', { class: 'fold trouble', hidden: true }, el('summary', {}, title), all, rows, more);
+  let shown = LIST_PAGE;
+  let count = 0;
+  const act = async (btn, action, body, done) => {
+    busy(btn, true);
+    try {
+      await api('POST', path + action, body);
+      if (done) toast(done, 'info');
+    } catch (x) {
+      fail(x);
+    }
+    busy(btn, false);
+    if (box.open) await load();
+    await route();
+  };
+  const row = (f) => {
+    const notes = [
+      f.user,
+      f.reason,
+      f.tries > 1 ? 'tried ' + f.tries + ' times' : '',
+      f.retryAt ? 'next try ' + (f.retryAt * 1000 > Date.now() ? ago(f.retryAt) : 'soon') : f.at ? ago(f.at) : '',
+    ];
+    return el(
+      'li',
+      {},
+      el('b', {}, WHY[f.why] || 'Failed'),
+      el('code', { title: f.path || f.name }, f.name || f.key),
+      ...L.each.map(([action, label]) =>
+        el('button', { type: 'button', class: 'btn quiet', 'aria-label': label + ': ' + f.name, onclick: (e) => act(e.currentTarget, action, { user: f.user, keys: [f.key], list: list === 'waiting' ? 'waiting' : undefined }) }, label),
+      ),
+      el('span', { class: 'muted' }, notes.filter(Boolean).join(' · ')),
+    );
+  };
+  const load = async () => {
+    try {
+      const r = await api('GET', path + list + '?limit=' + shown);
+      rows.replaceChildren(...r.photos.map(row));
+      more.hidden = r.total <= r.photos.length;
+      more.textContent = 'Show more (' + n(r.total - r.photos.length) + ')';
+    } catch (x) {
+      fail(x);
+    }
+  };
+  more.addEventListener('click', () => {
+    shown = Math.min(500, shown * 3);
+    load();
+  });
+  box.addEventListener('toggle', () => {
+    if (box.open) load();
+  });
+  box.show = (w) => {
+    const now = L.of(w);
+    box.hidden = !now;
+    title.textContent = L.title(p, now);
+    if (!all.firstChild) {
+      all.append(...L.all.map(([action, label, done]) => el('button', { type: 'button', class: 'btn secondary', onclick: (e) => act(e.currentTarget, action, { list: list === 'waiting' ? 'waiting' : undefined }, done) }, label)));
+    }
+    L.all.forEach(([, , , when], i) => {
+      all.children[i].hidden = when ? !when(w) : false;
+    });
+    if (now !== count && box.open && !box.contains(document.activeElement)) load();
+    count = now;
+  };
+  return box;
+}
+
+/** Pause, the daily window and Start now of one kind of index, in the box `<p>Sched`. */
+function showSched(p, c, w) {
   const box = $(p + 'Sched');
   if (!box.firstChild) {
-    const live = el('p', { class: 'live', role: 'status' }, el('span', { class: 'dot', 'aria-hidden': 'true' }), el('span', {}));
-    const eta = el('p', { class: 'eta' });
     const pause = el('button', { type: 'button', class: 'btn secondary' });
     const mode = el('select', { 'aria-label': 'When to make the index' }, el('option', { value: 'any' }, 'Any time'), el('option', { value: 'window' }, 'Only between'));
     const from = el('input', { type: 'time', 'aria-label': 'From' });
@@ -1672,10 +1851,7 @@ function showSched(p, c) {
       try {
         const s = await api('POST', 'search/first/' + PART_KEY[p]);
         // (the worker leaves a user's photos to their devices while they do this part: starting now doesn't touch those)
-        const held = (s.users || []).filter((u) => {
-          const done = u[FEATURES[p].users];
-          return u.work && u.work[PART_KEY[p]].device && done !== null && done !== undefined && done < u.total;
-        });
+        const held = s.work[PART_KEY[p]].users.filter((u) => u.moved && u.left + u.waits.device);
         if (held.length) {
           toast(held.map((u) => u.name).join(', ') + "'s devices are working on this, so the server leaves their photos to them. Press Continue here under their name to do them on the server.", 'info');
         }
@@ -1687,17 +1863,11 @@ function showSched(p, c) {
     });
     pause.addEventListener('click', () => send(pause.dataset.paused !== '1'));
     for (const i of [mode, from, to]) i.addEventListener('change', () => { from.hidden = to.hidden = mode.value !== 'window'; send(pause.dataset.paused === '1'); });
-    box.append(live, eta, el('div', { class: 'row' }, pause, mode, from, to, first));
+    box.append(el('div', { class: 'row' }, pause, mode, from, to, first));
   }
-  const [live, eta, row] = box.children;
-  const state = liveState(p, c);
-  live.hidden = !state;
-  if (state) {
-    live.className = 'live ' + state.kind;
-    live.lastChild.textContent = state.text;
-  }
+  const row = box.firstChild;
   const [pause, mode, from, to, first] = row.children;
-  first.hidden = !c.left || c.paused || !c.runsNow || !!c.now || c.first;
+  first.hidden = !w.actions.includes('first') || !c.runsNow || !!c.now;
   pause.dataset.paused = c.paused ? '1' : '0';
   pause.textContent = c.paused ? 'Resume' : 'Pause';
   if (!row.contains(document.activeElement) || document.activeElement === pause) {
@@ -1705,35 +1875,32 @@ function showSched(p, c) {
     from.hidden = to.hidden = c.from === null;
     if (c.from !== null) { from.value = hhmm(toLocalMin(c.from)); to.value = hhmm(toLocalMin(c.to)); }
   }
-  const left = c.left === 1 ? '1 photo' : n(c.left) + ' photos';
-  eta.textContent = !c.left
-    ? 'Up to date.'
-    : c.paused
-      ? 'Paused. ' + left + ' waiting.'
-      : !c.runsNow
-        ? left + ' waiting for ' + hhmm(toLocalMin(c.from)) + '–' + hhmm(toLocalMin(c.to)) + ' (your time).'
-        : c.perMinute && c.ready
-          ? etaOf(c.ready, c.perMinute) + ' (' + left + ', ' + pace(c.perMinute) + ').'
-          : left + ' to go.';
 }
 
-/** Under a user's bar: their time left at the pace of the last ten minutes, what waits for previews,
- * what couldn't be done, and the last problem. */
-function userLines(p, w, done, total, c, user) {
-  if (!w) return [];
-  const bits = [];
-  const left = Math.max(0, total - done);
-  const ready = Math.max(0, left - w.waiting - w.failed);
-  const going = !c.paused && c.runsNow;
-  if (w.device) bits.push('A device is doing this' + (w.device.seenSecs === null ? '' : ', last asked for more ' + (w.device.seenSecs < 5 ? 'just now' : dur(w.device.seenSecs) + ' ago')));
-  if (ready && going && w.perMinute) bits.push(etaOf(ready, w.perMinute) + ' (' + pace(w.perMinute) + ')');
-  else if (ready && !w.problem && liveState(p, c)?.kind === 'on') bits.push('Working out the time left…');
-  if (w.waiting) bits.push(n(w.waiting) + ' waiting for previews');
-  if (w.failed) bits.push(n(w.failed) + " couldn't be " + { sr: 'described', tx: 'read', fc: 'looked at', sn: 'checked' }[p]);
-  const out = bits.length ? [el('p', { class: 'sub', title: w.failed ? 'Photos that could not be done are tried again when the server restarts.' : null }, bits.join(' · '))] : [];
-  if (w.device && left) out.push(el('button', { type: 'button', class: 'btn quiet', title: 'Stop waiting for their devices: this server does the rest.', onclick: (e) => continueHere(e.currentTarget, p, user) }, 'Continue here'));
-  if (w.problem && left) out.push(el('p', { class: 'sub problem' }, w.problem.charAt(0).toUpperCase() + w.problem.slice(1)));
-  return out;
+/** One user's part in a kind of work: their bar, what isn't done and why, and the way to take it back from their devices. */
+function userRow(p, u, w, text, ...extra) {
+  const meter = el('div', { class: 'meter' + (u.running || u.devices ? ' busy' : '') }, el('div', {}));
+  const seen = u.seenSecs === null ? '' : ', last asked for more ' + ago(Date.now() / 1000 - u.seenSecs);
+  const bits = [
+    u.moved ? 'Their device does this' + seen : '',
+    u.etaSecs && w.state === 'working' ? 'About ' + dur(u.etaSecs) + ' left (' + pace(u.perMinute) + ')' : '',
+    u.again ? n(u.again.done) + ' of ' + n(u.again.total) + ' built again' : '',
+    u.counting ? 'Counting…' : countLine(u),
+  ].filter(Boolean);
+  const row = el(
+    'li',
+    {},
+    avatar(u.name),
+    el('a', { class: 'name', href: '#/users/' + enc(u.name) }, u.name),
+    el('span', { class: 'bytes' }, text || (u.counting ? '' : n(u.done) + ' / ' + n(doable(u)))),
+    ...extra,
+    meter,
+    ...(bits.length ? [el('p', { class: 'sub' }, bits.join(' · '))] : []),
+    ...(u.moved && u.done < u.total ? [el('button', { type: 'button', class: 'btn quiet', title: 'Stop waiting for their devices: this server does the rest.', onclick: (e) => continueHere(e.currentTarget, p, u.name) }, 'Continue here')] : []),
+    ...(u.problem && u.left && u.problem !== w.problem ? [el('p', { class: 'sub problem' }, sentence(u.problem))] : []),
+  );
+  progress(meter, doable(u) ? u.done / doable(u) : u.counting ? 0 : 1);
+  return row;
 }
 
 function showFeature(p, s) {
@@ -1745,33 +1912,15 @@ function showFeature(p, s) {
   $(p + 'Help').textContent = d.running ? F.getting : f.active ? F.on : f.installed ? F.off : F.needs(f);
   showFetch(p, d);
   showFetchError(p, d, f.installed);
-  showSched(p, f.schedule);
-  const list = $(p + 'Users');
-  list.replaceChildren();
-  let any = false;
-  for (const u of s.users) {
-    const done = u[F.users];
-    if (done === null || done === undefined) continue;
-    any = true;
-    const w = u.work && u.work[PART_KEY[p]];
-    const meter = el('div', { class: 'meter' + (w && w.perMinute && done < u.total && !f.schedule.paused ? ' busy' : '') }, el('div', {}));
-    list.append(
-      el(
-        'li',
-        {},
-        avatar(u.name),
-        el('a', { class: 'name', href: '#/users/' + enc(u.name) }, u.name),
-        el('span', { class: 'bytes' }, n(done) + ' / ' + n(u.total)),
-        meter,
-        ...userLines(p, w, done, u.total, f.schedule, u.name),
-      ),
-    );
-    progress(meter, u.total ? done / u.total : 1);
-  }
+  const w = s.work[PART_KEY[p]];
+  showSched(p, f.schedule, w);
+  const going = showWork(p, w);
+  $(p + 'Users').replaceChildren(...w.users.map((u) => userRow(p, u, w)));
+  const any = w.users.length > 0;
   const none = $(p + 'UsersNone');
   none.hidden = any;
   none.textContent = f.active ? 'No users yet.' : d.running ? F.label : F.idle;
-  return d.running || (f.active && s.users.some((u) => u[F.users] !== null && u[F.users] < u.total));
+  return d.running || going;
 }
 
 function showPeople(s) {
@@ -1779,38 +1928,38 @@ function showPeople(s) {
   const d = f.download;
   showFetch('fc', d);
   showFetchError('fc', d, f.installed);
-  showSched('fc', f.schedule);
+  const w = s.work.faces;
+  showSched('fc', f.schedule, w);
+  const going = showWork('fc', w);
   const list = $('fcUsers');
   list.replaceChildren();
-  $('fcSched').hidden = list.parentElement.hidden = !f.installed;
+  $('fcSched').hidden = $('fcWork').hidden = list.parentElement.hidden = !f.installed;
   if (!f.installed) return d.running;
   for (const u of s.users) {
     const input = el('input', { type: 'checkbox', role: 'switch', 'aria-label': 'Find the people in ' + u.name + "'s photos" });
     input.checked = u.faces;
     input.addEventListener('change', () => togglePeople(u, input));
-    const text = u.faces ? (u.found === null ? 'Waiting for the server…' : n(u.found) + ' of ' + n(u.total) + ' photos looked at') : 'Off';
-    const w = u.work && u.work.faces;
-    const lines = u.faces && u.found !== null ? userLines('fc', w, u.found, u.total, f.schedule, u.name) : [];
-    list.append(el('li', {}, avatar(u.name), el('a', { class: 'name', href: '#/users/' + enc(u.name) }, u.name), el('span', { class: 'bytes' }, text), el('label', { class: 'switch' }, input), ...lines));
+    const their = w.users.find((x) => x.name === u.name);
+    const toggle = el('label', { class: 'switch' }, input);
+    list.append(
+      u.faces && their
+        ? userRow('fc', their, w, n(their.done) + ' of ' + n(doable(their)) + ' photos looked at', toggle)
+        : el('li', {}, avatar(u.name), el('a', { class: 'name', href: '#/users/' + enc(u.name) }, u.name), el('span', { class: 'bytes' }, u.faces ? 'Waiting for the server…' : 'Off'), toggle),
+    );
   }
   if (!s.users.length) list.append(el('li', { class: 'muted' }, 'No users yet.'));
-  return s.users.some((u) => u.faces && u.found !== null && u.found < u.total);
+  return going;
 }
 
 /** Building previews for everyone: the batch added up, what is being built, and each user's coverage. */
-function showPreviewsAll(v) {
+function showPreviewsAll(v, w) {
   const paused = v.paused;
-  $('pvText').textContent =
-    (v.left
-      ? n(v.done) + ' built, ' + n(v.left) + ' left' + (v.etaSecs && !paused ? ', about ' + dur(v.etaSecs) + ' to go' : '') + (v.perMinute && !paused ? ' (' + n(v.perMinute) + ' a minute)' : '') + '.'
-      : 'Nothing waiting: 0 left.' + (v.lastAt ? ' The last batch, ' + plural(v.lastDone, 'preview', 'previews') + ', finished ' + ago(v.lastAt) + '.' : '')) +
-    (paused ? ' Paused for every user: the ones being built finish, then it waits.' : '');
+  const going = showWork('pv', w);
   $('pvNow').replaceChildren(
     ...v.building.slice(0, 6).map((f) => el('li', {}, el('b', {}, 'Now'), el('code', { title: f }, f.slice(f.lastIndexOf('/') + 1)))),
-    ...(v.left && !v.building.length && !paused ? [el('li', { class: 'muted' }, 'Waiting for a builder.')] : []),
   );
   const pause = $('pvPause');
-  pause.hidden = !paused && !v.left;
+  pause.hidden = !paused && !v.left && !w.left;
   pause.querySelector('span').textContent = paused ? 'Resume' : 'Pause';
   pause.querySelector('use').setAttribute('href', paused ? '#i-play' : '#i-pause');
   pause.onclick = () => previewsAll(paused ? 'resume' : 'pause');
@@ -1822,19 +1971,9 @@ function showPreviewsAll(v) {
       ok: 'Rebuild all previews',
       action: () => previewsAll('rebuild'),
     });
-  const list = $('pvUsers');
-  list.replaceChildren();
-  $('pvUsersNone').hidden = v.users.length > 0;
-  for (const u of v.users) {
-    const meter = el('div', { class: 'meter' + (u.left && !paused ? ' busy' : '') }, el('div', {}));
-    const text = u.photos == null ? 'Counting…' : n(u.have) + ' / ' + n(u.photos);
-    list.append(
-      el('li', {}, avatar(u.name), el('a', { class: 'name', href: '#/users/' + enc(u.name) }, u.name), el('span', { class: 'bytes' }, text), meter,
-        ...(u.left || u.errors ? [el('p', { class: 'sub' }, [u.left ? n(u.left) + ' left' : '', u.errors ? plural(u.errors, 'preview', 'previews') + " couldn't be built" : ''].filter(Boolean).join(' · '))] : [])),
-    );
-    progress(meter, u.photos ? u.have / u.photos : u.photos === 0 ? 1 : 0);
-  }
-  return !!v.left;
+  $('pvUsersNone').hidden = w.users.length > 0;
+  $('pvUsers').replaceChildren(...w.users.map((u) => userRow('pv', u, w)));
+  return going || !!v.left;
 }
 
 async function previewsAll(action) {
@@ -1925,7 +2064,6 @@ function reprocessModel(p, what) {
 const VIDEO_CODECS = [['h264', 'H.264: plays everywhere'], ['hevc', 'HEVC: about 30% smaller, needs a Mac helper']];
 const VIDEO_HEIGHTS = [['original', 'As the video is'], ['1080', '1080p at most'], ['720', '720p at most'], ['480', '480p at most']];
 const VIDEO_QUALITIES = [['smaller', 'Smaller files'], ['balanced', 'Balanced'], ['better', 'Better pictures']];
-const VIDEO_WHY = { unsupported: "This server can't read this kind of video", unreadable: "The file can't be read", encoder: 'The encoder failed' };
 
 /** A drop-down field for the video settings form. */
 function pick(name, label, choices, value, help) {
@@ -1955,36 +2093,16 @@ function showVideoForm(v) {
   );
 }
 
-/** The state of the queue in a line. */
-function videoText(v) {
-  const left = v.left ? n(v.left) + ' left' + (v.etaSecs && v.state === 'encoding' ? ', about ' + dur(v.etaSecs) + ' to go' : '') + (v.perMinute && v.state === 'encoding' ? ' (' + (v.perMinute < 10 ? v.perMinute.toFixed(1) : n(Math.round(v.perMinute))) + ' a minute)' : '') : '0 left';
-  switch (v.state) {
-    case 'off':
-      return 'Off: videos keep only their originals.';
-    case 'paused':
-      return 'Paused: ' + left + '. The one being made stops and starts again when you resume.';
-    case 'idle':
-      return 'Nothing waiting: 0 left.';
-    case 'waiting':
-      return left + '.';
-    default:
-      return left + '.';
-  }
-}
-
 /** Lighter copies for everyone: how far along, what is being made, who may make them, the failures. */
 function showVideos(v) {
   const s = v.settings;
   const sw = $('vdSwitch');
   if (document.activeElement !== sw) sw.checked = s.enabled;
-  const done = v.have + v.efficient;
   $('vdHelp').textContent = s.enabled
     ? 'A lighter copy of every video, kept beside the original, which is never touched. A Mac running {{PRODUCT}} makes them while idle; without one the server can, slowly.'
     : 'Off. Turn on to make a lighter copy of every video, the ones already here and the new ones.';
-  $('vdCover').textContent = [v.efficient ? n(v.efficient) + ' already efficient' : '', v.failed ? n(v.failed) + ' failed' : '', v.noOriginal ? n(v.noOriginal) + ' whose original is not here yet' : ''].filter(Boolean).join(' · ');
-  $('vdText').textContent = videoText(v);
-  const now = (v.encoding || []).map((e) => el('li', {}, el('b', {}, 'Now'), el('code', { title: e.user }, e.name), el('span', { class: 'muted' }, e.total ? Math.floor((100 * e.done) / e.total) + '%' : '')));
-  $('vdNow').replaceChildren(...now);
+  const w = v.work;
+  const going = showWork('vd', w);
   // what it waits for, and the helper
   const wait = $('vdWait');
   wait.hidden = v.state !== 'waiting';
@@ -1994,6 +2112,7 @@ function showVideos(v) {
       v.waitingFor === 'helper'
         ? 'No Mac has asked for videos yet. Open a native {{PRODUCT}} app on a Mac signed in to this server and turn on the helper in its settings, or let the server make them itself below.'
         : 'Turn on the Mac helper or let the server make them, below.';
+    $('vdHere').onclick = (e) => videosHere(e.currentTarget);
   }
   const pause = $('vdPause');
   pause.hidden = !s.enabled || (!v.paused && !v.left);
@@ -2002,8 +2121,14 @@ function showVideos(v) {
   pause.onclick = () => videoAction(v.paused ? 'resume' : 'pause');
   $('vdApply').hidden = !s.enabled;
   $('vdApply').onclick = () => videoAction('apply');
-  $('vdRetry').hidden = !v.failed;
-  $('vdRetry').onclick = () => videoAction('retry-failed');
+  $('vdAgain').hidden = !s.enabled || !w.actions.includes('restart');
+  $('vdAgain').onclick = () =>
+    ask({
+      title: 'Make every lighter copy again?',
+      text: 'Every lighter copy is made again from its original, and replaces the old one when it is ready. It can take days on a big library. To make only the ones that are missing or were made with other settings, choose Encode existing videos now.',
+      ok: 'Make them all again',
+      action: () => api('POST', 'work/video/restart', {}),
+    }).then(route);
   showVideoForm(v);
   const facts = $('vdFacts');
   const kv = (k, x) => el('div', {}, el('span', {}, k), el('b', {}, x));
@@ -2015,35 +2140,35 @@ function showVideos(v) {
     kv('The server itself', v.serverCanEncode ? 'Makes them when no Mac does' : s.serverFallback ? 'Cannot make ' + (s.codec === 'hevc' ? 'HEVC' : 'this format') + ' (H.264 only)' : 'Does not make them'),
     ...(v.queuedAgain ? [kv('Made again', plural(v.queuedAgain, 'copy', 'copies') + ' (made with other settings)')] : []),
   );
-  // the failures, with the reason each
-  $('vdFailedBox').hidden = !v.failures.length;
-  $('vdFailed').replaceChildren(
-    ...v.failures.map((f) =>
-      el('li', {}, el('b', {}, VIDEO_WHY[f.kind] || 'Failed'), el('code', { title: f.user + ' · ' + f.hash }, f.name || f.hash), el('span', { class: 'muted' }, f.reason + (f.at ? ' · ' + ago(f.at) : ''))),
-    ),
-  );
-  const list = $('vdUsers');
-  list.replaceChildren();
-  $('vdUsersNone').hidden = v.users.length > 0;
-  for (const u of v.users) {
-    const doneU = u.have + u.efficient;
-    const meter = el('div', { class: 'meter' + (u.left && v.state === 'encoding' ? ' busy' : '') }, el('div', {}));
-    const notes = [u.left ? n(u.left) + ' left' : '', u.failed ? n(u.failed) + ' failed' : '', u.noOriginal ? n(u.noOriginal) + ' not uploaded yet' : ''].filter(Boolean).join(' · ');
-    list.append(el('li', {}, avatar(u.name), el('a', { class: 'name', href: '#/users/' + enc(u.name) }, u.name), el('span', { class: 'bytes' }, n(doneU) + ' / ' + n(u.total)), meter, ...(notes ? [el('p', { class: 'sub' }, notes)] : [])));
-    progress(meter, u.total ? doneU / u.total : 1);
-  }
-  return s.enabled && v.state === 'encoding';
+  // (someone without videos has nothing to show)
+  const owners = w.users.filter((u) => u.total > 0);
+  $('vdUsersNone').hidden = owners.length > 0;
+  $('vdUsers').replaceChildren(...owners.map((u) => userRow('vd', u, w)));
+  return s.enabled && going;
 }
 
 async function videoAction(action) {
   try {
     const v = await api('POST', 'video/' + action);
     if (action === 'apply') toast(v.queuedAgain ? plural(v.queuedAgain, 'copy', 'copies') + ' made with other settings will be made again.' : 'Looking for videos to do.', 'info');
-    if (action === 'retry-failed') toast('Trying the failed videos again.', 'info');
   } catch (e) {
     fail(e);
   }
   await route();
+}
+
+/** The server makes the copies itself, those left to a Mac too. */
+async function videosHere(btn) {
+  busy(btn, true);
+  try {
+    await api('POST', 'work/video/here', {});
+    toast('This server makes the copies itself now.', 'info');
+  } catch (x) {
+    fail(x);
+  } finally {
+    busy(btn, false);
+    await route();
+  }
 }
 
 async function toggleVideos(e) {
@@ -2086,60 +2211,25 @@ function jobOf(key, name, done, total, [kind, label], note, busy) {
   return { key, name, done, total, kind, label, note, busy: busy && kind === 'on' };
 }
 
-function previewsJob(v) {
-  const state = v.paused ? ['paused', 'Paused'] : v.left ? ['on', v.rebuilding ? 'Rebuilding' : 'Building'] : ['idle', 'Up to date'];
-  const note = v.left ? (v.paused ? n(v.left) + ' waiting' : v.etaSecs ? 'About ' + dur(v.etaSecs) + ' left' : n(v.left) + ' left') : '';
-  return jobOf('pv', 'Previews', v.have, v.photos, state, note, true);
+/** The photos of a count the bar measures against: those that can be done here, so it is full (and says so) when they are done. The others are counted under it. */
+const doable = (w) => w.doable || w.total;
+
+/** A job as `w`, its kind of work, says it is. */
+function workJob(p, name, w, before) {
+  const s = before ? { kind: before[0], label: before[1] } : workState(p, w);
+  const eta = w.state === 'working' && w.etaSecs ? 'About ' + dur(w.etaSecs) + ' left' : '';
+  const left = w.left ? n(w.left) + ' left' : '';
+  const troubles = w.failed + w.kept;
+  const note = before ? '' : eta || left || (troubles ? n(troubles) + " couldn't be done" : '');
+  const [done, all] = w.again ? [w.again.done, w.again.total] : [w.done, doable(w)];
+  return jobOf(p, name, done, w.counting && !all ? null : all, [s.kind, s.label], note, true);
 }
 
-function videosJob(v) {
-  const state = !v.settings.enabled ? ['off', 'Off'] : v.paused ? ['paused', 'Paused'] : v.state === 'encoding' ? ['on', 'Encoding'] : v.state === 'waiting' ? ['wait', 'Waiting'] : ['idle', 'Up to date'];
-  return jobOf('vd', 'Videos', v.have + v.efficient, v.total, state, v.left && v.settings.enabled ? n(v.left) + ' left' : '', true);
-}
-
-/** Search, words, sensitive content and people share one schedule shape; `on` is whether anyone gets it. */
-function indexJob(p, name, f, on, done, total) {
-  const c = f.schedule;
-  const ls = on && f.installed && !c.paused && c.left && c.runsNow ? liveState(p, c) : null;
-  const state = f.download.running
-    ? ['on', 'Downloading']
-    : !f.installed
-      ? ['off', 'Needs model']
-      : !on
-        ? ['off', 'Off']
-        : c.paused
-          ? ['paused', 'Paused']
-          : !c.left
-            ? ['idle', 'Up to date']
-            : !c.runsNow
-              ? ['paused', 'Outside its hours']
-              : ls && ls.kind === 'on'
-                ? ['on', 'Working']
-                : ls && ls.kind === 'stuck'
-                  ? ['stuck', 'May be stuck']
-                  : ['wait', 'Waiting'];
-  const note = !on || !c.left ? '' : c.paused ? n(c.left) + ' waiting' : c.perMinute && c.ready ? etaOf(c.ready, c.perMinute) : n(c.left) + ' left';
-  return jobOf(p, name, done, total, state, note, true);
-}
-
-function featureJob(p, name, s) {
-  const F = FEATURES[p];
-  const f = F.pick(s);
-  let done = 0;
-  let total = 0;
-  for (const u of s.users) {
-    const x = u[F.users];
-    if (x === null || x === undefined) continue;
-    done += x;
-    total += u.total;
-  }
-  return indexJob(p, name, f, f.active, done, total);
-}
-
-function peopleJob(s) {
-  const who = s.users.filter((u) => u.faces && u.found !== null);
-  const total = who.reduce((a, u) => a + u.total, 0);
-  return indexJob('fc', 'People', s.faces, s.users.some((u) => u.faces), who.reduce((a, u) => a + u.found, 0), total);
+/** Search, words, sensitive content and people need a model first. */
+function modelJob(p, name, s) {
+  const f = p === 'fc' ? s.faces : FEATURES[p].pick(s);
+  const before = f.download.running ? ['on', 'Downloading'] : f.installed ? null : ['off', 'Needs model'];
+  return workJob(p, name, s.work[PART_KEY[p]], before);
 }
 
 const pctOf = (j) => (j.total ? Math.min(100, Math.floor((100 * j.done) / j.total)) : null);
@@ -2170,26 +2260,28 @@ function showJobs(jobs) {
     const meter = el('div', { class: 'meter large' + (j.busy ? ' busy' : '') }, el('div', {}));
     progress(meter, j.total ? j.done / j.total : 0);
     $(j.key + 'Fig').replaceChildren(
-      el('div', { class: 'fig-row' }, el('b', { class: 'fig-pct' }, pct === null ? '–' : pct + '%'), el('span', { class: 'fig-count' }, j.total == null ? 'Counting…' : n(j.done) + ' of ' + n(j.total) + (j.key === 'vd' ? ' videos' : ' photos')), chip(j)),
+      el('div', { class: 'fig-row' }, el('b', { class: 'fig-pct' }, pct === null ? '–' : pct + '%'), el('span', { class: 'fig-count' }, j.total == null ? 'Counting…' : n(j.done) + ' of ' + things(j.key, j.total)), chip(j)),
       meter,
     );
   }
 }
 
 function showSearch([s, video]) {
-  const again = [showPreviewsAll(s.previews), showVideos(video), showFeature('sr', s), showFeature('tx', s), showFeature('sn', s), showPeople(s)].some(Boolean);
+  const again = [showPreviewsAll(s.previews, s.work.previews), showVideos(video), showFeature('sr', s), showFeature('tx', s), showFeature('sn', s), showPeople(s)].some(Boolean);
   showJobs([
-    previewsJob(s.previews),
-    videosJob(video),
-    featureJob('sr', 'Descriptions', s),
-    featureJob('tx', 'Words', s),
-    featureJob('sn', 'Sensitive', s),
-    peopleJob(s),
+    workJob('pv', 'Previews', s.work.previews),
+    workJob('vd', 'Videos', video.work),
+    modelJob('sr', 'Descriptions', s),
+    modelJob('tx', 'Words', s),
+    modelJob('sn', 'Sensitive', s),
+    modelJob('fc', 'People', s),
   ]);
   const models = showModels(s);
   clearTimeout(timer);
   // (downloads and describing run on the server: watch them; so does the countdown to a model leaving memory, less often)
   if (again || models) timer = setTimeout(route, again ? 2000 : models);
+  // (what waits goes on by itself: a photo tried again, an original that arrives)
+  else timer = setTimeout(route, 20000);
 }
 
 /** Turn a feature on or off; turning it on without its models asks first, then downloads them. */
@@ -2232,7 +2324,7 @@ async function downloadFaces(btn) {
     const s = await api('GET', 'search');
     const f = s.faces;
     const ok = await ask({
-      title: 'Download the face models?',
+      title: 'Download the models for finding people?',
       text:
         'Finding people uses two small AI models: YuNet finds faces and SFace tells them apart. They are not part of {{PRODUCT}}. Together they are a ' +
         bytes(f.sizeBytes) + ' download onto this server, under ' + f.licenses.map((l) => 'the ' + l.name + ' (' + l.url + ')').join(' and ') +
@@ -2240,7 +2332,7 @@ async function downloadFaces(btn) {
       ok: 'Download',
       action: () => api('POST', 'search/faces/download', { acknowledged: true }),
     });
-    if (ok) toast('Downloading the face models. You can leave this page: it keeps going.', 'info');
+    if (ok) toast('Downloading the models for finding people. You can leave this page: it keeps going.', 'info');
   } catch (x) {
     fail(x);
   } finally {
@@ -2275,11 +2367,11 @@ async function togglePeople(u, input) {
   }
 }
 
-/** The server does a part itself again for a user whose devices were doing it. */
+/** The server does a kind of work itself again for a user whose devices were doing it. */
 async function continueHere(btn, p, user) {
   busy(btn, true);
   try {
-    await api('POST', 'users/' + enc(user) + '/search/' + PART_KEY[p] + '/here');
+    await api('POST', 'work/' + WORK[p].key + '/here', { user });
     toast('This server will do the rest for ' + user + '.', 'info');
   } catch (x) {
     fail(x);

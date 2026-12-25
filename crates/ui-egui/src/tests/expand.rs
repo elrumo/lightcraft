@@ -61,15 +61,23 @@ fn settings(h: &Headless) -> lightcraft_develop::DevelopSettings {
     (*h.app.session.develop_of(id).unwrap()).clone()
 }
 
-/// Run frames until the background Generate has stored its fill (or failed).
-fn finish_generate(h: &mut Headless) {
+/// Click Generate and let it finish. What the app said then: watched for from the click on, as a slow machine takes more
+/// frames to draw the photo anew than the message stays.
+fn generate(h: &mut Headless) -> String {
+    h.app.ui.toast = None;
+    let r = h.request("ui.clickWidget", json!({"id": "button:cropGenerate"}), T);
+    assert_eq!(r["ok"], true, "{r}");
     let t = Instant::now();
-    while h.app.session.expand_running().is_some() {
+    let said = loop {
+        if let Some((text, _, _)) = &h.app.ui.toast {
+            break text.clone();
+        }
         assert!(t.elapsed() < Duration::from_secs(120), "Generate never finished");
         h.step();
         std::thread::sleep(Duration::from_millis(5));
-    }
+    };
     h.settle(SETTLE);
+    said
 }
 
 #[test]
@@ -121,12 +129,11 @@ fn desktop_expand_drags_past_the_photo_and_generate_fills_it() {
     click(&mut h, "button:expandModel-classic");
     assert_eq!(h.app.ui.expand_model, "classic");
     assert_eq!(h.app.session.expand.preferred, Some(ExpandModel::Classic), "the session has the choice too (agents, Settings)");
-    click(&mut h, "button:cropGenerate");
-    finish_generate(&mut h);
+    let said = generate(&mut h);
     let d = settings(&h);
     assert_eq!(d.expand_fill.as_ref().map(|f| f.model.as_str()), Some("classic"), "status {}", h.app.ui.status);
     assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
-    assert!(h.app.ui.toast.as_ref().is_some_and(|(t, _, _)| t.contains("Classic")), "{:?}", h.app.ui.toast);
+    assert!(said.contains("Classic"), "{said:?}");
     // turning Expand off takes the crop back inside the photo
     click(&mut h, "check:cropExpand");
     let d = settings(&h);
@@ -159,8 +166,7 @@ fn phone_expand_tile_generate_and_fill_with() {
     click(&mut h, "button:cropAspect-1x1");
     let d = settings(&h);
     assert!(d.crop.geometry.rect.y0 < 0.0 && d.crop.geometry.rect.y1 > 1.0, "{:?}", d.crop.geometry);
-    click(&mut h, "button:cropGenerate");
-    finish_generate(&mut h);
+    generate(&mut h);
     assert_eq!(settings(&h).expand_fill.map(|f| f.model), Some("classic".to_string()));
     // ✕ undoes everything the screen did, the fill too
     click(&mut h, "icon:cropCancel");

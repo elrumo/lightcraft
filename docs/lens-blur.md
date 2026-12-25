@@ -2,7 +2,8 @@
 
 **Lens Blur** (Edit ▸ Lens Blur; on a phone, the Lens Blur group) blurs what is nearer or farther than
 the subject, as a wide aperture would. It works from the photo's **depth**: how far each part of it is
-from the camera. The same depth drives the **Depth Range** mask (Masking ▸ Range ▸ Depth).
+from the camera. The same depth drives the **Depth Range** mask (Masking ▸ Range ▸ Depth) and
+mask parts that follow depth ([depth-masks.md](depth-masks.md)).
 
 ## Where the depth comes from
 

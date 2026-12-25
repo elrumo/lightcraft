@@ -593,7 +593,7 @@ fn radial_body_drag_moves_rotated_components_and_undoes_once() {
         {"kind": "drag", "x": 0.61, "y": 0.66}, {"kind": "up", "x": 0.61, "y": 0.66}]),
     );
     let after = develop(&h);
-    let MaskShape::Radial { center, rx, ry, angle, feather, invert } = &after.masks[0].components[1].shape else { panic!("radial") };
+    let MaskShape::Radial { center, rx, ry, angle, feather, invert, .. } = &after.masks[0].components[1].shape else { panic!("radial") };
     assert!((center.x - 0.55).abs() < 0.005 && (center.y - 0.6).abs() < 0.005, "{center:?}");
     let MaskShape::Radial { rx: old_rx, ry: old_ry, angle: old_angle, feather: old_feather, invert: old_invert, .. } =
         &before.masks[0].components[1].shape
@@ -3638,6 +3638,8 @@ fn assert_hidden_brush_stays_untinted_in_all_masks(h: &mut Headless) {
 #[test]
 fn effect_dropdown_applies_saves_and_shows_the_matching_effect() {
     let mut h = detail("panel.masking");
+    // (a radial's own sliders push the dropdown below an 800 pt window, and a click doesn't scroll the panel)
+    assert_eq!(h.request("ui.resize", json!({"width": 1200, "height": 1200}), T)["ok"], true);
     exec(&mut h, "mask.add", json!({"kind": "radial"}));
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 0.7, "shadows": 25, "amount": 80}}));
     h.step();
@@ -3709,7 +3711,7 @@ fn the_sky_button_shows_the_legacy_notice_long_enough_to_read() {
 fn sam_sky_component_rows_read_sky_like_legacy_ones() {
     use crate::panels::masking::component_label;
     use lightcraft_develop::{MaskComponent, MaskOp};
-    let comp = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let comp = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None };
     let prompt = |text: &str| MaskShape::Prompt { text: text.into(), seg: None, detail: vec![], edge: 0.0 };
     assert_eq!(component_label(&comp(MaskShape::Sky)), "Sky");
     assert_eq!(component_label(&comp(prompt("sky"))), "Sky");
@@ -3945,7 +3947,7 @@ fn a_mask_hidden_with_o_stays_hidden_after_o_shows_another() {
 fn the_all_masks_overlay_waits_for_an_ai_selection() {
     use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
     use lightcraft_geom::Point;
-    let component = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let component = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None };
     let linear = component(MaskShape::Linear { start: Point::new(0.5, 0.2), end: Point::new(0.5, 0.7) });
     let mut d = lightcraft_develop::DevelopSettings::default();
     d.masks.push(Mask { id: 1, components: vec![linear], visible: true, ..Default::default() });
@@ -4331,6 +4333,7 @@ fn a_sam_subject_reads_subject_and_inverted_background() {
         op: MaskOp::Add,
         invert,
         shape: MaskShape::Prompt { text: lightcraft_engine::segment::SUBJECT_PROMPT.into(), seg: None, detail: vec![], edge: 0.0 },
+        depth: None,
     };
     assert_eq!(crate::panels::masking::component_label(&c(false)), "Subject");
     assert_eq!(crate::panels::masking::component_label(&c(true)), "Background");

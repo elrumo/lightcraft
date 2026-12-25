@@ -219,14 +219,11 @@ debug = "line-tables-only"
 [profile.test]
 opt-level = 1
 
-# Keep CPU denoise and engine crates at opt-level = 1 so denoise cache tests stay within their 30s timeout.
+# Keep the CPU denoise crates at opt-level = 1 so denoise cache tests stay within their 30s timeout.
 [profile.dev.package.lightcraft-denoise]
 opt-level = 1
 
 [profile.dev.package.lightcraft-denoise-core]
-opt-level = 1
-
-[profile.dev.package.lightcraft-engine]
 opt-level = 1
 
 # Keep core image/tile pipeline crates at opt-level = 1 so UI tile-rendering tests stay fast.
@@ -291,6 +288,12 @@ opt-level = 1
 
 [profile.dev.package.lightcraft-mcp]
 opt-level = 1
+
+# The engine is mostly command code, and the crates that do the pixel work keep opt-level 1. Unoptimised, its tests
+# build after an edit in about 19 CPU seconds instead of 325, and the suite runs no slower (measured 2026-12-22).
+# The one render it slows is the CPU HDR loupe (`hdr_view.rs` packs its pixels): 3.5 times as long, debug builds only.
+[profile.dev.package.lightcraft-engine]
+opt-level = 0
 
 [profile.release]
 debug = "line-tables-only"

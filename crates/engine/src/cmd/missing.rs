@@ -237,64 +237,6 @@ pub(crate) fn hash_reader(mut r: impl std::io::Read) -> Option<String> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A scratch folder that goes away with the test, however it ends.
-    struct Scratch(std::path::PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn a_file_hash_is_the_import_hash_and_a_missing_file_has_none() {
-        let dir = Scratch(std::env::temp_dir().join(format!("lc-file-hash-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&dir.0);
-        std::fs::create_dir_all(&dir.0).unwrap();
-        let f = dir.0.join("a.bin");
-        std::fs::write(&f, b"pixels").unwrap();
-        // a photo hashed before HB-532 or after: either hash finds its file
-        let h = file_hash(f.to_str().unwrap()).unwrap();
-        assert!(h.is(&lightcraft_preview::hash_bytes(b"pixels").to_string()));
-        assert!(h.is(&lightcraft_preview::content_hash(b"pixels").to_string()));
-        assert!(!h.is(&lightcraft_preview::content_hash(b"other").to_string()));
-        assert!(file_hash(dir.0.join("nope").to_str().unwrap()).is_none());
-        assert!(file_hash(dir.0.to_str().unwrap()).is_none(), "a folder has no content hash");
-        #[cfg(unix)]
-        assert!(file_hash("/dev/zero").is_none(), "a device never ends");
-    }
-
-    /// Issue #5329: a camera's file counter wraps, so an old photo with no size or hash on record and a
-    /// newer one with both can share a file name. The newer photo's file is found by its content; the
-    /// old photo, earlier in the catalog, must not take that file by its name alone first.
-    #[test]
-    fn a_content_match_takes_its_file_before_a_name_only_match() {
-        let dir = Scratch(std::env::temp_dir().join(format!("lc-find-verified-first-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&dir.0);
-        std::fs::create_dir_all(dir.0.join("moved")).unwrap();
-        let bytes = b"the newer photo's pixels";
-        std::fs::write(dir.0.join("moved").join("DSC09354.png"), bytes).unwrap();
-        let at = |sub: &str| dir.0.join(sub).join("DSC09354.png").to_string_lossy().into_owned();
-        let old = FindCandidate { id: PhotoId(1), path: at("2025"), size: 0, hash: None, captured: None };
-        let new = FindCandidate {
-            id: PhotoId(2),
-            path: at("2026"),
-            size: bytes.len() as u64,
-            hash: Some(lightcraft_preview::hash_bytes(bytes).to_string()),
-            captured: None,
-        };
-        let plan =
-            plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![old, new] }, dir.0.join("moved").to_str().unwrap()).unwrap();
-        let found: Vec<(PhotoId, bool)> = plan.found.iter().map(|f| (f.id, f.verified)).collect();
-        assert_eq!(found, vec![(PhotoId(2), true)], "{plan:?}");
-        assert_eq!(plan.missing, 1, "the old photo stays missing: {plan:?}");
-    }
-}
-
 /// An in-scope photo ([`checked_path`]) as Find Missing Photos sees it: its file, the size and
 /// content hash the library knows (0 / `None` = unknown).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1290,5 +1232,63 @@ mod drive_tests {
         let t = file_capture_time(&path.to_string_lossy());
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(t.as_deref().and_then(capture_key).as_deref(), Some("20210607080910"), "{t:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch folder that goes away with the test, however it ends.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_file_hash_is_the_import_hash_and_a_missing_file_has_none() {
+        let dir = Scratch(std::env::temp_dir().join(format!("lc-file-hash-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let f = dir.0.join("a.bin");
+        std::fs::write(&f, b"pixels").unwrap();
+        // a photo hashed before HB-532 or after: either hash finds its file
+        let h = file_hash(f.to_str().unwrap()).unwrap();
+        assert!(h.is(&lightcraft_preview::hash_bytes(b"pixels").to_string()));
+        assert!(h.is(&lightcraft_preview::content_hash(b"pixels").to_string()));
+        assert!(!h.is(&lightcraft_preview::content_hash(b"other").to_string()));
+        assert!(file_hash(dir.0.join("nope").to_str().unwrap()).is_none());
+        assert!(file_hash(dir.0.to_str().unwrap()).is_none(), "a folder has no content hash");
+        #[cfg(unix)]
+        assert!(file_hash("/dev/zero").is_none(), "a device never ends");
+    }
+
+    /// Issue #5329: a camera's file counter wraps, so an old photo with no size or hash on record and a
+    /// newer one with both can share a file name. The newer photo's file is found by its content; the
+    /// old photo, earlier in the catalog, must not take that file by its name alone first.
+    #[test]
+    fn a_content_match_takes_its_file_before_a_name_only_match() {
+        let dir = Scratch(std::env::temp_dir().join(format!("lc-find-verified-first-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(dir.0.join("moved")).unwrap();
+        let bytes = b"the newer photo's pixels";
+        std::fs::write(dir.0.join("moved").join("DSC09354.png"), bytes).unwrap();
+        let at = |sub: &str| dir.0.join(sub).join("DSC09354.png").to_string_lossy().into_owned();
+        let old = FindCandidate { id: PhotoId(1), path: at("2025"), size: 0, hash: None, captured: None };
+        let new = FindCandidate {
+            id: PhotoId(2),
+            path: at("2026"),
+            size: bytes.len() as u64,
+            hash: Some(lightcraft_preview::hash_bytes(bytes).to_string()),
+            captured: None,
+        };
+        let plan =
+            plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![old, new] }, dir.0.join("moved").to_str().unwrap()).unwrap();
+        let found: Vec<(PhotoId, bool)> = plan.found.iter().map(|f| (f.id, f.verified)).collect();
+        assert_eq!(found, vec![(PhotoId(2), true)], "{plan:?}");
+        assert_eq!(plan.missing, 1, "the old photo stays missing: {plan:?}");
     }
 }

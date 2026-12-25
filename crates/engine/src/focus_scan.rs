@@ -153,6 +153,13 @@ pub(crate) struct FocusScan {
     pace: Pace,
 }
 
+impl FocusScan {
+    /// The next pump looks for photos to read again, as at the library's opening (the work was paused and is resumed).
+    pub fn start_again(&mut self) {
+        self.auto_checked = false;
+    }
+}
+
 impl Default for FocusScan {
     fn default() -> Self {
         FocusScan {
@@ -241,6 +248,7 @@ fn start(s: &mut Session, list: Vec<(PhotoId, String)>, pace: Pace) -> std::resu
         .map_err(|e| format!("could not start reading focus points: {e}"))?;
     let guard = s.activity.start("focus", "Reading focus points", Cancel::Flag(cancel.clone()));
     guard.progress(0, total);
+    guard.set_work(crate::work::FOCUS);
     let now = Instant::now();
     s.focus_scan.job = Some(Job {
         identity: Arc::clone(&s.library_identity),
@@ -371,6 +379,15 @@ pub(crate) fn pump(s: &mut Session, p: &Value) -> Result<Value> {
     follow_library(s);
     let pace = Pace::parse(p.get("pace").and_then(Value::as_str));
     s.focus_scan.pace = pace;
+    if s.work_held(crate::work::FOCUS) {
+        // (paused or stopped by the person: what has been read is kept, the rest is read once it is resumed)
+        if s.focus_scan.job.is_some() {
+            step(s, Pace::Pause);
+            commit(s);
+            s.focus_scan.job = None;
+        }
+        return Ok(status(s));
+    }
     if !step(s, pace) && !s.focus_scan.auto_checked {
         // once per library opening: start by itself when photos are left to look at (a few KB each)
         s.focus_scan.auto_checked = true;
@@ -406,6 +423,8 @@ pub(crate) fn read_points(s: &mut Session, p: &Value) -> Result<Value> {
     if queued == 0 {
         return Ok(json!({"queued": 0, "running": false}));
     }
+    // (asking for it is asking for it to run)
+    s.work_asked_for(crate::work::FOCUS);
     let wait = p.get("wait").and_then(Value::as_bool) == Some(true);
     start(s, list, if wait { Pace::Normal } else { s.focus_scan.pace }).map_err(|e| crate::cmd::bad(C, e))?;
     // a run asked for counts as this library opening's automatic one

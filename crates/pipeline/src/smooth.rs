@@ -405,6 +405,7 @@ mod tests {
             op: MaskOp::Add,
             invert: false,
             shape: MaskShape::Linear { start: Point::new(1.01, 0.5), end: Point::new(1.02, 0.5) },
+            depth: None,
         });
         m.adjust = adjust;
         s.masks.push(m);

@@ -76,6 +76,7 @@ impl Fixture {
                     op: MaskOp::Add,
                     invert: false,
                     shape: MaskShape::Prompt { text: "sky".into(), seg: Some(SegMask::from_logits(1, &[8.0])), detail: vec![], edge: 0.0 },
+                    depth: None
                 };
                 selections
             ],
