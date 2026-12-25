@@ -41,8 +41,24 @@ is half a reference pixel), on two periodic tiles (tori) of 640 and 567 referenc
 alternate between them. The tiles are stored as summed-area tables, so each output pixel takes the
 **exact mean of the emulsion under its footprint** (16 table reads): a fit-to-window preview shows
 the export's grain box-downscaled to its size, and an export larger than 6000 px (a 45 MP camera)
-still shows crystals rather than enlarged pixels. The tori share no small factor: the two patterns
-only line up again after 362,880 reference pixels, so the grain has no visible period.
+still shows crystals rather than enlarged pixels.
+
+**Patches.** The tori are not laid edge to edge. Each is cut into square patches (320 and 272
+reference pixels, `PATCHES`), and every patch shows a random part of its torus, mirrored or not along
+each axis (`Patch`, hashed from the grain's seed, the photo's salt and the patch's place). Neighbours
+fade into each other over 48 reference pixels with weights whose squares sum to 1, so the grain is as
+strong in a seam as elsewhere. A pixel is one patch of each torus, or two or four in a seam: 1.6
+patches on average, so about 26 table reads. Within a patch the rule above is exact; in a seam a downscaled pixel mixes the
+weights of its own centre, which moves about 3 % of the grain (4 % at 1/8 size).
+
+Until 2026-12-25 the tiles were laid edge to edge. The two patterns together only line up again after
+362,880 reference pixels, but each on its own came back every 640 or 567, nine or ten times along the
+photo, and both the eye and an autocorrelation (0.44 to 0.48 at those lags on a phone photo's export)
+found them on an even surface. The largest autocorrelation past the crystals' own width is now that of
+chance (`crystal::tests::nothing_recurs_at_the_tori_sides`). The strength, the width and the tone curve
+of the grain did not change, so this is a fix of V8's grain in place and not a new process version.
+Two photos with the same grain settings now also have different grain: the arrangement mixes in the
+photo's salt (`SourceInfo::film_salt`, as the film marks' does).
 
 In a rotated frame (a straightened or rotated crop) the footprint is approximated: each pixel takes
 the mean over an axis-aligned square of its size centred on it, not over the rotated pixel (summed
@@ -52,8 +68,16 @@ box-downscaled export holds for unrotated frames in any orientation.
 Measured on the comparison renders (four photos, six regions each, 1500 px preview against the
 6000 px export box-downscaled to 1500 px): preview / export grain strength **1.00–1.04** at the
 default, finest and coarsest settings. `crystal::tests::small_render_is_the_downscaled_reference`
-checks it exactly at 1/2, 1/4 and 1/8 size; `tests_grain::small_render_matches_the_downscaled_large_render`
+checks it at 1/2, 1/4 and 1/8 size, exactly inside the patches; `tests_grain::small_render_matches_the_downscaled_large_render`
 through the whole pipeline.
+
+## The realistic style
+
+`grain.style` `realistic` asks for a heavier simulation: crystals exposed one by one by the light of the
+photo itself. A native (non-Rust) frontend's own renderer draws it. This renderer draws the style as
+the crystal grain above, on every process version: the same Amount, Size and Roughness give the same
+strength and width at mid grey in both, so a photo exported here keeps its look and loses only the
+grain's own character. There is no control for it in the egui app.
 
 ## Mapping and calibration
 
@@ -135,7 +159,7 @@ curtain; #1060: −9.3). Fine detail under the grain is kept (detail gain
   | #1060 (particles) | 3.3 | 3.0–3.1 | 35.6–36.0 |
   | this model | 3.2–3.3 | 3.4–3.5 | 5.9–6.0 |
 
-- **Per pixel:** two box sums, on the CPU and on the GPU. The tables (12 MB) stay on the GPU
+- **Per pixel:** a box sum for each patch over the pixel (3.2 on average, two without a seam), on the CPU and on the GPU. The tables (12 MB) stay on the GPU
   between renders, for the last tile used (`Gpu::grain_tables`), and are copied after the finish
   kernel's other tables in its `aux` buffer on the GPU: an Amount drag uploads nothing. On the
   Radeon 740M an Amount drag frame (2.5 MP) went from 16.9 to 11–15 ms (no grain: 8 ms).

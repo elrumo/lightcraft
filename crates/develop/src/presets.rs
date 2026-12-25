@@ -721,7 +721,7 @@ mod tests {
     #[test]
     fn grain_style_wire_names_and_copies() {
         use crate::GrainStyle::*;
-        for (id, style) in [("film", Film), ("digital", Digital), ("color", Color)] {
+        for (id, style) in [("film", Film), ("digital", Digital), ("color", Color), ("realistic", Realistic)] {
             let s: DevelopSettings = serde_json::from_value(json!({"grain": {"style": id}})).unwrap();
             assert_eq!(s.grain.style, style);
             assert_eq!(serde_json::to_value(s.grain.style).unwrap(), json!(id));

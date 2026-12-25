@@ -21,8 +21,8 @@
 //! area tables (a rotated frame's pixel: of an axis-aligned square of its size), so a preview
 //! shows exactly the export's grain box-downscaled to its size, and an
 //! export larger than 6000 px still has crystals rather than enlarged pixels. The layers are
-//! split between two tori of different sizes ([`TORI`]); their pattern only repeats as a whole
-//! after tens of thousands of pixels.
+//! split between two tori of different sizes ([`TORI`]), and each torus is laid down in patches
+//! taken from random places of it ([`PATCHES`]), so the grain has no period.
 //!
 //! **Cost.** Drawing the tiles takes a few milliseconds and is cached per setting
 //! ([`CrystalGrain::new`]); a pixel then costs two box sums (16 table reads), on the CPU and in the
@@ -42,8 +42,15 @@ pub const PITCH: f64 = 0.5;
 /// Tile pixels per long edge of the frame.
 pub const TILE_PER_LONG: f64 = REF_LONG / PITCH;
 /// Sides of the two tori (tile pixels: 640 and 567 reference pixels). Layers alternate between
-/// them; the sizes share no small factor, so the sum repeats only after 362,880 reference pixels.
+/// them.
 pub const TORI: [usize; 2] = [1280, 1134];
+/// Sides of the patches each torus is laid down in (tile pixels, smaller than the torus). Every
+/// patch shows its own part of the torus, from a random place and mirrored at random
+/// ([`Patch`]), so nothing in the grain recurs at a fixed distance: laid edge to edge, each torus
+/// drew its period across the photo.
+pub const PATCHES: [f32; 2] = [640.0, 544.0];
+/// Width of the band in which neighbouring patches fade into each other (tile pixels).
+pub const PATCH_FADE: f32 = 96.0;
 /// Fraction of each layer covered by its crystals.
 pub const FILLING: f64 = 0.5;
 /// Rows per band when drawing a tile (each band is drawn in parallel).
@@ -52,6 +59,8 @@ const BAND: usize = 64;
 const MID_GREY: f32 = 128.0 / 255.0;
 /// A footprint this large (tile pixels: a render 24 px long or less) gets no grain.
 const MAX_FOOTPRINT: f32 = 500.0;
+/// What tells [`CrystalGrain::of_photo`]'s hash from the others.
+const PLACE: u32 = 0x9a1c;
 /// Settings whose tiles are kept (a preview and an export, a few thumbnails).
 const CACHE: usize = 4;
 
@@ -689,12 +698,63 @@ impl CrystalTile {
     }
 
     /// Mean grain over the square of side `w` centred on (`x`, `y`) (tile pixels): unit variance
-    /// at `w` = 2 (a 6000 px render).
+    /// at `w` = 2 (a 6000 px render). `place` arranges the patches ([`CrystalGrain::place`]).
     #[inline]
-    pub fn field(&self, x: f32, y: f32, w: f32) -> f32 {
-        let (x0, y0) = (x - 0.5 * w, y - 0.5 * w);
-        (self.box_sum(0, x0, y0, w) + self.box_sum(1, x0, y0, w)) / (w * w)
+    pub fn field(&self, x: f32, y: f32, w: f32, place: u32) -> f32 {
+        let mut sum = 0.0;
+        for (which, &side) in PATCHES.iter().enumerate() {
+            for (j, wy) in patches_at(y, side) {
+                for (i, wx) in patches_at(x, side) {
+                    if wx * wy > 0.0 {
+                        let p = Patch::new(place, which, i, j);
+                        let (px, py) = (p.at[0] + p.dir[0] * (x - i as f32 * side), p.at[1] + p.dir[1] * (y - j as f32 * side));
+                        sum += wx * wy * self.box_sum(which, px - 0.5 * w, py - 0.5 * w, w);
+                    }
+                }
+            }
+        }
+        sum / (w * w)
     }
+}
+
+/// A patch of a torus: the torus position its corner shows, and the direction (`±1`: mirrored or
+/// not) the torus runs in along each axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Patch {
+    at: [f32; 2],
+    dir: [f32; 2],
+}
+
+impl Patch {
+    /// Patch (`i`, `j`) of torus `which` in the arrangement `place`.
+    #[inline]
+    fn new(place: u32, which: usize, i: i32, j: i32) -> Patch {
+        let t = TORI.get(which).copied().unwrap_or(1) as u32;
+        let h = hash(place, which as u32, i as u32, j as u32);
+        // (15 bits an axis for the place, one for the mirror)
+        let at = |bits: u32| (((bits & 0x7fff) * t) >> 15) as f32;
+        let dir = |bit: u32| if h & bit == 0 { 1.0 } else { -1.0 };
+        Patch { at: [at(h), at(h >> 15)], dir: [dir(1 << 30), dir(1 << 31)] }
+    }
+}
+
+/// The weight along one axis of a patch at `d` tile pixels inside its side (outside it: `d < 0`).
+/// The squares of two neighbours' weights sum to 1: the grain is as strong in the band as elsewhere.
+#[inline]
+fn patch_weight(d: f32) -> f32 {
+    let t = (0.5 + d / PATCH_FADE).clamp(0.0, 1.0);
+    if t >= 1.0 { 1.0 } else { t / (t * t + (1.0 - t) * (1.0 - t)).sqrt() }
+}
+
+/// The patches (of side `side`) at `x` along one axis, with their weights: the one `x` lies in and
+/// the nearest beside it (weight 0 away from their edge).
+#[inline]
+fn patches_at(x: f32, side: f32) -> [(i32, f32); 2] {
+    let c = (x / side).floor();
+    let f = x - c * side;
+    let (d, next) = if f < 0.5 * side { (f, -1) } else { (side - f, 1) };
+    let i = c as i32;
+    [(i, patch_weight(d)), (i.saturating_add(next), patch_weight(-d))]
 }
 
 /// The table `sat` (side `t + 1`) bilinearly interpolated at (`x`, `y`) in `0..=t`.
@@ -729,71 +789,118 @@ fn integral(sat: &[f32], t: usize, x: f32, y: f32) -> f32 {
 }
 
 /// The integral of torus `sat` (side `t`) over `[0, i) × [0, across)` (`along_x`) or
-/// `[0, across) × [0, i)`, for `i` in `0..=t`: the table cut along a line, with the periodic part
-/// of `across` folded in (`across` in `0..2t`).
-fn line(sat: &[f32], t: usize, along_x: bool, across: f32, out: &mut Vec<f64>) {
-    let (tf, n) = (t as f32, t + 1);
+/// `[0, across) × [0, i)`, for `i` from `from` on (any number of periods away): the table cut along
+/// a line, with the periodic part of `across` folded in (`across` in `0..2t`).
+fn line(sat: &[f32], t: usize, along_x: bool, across: f32, from: i64, out: &mut [f64]) {
+    let (tf, n, period) = (t as f32, t + 1, t.max(1) as i64);
     let wrap = across >= tf;
     let a = (if wrap { across - tf } else { across }).clamp(0.0, tf);
     let j = (a as usize).min(t.saturating_sub(1));
     let f = (a - j as f32) as f64;
-    out.clear();
-    out.resize(n, 0.0);
     // entry `i` of table line `k` (a row when cutting along x, a column when along y)
     let at = |k: usize, i: usize| if along_x { sat.get(k * n + i) } else { sat.get(i * n + k) }.copied().unwrap_or(0.0) as f64;
-    for (i, o) in out.iter_mut().enumerate() {
+    let cut = |i: usize| {
         let (p, q) = (at(j, i), at(j + 1, i));
-        *o = p + (q - p) * f + if wrap { at(t, i) } else { 0.0 };
+        p + (q - p) * f + if wrap { at(t, i) } else { 0.0 }
+    };
+    let end = cut(t);
+    let (mut i, mut whole) = (from.rem_euclid(period) as usize, from.div_euclid(period) as f64 * end);
+    let mut rest = out;
+    while !rest.is_empty() {
+        let (run, after) = rest.split_at_mut((t - i.min(t)).clamp(1, rest.len()));
+        for (k, o) in run.iter_mut().enumerate() {
+            *o = cut(i + k) + whole;
+        }
+        (rest, i, whole) = (after, 0, whole + end);
     }
 }
 
-/// [`line`] interpolated at `x ≥ 0` (any number of periods along).
+/// [`line`] interpolated at `x`, from the line's first entry.
 #[inline]
-fn along(line: &[f64], t: usize, inv_t: f64, x: f64) -> f64 {
-    let tf = t as f64;
-    let q = (x * inv_t).floor().max(0.0);
-    let r = (x - q * tf).clamp(0.0, tf);
-    let i = (r as usize).min(t.saturating_sub(1));
-    let f = r - i as f64;
-    let (Some(&a), Some(&b), Some(&end)) = (line.get(i), line.get(i + 1), line.get(t)) else { return 0.0 };
-    a + (b - a) * f + q * end
+fn along(line: &[f64], x: f64) -> f64 {
+    let i = x.max(0.0) as usize;
+    let (Some(&a), Some(&b)) = (line.get(i), line.get(i + 1)) else { return 0.0 };
+    a + (b - a) * (x - i as f64)
+}
+
+/// A line of output pixels side by side, each a square of side `w` (tile pixels): the first
+/// centred on (`x`, `y`), the next `step` (`±w`) along x (`along_x`) or y.
+#[derive(Clone, Copy, Debug)]
+pub struct PixelRow {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub step: f32,
+    pub along_x: bool,
+}
+
+/// The two table lines a row's patch is read from (kept between patches for their allocation).
+#[derive(Default)]
+struct Cuts {
+    near: Vec<f64>,
+    far: Vec<f64>,
 }
 
 impl CrystalTile {
-    /// The grain of a line of `out.len()` output pixels side by side, each a square of side `w`
-    /// (tile pixels), the first centred on (`x`, `y`), the next `step` (`±w`) along x (`along_x`)
-    /// or y. The table is cut once along the line's two box edges; each pixel then costs one
-    /// interpolation per torus instead of [`Self::field`]'s eight table lookups.
-    pub fn row_field(&self, x: f32, y: f32, w: f32, step: f32, along_x: bool, out: &mut [f32]) {
+    /// The grain ([`Self::field`]) of the pixels of `row`, one per entry of `out`. The table is cut
+    /// once per patch along the row's two box edges; each pixel then costs one interpolation per
+    /// patch instead of [`Self::field`]'s sixteen table reads.
+    pub fn row_field(&self, row: &PixelRow, place: u32, out: &mut [f32]) {
         out.fill(0.0);
-        let n = out.len();
-        let (pos, across) = if along_x { (x, y) } else { (y, x) };
-        let sign = if step < 0.0 { -1.0 } else { 1.0 };
-        let first = pos as f64 - 0.5 * step as f64;
-        let lowest = first.min(first + n as f64 * step as f64);
-        let (mut near, mut far) = (Vec::new(), Vec::new());
-        for (which, &t) in TORI.iter().enumerate() {
-            let Some(sat) = self.sats.get(which) else { continue };
-            let tf = t as f32;
-            let lo = across - 0.5 * w;
-            let lo = lo - (lo / tf).floor() * tf;
-            line(sat, t, along_x, lo, &mut near);
-            line(sat, t, along_x, lo + w, &mut far);
-            let shift = (lowest / t as f64).floor() * t as f64;
-            let inv_t = 1.0 / t as f64;
-            let edge = |k: usize| {
-                let e = first + k as f64 * step as f64 - shift;
-                along(&far, t, inv_t, e) - along(&near, t, inv_t, e)
-            };
-            let mut prev = edge(0);
-            for (k, o) in out.iter_mut().enumerate() {
-                let next = edge(k + 1);
-                *o += (sign * (next - prev)) as f32;
-                prev = next;
+        let Some(last) = out.len().checked_sub(1) else { return };
+        let (pos, across) = if row.along_x { (row.x, row.y) } else { (row.y, row.x) };
+        let end = pos + last as f32 * row.step;
+        let mut cuts = Cuts::default();
+        for (which, &side) in PATCHES.iter().enumerate() {
+            let of = |x: f32| (x / side).floor() as i32;
+            let (a0, a1) = (of(pos.min(end) - 0.5 * PATCH_FADE), of(pos.max(end) + 0.5 * PATCH_FADE));
+            for (b, weight) in patches_at(across, side) {
+                if weight > 0.0 {
+                    for a in a0..=a1 {
+                        self.row_patch(row, place, (which, a, b, weight), &mut cuts, out);
+                    }
+                }
             }
         }
-        let area = w * w;
+        let area = row.w * row.w;
         out.iter_mut().for_each(|v| *v /= area);
+    }
+
+    /// Adds torus `which`'s patch `a` along and `b` across the row (of `weight` across it) to `out`.
+    fn row_patch(&self, row: &PixelRow, place: u32, (which, a, b, weight): (usize, i32, i32, f32), cuts: &mut Cuts, out: &mut [f32]) {
+        let (Some(sat), Some(&t), Some(&side)) = (self.sats.get(which), TORI.get(which), PATCHES.get(which)) else { return };
+        let (pos, across, step) = if row.along_x { (row.x, row.y, row.step) } else { (row.y, row.x, row.step) };
+        // the pixels whose centres the patch reaches
+        let start = a as f32 * side;
+        let (e0, e1) = ((start - 0.5 * PATCH_FADE - pos) / step, (start + side + 0.5 * PATCH_FADE - pos) / step);
+        let (k0, k1) = (e0.min(e1).ceil().max(0.0) as usize, (e0.max(e1).floor() + 1.0).clamp(0.0, out.len() as f32) as usize);
+        if k0 >= k1 {
+            return;
+        }
+        let p = if row.along_x { Patch::new(place, which, a, b) } else { Patch::new(place, which, b, a) };
+        let ((p0, d0), (p1, d1)) = if row.along_x { ((p.at[0], p.dir[0]), (p.at[1], p.dir[1])) } else { ((p.at[1], p.dir[1]), (p.at[0], p.dir[0])) };
+        // the box edges in the torus: across the row, then before and after each pixel along it
+        let tf = t as f32;
+        let lo = p1 + d1 * (across - b as f32 * side) - 0.5 * row.w;
+        let lo = lo - (lo / tf).floor() * tf;
+        let edge = |k: usize| p0 as f64 + d0 as f64 * (pos as f64 - start as f64 + (k as f64 - 0.5) * step as f64);
+        let (u0, u1) = (edge(k0), edge(k1));
+        let base = u0.min(u1).floor();
+        let len = (u0.max(u1) - base).ceil() as usize + 2;
+        for (cut, at) in [(&mut cuts.near, lo), (&mut cuts.far, lo + row.w)] {
+            cut.clear();
+            cut.resize(len, 0.0);
+            line(sat, t, row.along_x, at, base as i64, cut);
+        }
+        let sum_to = |k: usize| along(&cuts.far, edge(k) - base) - along(&cuts.near, edge(k) - base);
+        let sign = if u1 < u0 { -weight } else { weight };
+        let mut prev = sum_to(k0);
+        for (k, o) in out.iter_mut().enumerate().take(k1).skip(k0) {
+            let next = sum_to(k + 1);
+            let inside = pos + k as f32 * step - start;
+            *o += sign * patch_weight(inside.min(side - inside)) * (next - prev) as f32;
+            prev = next;
+        }
     }
 }
 
@@ -807,6 +914,9 @@ pub struct CrystalGrain {
     pub k: f32,
     /// An output pixel's side in tile pixels.
     pub foot: f32,
+    /// The arrangement of the tile's patches ([`PATCHES`]): the seed's, and the photo's own
+    /// ([`Self::of_photo`]), so two photos with the same grain settings don't share their grain.
+    pub place: u32,
 }
 
 type Key = (u64, u64, u32);
@@ -1029,7 +1139,13 @@ impl CrystalGrain {
             return None;
         }
         let tile = tile(CrystalLook::new(g.size, g.roughness), g.seed, wait)?;
-        Some(CrystalGrain { tile, k: (levels / 255.0) as f32 / mid_weight(), foot })
+        Some(CrystalGrain { tile, k: (levels / 255.0) as f32 / mid_weight(), foot, place: g.seed })
+    }
+
+    /// This grain as the photo of `salt` ([`crate::film::salt_of`]) has it: its tile laid down in an
+    /// arrangement of the photo's own.
+    pub fn of_photo(self, salt: u32) -> CrystalGrain {
+        CrystalGrain { place: hash(self.place, salt, PLACE, 0), ..self }
     }
 
     /// Display-encoded colour `e` with grain, at frame position (`gx`, `gy`) (fractions of the
@@ -1041,7 +1157,7 @@ impl CrystalGrain {
             return e;
         }
         let tpl = TILE_PER_LONG as f32;
-        self.apply_field(e, self.tile.field(gx * tpl, gy * tpl, self.foot))
+        self.apply_field(e, self.tile.field(gx * tpl, gy * tpl, self.foot, self.place))
     }
 
     /// The grain field of a row of `out.len()` pixels whose first centre is at (`gx`, `gy`) and
@@ -1061,7 +1177,8 @@ impl CrystalGrain {
         if !(gx.is_finite() && gy.is_finite() && step.is_finite()) || (step.abs() - w).abs() > 1e-4 * w {
             return false;
         }
-        self.tile.row_field((gx * tpl) as f32, (gy * tpl) as f32, self.foot, step as f32, along_x, out);
+        let row = PixelRow { x: (gx * tpl) as f32, y: (gy * tpl) as f32, w: self.foot, step: step as f32, along_x };
+        self.tile.row_field(&row, self.place, out);
         true
     }
 

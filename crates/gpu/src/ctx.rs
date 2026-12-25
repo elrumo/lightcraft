@@ -489,10 +489,11 @@ fn constants() -> String {
         s += &format!("const GRAIN_C{i}: u32 = {c}u;\n");
     }
     {
-        use lightcraft_pipeline::crystal::{TILE_PER_LONG, TORI};
+        use lightcraft_pipeline::crystal::{PATCH_FADE, PATCHES, TILE_PER_LONG, TORI};
         s += &format!(
-            "const CRYSTAL_T0: u32 = {}u;\nconst CRYSTAL_T1: u32 = {}u;\nconst CRYSTAL_TPL: f32 = {:?};\n",
-            TORI[0], TORI[1], TILE_PER_LONG as f32
+            "const CRYSTAL_T0: u32 = {}u;\nconst CRYSTAL_T1: u32 = {}u;\nconst CRYSTAL_TPL: f32 = {:?};\n\
+             const CRYSTAL_P0: f32 = {:?};\nconst CRYSTAL_P1: f32 = {:?};\nconst CRYSTAL_FADE: f32 = {:?};\n",
+            TORI[0], TORI[1], TILE_PER_LONG as f32, PATCHES[0], PATCHES[1], PATCH_FADE
         );
     }
     for (name, idx) in crate::params::finish_fields() {
