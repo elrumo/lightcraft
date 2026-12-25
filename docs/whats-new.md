@@ -1,5 +1,10 @@
 # What's new in LightCraft
 
+## 2026-12-25
+
+### Bright skies in videos made from HDR clips
+- An HLG or PQ clip exported as a standard video keeps the detail in its highlights, which used to turn plain white.
+
 ## 2026-12-24
 
 ### Convert files as they are imported

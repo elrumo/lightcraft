@@ -88,7 +88,7 @@ fn every_picture_of_a_clip_with_b_pictures_is_found() {
         let all = every_picture(&c);
         assert_eq!(all.len(), 20);
         for (k, f) in all.into_iter().enumerate() {
-            let want = yuv::to_working(&Frame { color: f.color.or(c.color), ..f }, 512, 0).unwrap();
+            let want = yuv::to_working(&Frame { color: f.color.or(c.color), ..f }, 512, 0, yuv::Shoulder::Short).unwrap();
             let got = c.frame_at(k as f64 / 10.0, 512).unwrap();
             assert_eq!((got.width, got.height), (W, H));
             assert!(got.data == want.data, "{bframes} B, picture {k}");
