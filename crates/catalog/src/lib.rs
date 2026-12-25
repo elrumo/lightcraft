@@ -236,9 +236,13 @@ pub enum Op {
         id: PhotoId,
         file_name: String,
         source: Source,
-        /// The file's format when it changes too (Convert to DNG).
+        /// The file's format when it is another file, not the same one elsewhere (Convert to DNG).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         format: Option<String>,
+        /// With `format`: the file the new one was made of ([`Photo::converted_from`]), `None` when it stands for itself. Without,
+        /// what the photo has stays. Format version 26.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        converted_from: Option<Box<ConvertedFrom>>,
     },
     /// What a photo's file is now (after it changed on disk: Reload).
     SetContent {
@@ -1279,11 +1283,13 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 Op::SetCaptured { id, captured: std::mem::replace(&mut p.captured, captured) }
             }
-            Op::Relink { id, file_name, source, format } => {
+            Op::Relink { id, file_name, source, format, converted_from } => {
                 let p = self.photo_mut(id)?;
                 let old_name = std::mem::replace(&mut p.file_name, file_name);
                 let old_format = format.map(|f| std::mem::replace(&mut p.format, f));
-                Op::Relink { id, file_name: old_name, source: std::mem::replace(&mut p.source, source), format: old_format }
+                let old_from = if old_format.is_some() { std::mem::replace(&mut p.converted_from, converted_from) } else { None };
+                let old_source = std::mem::replace(&mut p.source, source);
+                Op::Relink { id, file_name: old_name, source: old_source, format: old_format, converted_from: old_from }
             }
             Op::SetServerPath { id, path } => {
                 let p = self.photo_mut(id)?;

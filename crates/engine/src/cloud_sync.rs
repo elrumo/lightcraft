@@ -3375,7 +3375,13 @@ impl Session {
                         if !is_remote(p) {
                             continue;
                         }
-                        let op = Op::Relink { id, file_name: p.file_name.clone(), source: Source::File { path: dest.clone() }, format: None };
+                        let op = Op::Relink {
+                            id,
+                            file_name: p.file_name.clone(),
+                            source: Source::File { path: dest.clone() },
+                            format: None,
+                            converted_from: None,
+                        };
                         if self.catalog.apply(op.clone()).is_ok() {
                             self.pending_log.push(op);
                         }

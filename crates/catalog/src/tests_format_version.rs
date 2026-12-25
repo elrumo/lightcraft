@@ -279,6 +279,40 @@ fn v25_keeps_what_a_photo_was_converted_from() {
     assert!(!serde_json::to_string(&photo(&mut Catalog::new())).unwrap().contains("converted_from"), "nothing for another photo");
 }
 
+/// v26 (card #1055): Convert to DNG says in its relink what the new file was made of. It lasts through the log, undo takes it back,
+/// a relink to the same file elsewhere leaves it, and it stays on this device, as the op does.
+#[test]
+fn v26_a_relink_says_what_the_new_file_was_made_of() {
+    let m = MemStore::new();
+    let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
+    let add = photo(&mut c);
+    let Op::AddPhoto { photo: added } = &add else { panic!("photo() adds a photo") };
+    let (id, before) = (added.id, (**added).clone());
+    c.apply(add.clone()).unwrap();
+    let from = Box::new(ConvertedFrom { hash: "aa11".into(), size: 25_000_000, name: "IMG_1.CR3".into(), format: "CR3".into() });
+    let relink = |path: &str, format: Option<&str>, converted_from| Op::Relink {
+        id,
+        file_name: "IMG_1.dng".into(),
+        source: Source::File { path: path.into() },
+        format: format.map(str::to_string),
+        converted_from,
+    };
+    let converted = relink("/a/IMG_1.dng", Some("DNG"), Some(from.clone()));
+    let undo = c.apply(converted.clone()).unwrap();
+    assert_eq!((c.photo(id).unwrap().camera_format(), c.photo(id).unwrap().format.as_str()), ("CR3", "DNG"));
+    let moved = relink("/b/IMG_1.dng", None, None);
+    let back = c.apply(moved.clone()).unwrap();
+    assert_eq!(c.photo(id).unwrap().converted_from.as_ref(), Some(&from), "the same file elsewhere");
+    j.append(&[add, converted, moved]).unwrap();
+    drop(j);
+    let (_, from_log, _) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(from_log.photo(id).unwrap().converted_from.as_ref(), Some(&from), "from the log");
+    c.apply(back).unwrap();
+    c.apply(undo.clone()).unwrap();
+    assert_eq!((c.photo(id).unwrap().converted_from.as_ref(), &c.photo(id).unwrap().format), (None, &before.format), "undone");
+    assert!(crate::sync::key_of(&undo).is_none(), "not sent to the server");
+}
+
 /// Before upstream's own format 9 (the preview-only stamp), this fork wrote `SetServerPath` as format 9:
 /// such a library opens with its server paths and is rewritten as format 10.
 #[test]
@@ -504,9 +538,9 @@ fn op_variants_are_versioned() {
     /// `Catalog.grids` / `SegMask.grid` and upstream's Lens Blur fields. Before it, v12 carried `DevelopSettings.video`,
     /// a clip's trim and poster frame, v13 wrote the snapshot's settings as what differs from its `defaults`
     /// (`crate::compact`), v14 carried `Photo.origin`, v16 `ExposureLayer.text` / `behind` and v17 `ExposureLayer.shape` /
-    /// `drawing`, v18 `LayerText`'s type options, v19 `ExposureLayer.style`, v20 `ExposureLayer.subject` and `name`, v21 `ExposureLayer.group` and `parent` and v23 `ExposureLayer.edits`, v25 `Photo.converted_from`: none has an op of its own
+    /// `drawing`, v18 `LayerText`'s type options, v19 `ExposureLayer.style`, v20 `ExposureLayer.subject` and `name`, v21 `ExposureLayer.group` and `parent` and v23 `ExposureLayer.edits`, v25 `Photo.converted_from`, v26 `Op::Relink.converted_from`: none has an op of its own
     /// (v9 was upstream's `Photo.preview_checked`).
-    const NEWEST_FIELDS: u32 = 25;
+    const NEWEST_FIELDS: u32 = 26;
     let newest = since(&Op::SetStandIn { id: PhotoId(1), path: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
     // (v24's `SetStandIn` is this device's, like `Relink`: never synced, so it doesn't count for the sync protocol)

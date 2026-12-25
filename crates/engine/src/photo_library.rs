@@ -511,7 +511,7 @@ fn copy_again(s: &mut Session, id: PhotoId, src: &Path) -> Result<()> {
     let dir = Organize::ByDay.folders(&p).into_iter().fold(root, |d, f| d.join(f));
     let placed = crate::import_move::place(src, &dir, &p.file_name).map_err(|e| bad(C, e))?;
     let path = placed.dst.to_string_lossy().to_string();
-    let op = Op::Relink { id, file_name: p.file_name.clone(), source: Source::File { path }, format: None };
+    let op = Op::Relink { id, file_name: p.file_name.clone(), source: Source::File { path }, format: None, converted_from: None };
     if let Err(e) = s.catalog.apply(op.clone()) {
         crate::import_move::rollback(&placed);
         return Err(e.into());

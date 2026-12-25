@@ -241,7 +241,13 @@ fn attach(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .flat_map(|g| {
             [
-                Op::Relink { id: g.id, file_name: file_name.clone(), source: Source::File { path: out_path.clone() }, format: Some("DNG".into()) },
+                Op::Relink {
+                    id: g.id,
+                    file_name: file_name.clone(),
+                    source: Source::File { path: out_path.clone() },
+                    format: Some("DNG".into()),
+                    converted_from: None,
+                },
                 Op::SetStandIn { id: g.id, path: Some(original.clone()) },
             ]
         })

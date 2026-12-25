@@ -62,10 +62,13 @@ the DNG also carries a private record (`DNGPrivateData`, `crates/raw/src/made_fr
 format, the levels, white balance and colour as the raw's decoder gave them, and the fitted look
 (`crates/engine/src/camera_preview/kept.rs`). `lightcraft_raw::decode` puts them back over the DNG's own sensor values, so
 everything above it sees the NEF or CR3 it was, and `Photo::camera_format` says so where only the photo is at hand. It takes 1 to 42 KB. A test
-(`a_converted_raw_is_drawn_like_the_original`) imports raws both ways and compares the settings and the pictures.
+(`a_converted_raw_is_drawn_like_the_original`) imports raws both ways and compares the settings and the pictures. *Convert to DNG* on a photo of the
+library (`photo.convertToDng`) writes the same DNG, and the photo then says what it was made of as an imported one does
+(`Op::Relink`'s `converted_from`, journal format 26), so its look stays too (`a_raw_converted_in_the_library_is_drawn_as_before`).
 
 - The record counts only while it fits the image it is in (size, layout, sound numbers). Without one, or with a damaged one, a file is the DNG its
-  tags describe, which is how every DNG from another program is read, and those the *Convert to DNG* command and the DNG export write (the import's *Copy as DNG* has the record: it is this conversion).
+  tags describe, which is how every DNG from another program is read, those the *Convert to DNG* command wrote before it did this, and those the DNG export writes. An exported DNG is made for other programs,
+  which don't read the record, and with it an import here would take the file for the photo already in the library.
 - The fitted look counts as long as fitting again would ask the same (`LOOK_VERSION`, the camera profiles, the lens data). After
   that the DNG is fitted to its own preview, as a raw is to its JPEG. That preview is the camera's JPEG at 2,048 pixels.
 - Other programs ignore the record and go by the standard tags, which describe the same look as closely as they can.
@@ -128,5 +131,6 @@ server first. A server or device of an older version also draws the DNG by its t
 
 | Date | Change | What |
 |---|---|---|
+| 2026-12-25 | major | *Convert to DNG* on a photo of the library keeps its look: its DNG has the record too |
 | 2026-12-24 | major | A converted raw is developed as the raw it was made of |
 | 2026-12-24 | major | Written with the feature |

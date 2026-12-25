@@ -1,10 +1,12 @@
 //! Convert to DNG: a raw photo's original is re-encoded as a lossless DNG (its develop settings
 //! embedded as XMP) next to it, and the photo is relinked to the DNG. The original stays on
-//! disk; undo relinks the photo to it.
+//! disk; undo relinks the photo to it. The DNG says which raw it was made of, as an import's does
+//! ([`lightcraft_raw::made_from`]), so the photo goes on looking as it did.
 
 use std::path::Path;
 
-use lightcraft_catalog::{MediaKind, Op, PhotoId, Source};
+use lightcraft_catalog::{ConvertedFrom, MediaKind, Op, PhotoId, Source};
+use lightcraft_raw::SourceFile;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -19,38 +21,44 @@ fn dng_names(path: &str) -> impl Iterator<Item = std::path::PathBuf> {
     (1u64..).map(move |n| if n == 1 { dir.join(format!("{stem}.dng")) } else { dir.join(format!("{stem}-{n}.dng")) })
 }
 
-/// Write the DNG for raw file `path` (develop settings in `packet`) next to it under a free name;
-/// returns the new path. An empty `packet` writes no XMP.
+/// Write the DNG for raw file `path` (develop settings in `packet`) next to it under a free name; returns the new path and,
+/// when the DNG opens here as the raw it was made of (`hash` and `format` are what the library knows of that), what the photo
+/// is to remember of it. An empty `packet` writes no XMP.
 ///
 /// The DNG is checked before anyone relies on it (Convert to DNG relinks the photo to it): the encoded
 /// file must decode to the same raw data ([`crate::import::dng_of`]), and it is
 /// written to a temp file, synced, read back identical and only then given its name — never
 /// replacing an existing file. On any failure no DNG is left behind and the raw stays in use.
-pub(crate) fn write_dng_for(s: &Session, path: &str, packet: String) -> std::result::Result<String, String> {
-    write_dng_with(s.media.file_bytes.as_ref(), path, packet)
-}
-
-/// [`write_dng_for`] without the session.
-pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path: &str, packet: String) -> std::result::Result<String, String> {
+pub(crate) fn write_dng_of(
+    file_bytes: Option<&crate::merge::ByteReader>,
+    path: &str,
+    packet: String,
+    (hash, format): (String, String),
+) -> std::result::Result<(String, Option<ConvertedFrom>), String> {
     let bytes = match file_bytes {
         Some(r) => r(path)?,
         None => std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
     };
     let raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
     let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string());
+    let from = SourceFile { name: name.clone().unwrap_or_default(), size: bytes.len() as u64, hash, format };
     let dng = crate::import::dng_of(
         raw,
         &bytes,
         name.as_deref(),
         crate::import::RawTo::Lossless.compression(),
         Some(packet).filter(|p| !p.is_empty()),
-        None,
+        Some(from),
     )
     .map_err(|e| format!("{path}: {e}; the raw is kept"))?;
     drop(bytes);
+    let made_from = lightcraft_raw::made_from(&dng).map(|of| {
+        let SourceFile { name, size, hash, format } = of.file;
+        ConvertedFrom { hash, size, name, format }
+    });
     let out = lightcraft_catalog::safe_file::write_new_unique(&mut dng_names(path), &dng)
         .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
-    Ok(out.to_string_lossy().to_string())
+    Ok((out.to_string_lossy().to_string(), made_from))
 }
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
@@ -79,8 +87,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let packet = crate::sidecar::sidecar_packet(&ph, &s.catalog);
-        match write_dng_for(s, path, packet) {
-            Ok(out) => {
+        let known = (ph.content_hash.clone().unwrap_or_default(), ph.format.clone());
+        match write_dng_of(s.media.file_bytes.as_ref(), path, packet, known) {
+            Ok((out, from)) => {
+                let from = from.map(Box::new);
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 // virtual copies of this photo follow it to the DNG
                 for c in s.catalog.photos().filter(|c| c.copy_of == Some(id)) {
@@ -89,9 +99,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                         file_name: file_name.clone(),
                         source: Source::File { path: out.clone() },
                         format: Some("DNG".into()),
+                        converted_from: from.clone(),
                     });
                 }
-                ops.push(Op::Relink { id, file_name, source: Source::File { path: out.clone() }, format: Some("DNG".into()) });
+                ops.push(Op::Relink { id, file_name, source: Source::File { path: out.clone() }, format: Some("DNG".into()), converted_from: from });
                 converted.push(json!({"id": id.0, "path": out, "original": path}));
             }
             Err(e) => skipped.push(json!([id.0, e])),

@@ -1,5 +1,14 @@
 # What's new in LightCraft
 
+## 2026-12-25
+
+### Convert to DNG keeps the look
+- *Convert to DNG* on a photo already in the library no longer shifts its colours and white balance: the DNG is developed as the camera
+  raw it was made of, as with converting on import.
+
+### Bright skies in videos made from HDR clips
+- An HLG or PQ clip exported as a standard video keeps the detail in its highlights, which used to turn plain white.
+
 ## 2026-12-24
 
 ### Convert files as they are imported
