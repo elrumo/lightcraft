@@ -77,6 +77,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         "icloud.chooseFolder" => app.services.pick_folder.is_some(),
         "file.importFromPhotos" | "file.importFromFiles" | "file.importFolderFromFiles" => app.services.host_pick.is_some(),
         "file.backupLibrary" => app.services.backup_library.is_some(),
+        "app.checkForUpdates" => crate::updates_ui::AVAILABLE,
         "app.openLogFolder" => app.services.reveal.is_some() && app.services.log_file.is_some(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
         "app.clearRecentLibraries" => !app.ui.settings.recent_libraries.is_empty(),
