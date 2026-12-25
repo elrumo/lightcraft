@@ -432,7 +432,9 @@ or `.zip` bundles — as creative profiles: they appear in the profile browser u
 take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded colour
 (trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported); photos with a LUT profile render on the
 CPU. A library on disk keeps a copy of each file in its `Profiles/` folder. XMP camera/creative profiles with embedded
-tables are not read.
+tables are not read. Fade (`profile.fade`, −100–100) follows the look, before the grain: below 0 it takes out the black the
+look lifts (at −100 the darkest tone is deep black again), above 0 it lifts the blacks further, and the tones from the
+middle up stay as they are. XMP has no field for it, so an exported Lightroom preset leaves it behind.
 
 ## Profiles: camera profiles (`.dcp`)
 

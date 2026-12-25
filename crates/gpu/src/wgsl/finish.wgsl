@@ -84,20 +84,31 @@ fn srgb_decode(v: f32) -> f32 {
     return pow((v + 0.055) / 1.055, 2.4);
 }
 
-// `finish::lut_pixel` for an output with sRGB's primaries: the table's colour, blended by the amount.
-fn lut_through(e: vec3<f32>, hdr: bool) -> vec3<f32> {
-    let c = clamp(e, vec3<f32>(0.0), vec3<f32>(1.0));
-    let m = lut_apply(c);
-    let k = pf(F_LUT_AMT);
-    if (hdr) {
-        return e + (m - c) * k;
+// `finish::look_pixel` for an output with sRGB's primaries: the table's colour, blended by the amount, then Fade.
+fn look_through(e0: vec3<f32>, hdr: bool) -> vec3<f32> {
+    var e = e0;
+    if (pu(F_HAS_LUT) != 0u) {
+        let c = clamp(e, vec3<f32>(0.0), vec3<f32>(1.0));
+        let m = lut_apply(c);
+        let k = pf(F_LUT_AMT);
+        if (hdr) {
+            e = e + (m - c) * k;
+        } else {
+            e = e + (m - e) * k;
+        }
     }
-    return e + (m - e) * k;
+    if (pu(F_HAS_FADE) != 0u) {
+        // `finish::fade_apply`: all of the lift at black, none from the middle up, never below black
+        let lift = vec3<f32>(pf(F_FADE), pf(F_FADE + 1u), pf(F_FADE + 2u));
+        let t = clamp(1.0 - 2.0 * e, vec3<f32>(0.0), vec3<f32>(1.0));
+        e = max(e + lift * (t * t), min(e, vec3<f32>(0.0)));
+    }
+    return e;
 }
 
-fn lut_pixel(e: vec3<f32>, hdr: bool) -> vec3<f32> {
+fn look_pixel(e: vec3<f32>, hdr: bool) -> vec3<f32> {
     if (pu(F_LUT_SPACE) == 0u) {
-        return lut_through(e, hdr);
+        return look_through(e, hdr);
     }
     // the output's primaries aren't sRGB's: look up in sRGB's and come back
     let to_s = array<vec3<f32>, 3>(
@@ -113,7 +124,7 @@ fn lut_pixel(e: vec3<f32>, hdr: bool) -> vec3<f32> {
     let lin = vec3<f32>(srgb_decode(e.x), srgb_decode(e.y), srgb_decode(e.z));
     let t = mul3(to_s, lin);
     var s = vec3<f32>(srgb_exact(t.x), srgb_exact(t.y), srgb_exact(t.z));
-    s = lut_through(s, hdr);
+    s = look_through(s, hdr);
     let b = mul3(from_s, vec3<f32>(srgb_decode(s.x), srgb_decode(s.y), srgb_decode(s.z)));
     return vec3<f32>(srgb_exact(b.x), srgb_exact(b.y), srgb_exact(b.z));
 }
@@ -916,9 +927,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             e = refine_saturation(e0, e, rs);
         }
     }
-    if (pu(F_HAS_LUT) != 0u) {
-        // a LUT profile: it sees SDR values, an HDR render keeps what is above SDR white (`finish_with`)
-        e = lut_pixel(e, hdr);
+    if (pu(F_HAS_LUT) != 0u || pu(F_HAS_FADE) != 0u) {
+        // a LUT profile and Fade: it sees SDR values, an HDR render keeps what is above SDR white (`finish_with`)
+        e = look_pixel(e, hdr);
     }
     if (pu(F_GRAIN) != 0u) {
         let px = f32(x) + 0.5;

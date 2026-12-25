@@ -1365,6 +1365,9 @@ impl Session {
         // (and Density, left out while 0)
         old_json["color"]["density"] = serde_json::json!(old.color.density);
         new_json["color"]["density"] = serde_json::json!(new.color.density);
+        // (and the look's Fade, left out while 0)
+        old_json["profile"]["fade"] = serde_json::json!(old.profile.fade);
+        new_json["profile"]["fade"] = serde_json::json!(new.profile.fade);
         // (and SDR to HDR, left out of the HDR group while 0)
         old_json["hdr"]["expand"] = serde_json::json!(old.hdr.expand);
         new_json["hdr"]["expand"] = serde_json::json!(new.hdr.expand);

@@ -99,10 +99,13 @@ const FIELDS: &[(&str, usize)] = &[
     ("LUT_AMT", 1),
     ("LUT_MIN", 3),
     ("LUT_INV", 3),
-    // the output's primaries aren't sRGB's: the lookup happens in sRGB's (`finish::lut_space`)
+    // the output's primaries aren't sRGB's: the lookup and Fade happen in sRGB's (`finish::lut_space`)
     ("LUT_SPACE", 1),
     ("LUT_TO_S", 9),
     ("LUT_FROM_S", 9),
+    // Fade, after the look: what it adds to each channel's black (`finish::fade_lift`)
+    ("HAS_FADE", 1),
+    ("FADE", 3),
     // soft proofing (matrix proofs; `ProofParams`): working → proof RGB, its luma, proof → output, warnings
     ("PROOF", 1),
     ("PROOF_M", 9),
@@ -307,11 +310,17 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         p.f("LUT_AMT", *amount);
         p.fs("LUT_MIN", &l.domain_min);
         p.fs("LUT_INV", &std::array::from_fn::<f32, 3, _>(|k| 1.0 / (l.domain_max[k] - l.domain_min[k]).max(1e-6)));
-        if let Some((to_s, from_s)) = lightcraft_pipeline::finish::lut_space(&fp.to_out) {
-            p.b("LUT_SPACE", true);
-            p.fs("LUT_TO_S", to_s.as_flattened());
-            p.fs("LUT_FROM_S", from_s.as_flattened());
-        }
+    }
+    if let Some(lift) = &fp.fade {
+        p.b("HAS_FADE", true);
+        p.fs("FADE", lift);
+    }
+    if (lut.is_some() || fp.fade.is_some())
+        && let Some((to_s, from_s)) = lightcraft_pipeline::finish::lut_space(&fp.to_out)
+    {
+        p.b("LUT_SPACE", true);
+        p.fs("LUT_TO_S", to_s.as_flattened());
+        p.fs("LUT_FROM_S", from_s.as_flattened());
     }
     p.f("PEAK", fp.peak);
     p.f("PEAK_ENC", lightcraft_color::transfer::linear_to_srgb(fp.peak));

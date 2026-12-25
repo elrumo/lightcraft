@@ -74,6 +74,10 @@ impl DevelopSettings {
             if let Some(color) = o.get_mut("color").and_then(Value::as_object_mut) {
                 color.entry("density").or_insert(Value::from(0.0));
             }
+            // (and the look's Fade, left out while 0)
+            if let Some(profile) = o.get_mut("profile").and_then(Value::as_object_mut) {
+                profile.entry("fade").or_insert(Value::from(0.0));
+            }
             // (and SDR to HDR, left out of the HDR group while 0)
             if let Some(hdr) = o.get_mut("hdr").and_then(Value::as_object_mut) {
                 hdr.entry("expand").or_insert(Value::from(0.0));
@@ -795,6 +799,29 @@ mod tests {
         s.profile.camera_local_tone = false;
         s.reset_section(Section::Profile);
         assert!(s.profile.camera_local_tone);
+    }
+
+    #[test]
+    fn fade_is_left_out_while_zero_and_copied_as_a_value() {
+        use crate::presets::{apply_partial, extract_groups};
+        // settings from before Fade keep their JSON, and read as 0
+        let plain = DevelopSettings::default();
+        assert!(plain.to_json()["profile"].get("fade").is_none());
+        let mut s = plain.clone();
+        s.profile.fade = -60.0;
+        assert_eq!(s.to_json()["profile"]["fade"], -60.0);
+        assert_eq!(DevelopSettings::from_json(&s.to_json()).unwrap(), s);
+        // a photo without it takes the Fade of the one it is pasted on back to 0
+        let copy = extract_groups(&plain, &[SettingsGroup::Profile]);
+        assert_eq!(apply_partial(&s, &copy, 1.0).profile.fade, 0.0);
+        // half a preset is half its Fade, from a photo that has none
+        let preset = extract_groups(&s, &[SettingsGroup::Profile]);
+        assert_eq!(apply_partial(&plain, &preset, 0.5).profile.fade, -30.0);
+        // a look applied over it (its profile and amount) keeps the photo's own
+        assert_eq!(apply_partial(&s, &serde_json::json!({"profile": {"id": "lc.vivid", "amount": 100.0}}), 1.0).profile.fade, -60.0);
+        // and a Profile reset takes it back
+        s.reset_section(Section::Profile);
+        assert_eq!(s.profile.fade, 0.0);
     }
 
     #[test]

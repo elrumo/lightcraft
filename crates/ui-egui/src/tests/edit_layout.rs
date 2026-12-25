@@ -61,6 +61,7 @@ fn a_long_profile_name_leaves_the_edit_panel_its_width() {
     assert!(name.visual_bounding_rect().right() <= dropdown.right(), "the name leaves its menu");
     // every slider drawn, from the profile's Amount down
     rect("sliderValue:profile.amount");
+    rect("sliderValue:profile.fade");
     rect("sliderValue:light.exposure");
     for (id, r) in widgets.iter().filter(|(id, _)| id.starts_with("slider")) {
         assert!(r.right() <= width, "{id} {r:?} is cut off by the {width} pt panel");

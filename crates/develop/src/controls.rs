@@ -431,6 +431,7 @@ use Track::*;
 
 controls! {
     "profile.amount" => profile.amount, "Amount", Profile, 0, 200, 100, 1, 0, Plain;
+    "profile.fade" => profile.fade, "Fade", Profile, -100, 100, 0, 1, 0, Centered;
     "wb.temp" => wb.temp, "Temp", Color, 2000, 50000, 6500, 50, 0, Temp;
     "wb.tint" => wb.tint, "Tint", Color, -150, 150, 0, 1, 0, Tint;
     "light.exposure" => light.exposure, "Exposure", Light, -5, 5, 0, 0.01, 2, Centered;
@@ -1075,6 +1076,8 @@ pub fn prepare_to_show(s: &mut DevelopSettings, id: &str) {
     match id {
         "wb.temp" | "wb.tint" => s.wb.mode = WbMode::Custom,
         "profile.amount" => s.profile.id = "lc.vivid".into(),
+        // (below 0 it takes out the black a look lifts: a look that lifts it)
+        "profile.fade" => s.profile.id = "lc.film.cool-fade".into(),
         "hdr.maxEv" | "hdr.sdrBrightness" | "hdr.sdrContrast" | "hdr.sdrHighlights" | "hdr.sdrShadows" | "hdr.sdrWhites" | "hdr.sdrClarity"
         | "hdr.expand" => s.hdr.enabled = true,
         "curve.splitShadows" | "curve.splitMid" | "curve.splitHighlights" => {

@@ -40,8 +40,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     ui.painter().galley(pos2(cr.left() + 84.0, cr.center().y - g.size().y / 2.0), g, t.text_label);
     if lightcraft_engine::presets::has_amount(&d.profile.id) {
         super::edit::control(app, ui, &d, "profile.amount", true);
-        ui.add_space(6.0);
     }
+    super::edit::control(app, ui, &d, "profile.fade", true);
+    ui.add_space(6.0);
     divider(ui);
     // (title, cell tag, imported LUT folder, profiles)
     let mut sections: Vec<(&str, &str, bool, Vec<(String, String, String)>)> = Vec::new();

@@ -1465,6 +1465,39 @@ fn lut_profiles_match_with_a_domain() {
     }
 }
 
+/// Fade, over a LUT profile, over a built-in look and without one, in every output space and in HDR.
+#[test]
+fn fade_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 900, 600);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    lightcraft_pipeline::lut::register("lut:gpu-test-fade", look_lut(17, 1.0));
+    for id in ["lut:gpu-test-fade", "lc.film.cool-fade", "lc.color"] {
+        for fade in [-100.0, -40.0, 100.0] {
+            let mut s = DevelopSettings::default();
+            typical(&mut s);
+            s.profile.id = id.into();
+            s.profile.fade = fade;
+            check(&format!("{id} fade {fade}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+        }
+    }
+    let mut s = DevelopSettings::default();
+    s.profile.id = "lut:gpu-test-fade".into();
+    s.profile.amount = 70.0;
+    s.profile.fade = -80.0;
+    s.grain.amount = 30.0;
+    for space in lightcraft_pipeline::OutputSpace::ALL {
+        let req = RenderRequest { space, ..RenderRequest::fit(320, 240) };
+        check(&format!("fade in {space:?}"), &src, &raw, &s, &req);
+        let lift = DevelopSettings { profile: lightcraft_develop::Profile { fade: 90.0, ..Default::default() }, ..Default::default() };
+        check(&format!("fade without a look in {space:?}"), &src, &raw, &lift, &req);
+    }
+    s.hdr.enabled = true;
+    check("fade in HDR", &src, &raw, &s, &RenderRequest::fit(640, 640));
+}
+
 /// Refine Edges on a mask is the cross guided filter on the device, blended by √refine.
 #[test]
 fn refine_edges_match() {

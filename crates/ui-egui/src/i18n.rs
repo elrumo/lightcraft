@@ -238,8 +238,9 @@ pub fn tr(source: &str) -> &str {
 /// where its shared translation reads wrongly there (Japanese はい / いいえ as a rule's value).
 /// [`tr`] for a word whose shared translation reads wrongly in one place: the catalog's
 /// `"<context>|<source>"` entry when it has one, else the plain message. Contexts in use:
-/// `smart album value` (a yes/no rule's value) and `crop` (Generative Expand's Expand, which
-/// widens the canvas, where the shared "Expand" unfolds a list).
+/// `smart album value` (a yes/no rule's value), `crop` (Generative Expand's Expand, which
+/// widens the canvas, where the shared "Expand" unfolds a list) and `slideshow` (the Fade between
+/// two slides, where the shared "Fade" is a film look's lifted blacks).
 pub fn tr_ctx<'a>(context: &str, source: &'a str) -> &'a str {
     tr_ctx_in(language(), context, source)
 }
