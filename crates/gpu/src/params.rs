@@ -77,11 +77,12 @@ const FIELDS: &[(&str, usize)] = &[
     ("GRAIN_COARSE", 1),
     ("GRAIN_SEED", 1),
     ("GRAIN_STYLE", 1),
-    // 0 = the noise styles (GRAIN_AMT .. GRAIN_STYLE), 1 = crystal layers (process V8 on, the film style)
+    // 0 = the noise styles (GRAIN_AMT .. GRAIN_STYLE), 1 = crystal layers (process V8 on, the film styles)
     ("GRAIN_MODEL", 1),
-    // crystal grain: amplitude, footprint (tile px per output px), the tori's tables in `aux`
+    // crystal grain: amplitude, footprint (tile px per output px), the arrangement of the patches, the tori's tables in `aux`
     ("GRAIN_K", 1),
     ("GRAIN_FOOT", 1),
+    ("GRAIN_PLACE", 1),
     ("GRAIN_SAT", 2),
     ("GRAIN_AFF", 6),
     ("REFINE_SAT", 1),
@@ -339,6 +340,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         p.u("GRAIN_MODEL", 1);
         p.f("GRAIN_K", g.k);
         p.f("GRAIN_FOOT", g.foot);
+        p.u("GRAIN_PLACE", g.place);
         let mut off = aux.len();
         if let Some(i) = index("GRAIN_SAT") {
             for (slot, sat) in p.0.iter_mut().skip(i).take(2).zip(&g.tile.sats) {
@@ -357,7 +359,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         p.u(
             "GRAIN_STYLE",
             match style {
-                GrainStyle::Film => 0,
+                GrainStyle::Film | GrainStyle::Realistic => 0,
                 GrainStyle::Digital => 1,
                 GrainStyle::Color => 2,
             },

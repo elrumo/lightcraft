@@ -323,7 +323,7 @@ pub fn noise_strength(v: f32) -> f32 {
 #[inline]
 pub fn grain_apply(e: [f32; 3], x: f32, y: f32, amt: f32, coarse: f32, seed: u32, style: GrainStyle) -> [f32; 3] {
     match style {
-        GrainStyle::Film => {
+        GrainStyle::Film | GrainStyle::Realistic => {
             let g = amt * grain_noise(x, y, coarse, seed);
             e.map(|v| v + g * grain_strength(v))
         }
@@ -584,10 +584,20 @@ impl FinishParams {
             && frame.ow.max(frame.oh) > 0.0
             && out_to_norm.0.iter().all(|v| v.is_finite());
         let grain_on = s.grain.amount > 0.0 && effects && finite_frame;
-        // from V8 film grain is grown from crystal layers; the noise styles keep the lattice
-        let crystal_grain = s.process.process() >= Process::V8 && s.grain.style == GrainStyle::Film;
+        // from V8 film grain is grown from crystal layers (on any process in the realistic style, newer than all of
+        // them); the noise styles keep the lattice
+        let crystal_grain = match s.grain.style {
+            GrainStyle::Film => s.process.process() >= Process::V8,
+            GrainStyle::Realistic => true,
+            GrainStyle::Digital | GrainStyle::Color => false,
+        };
         let crystal = if grain_on && crystal_grain {
-            if draft { crate::crystal::CrystalGrain::draft(&s.grain, px_per_long) } else { crate::crystal::CrystalGrain::new(&s.grain, px_per_long) }
+            let g = if draft {
+                crate::crystal::CrystalGrain::draft(&s.grain, px_per_long)
+            } else {
+                crate::crystal::CrystalGrain::new(&s.grain, px_per_long)
+            };
+            g.map(|g| g.of_photo(info.film_salt))
         } else {
             None
         };

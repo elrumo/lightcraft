@@ -2,6 +2,11 @@
 
 ## 2026-12-25
 
+### Film grain without a repeating pattern
+- Film grain (rendering process 8 and later) no longer repeats across a photo, which showed as a pattern on even areas such as a sky, and
+  two photos with the same settings no longer have the same grain. Strength, size and character are as before; photos that already have film
+  grain get other grains in the same place. See [film grain](grain.md).
+
 ### Convert to DNG keeps the look
 - *Convert to DNG* on a photo already in the library no longer shifts its colours and white balance: the DNG is developed as the camera
   raw it was made of, as with converting on import.

@@ -255,12 +255,23 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.vignette.amount = -40.0;
             s.vignette.style = VignetteStyle::PaintOverlay;
         }),
-        // (V8 on, film grain is crystal grain, which renders on the CPU: the GPU's grain is the lattice of V1 to V7)
+        // (the lattice grain of V1 to V7)
         ("grain", |s| {
             s.process = Process::V7.version();
             s.grain.amount = 50.0;
             s.grain.size = 40.0;
             s.grain.roughness = 60.0;
+        }),
+        // the crystals of V8 on, in patches of the two tori ([`lightcraft_pipeline::crystal::PATCHES`])
+        ("grain (crystals)", |s| {
+            s.grain.amount = 60.0;
+            s.grain.size = 30.0;
+        }),
+        ("grain (realistic, coarse)", |s| {
+            s.grain.amount = 60.0;
+            s.grain.size = 90.0;
+            s.grain.roughness = 90.0;
+            s.grain.style = lightcraft_develop::GrainStyle::Realistic;
         }),
         ("grain (digital)", |s| {
             s.grain.amount = 50.0;

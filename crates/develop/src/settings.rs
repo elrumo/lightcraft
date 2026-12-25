@@ -799,6 +799,8 @@ impl Default for Vignette {
 
 /// What the grain is (`lightcraft_pipeline::finish::grain_apply`): film's grain, a sensor's noise (a part of it each
 /// channel's own, strongest in the shadows) or colour noise (coarse blotches of colour that leave the brightness).
+/// `Realistic` asks for film grown crystal by crystal in the light of the photo, which a native (non-Rust) frontend's
+/// own renderer draws; this renderer draws it as its crystal grain (`docs/grain.md`), of the same strength and width.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GrainStyle {
@@ -806,16 +808,18 @@ pub enum GrainStyle {
     Film,
     Digital,
     Color,
+    Realistic,
 }
 
 impl GrainStyle {
-    pub const ALL: [GrainStyle; 3] = [GrainStyle::Film, GrainStyle::Digital, GrainStyle::Color];
+    pub const ALL: [GrainStyle; 4] = [GrainStyle::Film, GrainStyle::Realistic, GrainStyle::Digital, GrainStyle::Color];
 
     pub fn label(self) -> &'static str {
         match self {
             GrainStyle::Film => "Film Grain",
             GrainStyle::Digital => "Digital Noise",
             GrainStyle::Color => "Color Noise",
+            GrainStyle::Realistic => "Realistic Film Grain",
         }
     }
 
