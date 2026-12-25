@@ -1,11 +1,13 @@
 //! Convert to DNG: a raw photo's original is re-encoded as a lossless DNG (its develop settings
 //! embedded as XMP) next to it, and the photo is relinked to the DNG. The original stays on
-//! disk; undo relinks the photo to it.
+//! disk; undo relinks the photo to it. The DNG says which raw it was made of, as an import's does
+//! ([`lightcraft_raw::made_from`]), so the photo goes on looking as it did.
 
 use std::path::{Path, PathBuf};
 
 use lightcraft_catalog::{MediaKind, Op, PhotoId, Source};
 use lightcraft_preview::ContentHasher;
+use lightcraft_raw::SourceFile;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -61,8 +63,8 @@ pub(crate) enum CopyDngError {
 
 /// The path of a verified raw copy may have been reused. Only give the resulting DNG the
 /// original raw's alias if the bytes supplied to the encoder really have that hash.
-/// (It doesn't say which file it is made of, neither the name nor [`crate::import::dng_of`]'s `from`: a raw copied
-/// again under another name has to give the same bytes, which is how the import finds the photo it made before.)
+/// (It doesn't say which file it is made of, as [`write_or_find_dng_for`]'s does: a raw copied again under another name
+/// has to give the same bytes, which is how the import finds the photo it made before.)
 pub(crate) fn write_dng_with(
     file_bytes: Option<&crate::merge::ByteReader>,
     path: &str,
@@ -82,14 +84,22 @@ type WrittenDng = (String, crate::media::ProbeInfo, std::fs::File);
 /// match for the caller to handle. Probe the actual bytes of a reused file, including its own hash.
 fn write_or_find_dng_for(
     s: &Session,
+    photo: &lightcraft_catalog::Photo,
     path: &str,
     packet: String,
     taken: &dyn Fn(&str) -> bool,
 ) -> std::result::Result<(WrittenDng, bool, ContentHasher, DngImage), String> {
     let file_bytes = s.media.file_bytes.as_ref();
     let (bytes, input_hash) = raw_input(file_bytes, path)?;
-    let name = Path::new(path).file_name().map(|n| n.to_string_lossy());
-    let dng = encode_verified_dng(bytes, path, name.as_deref(), packet)?;
+    // (the library's own hash of the raw while the file still has it; a physical Duplicate's says it is one)
+    let known = photo.content_hash.clone().filter(|h| input_hash.is(h) || h.contains(":dup"));
+    let from = SourceFile {
+        name: Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        size: bytes.len() as u64,
+        hash: known.unwrap_or_else(|| input_hash.finish().to_string()),
+        format: photo.format.clone(),
+    };
+    let dng = encode_verified_dng(bytes, path, Some(from), packet)?;
     let decoded = lightcraft_raw::decode(&dng).map_err(|e| format!("{path}: the DNG written for it doesn't decode ({e}); the raw is kept"))?;
     let image = DngImage::of(&decoded);
     if let Some((existing, info)) = find_same_dng(file_bytes, path, &decoded, taken) {
@@ -258,10 +268,12 @@ fn raw_input(file_bytes: Option<&crate::merge::ByteReader>, path: &str) -> std::
 }
 
 /// The DNG of the raw `bytes` read from `path`, with everything the raw says of itself, checked to hold the same raw data
-/// ([`crate::import::dng_of`]). `name`: the file name it records. `packet`: its develop settings, or empty.
-fn encode_verified_dng(bytes: Vec<u8>, path: &str, name: Option<&str>, packet: String) -> std::result::Result<Vec<u8>, String> {
+/// ([`crate::import::dng_of`]). `from`: the raw it says it is made of. `packet`: its develop settings, or empty.
+fn encode_verified_dng(bytes: Vec<u8>, path: &str, from: Option<SourceFile>, packet: String) -> std::result::Result<Vec<u8>, String> {
     let raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    crate::import::dng_of(raw, &bytes, name, crate::import::RawTo::Lossless.compression(), Some(packet).filter(|p| !p.is_empty()), None)
+    let name = from.as_ref().map(|f| f.name.clone());
+    let packet = Some(packet).filter(|p| !p.is_empty());
+    crate::import::dng_of(raw, &bytes, name.as_deref(), crate::import::RawTo::Lossless.compression(), packet, from)
         .map_err(|e| format!("{path}: {e}; the raw is kept"))
 }
 
@@ -325,7 +337,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         // earlier in this batch (nothing is committed yet)
         let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.dng.same_file_as(dng));
         let input_stamp = crate::import::restore_stamp(path);
-        match write_or_find_dng_for(s, path, packet, &|dng| {
+        match write_or_find_dng_for(s, &ph, path, packet, &|dng| {
             let dng = DngRef::new(dng);
             held_in_library(&dng) || held_in_batch(&dng)
         }) {
@@ -495,6 +507,7 @@ fn relink_converted_source(
             source: Source::File { path: path.into() },
             format: Some(info.format.clone()),
             kind: Some(info.kind),
+            converted_from: info.converted_from.clone().map(Box::new),
         });
         ops.extend(content_facts_op(copy.id, copy, &info.format, info));
         ops.extend(reload_wb_op(copy, info, &info.meta.camera, false));
@@ -910,6 +923,7 @@ pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalo
         source: ph.source.clone(),
         format: Some(info.format.clone()),
         kind: Some(info.kind),
+        converted_from: info.converted_from.clone().map(Box::new),
     });
     match (classification, content_facts_op(id, ph, format, info)) {
         (Some(classification), Some(content)) => Some(Op::Batch { ops: vec![classification, content] }),
@@ -1566,7 +1580,9 @@ mod tests {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let before = s.render_job(id, 32, 32, false, true).unwrap();
         assert!(crate::media::source_info(s.catalog.photo(id).unwrap()).legacy_relative_wb);
-        s.catalog.apply(Op::Relink { id, file_name: "source.dng".into(), source, format: Some("DNG".into()), kind: None }).unwrap();
+        s.catalog
+            .apply(Op::Relink { id, file_name: "source.dng".into(), source, format: Some("DNG".into()), kind: None, converted_from: None })
+            .unwrap();
         let after = s.render_job(id, 32, 32, false, true).unwrap();
         assert!(!crate::media::source_info(s.catalog.photo(id).unwrap()).legacy_relative_wb);
         assert_eq!(before.source_key, after.source_key, "the original decode supplies its own white balance");

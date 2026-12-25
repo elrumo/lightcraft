@@ -558,12 +558,23 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.vignette.amount = -40.0;
             s.vignette.style = VignetteStyle::PaintOverlay;
         }),
-        // (V8 on, film grain is crystal grain, which renders on the CPU: the GPU's grain is the lattice of V1 to V7)
+        // (the lattice grain of V1 to V7)
         ("grain", |s| {
             s.process = Process::V7.version();
             s.grain.amount = 50.0;
             s.grain.size = 40.0;
             s.grain.roughness = 60.0;
+        }),
+        // the crystals of V8 on, in patches of the two tori ([`lightcraft_pipeline::crystal::PATCHES`])
+        ("grain (crystals)", |s| {
+            s.grain.amount = 60.0;
+            s.grain.size = 30.0;
+        }),
+        ("grain (realistic, coarse)", |s| {
+            s.grain.amount = 60.0;
+            s.grain.size = 90.0;
+            s.grain.roughness = 90.0;
+            s.grain.style = lightcraft_develop::GrainStyle::Realistic;
         }),
         ("grain (digital)", |s| {
             s.grain.amount = 50.0;
@@ -2486,6 +2497,39 @@ fn hdr_float_render_matches_in_bands() {
     s.light.exposure = 1.5;
     s.grain.amount = 30.0;
     check_hdr("HDR banded", &src, &SourceInfo { raw: true, ..Default::default() }, &s, &RenderRequest::fit(3000, 2000), true);
+}
+
+/// Fade, over a LUT profile, over a built-in look and without one, in every output space and in HDR.
+#[test]
+fn fade_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 900, 600);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    lightcraft_pipeline::lut::register("lut:gpu-test-fade", look_lut(17, 1.0));
+    for id in ["lut:gpu-test-fade", "lc.film.cool-fade", "lc.color"] {
+        for fade in [-100.0, -40.0, 100.0] {
+            let mut s = DevelopSettings::default();
+            typical(&mut s);
+            s.profile.id = id.into();
+            s.profile.fade = fade;
+            check(&format!("{id} fade {fade}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+        }
+    }
+    let mut s = DevelopSettings::default();
+    s.profile.id = "lut:gpu-test-fade".into();
+    s.profile.amount = 70.0;
+    s.profile.fade = -80.0;
+    s.grain.amount = 30.0;
+    for space in lightcraft_pipeline::OutputSpace::ALL {
+        let req = RenderRequest { space, ..RenderRequest::fit(320, 240) };
+        check(&format!("fade in {space:?}"), &src, &raw, &s, &req);
+        let lift = DevelopSettings { profile: lightcraft_develop::Profile { fade: 90.0, ..Default::default() }, ..Default::default() };
+        check(&format!("fade without a look in {space:?}"), &src, &raw, &lift, &req);
+    }
+    s.hdr.enabled = true;
+    check("fade in HDR", &src, &raw, &s, &RenderRequest::fit(640, 640));
 }
 
 /// Refine Edges on a mask is the cross guided filter on the device, blended by √refine.

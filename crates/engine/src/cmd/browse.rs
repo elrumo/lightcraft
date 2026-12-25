@@ -969,6 +969,7 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
             source: lightcraft_catalog::Source::File { path: np.to_string_lossy().to_string() },
             format: None,
             kind: None,
+            converted_from: None,
         })
         .collect();
     let n = ops.len();

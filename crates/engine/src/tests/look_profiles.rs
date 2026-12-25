@@ -3074,7 +3074,7 @@ fn a_photo_without_its_maker_recorded_takes_its_cameras_profile() {
 #[test]
 fn a_local_tone_change_keeps_the_profile_kept() {
     use crate::presets::still_kept;
-    let own = lightcraft_develop::Profile { id: "lc.neutral".into(), amount: 80.0, camera_local_tone: false };
+    let own = lightcraft_develop::Profile { id: "lc.neutral".into(), amount: 80.0, camera_local_tone: false, fade: 0.0 };
     let tone = lightcraft_develop::Profile { camera_local_tone: true, ..own.clone() };
     assert!(still_kept(true, &own, &tone, false), "a local tone change alone keeps it");
     assert!(!still_kept(true, &own, &lightcraft_develop::Profile { id: "lc.vivid".into(), ..own.clone() }, false));

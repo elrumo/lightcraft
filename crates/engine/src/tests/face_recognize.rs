@@ -1202,7 +1202,9 @@ fn converting_to_dng_keeps_the_faces() {
         let id = s.catalog.photos().next().unwrap().id;
         // catalogued as a NEF, so Convert to DNG takes it
         let source = lightcraft_catalog::Source::File { path: raw.to_string_lossy().into() };
-        s.catalog.apply(Op::Relink { id, file_name: "shot.dng".into(), source, format: Some("NEF".into()), kind: None }).unwrap();
+        s.catalog
+            .apply(Op::Relink { id, file_name: "shot.dng".into(), source, format: Some("NEF".into()), kind: None, converted_from: None })
+            .unwrap();
         s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
         let copy = PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
         let rect = Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.4 };

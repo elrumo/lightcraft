@@ -325,7 +325,11 @@ impl Session {
                 planned_name.to_owned()
             };
             let source = Source::File { path: actual.to_owned() };
-            fixes.push(if back { Op::Relink { id, file_name, source, format: None, kind: None } } else { Op::SetFile { id, file_name, source } });
+            fixes.push(if back {
+                Op::Relink { id, file_name, source, format: None, kind: None, converted_from: None }
+            } else {
+                Op::SetFile { id, file_name, source }
+            });
         }
         if fixes.is_empty() {
             return (result, Vec::new());

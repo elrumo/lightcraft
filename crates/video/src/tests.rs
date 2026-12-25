@@ -4,7 +4,7 @@ use filmcraft_h264enc::{Encoder, EncoderConfig, PacketFormat, Profile, RateContr
 use filmcraft_isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 
 use crate::info::parse_iso6709;
-use crate::yuv::{Color, Frame, Plane, to_working};
+use crate::yuv::{Color, Frame, Plane, Shoulder, to_working};
 use crate::{Clip, Error, is_video, probe};
 
 use crate::testdata::{H, STEP, W, clip};
@@ -161,8 +161,8 @@ fn frame(w: usize, h: usize, y: u8, c: u8, color: Color) -> Frame {
 #[test]
 fn limited_range_black_and_white_map_to_zero_and_one() {
     let color = Color { full_range: false, primaries: 1, transfer: 1, matrix: 1 };
-    let black = to_working(&frame(8, 8, 16, 128, color), 64, 0).unwrap();
-    let white = to_working(&frame(8, 8, 235, 128, color), 64, 0).unwrap();
+    let black = to_working(&frame(8, 8, 16, 128, color), 64, 0, Shoulder::Short).unwrap();
+    let white = to_working(&frame(8, 8, 235, 128, color), 64, 0, Shoulder::Short).unwrap();
     assert!(black.data.iter().all(|p| p.iter().all(|c| c.abs() < 1e-4)));
     // white is (1, 1, 1) in the working space too (white-preserving primaries conversion)
     assert!(white.data.iter().all(|p| p.iter().all(|c| (c - 1.0).abs() < 1e-3)), "{:?}", white.data[0]);
@@ -171,7 +171,7 @@ fn limited_range_black_and_white_map_to_zero_and_one() {
 #[test]
 fn rotation_turns_the_picture() {
     let color = Color { full_range: true, primaries: 1, transfer: 1, matrix: 1 };
-    let img = to_working(&frame(8, 4, 100, 128, color), 64, 1).unwrap();
+    let img = to_working(&frame(8, 4, 100, 128, color), 64, 1, Shoulder::Short).unwrap();
     assert_eq!((img.width, img.height), (4, 8));
 }
 
@@ -179,13 +179,13 @@ fn rotation_turns_the_picture() {
 fn a_picture_with_short_planes_is_refused() {
     let mut f = frame(8, 8, 100, 128, Color::UNSPECIFIED);
     f.y = Plane::U8(vec![0; 10]);
-    assert!(to_working(&f, 64, 0).is_err());
+    assert!(to_working(&f, 64, 0, Shoulder::Short).is_err());
     let mut g = frame(8, 8, 100, 128, Color::UNSPECIFIED);
     g.width = usize::MAX;
-    assert!(to_working(&g, 64, 0).is_err());
+    assert!(to_working(&g, 64, 0, Shoulder::Short).is_err());
     let mut h = frame(8, 8, 100, 128, Color::UNSPECIFIED);
     h.bit_depth = 31;
-    assert!(to_working(&h, 64, 0).is_err());
+    assert!(to_working(&h, 64, 0, Shoulder::Short).is_err());
 }
 
 #[cfg(feature = "encode")]

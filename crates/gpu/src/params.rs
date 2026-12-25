@@ -93,11 +93,12 @@ const FIELDS: &[(&str, usize)] = &[
     ("GRAIN_COARSE", 1),
     ("GRAIN_SEED", 1),
     ("GRAIN_STYLE", 1),
-    // 0 = the noise styles (GRAIN_AMT .. GRAIN_STYLE), 1 = crystal layers (process V8 on, the film style)
+    // 0 = the noise styles (GRAIN_AMT .. GRAIN_STYLE), 1 = crystal layers (process V8 on, the film styles)
     ("GRAIN_MODEL", 1),
-    // crystal grain: amplitude, footprint (tile px per output px), the tori's tables in `aux`
+    // crystal grain: amplitude, footprint (tile px per output px), the arrangement of the patches, the tori's tables in `aux`
     ("GRAIN_K", 1),
     ("GRAIN_FOOT", 1),
+    ("GRAIN_PLACE", 1),
     ("GRAIN_SAT", 2),
     ("GRAIN_AFF", 6),
     ("REFINE_SAT", 1),
@@ -119,14 +120,19 @@ const FIELDS: &[(&str, usize)] = &[
     ("LUT_KNEE", 1),
     ("LUT_MIN", 3),
     ("LUT_INV", 3),
-    // the output's primaries aren't sRGB's: the lookup happens in sRGB's (`finish::lut_space`)
+    // the output's primaries aren't sRGB's: the lookup and Fade happen in sRGB's (`finish::lut_space`)
     ("LUT_SPACE", 1),
     ("LUT_TO_S", 9),
     ("LUT_FROM_S", 9),
     ("LUT_MAX", 3),
+    // the table is a profile's colour table: baked for the output's own primaries, whatever LUT_SPACE says
+    ("LUT_TABLE", 1),
     // a colour table that clips: linear output RGB to its linear RGB and back (`color_table::ClipSpace`)
     ("LUT_INTO", 9),
     ("LUT_BACK", 9),
+    // Fade, after the look: what it adds to each channel's black (`finish::fade_lift`)
+    ("HAS_FADE", 1),
+    ("FADE", 3),
     // soft proofing (matrix proofs; `ProofParams`): working → proof RGB, its luma, proof → output, warnings
     ("PROOF", 1),
     ("PROOF_M", 9),
@@ -509,17 +515,23 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         p.u("LUT_KNEE", k1 as u32);
         p.fs("LUT_MIN", &l.domain_min);
         p.fs("LUT_INV", &std::array::from_fn::<f32, 3, _>(|k| 1.0 / (l.domain_max[k] - l.domain_min[k]).max(1e-6)));
-        // (a colour table is baked for the output's own primaries)
-        if let Some((to_s, from_s)) = lightcraft_pipeline::finish::lut_space(&fp.to_out).filter(|_| fp.table.is_none()) {
-            p.b("LUT_SPACE", true);
-            p.fs("LUT_TO_S", to_s.as_flattened());
-            p.fs("LUT_FROM_S", from_s.as_flattened());
-        }
         p.fs("LUT_MAX", &l.domain_max);
+        p.b("LUT_TABLE", fp.table.is_some());
         if let Some(c) = fp.lut_clip_space() {
             p.fs("LUT_INTO", c.into.as_flattened());
             p.fs("LUT_BACK", c.back.as_flattened());
         }
+    }
+    if let Some(lift) = &fp.fade {
+        p.b("HAS_FADE", true);
+        p.fs("FADE", lift);
+    }
+    if ((lut.is_some() && fp.table.is_none()) || fp.fade.is_some())
+        && let Some((to_s, from_s)) = lightcraft_pipeline::finish::lut_space(&fp.to_out)
+    {
+        p.b("LUT_SPACE", true);
+        p.fs("LUT_TO_S", to_s.as_flattened());
+        p.fs("LUT_FROM_S", from_s.as_flattened());
     }
     p.f("PEAK", fp.peak);
     p.f("PEAK_ENC", lightcraft_color::transfer::linear_to_srgb(fp.peak));
@@ -538,6 +550,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         p.u("GRAIN_MODEL", 1);
         p.f("GRAIN_K", g.k);
         p.f("GRAIN_FOOT", g.foot);
+        p.u("GRAIN_PLACE", g.place);
         let mut off = aux.len();
         if let Some(i) = index("GRAIN_SAT") {
             for (slot, sat) in p.0.iter_mut().skip(i).take(2).zip(&g.tile.sats) {
@@ -556,7 +569,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
         p.u(
             "GRAIN_STYLE",
             match style {
-                GrainStyle::Film => 0,
+                GrainStyle::Film | GrainStyle::Realistic => 0,
                 GrainStyle::Digital => 1,
                 GrainStyle::Color => 2,
             },

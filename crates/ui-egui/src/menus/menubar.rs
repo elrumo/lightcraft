@@ -517,8 +517,8 @@ pub(crate) fn selection_hidden(app: &LightcraftApp) -> bool {
 /// Restore and Delete Permanently replace Delete for photos in Recently Deleted.
 fn host_supports(app: &LightcraftApp, id: &str) -> bool {
     match id {
-        // Nightly is updated by the ArtCraft Launcher: the Help item would query the stable feed.
-        "app.checkForUpdates" => !crate::channel::is_nightly(),
+        // Nightly is updated by the ArtCraft Launcher: the Help item would query the stable feed. (Not on iOS either.)
+        "app.checkForUpdates" => crate::updates_ui::AVAILABLE && !crate::channel::is_nightly(),
         "app.newLibrary" | "app.openLibrary" => app.services.picker.is_some() || app.services.pick_folder.is_some(),
         "file.importLightroom" => app.services.picker.is_some() || app.services.pick_lightroom_catalog.is_some(),
         "file.backupLibrary" => app.services.backup_library.is_some(),

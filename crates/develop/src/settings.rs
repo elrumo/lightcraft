@@ -770,11 +770,16 @@ pub struct Profile {
     /// so settings saved before the default changed keep their JSON (and hash).
     #[serde(skip_serializing_if = "is_true")]
     pub camera_local_tone: bool,
+    /// Fade −100..100, over the finished look: below 0 takes out the black the look lifts, down to deep black at −100,
+    /// above 0 lifts the blacks further; the tones from the middle up stay as they are. Not written while 0, so settings
+    /// from before it keep their JSON and `hash64`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub fade: f64,
 }
 
 impl Default for Profile {
     fn default() -> Self {
-        Self { id: "lc.color".into(), amount: 100.0, camera_local_tone: true }
+        Self { id: "lc.color".into(), amount: 100.0, camera_local_tone: true, fade: 0.0 }
     }
 }
 
@@ -1236,6 +1241,8 @@ impl Default for Vignette {
 
 /// What the grain is (`lightcraft_pipeline::finish::grain_apply`): film's grain, a sensor's noise (a part of it each
 /// channel's own, strongest in the shadows) or colour noise (coarse blotches of colour that leave the brightness).
+/// `Realistic` asks for film grown crystal by crystal in the light of the photo, which a native (non-Rust) frontend's
+/// own renderer draws; this renderer draws it as its crystal grain (`docs/grain.md`), of the same strength and width.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GrainStyle {
@@ -1243,16 +1250,18 @@ pub enum GrainStyle {
     Film,
     Digital,
     Color,
+    Realistic,
 }
 
 impl GrainStyle {
-    pub const ALL: [GrainStyle; 3] = [GrainStyle::Film, GrainStyle::Digital, GrainStyle::Color];
+    pub const ALL: [GrainStyle; 4] = [GrainStyle::Film, GrainStyle::Realistic, GrainStyle::Digital, GrainStyle::Color];
 
     pub fn label(self) -> &'static str {
         match self {
             GrainStyle::Film => "Film Grain",
             GrainStyle::Digital => "Digital Noise",
             GrainStyle::Color => "Color Noise",
+            GrainStyle::Realistic => "Realistic Film Grain",
         }
     }
 

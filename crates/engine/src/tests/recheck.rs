@@ -814,7 +814,8 @@ fn relink_reclassification_invalidates_face_scan_without_changing_file_facts() {
     let mut x = checked_orf("face-kind");
     let photo = x.s.catalog.photo(x.id).unwrap().clone();
     x.s.faces.scanned.insert(x.id.0);
-    let rename = Op::Relink { id: x.id, file_name: photo.file_name.clone(), source: photo.source.clone(), format: None, kind: None };
+    let rename =
+        Op::Relink { id: x.id, file_name: photo.file_name.clone(), source: photo.source.clone(), format: None, kind: None, converted_from: None };
     x.s.commit("Relink same source", rename).unwrap();
     assert!(x.s.faces.scanned.contains(x.id.0));
     let reclassify = Op::Relink {
@@ -823,6 +824,7 @@ fn relink_reclassification_invalidates_face_scan_without_changing_file_facts() {
         source: photo.source.clone(),
         format: None,
         kind: Some(lightcraft_catalog::MediaKind::Image),
+        converted_from: None,
     };
     x.s.commit("Relink different kind", reclassify).unwrap();
     assert!(!x.s.faces.scanned.contains(x.id.0));

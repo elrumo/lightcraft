@@ -163,16 +163,48 @@ fn knee(x: f32) -> f32 {
     if x <= 0.8 { x } else { 0.8 + 0.2 * (1.0 - (-(x - 0.8) / 0.4).exp()) }
 }
 
+/// The brightest light [`roll_off`] tells apart, as a multiple of SDR white: 1000 nits over HLG's and PQ's reference white
+/// (203 nits), about what a full HLG signal is.
+const BRIGHTEST: f32 = 1000.0 / 203.0;
+
+/// The longer shoulder of a clip written again for an SDR screen ([`Shoulder::Long`]): linear up to 0.6, so shadows, mid-tones and faces
+/// are as they were, then the highlights spread over what is left (`c * u / (1 + c * u)` of how far they are over it, with the `c` that
+/// starts it without a bend), reaching 1 at [`BRIGHTEST`]. SDR white comes out at 0.81 (232 of 255 in sRGB), twice that at 0.94
+/// (248), three times at 0.97 (252): a bright sky keeps its clouds, where [`knee`] leaves nothing above 2.
+fn roll_off(x: f32) -> f32 {
+    const FROM: f32 = 0.6;
+    const MOST: f32 = BRIGHTEST / FROM - 1.0;
+    const C: f32 = FROM / (1.0 - FROM) - 1.0 / MOST;
+    let part = |over: f32| C * over / (1.0 + C * over);
+    if x <= FROM {
+        x
+    } else if x < BRIGHTEST {
+        FROM + (1.0 - FROM) * part(x / FROM - 1.0) / part(MOST)
+    } else {
+        1.0
+    }
+}
+
+/// How the highlights of an HDR picture come into the SDR range (an SDR one has none, and is the same either way).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shoulder {
+    /// A poster's ([`knee`]): as bright as can be, highlights well above SDR white are white.
+    Short,
+    /// A clip's written again ([`roll_off`]): its highlights keep their detail.
+    Long,
+}
+
 /// R'G'B' signal 0..1 → linear light, 1.0 = SDR white. SDR curves are read as sRGB (what a phone's own gallery does);
 /// PQ and HLG get a plain mapping to SDR white with a soft shoulder.
-fn linear(transfer_code: u16, v: f32) -> f32 {
+fn linear(transfer_code: u16, shoulder: Shoulder, v: f32) -> f32 {
+    let bring = |x: f64| match shoulder {
+        Shoulder::Short => knee(x as f32),
+        Shoulder::Long => roll_off(x as f32),
+    };
     match transfer_code {
-        16 => knee((transfer::pq_decode(f64::from(v)) * 10000.0 / 203.0) as f32),
-        18 => {
-            // HLG: scene light normalised so that the 75 % signal (reference white) is 1.0
-            let white = transfer::hlg_decode(0.75);
-            knee((transfer::hlg_decode(f64::from(v)) / white) as f32)
-        }
+        16 => bring(transfer::pq_decode(f64::from(v)) * 10000.0 / 203.0),
+        // HLG: scene light normalised so that the 75 % signal (reference white) is 1.0
+        18 => bring(transfer::hlg_decode(f64::from(v)) / transfer::hlg_decode(0.75)),
         8 => v,
         _ => transfer::srgb_to_linear(v),
     }
@@ -183,17 +215,19 @@ const CURVE_STEPS: usize = 4096;
 
 /// [`linear`] for a curve over 0..=1 as `CURVE_STEPS + 1` values, made once per curve: a `powf` for each of the three
 /// channels of every pixel was most of a poster's cost.
-fn curve_table(transfer_code: u16) -> &'static [f32] {
+fn curve_table(transfer_code: u16, shoulder: Shoulder) -> &'static [f32] {
     use std::sync::OnceLock;
-    static TABLES: [OnceLock<Vec<f32>>; 4] = [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
-    let slot = match transfer_code {
-        16 => 0,
-        18 => 1,
-        8 => 2,
+    static TABLES: [OnceLock<Vec<f32>>; 6] = [const { OnceLock::new() }; 6];
+    let slot = match (transfer_code, shoulder) {
+        (16, Shoulder::Short) => 0,
+        (18, Shoulder::Short) => 1,
+        (8, _) => 2,
+        (16, Shoulder::Long) => 4,
+        (18, Shoulder::Long) => 5,
         _ => 3,
     };
     let Some(table) = TABLES.get(slot) else { return &[] };
-    table.get_or_init(|| (0..=CURVE_STEPS).map(|i| linear(transfer_code, i as f32 / CURVE_STEPS as f32)).collect())
+    table.get_or_init(|| (0..=CURVE_STEPS).map(|i| linear(transfer_code, shoulder, i as f32 / CURVE_STEPS as f32)).collect())
 }
 
 /// `table` (from [`curve_table`]) at `v` in 0..=1, interpolated.
@@ -209,9 +243,9 @@ fn lookup(table: &[f32], v: f32) -> f32 {
 
 /// `f` as linear Rec.2020 in display orientation, reduced by the largest whole factor that leaves its larger side at
 /// least `2 * max_edge` (the whole picture when it is smaller): the caller finishes with a proper resize.
-pub(crate) fn to_working(f: &Frame, max_edge: usize, rotation: u8) -> Result<Rgb32f> {
+pub(crate) fn to_working(f: &Frame, max_edge: usize, rotation: u8, shoulder: Shoulder) -> Result<Rgb32f> {
     let long = f.width.max(f.height);
-    to_working_by(f, (long / max_edge.max(1).saturating_mul(2)).max(1), rotation)
+    to_working_by(f, (long / max_edge.max(1).saturating_mul(2)).max(1), rotation, shoulder)
 }
 
 /// [`to_working`] reduced by the smallest whole factor that brings the larger side to at most `2 * max_edge` (never
@@ -219,11 +253,11 @@ pub(crate) fn to_working(f: &Frame, max_edge: usize, rotation: u8) -> Result<Rgb
 /// thumbnail is made of.
 pub(crate) fn to_working_within(f: &Frame, max_edge: usize, rotation: u8) -> Result<Rgb32f> {
     let long = f.width.max(f.height);
-    to_working_by(f, long.div_ceil(max_edge.max(1).saturating_mul(2)).max(1), rotation)
+    to_working_by(f, long.div_ceil(max_edge.max(1).saturating_mul(2)).max(1), rotation, Shoulder::Short)
 }
 
 /// `f` as linear Rec.2020 in display orientation, each output pixel the mean of a `factor` × `factor` block of luma.
-fn to_working_by(f: &Frame, factor: usize, rotation: u8) -> Result<Rgb32f> {
+fn to_working_by(f: &Frame, factor: usize, rotation: u8, shoulder: Shoulder) -> Result<Rgb32f> {
     f.check()?;
     let factor = factor.max(1);
     let (ow, oh) = ((f.width / factor).max(1), (f.height / factor).max(1));
@@ -238,7 +272,7 @@ fn to_working_by(f: &Frame, factor: usize, rotation: u8) -> Result<Rgb32f> {
     } else {
         (16.0 * scale, 219.0 * scale, 128.0 * scale, 224.0 * scale)
     };
-    let curve = curve_table(f.color.transfer);
+    let curve = curve_table(f.color.transfer, shoulder);
     let mut out = Rgb32f::new(ow, oh);
     par_rows(&mut out.data, ow, |oy, row| {
         for (ox, px) in row.iter_mut().enumerate() {

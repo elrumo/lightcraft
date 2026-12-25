@@ -404,11 +404,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         let local_tone = app.session.source_info(id).local_tone.is_some();
         if super::profiles::shows_profile_amount(app, &d.profile.id) {
             control(app, ui, &d, "profile.amount", true);
-            // the check box below belongs to the same group
-            ui.add_space(if local_tone { gap.row } else { gap.section });
         } else {
             end_hidden_drag(app, "profile.amount");
         }
+        // (without a look it still lifts the blacks)
+        control(app, ui, &d, "profile.fade", true);
+        // the check box below belongs to the same group
+        ui.add_space(if local_tone { gap.row } else { gap.section });
         // a raw carrying its own local tone mapping (Apple ProRAW's gain table map): off renders it as
         // Lightroom Classic does, on as the camera does
         if local_tone {

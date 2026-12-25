@@ -6,10 +6,7 @@ name: Nightly macOS build
 # is signed and notarized by the shared release-ref signer (craft-common-actions), which calls
 # packaging/macos/nightly-sign.sh.
 on:
-  # macOS runners are shared with release builds: pull requests run this only with the `full-ci`
-  # label (as ci.yml's Windows legs), never by changed paths. `labeled` so adding it starts a run.
-  pull_request:
-    types: [opened, synchronize, reopened, labeled]
+  # By hand only (maintainer decision, 2026-12-25): pushes, pull requests and the clock start nothing here.
   workflow_dispatch:
 
 permissions:

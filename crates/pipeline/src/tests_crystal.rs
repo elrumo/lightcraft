@@ -41,10 +41,13 @@ fn until_waiting(d: &Drawing, n: usize) {
     }
 }
 
+/// The arrangement of the patches in the tests.
+const PLACE: u32 = 7;
+
 /// The field rendered at `long` px per long edge on an `n × n` patch starting at pixel `origin`.
 fn patch(tile: &CrystalTile, long: f64, n: usize, origin: usize) -> Vec<f32> {
     let w = (TILE_PER_LONG / long) as f32;
-    (0..n * n).map(|k| tile.field(((origin + k % n) as f32 + 0.5) * w, ((origin + k / n) as f32 + 0.5) * w, w)).collect()
+    (0..n * n).map(|k| tile.field(((origin + k % n) as f32 + 0.5) * w, ((origin + k / n) as f32 + 0.5) * w, w, PLACE)).collect()
 }
 
 fn std(v: &[f32]) -> f64 {
@@ -119,10 +122,79 @@ fn small_render_is_the_downscaled_reference() {
                 })
                 .collect();
             let small = patch(&t, REF_LONG / k as f64, n, 0);
-            let worst = down.iter().zip(&small).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            // exact inside the patches; where two fade into each other, a small pixel takes the weights at its centre
+            let w = (TILE_PER_LONG / REF_LONG) as f32 * k as f32;
+            let inside = |v: usize| {
+                let x = (v as f32 + 0.5) * w;
+                PATCHES.iter().all(|&side| x.rem_euclid(side).min(side - x.rem_euclid(side)) > 0.5 * (PATCH_FADE + w))
+            };
+            let (mut worst, mut off) = (0.0f32, 0.0f64);
+            for (q, (a, b)) in down.iter().zip(&small).enumerate() {
+                if inside(q % n) && inside(q / n) {
+                    worst = worst.max((a - b).abs());
+                }
+                off += ((a - b) as f64).powi(2);
+            }
+            let off = (off / (n * n) as f64).sqrt() / std(&small);
             assert!(worst < 2e-3, "size {size} roughness {rough} 1/{k}: differs by {worst}");
+            assert!(off < 0.06, "size {size} roughness {rough} 1/{k}: {off} of the grain is off");
         }
     }
+}
+
+/// The grain never repeats: a strip of the photo is no more like itself a torus's side away than
+/// at any other distance (before the patches, each torus showed again there with half the
+/// grain's strength: a grid across the photo).
+#[test]
+fn nothing_recurs_at_the_tori_sides() {
+    let t = tile_of(87.0, 100.0);
+    let (w, across) = (8.0f32, 160usize);
+    let long = (3 * TORI[0]) as f32 / w;
+    let n = (TILE_PER_LONG as f32 / w) as usize;
+    for along_x in [true, false] {
+        let rows: Vec<Vec<f32>> = (0..across)
+            .map(|k| {
+                let at = (k as f32 + 0.5) * w;
+                let (x, y) = if along_x { (0.5 * w, at) } else { (at, 0.5 * w) };
+                let mut row = vec![0.0; n];
+                t.row_field(&PixelRow { x, y, w, step: w, along_x }, PLACE, &mut row);
+                row
+            })
+            .collect();
+        let square: f64 = rows.iter().flatten().map(|&v| (v as f64).powi(2)).sum::<f64>() / (n * across) as f64;
+        let like = |lag: usize| {
+            let s: f64 = rows.iter().flat_map(|r| r.iter().zip(r.iter().skip(lag))).map(|(&a, &b)| a as f64 * b as f64).sum();
+            s / ((n - lag) * across) as f64 / square
+        };
+        for lag in 100..long as usize {
+            assert!(like(lag).abs() < 0.12, "along x {along_x}: {} like itself {lag} px on", like(lag));
+        }
+    }
+}
+
+/// The grain is as strong where patches fade into each other as inside them.
+#[test]
+fn patches_meet_without_a_seam() {
+    let t = tile_of(25.0, 50.0);
+    // a strip along each band of the first torus's patches, against one through their middles
+    let strip = |x: f32| -> Vec<f32> { (0..12_000).map(|k| t.field(x + (k % 20) as f32 * 2.0 - 20.0, (k / 20) as f32 * 14.0, 2.0, PLACE)).collect() };
+    let mean = |from: f32| (1..12).map(|i| std(&strip(from + i as f32 * PATCHES[0])).powi(2)).sum::<f64>() / 11.0;
+    let (band, middle) = (mean(0.0).sqrt(), mean(0.5 * PATCHES[0]).sqrt());
+    assert!((band / middle - 1.0).abs() < 0.03, "{band} in the bands, {middle} inside");
+}
+
+/// Two photos with the same grain settings have their grain in different places, one photo always
+/// the same.
+#[test]
+fn a_photo_has_its_own_arrangement() {
+    let g = CrystalGrain::new(&Grain { amount: 50.0, size: 25.0, roughness: 50.0, seed: 0, style: lightcraft_develop::GrainStyle::Film }, REF_LONG)
+        .expect("grain");
+    let of = |salt: u32| {
+        let g = g.clone().of_photo(salt);
+        (0..64).map(|x| g.apply([0.5; 3], 0.1 + x as f32 / 6000.0, 0.2)[0]).collect::<Vec<f32>>()
+    };
+    assert_eq!(of(1), of(1));
+    assert_ne!(of(1), of(2));
 }
 
 #[test]
@@ -364,10 +436,26 @@ fn box_sum_is_the_integral_of_the_emulsion() {
             assert!((got - want).abs() / area < 2e-3, "torus {which}, ({x0}, {y0}) side {w}: {got} vs {want}");
         }
     }
-    // the field is the two tori's mean, centred on its position
-    let (x, y, w) = (640.25, 1133.5, 3.0);
-    let want = (integral_by_hand(0, x - 0.5 * w, y - 0.5 * w, w) + integral_by_hand(1, x - 0.5 * w, y - 0.5 * w, w)) / (w * w) as f64;
-    assert!((tile.field(x, y, w) as f64 - want).abs() < 2e-3, "field {} vs {want}", tile.field(x, y, w));
+    // the field is the patches' mean, centred on its position and weighted where two meet: in the
+    // middle of a patch, in a band and where four patches meet
+    let w = 3.0f32;
+    for (x, y) in [(320.25f32, 1900.5f32), (640.25, 1400.5), (1280.0, 1920.0), (-20.0, -5000.75)] {
+        let mut want = 0.0;
+        for (which, &side) in PATCHES.iter().enumerate() {
+            let near = |v: f32| ((v - 0.5 * PATCH_FADE) / side).floor() as i32..=((v + 0.5 * PATCH_FADE) / side).floor() as i32;
+            let weight = |v: f32, i: i32| patch_weight((v - i as f32 * side).min((i + 1) as f32 * side - v)) as f64;
+            for j in near(y) {
+                for i in near(x) {
+                    let p = Patch::new(PLACE, which, i, j);
+                    let (u, v) = (p.at[0] + p.dir[0] * (x - i as f32 * side), p.at[1] + p.dir[1] * (y - j as f32 * side));
+                    want += weight(x, i) * weight(y, j) * integral_by_hand(which, u - 0.5 * w, v - 0.5 * w, w);
+                }
+            }
+        }
+        want /= (w * w) as f64;
+        let got = tile.field(x, y, w, PLACE) as f64;
+        assert!((got - want).abs() < 2e-3, "field at ({x}, {y}): {got} vs {want}");
+    }
 }
 
 /// A render under the footprint limit gets grain, one at or past it none, whatever else it asks.
@@ -621,10 +709,10 @@ fn row_field_matches_per_pixel_field() {
     ] {
         for along_x in [true, false] {
             let mut row = vec![0.0f32; 700];
-            t.row_field(x, y, w, sign * w, along_x, &mut row);
+            t.row_field(&PixelRow { x, y, w, step: sign * w, along_x }, PLACE, &mut row);
             for (k, &v) in row.iter().enumerate() {
                 let d = sign * w * k as f32;
-                let want = if along_x { t.field(x + d, y, w) } else { t.field(x, y + d, w) };
+                let want = if along_x { t.field(x + d, y, w, PLACE) } else { t.field(x, y + d, w, PLACE) };
                 assert!((v - want).abs() < 2e-3, "w {w} sign {sign} x {along_x} from ({x}, {y}), pixel {k}: {v} vs {want}");
             }
         }
@@ -642,20 +730,20 @@ fn pixel_cost_report() {
     let t0 = std::time::Instant::now();
     for y in 0..h {
         for x in 0..w {
-            sink += g.tile.field((x as f32 + 0.5) * 2.0, (y as f32 + 0.5) * 2.0, 2.0);
+            sink += g.tile.field((x as f32 + 0.5) * 2.0, (y as f32 + 0.5) * 2.0, 2.0, PLACE);
         }
     }
     let per_pixel = t0.elapsed().as_secs_f64() / (w * h) as f64 * 1e9;
     let mut row = vec![0.0; w];
     let t1 = std::time::Instant::now();
     for y in 0..h {
-        g.tile.row_field(1.0, (y as f32 + 0.5) * 2.0, 2.0, 2.0, true, &mut row);
+        g.tile.row_field(&PixelRow { x: 1.0, y: (y as f32 + 0.5) * 2.0, w: 2.0, step: 2.0, along_x: true }, PLACE, &mut row);
         sink += row[7];
     }
     let per_row = t1.elapsed().as_secs_f64() / (w * h) as f64 * 1e9;
     let t3 = std::time::Instant::now();
     for y in 0..h {
-        g.tile.row_field((y as f32 + 0.5) * 2.0, 1.0, 2.0, 2.0, false, &mut row);
+        g.tile.row_field(&PixelRow { x: (y as f32 + 0.5) * 2.0, y: 1.0, w: 2.0, step: 2.0, along_x: false }, PLACE, &mut row);
         sink += row[7];
     }
     eprintln!("column {:.1} ns/px", t3.elapsed().as_secs_f64() / (w * h) as f64 * 1e9);

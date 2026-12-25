@@ -154,6 +154,7 @@ impl Session {
                         source: Source::File { path: content_path(p)? },
                         format: None,
                         kind: None,
+                        converted_from: None,
                     },
                     path.clone(),
                 )),

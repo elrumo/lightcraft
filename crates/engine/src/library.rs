@@ -1725,7 +1725,14 @@ impl Session {
                 };
                 if let Some(to) = to {
                     let source = lightcraft_catalog::Source::File { path: to.to_string_lossy().to_string() };
-                    ops.push(lightcraft_catalog::Op::Relink { id: p.id, file_name: p.file_name.clone(), source, format: None, kind: None });
+                    ops.push(lightcraft_catalog::Op::Relink {
+                        id: p.id,
+                        file_name: p.file_name.clone(),
+                        source,
+                        format: None,
+                        kind: None,
+                        converted_from: None,
+                    });
                 }
             }
             let mut relinked = 0;

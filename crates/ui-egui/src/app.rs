@@ -110,6 +110,7 @@ impl LightcraftApp {
             text_focus: false,
             headless_host: false,
             notices: vec![],
+            #[cfg(not(target_os = "ios"))]
             updates_rt: Default::default(),
             auto_import_retries: Default::default(),
             quit_prompt: None,

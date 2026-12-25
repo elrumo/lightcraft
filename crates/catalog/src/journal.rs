@@ -96,6 +96,7 @@
 //! | 23 | a double exposure layer's own edits (this fork, card #452) | `ExposureLayer.edits` (an older build would drop them and sync the layer back following its photo's edits) |
 //! | 24 | stand-ins in the catalog (this fork, card #573): the file a photo developed through a stand-in DNG was developed from | `Op::SetStandIn`, `Photo.stand_in_for` (it was the engine's `stand-ins.json`; an older build would drop it and show the photo in the library's Derived folder). Device-local, never synced: `SYNC_VERSION` stays 23 |
 //! | 25 | converted on import (this fork, card #1035): the original a photo's file was made from | `Photo.converted_from` (an older build would drop it and import the original again beside its converted photo) |
+//! | 26 | converted in the library (this fork, card #1055): Convert to DNG says what the new file was made of | `Op::Relink.converted_from`, this device's like the op (an older build would drop it and draw the photo by the DNG's tags, a little off) |
 //! | 28 | upstream's formats 14 to 27, merged into this fork under one number above both lines (what each part was in upstream's own numbering is in brackets) | The list below. An older build would drop the fields and refuse the ops |
 //!
 //! What format 28 carries:
@@ -118,8 +119,8 @@
 //! - Custom Order of an album's photos (26): `Op::SetAlbumPhotoOrder`, `Album.photo_order`;
 //! - raw duplicate detection after conversion (27): `Photo.dng_origin`, `Op::SetDngOrigin`.
 //!
-//! **Numbers that two lines used.** Formats 10 to 25 mean one thing in a library of this fork (the table) and another in
-//! one of upstream's (10 to 13: row 15; 14 to 25: the list above); 26 and 27 are upstream's alone. Both kinds open, and are
+//! **Numbers that two lines used.** Formats 10 to 26 mean one thing in a library of this fork (the table) and another in
+//! one of upstream's (10 to 13: row 15; 14 to 26: the list above); 27 is upstream's alone. Both kinds open, and are
 //! upgraded: every field either line added is `#[serde(default)]`, every op either added is known here, and nothing in
 //! a library of one line reads as something else in the other, so the number decides nothing about what is read. One
 //! thing depends on whose a library is: from upstream's 15 on, an edit without a denoiser pin has none on purpose, and in this
@@ -208,7 +209,7 @@ const DNG_ORIGIN_FORMAT_VERSION: u32 = 28;
 /// Upstream's own numbers for the formats that record the denoiser chosen per photo, below this fork's 28: from
 /// [`UPSTREAM_DENOISER_FORMAT`] on, and those above [`FORK_LAST_FORMAT`] (this fork's last before 28) are upstream's alone.
 const UPSTREAM_DENOISER_FORMAT: u32 = 15;
-const FORK_LAST_FORMAT: u32 = 25;
+const FORK_LAST_FORMAT: u32 = 26;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
 pub const VERSION: u32 = 28;
@@ -220,8 +221,9 @@ pub const VERSION: u32 = 28;
 /// v14's `Photo.origin` goes over the protocol, so it is 14; v15's mask, lens and Lens Blur fields do too, so it is
 /// 15 (its shared grid table is only in `catalog.snap`); v16's text and behind-the-subject layers do too, v17's shape and drawing layers, v18's type options, v19's layer styles, v20's layer subjects and names and v21's layer groups, so it is 21; v22's hidden and left-out albums
 /// too, so it is 22; v23's layer edits too, so it is 23. v24's stand-ins are this device's (a path, like a photo's file), never
-/// sent: it stayed 23; v25's `Photo.converted_from` goes over the protocol, so it is 25. v28 brings upstream's formats 14 to 27
-/// (see the format table), whose ops and fields go over the protocol: 28.
+/// sent: it stayed 23; v25's `Photo.converted_from` goes over the protocol, so it is 25. v26's `Op::Relink.converted_from` is in an
+/// op that stays on the device: it stayed 25. v28 brings upstream's formats 14 to 27 (see the format table), whose ops and fields go
+/// over the protocol: 28.
 pub const SYNC_VERSION: u32 = 28;
 
 /// How far into `catalog.snap` its header may reach: `"catalog":` comes after the develop defaults (a few KB).

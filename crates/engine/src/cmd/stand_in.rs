@@ -247,6 +247,7 @@ fn attach(s: &mut Session, p: &Value) -> Result<Value> {
                     source: Source::File { path: out_path.clone() },
                     format: Some("DNG".into()),
                     kind: None,
+                    converted_from: None,
                 },
                 Op::SetStandIn { id: g.id, path: Some(original.clone()) },
             ]

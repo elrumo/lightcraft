@@ -1715,7 +1715,14 @@ fn a_photo_relinked_after_work_keeps_its_sidecar() {
 
     s.commit(
         "Relink",
-        Op::Relink { id: keeper, file_name: "a.dng".into(), source: Source::File { path: dir.at("a.dng") }, format: None, kind: None },
+        Op::Relink {
+            id: keeper,
+            file_name: "a.dng".into(),
+            source: Source::File { path: dir.at("a.dng") },
+            format: None,
+            kind: None,
+            converted_from: None,
+        },
     )
     .unwrap();
     let r = work.finish(&mut s, C).result.unwrap();
@@ -1757,7 +1764,14 @@ fn a_photo_relinked_while_the_files_moved_stays_with_its_new_file() {
     // another command links the photo to another file before the work is committed
     s.commit(
         "Relink",
-        Op::Relink { id: PhotoId(ia), file_name: "n.jpg".into(), source: Source::File { path: new.clone() }, format: None, kind: None },
+        Op::Relink {
+            id: PhotoId(ia),
+            file_name: "n.jpg".into(),
+            source: Source::File { path: new.clone() },
+            format: None,
+            kind: None,
+            converted_from: None,
+        },
     )
     .unwrap();
     let r = work.finish(&mut s, C).result.unwrap();
@@ -1779,7 +1793,14 @@ fn a_photo_relinked_while_the_files_moved_stays_with_its_new_file() {
     let work = plan.work(&s, survey, &HashSet::new(), &AtomicBool::new(false), None).unwrap();
     s.commit(
         "Relink",
-        Op::Relink { id: PhotoId(one), file_name: "n.jpg".into(), source: Source::File { path: new.clone() }, format: None, kind: None },
+        Op::Relink {
+            id: PhotoId(one),
+            file_name: "n.jpg".into(),
+            source: Source::File { path: new.clone() },
+            format: None,
+            kind: None,
+            converted_from: None,
+        },
     )
     .unwrap();
     let r = work.finish(&mut s, C).result.unwrap();
@@ -1844,8 +1865,18 @@ fn compensation_retries_only_files_it_could_not_put_back() {
             folder.photos = vec![id, keep];
             s.commit("Add malformed folder", Op::AddAlbum { album: folder }).unwrap();
         } else {
-            s.commit("Relink", Op::Relink { id, file_name: "b.jpg".into(), source: Source::File { path: replacement }, format: None, kind: None })
-                .unwrap();
+            s.commit(
+                "Relink",
+                Op::Relink {
+                    id,
+                    file_name: "b.jpg".into(),
+                    source: Source::File { path: replacement },
+                    format: None,
+                    kind: None,
+                    converted_from: None,
+                },
+            )
+            .unwrap();
         }
         std::fs::write(&photo, "IN THE WAY").unwrap();
         let mut finished = work.finish(&mut s, C);
@@ -1881,7 +1912,11 @@ fn compensation_waits_for_a_retargeted_parent_link_to_point_back() {
     let plan = TrashPlan::new(&s, &[id], C).unwrap();
     let survey = plan.survey(&cancel, None);
     let work = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap();
-    s.commit("Relink", Op::Relink { id, file_name: "b.jpg".into(), source: Source::File { path: replacement }, format: None, kind: None }).unwrap();
+    s.commit(
+        "Relink",
+        Op::Relink { id, file_name: "b.jpg".into(), source: Source::File { path: replacement }, format: None, kind: None, converted_from: None },
+    )
+    .unwrap();
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(dir.at("other"), &link).unwrap();
 
@@ -1994,7 +2029,11 @@ fn sidecars_left_by_an_erase_are_reported_when_the_relinked_record_stays() {
     let plan = TrashPlan::new(&s, &[id], "photo.trashFiles").unwrap();
     let survey = plan.survey(&cancel, None);
     let work = plan.work(&s, survey, &HashSet::from([id]), &cancel, None).unwrap();
-    s.commit("Relink", Op::Relink { id, file_name: "b.jpg".into(), source: Source::File { path: replacement }, format: None, kind: None }).unwrap();
+    s.commit(
+        "Relink",
+        Op::Relink { id, file_name: "b.jpg".into(), source: Source::File { path: replacement }, format: None, kind: None, converted_from: None },
+    )
+    .unwrap();
     let r = work.finish(&mut s, "photo.trashFiles").result.unwrap();
     assert_eq!(r["removed"], 0, "{r}");
     assert_eq!(r["erased"], 1, "{r}");

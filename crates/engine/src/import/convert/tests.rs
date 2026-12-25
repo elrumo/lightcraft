@@ -749,6 +749,60 @@ fn a_converted_raw_is_drawn_like_the_original() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Photo > Convert to DNG on a photo of the library (card #1055), edited before: it is drawn as it was, on its camera's white-balance
+/// scale, with its virtual copy; undo takes it back to the raw. Skipped without the raws.
+#[test]
+fn a_raw_converted_in_the_library_is_drawn_as_before() {
+    let Some((files, all)) = test_raws(&["20170902_0047.NEF", "P1010607.RW2", "Canon_EOS_RP_CRAW_ISO_100_crop_nodual.CR3"]) else { return };
+    let mut wrong = Vec::new();
+    let edge = if all { 1200 } else { 600 };
+    for f in &files {
+        let name = Path::new(f).file_name().unwrap().to_string_lossy().into_owned();
+        let mut at = Place::new("in-library");
+        let path = at.put(&name, &std::fs::read(f).unwrap());
+        let r = at.import(&[&path], "add", Value::Null);
+        let id = at.photo(&r).id;
+        at.s.execute("develop.set", &json!({"control": "light.contrast", "value": 20})).unwrap();
+        let copy = at.s.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap();
+        assert!(at.s.catalog.photos().any(|p| p.copy_of == Some(id)), "{copy}");
+        let look = |at: &mut Place| {
+            let drawn = at.s.render_now(id, edge, edge).unwrap().image;
+            let p = at.s.catalog.photo(id).unwrap().clone();
+            let says = json!([p.camera_format(), p.relative_wb(), p.fitted_look(), p.as_shot_wb, *p.develop, p.width, p.height, p.embedded_lens]);
+            (drawn, says, p)
+        };
+        let raw = look(&mut at);
+        at.s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let r = at.s.execute("photo.convertToDng", &json!({})).unwrap();
+        if r["skipped"].to_string().contains("unsupported raw variant") {
+            // (nothing here decodes it: it stays the raw it is)
+            assert_eq!(at.s.catalog.photo(id).unwrap().format, raw.2.format, "{r}");
+            continue;
+        }
+        if r["converted"].as_array().unwrap().is_empty() {
+            wrong.push(format!("{name}: {r}"));
+            continue;
+        }
+        let dng = look(&mut at);
+        let from = dng.2.converted_from.as_deref().map(|c| (c.name.as_str(), c.format.as_str(), c.size));
+        assert_eq!((dng.2.format.as_str(), from), ("DNG", Some((name.as_str(), raw.2.format.as_str(), raw.2.file_size))), "{name}");
+        assert!(at.s.catalog.photos().filter(|p| p.copy_of == Some(id)).all(|p| p.converted_from == dng.2.converted_from), "{name}: its copy");
+        if raw.1 != dng.1 {
+            wrong.push(format!("{name}: {} became {}", raw.1, dng.1));
+        }
+        let off = raw.0.data.as_flattened().iter().zip(dng.0.data.as_flattened()).map(|(x, y)| x.abs_diff(*y));
+        let (most, mean) = (off.clone().max().unwrap_or(0), off.map(f64::from).sum::<f64>() / raw.0.data.as_flattened().len() as f64);
+        eprintln!("{name}: at most {most}, {mean:.4} on average of 255");
+        if (raw.0.width, raw.0.height) != (dng.0.width, dng.0.height) || most > 1 {
+            wrong.push(format!("{name}: at most {most}, {mean:.4} on average"));
+        }
+        at.s.execute("edit.undo", &json!({})).unwrap();
+        let back = at.s.catalog.photo(id).unwrap();
+        assert!((back.format == raw.2.format) && back.converted_from.is_none() && back.source == raw.2.source, "{name}: undone");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// What is left when the DNG's record says less: with its fitted look gone or out of date it is fitted again, to its own preview, and is
 /// still the raw; with a damaged record it is the DNG its tags describe, as if there were none. Skipped without the raws.
 #[test]

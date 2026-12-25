@@ -125,7 +125,7 @@ pub fn is_missing(cat: &Catalog, avail: &crate::availability::Availability, id: 
 
 pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {
     let file_name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
-    Op::Relink { id, file_name, source: Source::File { path: path.to_string() }, format: None, kind: None }
+    Op::Relink { id, file_name, source: Source::File { path: path.to_string() }, format: None, kind: None, converted_from: None }
 }
 
 /// The name a relink gives a photo: the file's, unless it has none, or the file is the same content and the
@@ -155,9 +155,11 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     {
         confirmed = info.content_hash.is_some() && !crate::cmd::convert::file_changed(ph, &info);
         let known_type = !info.format.is_empty();
-        if known_type && let Some(Op::Relink { format, kind, .. }) = ops.first_mut() {
+        if known_type && let Some(Op::Relink { format, kind, converted_from, .. }) = ops.first_mut() {
             *format = Some(info.format.clone());
             *kind = (ph.kind != info.kind).then_some(info.kind);
+            // (a format given is another file to the catalog, which then takes what that file was made of: the same bytes keep the photo's)
+            *converted_from = if confirmed { ph.converted_from.clone() } else { info.converted_from.clone().map(Box::new) };
         }
         let format = if known_type { &info.format } else { &ph.format };
         ops.extend(crate::cmd::convert::content_facts_op(id, ph, format, &info));

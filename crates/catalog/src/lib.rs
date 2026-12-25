@@ -267,12 +267,16 @@ pub enum Op {
         id: PhotoId,
         file_name: String,
         source: Source,
-        /// The file's format when it changes too (Convert to DNG or a fresh probe).
+        /// The file's format when it is another file, not the same one elsewhere (Convert to DNG).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         format: Option<String>,
         /// A fresh probe's media kind; omitted by older journals and path-only moves.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<MediaKind>,
+        /// With `format`: the file the new one was made of ([`Photo::converted_from`]), `None` when it stands for itself. Without,
+        /// what the photo has stays. Format version 26.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        converted_from: Option<Box<ConvertedFrom>>,
     },
     /// What a photo's file is now (after it changed on disk: Reload).
     SetContent {
@@ -1571,7 +1575,7 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 Op::SetCaptured { id, captured: std::mem::replace(&mut p.captured, captured) }
             }
-            Op::Relink { id, file_name, source, format, kind } => {
+            Op::Relink { id, file_name, source, format, kind, converted_from } => {
                 if let Some(p) = self.photos.get(&id) {
                     self.index.file_changed(id, file_path(&p.source), file_path(&source));
                 }
@@ -1579,8 +1583,9 @@ impl Catalog {
                 let old_name = std::mem::replace(&mut p.file_name, file_name);
                 let old_format = format.map(|f| std::mem::replace(&mut p.format, f));
                 let old_kind = kind.map(|k| std::mem::replace(&mut p.kind, k));
-                let old =
-                    Op::Relink { id, file_name: old_name, source: std::mem::replace(&mut p.source, source), format: old_format, kind: old_kind };
+                let old_from = if old_format.is_some() { std::mem::replace(&mut p.converted_from, converted_from) } else { None };
+                let old_source = std::mem::replace(&mut p.source, source);
+                let old = Op::Relink { id, file_name: old_name, source: old_source, format: old_format, kind: old_kind, converted_from: old_from };
                 self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
                 old
             }

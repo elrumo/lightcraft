@@ -113,17 +113,26 @@ pub fn lut_space(to_out: &[[f32; 3]; 3]) -> Option<([[f32; 3]; 3], [[f32; 3]; 3]
     Some((s.mul(&out.inverse()?).to_f32(), out.mul(&s.inverse()?).to_f32()))
 }
 
-/// The LUT profile's lookup of the display-encoded colour `e` (output primaries, sRGB curve), blended by its amount `k`:
-/// the table sees SDR values (an HDR render keeps what is above SDR white), in sRGB's primaries when `space` says so.
-/// The GPU kernel (`finish.wgsl`, `lut_through`) computes the same.
+/// The LUT profile's lookup of the display-encoded colour `e` (output primaries, sRGB curve), blended by its amount `k`,
+/// then the look's Fade ([`fade_lift`]): the table sees SDR values (an HDR render keeps what is above SDR white), both in
+/// sRGB's primaries when `space` says so. The GPU kernel (`finish.wgsl`, `look_through`) computes the same.
 #[inline]
-fn lut_pixel(l: &crate::lut::Lut3d, k: f32, e: [f32; 3], space: Option<&([[f32; 3]; 3], [[f32; 3]; 3])>, hdr: bool) -> [f32; 3] {
+fn look_pixel(
+    lut: Option<(&crate::lut::Lut3d, f32)>,
+    lift: Option<[f32; 3]>,
+    e: [f32; 3],
+    space: Option<&([[f32; 3]; 3], [[f32; 3]; 3])>,
+    hdr: bool,
+) -> [f32; 3] {
     let through = |e: [f32; 3]| {
-        let c = e.map3(|v| v.clamp(0.0, 1.0));
-        let m = l.apply(c);
-        // (an SDR render pulls towards the table's colour from where it is, an HDR one from the clamped colour)
-        let from = if hdr { c } else { e };
-        [e[0] + (m[0] - from[0]) * k, e[1] + (m[1] - from[1]) * k, e[2] + (m[2] - from[2]) * k]
+        let e = lut.map_or(e, |(l, k)| {
+            let c = e.map3(|v| v.clamp(0.0, 1.0));
+            let m = l.apply(c);
+            // (an SDR render pulls towards the table's colour from where it is, an HDR one from the clamped colour)
+            let from = if hdr { c } else { e };
+            [e[0] + (m[0] - from[0]) * k, e[1] + (m[1] - from[1]) * k, e[2] + (m[2] - from[2]) * k]
+        });
+        lift.map_or(e, |f| [fade_apply(e[0], f[0]), fade_apply(e[1], f[1]), fade_apply(e[2], f[2])])
     };
     match space {
         None => through(e),
@@ -132,6 +141,55 @@ fn lut_pixel(l: &crate::lut::Lut3d, k: f32, e: [f32; 3], space: Option<&([[f32; 
             mul3(from_s, through(s).map3(srgb_to_linear)).map3(linear_to_srgb)
         }
     }
+}
+
+/// How much of [`fade_apply`]'s change an encoded value takes: all of it at black, none from the middle up.
+#[inline]
+fn fade_weight(v: f32) -> f32 {
+    let t = (1.0 - 2.0 * v).clamp(0.0, 1.0);
+    t * t
+}
+
+/// Fade on one encoded channel: moved by `lift` as far as [`fade_weight`] lets it, never below black.
+#[inline]
+fn fade_apply(v: f32, lift: f32) -> f32 {
+    (v + lift * fade_weight(v)).max(v.min(0.0))
+}
+
+/// How far Fade 100 lifts black, encoded. (Below 0.25 the darkest tones stay in order.)
+const FADE_UP: f32 = 28.0 / 255.0;
+/// The most black a look can lift that Fade takes out whole: past it the darkest tones would be stretched too far apart.
+const FADE_BLACK_MAX: f32 = 0.25;
+
+/// Fade as what [`fade_apply`] adds to each channel's black: above 0 up to [`FADE_UP`], below 0 what takes the look's own
+/// black out, all of it at −100 (each channel's, so a tinted black goes to a neutral one). `None` when nothing changes: at 0,
+/// and below 0 without a look that lifts black. `lut`: the profile's table and its amount.
+fn fade_lift(s: &DevelopSettings, info: &SourceInfo, lut: Option<(&crate::lut::Lut3d, f32)>) -> Option<[f32; 3]> {
+    let f = (s.profile.fade / 100.0).clamp(-1.0, 1.0) as f32;
+    if f > 0.0 {
+        return Some([f * FADE_UP; 3]);
+    }
+    if f == 0.0 || !f.is_finite() {
+        return None;
+    }
+    let black = match lut {
+        Some((l, k)) => l.apply([0.0; 3]).map3(|v| v * k),
+        None => curve_black(&crate::profiles::effective(&DevelopSettings { profile: s.profile.clone(), ..Default::default() }, info).curve)?,
+    };
+    let lift = black.map3(|b| {
+        let b = if b.is_finite() { b.clamp(0.0, FADE_BLACK_MAX) } else { 0.0 };
+        // (what the weight leaves of it at `b` itself is `b`, so that black lands on 0)
+        f * b / fade_weight(b)
+    });
+    lift.iter().any(|v| *v != 0.0).then_some(lift)
+}
+
+/// The black a built-in look's own curves give, sRGB-encoded in sRGB's primaries (the curves work in [`curve_space`]).
+fn curve_black(c: &ToneCurve) -> Option<[f32; 3]> {
+    let l = curve_luts(c)?;
+    let (_, from_wide, _) = curve_space();
+    let wide = std::array::from_fn(|k| l.get(k).map_or(0.0, |l| srgb_to_linear(l.eval(0.0))));
+    Some(mul3(&crate::output::OutputSpace::Srgb.from_working(), mul3(&from_wide, wide)).map3(|v| linear_to_srgb(v.max(0.0))))
 }
 
 /// Vignette (post-crop) parameters.
@@ -327,7 +385,7 @@ pub fn noise_strength(v: f32) -> f32 {
 #[inline]
 pub fn grain_apply(e: [f32; 3], x: f32, y: f32, amt: f32, coarse: f32, seed: u32, style: GrainStyle) -> [f32; 3] {
     match style {
-        GrainStyle::Film => {
+        GrainStyle::Film | GrainStyle::Realistic => {
             let g = amt * grain_noise(x, y, coarse, seed);
             e.map(|v| v + g * grain_strength(v))
         }
@@ -503,6 +561,8 @@ pub struct FinishParams {
     /// the output space and then turned to a display's (or never asked for their LUT: colour
     /// sampling, curve input) don't bake one they don't use.
     baked: std::sync::OnceLock<Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>>,
+    /// Fade, after the look and before the grain: what it adds to each channel's black ([`fade_lift`]).
+    pub fade: Option<[f32; 3]>,
     pub tone: ToneMap,
     /// V29's bound on the camera chroma along each colour ray, with that chroma. Absent on older
     /// processes, when the camera supplies no chroma correction and when the tone
@@ -664,10 +724,20 @@ impl FinishParams {
             && frame.ow.max(frame.oh) > 0.0
             && out_to_norm.0.iter().all(|v| v.is_finite());
         let grain_on = s.grain.amount > 0.0 && effects && finite_frame;
-        // from V8 film grain is grown from crystal layers; the noise styles keep the lattice
-        let crystal_grain = s.process.process() >= Process::V8 && s.grain.style == GrainStyle::Film;
+        // from V8 film grain is grown from crystal layers (on any process in the realistic style, newer than all of
+        // them); the noise styles keep the lattice
+        let crystal_grain = match s.grain.style {
+            GrainStyle::Film => s.process.process() >= Process::V8,
+            GrainStyle::Realistic => true,
+            GrainStyle::Digital | GrainStyle::Color => false,
+        };
         let crystal = if grain_on && crystal_grain {
-            if draft { crate::crystal::CrystalGrain::draft(&s.grain, px_per_long) } else { crate::crystal::CrystalGrain::new(&s.grain, px_per_long) }
+            let g = if draft {
+                crate::crystal::CrystalGrain::draft(&s.grain, px_per_long)
+            } else {
+                crate::crystal::CrystalGrain::new(&s.grain, px_per_long)
+            };
+            g.map(|g| g.of_photo(info.film_salt))
         } else {
             None
         };
@@ -688,6 +758,7 @@ impl FinishParams {
         let table = if cube.is_some() { None } else { table_at(s, info) };
         FinishParams {
             peak,
+            fade: fade_lift(s, info, cube.as_ref().map(|(l, k)| (l.as_ref(), *k))),
             chroma_bound: bounded_look(s, info).map(ChromaBound::new),
             // the channel mixer and the calibration primaries, composed (each only when its section is on)
             calib: crate::colorops::scene_colour_matrix(s),
@@ -1073,8 +1144,11 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     // (only a render to the output applies the LUT: curve samples and colour probes stop before it, so they never
     // decode or bake a profile's colour table they don't use)
     let p_lut = if stop == Stop::Output { fp.lut().cloned() } else { None };
-    // a `.cube` table is made for sRGB; a profile's colour table is baked for the output's own primaries
-    let lut_sp = p_lut.as_ref().filter(|_| fp.table.is_none()).and_then(|_| lut_space(&fp.to_out));
+    // a `.cube` table is made for sRGB, as Fade is; a profile's colour table is baked for the output's own primaries
+    let table = p_lut.as_ref().filter(|_| fp.table.is_some()).map(|(l, k)| (l.as_ref(), *k));
+    let cube = p_lut.as_ref().filter(|_| fp.table.is_none()).map(|(l, k)| (l.as_ref(), *k));
+    let look = cube.is_some() || fp.fade.is_some();
+    let look_sp = if look { lut_space(&fp.to_out) } else { None };
     let lut_clip = fp.lut_clip_space();
     let lut_knees = p_lut.as_ref().map_or((0, 0), |(l, _)| {
         let (k0, k1) = crate::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
@@ -1245,13 +1319,14 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
                 *px = store(vx_u + x, vy_u + y, e);
                 continue;
             }
-            // the LUT profile or colour table, then the grain on the looked-up colour (a look neither colours nor
-            // strengthens the grain)
-            e = match &p_lut {
-                Some((l, k)) if hdr && fp.table.is_some() => lut_hdr(l, *k, e, lut_clip.as_ref(), lut_knees),
-                Some((l, k)) => lut_pixel(l, *k, e, lut_sp.as_ref(), hdr),
-                None => e,
-            };
+            // the colour table or LUT profile and the Fade, then the grain on the looked-up colour (a look neither
+            // colours nor strengthens the grain)
+            if let Some((l, k)) = table {
+                e = if hdr { lut_hdr(l, k, e, lut_clip.as_ref(), lut_knees) } else { look_pixel(Some((l, k)), None, e, None, false) };
+            }
+            if look {
+                e = look_pixel(cube, fp.fade, e, look_sp.as_ref(), hdr);
+            }
             if !GLOBAL_ONLY {
                 e = add_grain(fp, &crystal_row, x, y, e);
             }
@@ -2575,14 +2650,94 @@ mod tests {
             for c in [[0.2f32, 0.5, 0.7], [0.8, 0.3, 0.2], [0.5, 0.5, 0.5], [0.9, 0.7, 0.1], [0.05, 0.4, 0.2]] {
                 // the colour as this output holds it, through the lookup, and back in sRGB's numbers
                 let held = mul3(&sp.1, c.map3(srgb_to_linear)).map3(linear_to_srgb);
-                let out = lut_pixel(&lut, 1.0, held, Some(&sp), false);
+                let out = look_pixel(Some((&lut, 1.0)), None, held, Some(&sp), false);
                 let back = mul3(&sp.0, out.map3(srgb_to_linear)).map3(linear_to_srgb);
                 let want = lut.apply(c);
                 assert!((0..3).all(|k| (back[k] - want[k]).abs() < 2e-3), "{space:?} {c:?}: {back:?} vs {want:?}");
                 // and half the amount is half way, in the same primaries
-                let half = lut_pixel(&lut, 0.5, held, Some(&sp), false);
+                let half = look_pixel(Some((&lut, 0.5)), None, held, Some(&sp), false);
                 let half = mul3(&sp.0, half.map3(srgb_to_linear)).map3(linear_to_srgb);
                 assert!((0..3).all(|k| (half[k] - (c[k] + want[k]) / 2.0).abs() < 2e-3), "{space:?} {c:?} at half: {half:?}");
+            }
+        }
+    }
+
+    /// A table that lifts black to `black` and pulls white to 0.97, straight in between.
+    fn lifted(black: [f32; 3]) -> crate::lut::Lut3d {
+        let n = 2;
+        let at = |v: usize, b: f32| if v == 0 { b } else { 0.97 };
+        let mut data = Vec::new();
+        for b in 0..n {
+            for g in 0..n {
+                for r in 0..n {
+                    data.push([at(r, black[0]), at(g, black[1]), at(b, black[2])]);
+                }
+            }
+        }
+        crate::lut::Lut3d { size: n, data, domain_min: [0.0; 3], domain_max: [1.0; 3], title: None }
+    }
+
+    #[test]
+    fn fade_takes_out_the_black_a_look_lifts_and_lifts_it_further() {
+        let faded = |fade: f64| DevelopSettings { profile: lightcraft_develop::Profile { fade, ..Default::default() }, ..Default::default() };
+        // (a tinted black, as a cross process or an expired film gives)
+        for (black, k) in [([0.086, 0.086, 0.086], 1.0), ([0.15, 0.076, 0.08], 1.0), ([0.0, 0.004, 0.094], 1.0), ([0.055, 0.055, 0.055], 1.6)] {
+            let lut = lifted(black);
+            let at = |fade: f64, v: f32| {
+                look_pixel(Some((&lut, k)), fade_lift(&faded(fade), &SourceInfo::default(), Some((&lut, k))), [v; 3], None, false)
+            };
+            assert!(fade_lift(&faded(0.0), &SourceInfo::default(), Some((&lut, k))).is_none(), "at 0 nothing is done");
+            // −100 lands the look's black on deep black in every channel, −50 half way, +100 above it
+            let (all, half, none, more) = (at(-100.0, 0.0), at(-50.0, 0.0), at(0.0, 0.0), at(100.0, 0.0));
+            for i in 0..3 {
+                assert!(all[i].abs() < 1e-5, "{black:?}: {all:?}");
+                assert!((half[i] - none[i] / 2.0).abs() < 1e-5, "{black:?}: {half:?} of {none:?}");
+                assert!(more[i] > none[i] + 0.04 && more[i] < none[i] + 0.12, "{black:?}: {more:?} over {none:?}");
+            }
+            for fade in [-100.0, -60.0, -10.0, 35.0, 100.0] {
+                let mut last = [-1.0f32; 3];
+                for j in 0..=512 {
+                    let v = j as f32 / 512.0;
+                    let (e, was) = (at(fade, v), at(0.0, v));
+                    for i in 0..3 {
+                        assert!(e[i] >= last[i], "{black:?} at {fade}: the tones stay in order at {v}: {e:?} after {last:?}");
+                        assert!(was[i] < 0.5 || e[i] == was[i], "{black:?} at {fade}: the brighter half stays as it is: {e:?} was {was:?}");
+                    }
+                    last = e;
+                }
+            }
+        }
+        // without a look: nothing to take out, the same lift
+        assert!(fade_lift(&faded(-100.0), &SourceInfo::default(), None).is_none());
+        assert_eq!(fade_lift(&faded(100.0), &SourceInfo::default(), None), Some([FADE_UP; 3]));
+        // a look that lifts nothing has nothing to take out either
+        let flat = lifted([0.0; 3]);
+        assert!(fade_lift(&faded(-100.0), &SourceInfo::default(), Some((&flat, 1.0))).is_none());
+        // a built-in look's black is its curves'
+        let mut s = faded(-100.0);
+        s.profile.id = "lc.film.cool-fade".into();
+        let lift = fade_lift(&s, &SourceInfo::default(), None).unwrap();
+        assert!(lift.iter().all(|l| (0.07 + l * fade_weight(0.07)).abs() < 1e-3), "{lift:?}");
+        // hostile numbers and tables: no panic, and a table that turns the picture round is not torn apart
+        for fade in [f64::NAN, f64::INFINITY, -f64::INFINITY] {
+            let _ = fade_lift(&faded(fade), &SourceInfo::default(), Some((&lifted([f32::NAN, f32::INFINITY, -1.0]), 2.0)));
+        }
+        let inverse = fade_lift(&faded(-100.0), &SourceInfo::default(), Some((&lifted([1.0; 3]), 1.0))).unwrap();
+        assert!(inverse.iter().all(|l| l.abs() <= 1.0), "{inverse:?}");
+        let _ = fade_apply(f32::NAN, 0.1);
+    }
+
+    #[test]
+    fn fade_is_the_same_whatever_the_outputs_primaries() {
+        use crate::output::OutputSpace;
+        let lift = Some([-0.12, -0.05, 0.1]);
+        for space in [OutputSpace::DisplayP3, OutputSpace::AdobeRgb, OutputSpace::ProPhoto, OutputSpace::Rec2020] {
+            let sp = lut_space(&space.from_working()).unwrap();
+            for c in [[0.2f32, 0.3, 0.25], [0.6, 0.2, 0.3], [0.3, 0.3, 0.3], [0.9, 0.7, 0.4]] {
+                let held = mul3(&sp.1, c.map3(srgb_to_linear)).map3(linear_to_srgb);
+                let back = mul3(&sp.0, look_pixel(None, lift, held, Some(&sp), false).map3(srgb_to_linear)).map3(linear_to_srgb);
+                let want = look_pixel(None, lift, c, None, false);
+                assert!((0..3).all(|k| (back[k] - want[k]).abs() < 2e-3), "{space:?} {c:?}: {back:?} vs {want:?}");
             }
         }
     }

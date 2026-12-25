@@ -8,7 +8,7 @@
 
 /// LightCraft as craft-update knows it, with its 128 px icon and accent colour: the update
 /// prompt shows both, and an AppImage's menu entry gets the icon.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.lightcraft.png")),
     accent: Some([0xf2, 0xa5, 0x16]),
@@ -210,6 +210,7 @@ pub struct LightcraftApp {
     /// Warnings to show one at a time, each under its own heading (damaged settings files, an
     /// upgraded library…, issues #103 and #5658).
     pub notices: Vec<panels::notices::Notice>,
+    #[cfg(not(target_os = "ios"))]
     pub(crate) updates_rt: updates_ui::Runtime,
     /// Per-arrival delays after repeated failures to place a watched copy.
     auto_import_retries: import::AutoRetries,

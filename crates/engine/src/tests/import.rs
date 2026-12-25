@@ -1525,7 +1525,13 @@ fn missing_files_are_found_and_relinked() {
     let id = m[0]["id"].as_u64().unwrap();
     let name = std::path::Path::new(m[0]["path"].as_str().unwrap()).file_name().unwrap().to_string_lossy().to_string();
     let new = if name == "a.png" { dir.join("moved/a.png") } else { dir.join("moved/deeper/b.png") };
+    let made_of = lightcraft_catalog::ConvertedFrom { hash: "00ff".into(), size: 7, name: "a.jpg".into(), format: "JPEG".into() };
+    let mut ph = lightcraft_catalog::Photo::clone(s.catalog.photo(PhotoId(id)).unwrap());
+    ph.converted_from = Some(Box::new(made_of.clone()));
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: PhotoId(id) }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(ph) }).unwrap();
     s.execute("photo.relink", &serde_json::json!({"id": id, "path": new.to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photo(PhotoId(id)).unwrap().converted_from.as_deref(), Some(&made_of), "the same file elsewhere keeps what it was made of");
     assert_eq!(s.execute("library.missing", &serde_json::json!({})).unwrap().as_array().map(Vec::len), Some(1));
     assert!(s.execute("photo.relink", &serde_json::json!({"id": id, "path": dir.join("nope.png").to_string_lossy()})).is_err());
     // the rest by searching a folder
@@ -7401,7 +7407,14 @@ fn convert_to_dng_refreshes_copy_classification_and_undo_redo() {
     // The existing conversion fixture uses a tiny DNG catalogued as NEF to exercise the command.
     let photo = s.catalog.photo(parent).unwrap();
     s.catalog
-        .apply(Op::Relink { id: parent, file_name: photo.file_name.clone(), source: photo.source.clone(), format: Some("NEF".into()), kind: None })
+        .apply(Op::Relink {
+            id: parent,
+            file_name: photo.file_name.clone(),
+            source: photo.source.clone(),
+            format: Some("NEF".into()),
+            kind: None,
+            converted_from: None,
+        })
         .unwrap();
     let copy = s.execute("photo.virtualCopy", &json!({"ids": [parent.0]})).unwrap();
     let copy = PhotoId(copy["ids"][0].as_u64().unwrap());
@@ -7417,6 +7430,7 @@ fn convert_to_dng_refreshes_copy_classification_and_undo_redo() {
             source: shared.source.clone(),
             format: Some("PNG".into()),
             kind: Some(MediaKind::Image),
+            converted_from: None,
         })
         .unwrap();
     s.catalog.apply(Op::SetAsShotWb { id: copy, wb: None }).unwrap();
@@ -7592,7 +7606,16 @@ fn assert_copy_as_dng_restores(s: &mut Session, id: PhotoId, paths: &[String], o
             std::os::unix::fs::symlink(destination, &alias).unwrap();
             let photo = s.catalog.photo(id).unwrap();
             let source = Source::File { path: alias.join(&photo.file_name).to_string_lossy().into() };
-            s.catalog.apply(lightcraft_catalog::Op::Relink { id, file_name: photo.file_name.clone(), source, format: None, kind: None }).unwrap();
+            s.catalog
+                .apply(lightcraft_catalog::Op::Relink {
+                    id,
+                    file_name: photo.file_name.clone(),
+                    source,
+                    format: None,
+                    kind: None,
+                    converted_from: None,
+                })
+                .unwrap();
         }
         #[cfg(not(unix))]
         if i == 1 {

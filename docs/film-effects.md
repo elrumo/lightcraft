@@ -167,7 +167,7 @@ The photo's grain (`grain` in the settings, the Effects panel's Grain: `ctl:grai
 `grain.roughness`) is not a layer of the stack: it is added to the encoded picture after the LUT and before the film effects
 (`finish::grain_apply`), so a look neither colours the grain nor makes it stronger. A frontend may show it as the stack's first layer; it is the same setting. `grain.style`
 (`GrainStyle`, left out of the JSON while it is `film`, so older settings keep their hash; a copy writes it, and Auto
-Sync compares it) says what the grain is. All three use the same lattice noise (`grain_noise`: Size, Roughness and the
+Sync compares it) says what the grain is. The first three use the same lattice noise (`grain_noise`: Size, Roughness and the
 attenuation at small sizes are shared), with `n_k` the noise of seed `seed ^ GRAIN_CHANNEL[k]` for channel `k`:
 
 | Style | Added to channel `k` of the encoded pixel `e` |
@@ -175,6 +175,7 @@ attenuation at small sizes are shared), with `n_k` the noise of seed `seed ^ GRA
 | `film` | `amount·n·strength(e_k)`, one noise for the three channels, film grain's strength (0.0575 at the ends, 0.084 at mid grey) |
 | `digital` Digital Noise | `amount·(0.8·n + 0.6·n_k)·(0.10 − 0.06·e_k)`: a sensor's noise, partly each channel's own, strongest in the shadows |
 | `color` Color Noise | `amount·(n_k − mean(n))·1.2247·(0.10 − 0.06·e_k)` on a lattice twice as coarse: blotches of colour that leave a grey its brightness |
+| `realistic` Realistic Film Grain | crystals exposed one by one by the photo, drawn by a native (non-Rust) frontend's renderer; here the crystal grain of `film` from process V8, on every process ([grain.md](grain.md)) |
 
 Tests: `finish::tests::grain_styles_are_film_a_sensor_and_colour`, the GPU equivalence cases `grain (digital)` and
 `grain (colour)`, `presets::tests::grain_style_wire_names_and_copies`.
@@ -304,6 +305,7 @@ Moving a border slider with no border on turns the `plain` style on. `reset_sect
 
 | Date | Change |
 |---|---|
+| 2026-12-25 | Grain style `realistic`: film simulated crystal by crystal by a native frontend's own renderer; the core draws it as its crystal grain. |
 | 2026-12-21 | The Border group (`border.*`): a border, mat or frame round the photo, kept by the core and drawn by a native frontend. |
 | 2026-12-09 | The core draws a clip's own film kinds on its pictures (`SourceInfo::clip_time`), like the app; `film.add` keeps them off photos. |
 | 2026-12-08 | On a clip: grain and marks move by the picture's time (`at_clip_time`), a clip's own film kinds (weave, flicker, halation, fade, bleach, breathe, four film gauges, letterbox) and the Film for Clips presets. |

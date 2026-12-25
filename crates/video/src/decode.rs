@@ -165,7 +165,7 @@ impl<S: ByteSource> Clip<S> {
             let i = self.sample_at(seconds)?;
             let want = t.samples.get(i).map(|s| s.pts).ok_or_else(|| Error::Malformed("the clip has no pictures".into()))?;
             let frame = self.decode(t.sync_sample_before(i), i, Some(want))?;
-            yuv::to_working(&Frame { color: frame.color.or(self.color), ..frame }, max_edge, self.info.rotation)
+            yuv::to_working(&Frame { color: frame.color.or(self.color), ..frame }, max_edge, self.info.rotation, yuv::Shoulder::Short)
         })
     }
 
@@ -221,7 +221,7 @@ impl<S: ByteSource> Clip<S> {
                         return Ok(false);
                     }
                     let frame = Frame { color: frame.color.or(self.color), ..frame };
-                    if !f(seconds, yuv::to_working(&frame, max_edge, self.info.rotation)?)? {
+                    if !f(seconds, yuv::to_working(&frame, max_edge, self.info.rotation, yuv::Shoulder::Long)?)? {
                         return Ok(false);
                     }
                 }

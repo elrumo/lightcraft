@@ -376,7 +376,14 @@ impl Session {
                 files += 1;
                 let name = to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 for id in of_path.get(from.as_str()).into_iter().flatten() {
-                    ops.push(Op::Relink { id: *id, file_name: name.clone(), source: Source::File { path: to_s.clone() }, format: None, kind: None });
+                    ops.push(Op::Relink {
+                        id: *id,
+                        file_name: name.clone(),
+                        source: Source::File { path: to_s.clone() },
+                        format: None,
+                        kind: None,
+                        converted_from: None,
+                    });
                     moved.push(*id);
                 }
             }

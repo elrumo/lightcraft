@@ -2145,6 +2145,21 @@ fn a_sync_of_other_groups_leaves_the_other_photos_lens_blur_alone() {
 }
 
 #[test]
+fn auto_sync_carries_fade_back_to_zero() {
+    use lightcraft_catalog::PhotoId;
+    let mut s = demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true, "relative": false})).unwrap();
+    let fade = |s: &crate::Session| ids.iter().map(|id| s.develop_of(*id).unwrap().profile.fade).collect::<Vec<_>>();
+    s.execute("develop.set", &json!({"control": "profile.fade", "value": -40})).unwrap();
+    assert_eq!(fade(&s), [-40.0, -40.0]);
+    // 0 is left out of the stored JSON: going back to it is still a change Auto Sync carries
+    s.execute("develop.set", &json!({"control": "profile.fade", "value": 0})).unwrap();
+    assert_eq!(fade(&s), [0.0, 0.0]);
+}
+
+#[test]
 fn the_hot_pixel_limit_renders_afresh_only_the_photos_that_remove_hot_pixels() {
     use lightcraft_catalog::PhotoId;
     // The limit is process-wide, and the render keys and denoised pictures of the tests running beside this one

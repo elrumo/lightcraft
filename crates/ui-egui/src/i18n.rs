@@ -349,15 +349,18 @@ pub const FILTER_BAR_CONTEXT: &str = "filter bar";
 pub const RENAME_DIALOG_CONTEXT: &str = "rename dialog";
 /// The context of the Crop tool's Expand (Generative Expand).
 pub const CROP_CONTEXT: &str = "crop";
+/// The slideshow settings, where "Fade" is the change from one slide to the next.
+pub const SLIDESHOW_CONTEXT: &str = "slideshow";
 /// Every context a catalog may key an entry by ([`tr_ctx`]); the tests check each entry's message.
 #[cfg(test)]
-const CONTEXTS: [&str; 5] = [BOOL_CONTEXT, CROP_CONTEXT, DEVELOP_PRESETS_CONTEXT, FILTER_BAR_CONTEXT, RENAME_DIALOG_CONTEXT];
+const CONTEXTS: [&str; 6] = [BOOL_CONTEXT, CROP_CONTEXT, DEVELOP_PRESETS_CONTEXT, FILTER_BAR_CONTEXT, RENAME_DIALOG_CONTEXT, SLIDESHOW_CONTEXT];
 
 /// [`tr`] for a message whose translation depends on where it appears: a catalog entry keyed
 /// `"<context>|<source>"` wins, else the plain message. A language adds the contextual entry only
 /// where its shared translation reads wrongly there (Japanese はい / いいえ as a rule's value).
 /// The contexts are [`CONTEXTS`]: `crop` is Generative Expand's Expand, which widens the canvas,
-/// where the shared "Expand" unfolds a list.
+/// where the shared "Expand" unfolds a list; `slideshow` is the Fade between two slides, where the
+/// shared "Fade" is a film look's lifted blacks.
 pub fn tr_ctx<'a>(context: &str, source: &'a str) -> &'a str {
     tr_ctx_in(language(), context, source)
 }

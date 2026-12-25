@@ -683,6 +683,7 @@ fn orf_decoder_upgrades_keep_edits_and_require_explicit_rechecking_of_current_st
                 source: lightcraft_catalog::Source::File { path: x.file.to_string_lossy().into() },
                 format: Some("ORF".into()),
                 kind: None,
+                converted_from: None,
             })
             .unwrap();
         x.set_preview(true, false);

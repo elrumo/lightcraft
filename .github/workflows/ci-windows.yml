@@ -1,9 +1,7 @@
 name: CI (Windows)
 
-# The Windows leg of the gate: clippy and the tests of the crates with Windows-only code, on pull
-# requests and pushes to main that touch that code, and on pull requests labelled `full-ci`.
-# The Linux gate (ci.yml) still runs everything else on every pull request. Like it, a pull request
-# without `full-ci` (and not `integration-*`) tests only the packages its change affects.
+# The Windows leg of the gate: clippy and the tests of the crates with Windows-only code.
+# The Linux gate (ci.yml) runs everything else.
 #
 # Not the full `cargo xtask ci`: its wasm, layers, assets and parity steps don't differ by
 # platform, and doctests and the other Linux-only checks stay in ci.yml. What does differ is the
@@ -16,12 +14,9 @@ name: CI (Windows)
 # reuses xtask/shard-map.json limited to these packages with `-p`). It is a local reusable
 # workflow, windows-xwin-gate.yml, not craft-common-actions' gate.yml (which AGENTS.md says
 # workflows should call): that gate builds and tests on the same OS. PhotoCraft does the same.
+# By hand only (maintainer decision, 2026-12-25): pushes, pull requests and the clock start nothing here. The check is
+# `cargo xtask ci` on a developer's machine.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    # `labeled`: adding `full-ci` starts it. Other labels skip (see concurrency and the scope job).
-    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 permissions:

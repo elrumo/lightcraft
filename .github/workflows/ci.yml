@@ -7,14 +7,9 @@ name: CI
 # candidate policy requires both (.github/nightly-signing-policy.json). Test builds are stripped, and
 # main runs save a rolling cache of the compiled workspace crates that pull requests restore; the
 # nightly run builds cold from source instead, as a check on the restored state.
+# By hand only (maintainer decision, 2026-12-25): pushes, pull requests and the clock start nothing here. The check is
+# `cargo xtask ci` on a developer's machine.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    # `labeled` so adding `full-ci` reruns the gate in full; the job skips other labels.
-    types: [opened, synchronize, reopened, labeled]
-  schedule:
-    - cron: "37 3 * * *"
   workflow_dispatch:
 
 permissions:

@@ -146,20 +146,32 @@ fn srgb_decode(v: f32) -> f32 {
     return pow((v + 0.055) / 1.055, 2.4);
 }
 
-// `finish::lut_pixel` for an output with sRGB's primaries: the table's colour, blended by the amount.
-fn lut_through(e: vec3<f32>, hdr: bool) -> vec3<f32> {
-    let c = clamp(e, vec3<f32>(0.0), vec3<f32>(1.0));
-    let m = lut_apply(c);
-    let k = pf(F_LUT_AMT);
-    if (hdr) {
-        return e + (m - c) * k;
+// `finish::look_pixel` for an output with sRGB's primaries: the table's colour (`lut`), blended by the amount, then
+// Fade (`fade`).
+fn look_through(e0: vec3<f32>, lut: bool, fade: bool, hdr: bool) -> vec3<f32> {
+    var e = e0;
+    if (lut) {
+        let c = clamp(e, vec3<f32>(0.0), vec3<f32>(1.0));
+        let m = lut_apply(c);
+        let k = pf(F_LUT_AMT);
+        if (hdr) {
+            e = e + (m - c) * k;
+        } else {
+            e = e + (m - e) * k;
+        }
     }
-    return e + (m - e) * k;
+    if (fade) {
+        // `finish::fade_apply`: all of the lift at black, none from the middle up, never below black
+        let lift = vec3<f32>(pf(F_FADE), pf(F_FADE + 1u), pf(F_FADE + 2u));
+        let t = clamp(1.0 - 2.0 * e, vec3<f32>(0.0), vec3<f32>(1.0));
+        e = max(e + lift * (t * t), min(e, vec3<f32>(0.0)));
+    }
+    return e;
 }
 
-fn lut_pixel(e: vec3<f32>, hdr: bool) -> vec3<f32> {
+fn look_pixel(e: vec3<f32>, lut: bool, fade: bool, hdr: bool) -> vec3<f32> {
     if (pu(F_LUT_SPACE) == 0u) {
-        return lut_through(e, hdr);
+        return look_through(e, lut, fade, hdr);
     }
     // the output's primaries aren't sRGB's: look up in sRGB's and come back
     let to_s = array<vec3<f32>, 3>(
@@ -175,7 +187,7 @@ fn lut_pixel(e: vec3<f32>, hdr: bool) -> vec3<f32> {
     let lin = vec3<f32>(srgb_decode(e.x), srgb_decode(e.y), srgb_decode(e.z));
     let t = mul3(to_s, lin);
     var s = vec3<f32>(srgb_exact(t.x), srgb_exact(t.y), srgb_exact(t.z));
-    s = lut_through(s, hdr);
+    s = look_through(s, lut, fade, hdr);
     let b = mul3(from_s, vec3<f32>(srgb_decode(s.x), srgb_decode(s.y), srgb_decode(s.z)));
     return vec3<f32>(srgb_exact(b.x), srgb_exact(b.y), srgb_exact(b.z));
 }
@@ -856,7 +868,7 @@ fn noise_strength(v: f32) -> f32 {
     return 0.10 - 0.06 * clamp(v, 0.0, 1.0);
 }
 
-// Crystal grain (process V8 on, the film style): `lightcraft_pipeline::crystal` (keep in step with
+// Crystal grain (process V8 on, the film styles): `lightcraft_pipeline::crystal` (keep in step with
 // it). The tori's summed-area tables follow the other tables in `aux` (offsets F_GRAIN_SAT).
 fn cg_bilinear(o: u32, t: u32, x: f32, y: f32) -> f32 {
     let s = t + 1u;
@@ -896,6 +908,50 @@ fn cg_box(o: u32, t: u32, x0_: f32, y0_: f32, w: f32) -> f32 {
     return cg_integral(o, t, x0 + w, y0 + w) - cg_integral(o, t, x0, y0 + w) - cg_integral(o, t, x0 + w, y0) + cg_integral(o, t, x0, y0);
 }
 
+fn cg_mix(x_: u32) -> u32 {
+    var x = x_ ^ (x_ >> 16u);
+    x = x * 0x7feb352du;
+    x = x ^ (x >> 15u);
+    x = x * 0x846ca68bu;
+    return x ^ (x >> 16u);
+}
+
+fn cg_hash(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    return cg_mix(cg_mix(cg_mix(cg_mix(a ^ 0x9e3779b9u) ^ b) ^ (c * 0x85ebca6bu)) ^ (d * 0xc2b2ae35u));
+}
+
+// A patch's weight at `d` tile pixels inside its side (`crystal::patch_weight`).
+fn cg_weight(d: f32) -> f32 {
+    let t = clamp(0.5 + d / CRYSTAL_FADE, 0.0, 1.0);
+    return select(t / sqrt(t * t + (1.0 - t) * (1.0 - t)), 1.0, t >= 1.0);
+}
+
+// The grain of torus `which` (its table at `o`) over the square of side `w` centred on (x, y): the patches
+// there, each from its own place of the torus and mirrored or not (`crystal::CrystalTile::field`).
+fn cg_field(which: u32, o: u32, t: u32, side: f32, x: f32, y: f32, w: f32) -> f32 {
+    let c = floor(vec2<f32>(x, y) / side);
+    let f = vec2<f32>(x, y) - c * side;
+    let low = f < vec2<f32>(0.5 * side);
+    let d = select(side - f, f, low);
+    let next = select(vec2<i32>(1), vec2<i32>(-1), low);
+    var sum = 0.0;
+    for (var b = 0; b < 2; b++) {
+        let wy = cg_weight(select(-d.y, d.y, b == 0));
+        for (var a = 0; a < 2; a++) {
+            let weight = wy * cg_weight(select(-d.x, d.x, a == 0));
+            if (weight > 0.0) {
+                let i = vec2<i32>(c) + vec2<i32>(a, b) * next;
+                let h = cg_hash(pu(F_GRAIN_PLACE), which, u32(i.x), u32(i.y));
+                let at = vec2<f32>(f32(((h & 0x7fffu) * t) >> 15u), f32((((h >> 15u) & 0x7fffu) * t) >> 15u));
+                let dir = vec2<f32>(select(-1.0, 1.0, (h & 0x40000000u) == 0u), select(-1.0, 1.0, (h & 0x80000000u) == 0u));
+                let p = at + dir * (vec2<f32>(x, y) - vec2<f32>(i) * side) - 0.5 * w;
+                sum += weight * cg_box(o, t, p.x, p.y, w);
+            }
+        }
+    }
+    return sum;
+}
+
 fn cg_lift(v: f32) -> f32 {
     let c = clamp(v, 0.0, 1.0);
     return select((c + 0.055) / 2.4, c, c <= 0.04045);
@@ -907,9 +963,9 @@ fn cg_srgb_to_linear(v: f32) -> f32 {
 
 fn crystal_grain(e: vec3<f32>, gx: f32, gy: f32) -> vec3<f32> {
     let w = pf(F_GRAIN_FOOT);
-    let x0 = gx * CRYSTAL_TPL - 0.5 * w;
-    let y0 = gy * CRYSTAL_TPL - 0.5 * w;
-    let g = (cg_box(pu(F_GRAIN_SAT), CRYSTAL_T0, x0, y0, w) + cg_box(pu(F_GRAIN_SAT + 1u), CRYSTAL_T1, x0, y0, w)) / (w * w);
+    let x = gx * CRYSTAL_TPL;
+    let y = gy * CRYSTAL_TPL;
+    let g = (cg_field(0u, pu(F_GRAIN_SAT), CRYSTAL_T0, CRYSTAL_P0, x, y, w) + cg_field(1u, pu(F_GRAIN_SAT + 1u), CRYSTAL_T1, CRYSTAL_P1, x, y, w)) / (w * w);
     let lum = clamp(0.2126 * e.x + 0.7152 * e.y + 0.0722 * e.z, 0.0, 1.0);
     let k = pf(F_GRAIN_K) * g * (1.0 - cg_srgb_to_linear(lum));
     return e + k * vec3<f32>(cg_lift(e.x), cg_lift(e.y), cg_lift(e.z));
@@ -1458,6 +1514,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             e = refine_saturation(e0, e, rs);
         }
     }
+    let cube = pu(F_LUT) != 0u && pu(F_LUT_TABLE) == 0u;
+    let fades = pu(F_HAS_FADE) != 0u;
     if (pu(F_LUT) != 0u) {
         let clips = hdr && pu(F_LUT_CLIP) != 0u;
         // (`lut_hdr` in finish.rs) a colour table that clips to its space is baked over that space
@@ -1478,9 +1536,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // nothing is carried over: the table's result is all there is
             e = lc + (m - lc) * pf(F_LUT_AMT);
         } else {
-            // the LUT sees SDR values; an HDR render keeps the part above SDR white (`finish_with`)
-            e = lut_pixel(e, hdr);
+            // the LUT sees SDR values; an HDR render keeps the part above SDR white (`finish_with`). A colour table
+            // is baked for the output's own primaries; a `.cube` table and Fade are for sRGB's
+            if (pu(F_LUT_TABLE) != 0u) {
+                e = look_through(e, true, false, hdr);
+            }
         }
+    }
+    if (cube || fades) {
+        e = look_pixel(e, cube, fades, hdr);
     }
     if (pu(F_GRAIN) != 0u) {
         let px = f32(x) + 0.5;

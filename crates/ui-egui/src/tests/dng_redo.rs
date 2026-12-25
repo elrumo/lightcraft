@@ -57,7 +57,16 @@ fn converted_and_undone(dir: &std::path::Path) -> (Headless, PhotoId, String) {
     s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
     let id = s.catalog.photos().next().unwrap().id;
     let path = raw.to_string_lossy().to_string();
-    s.catalog.apply(Op::Relink { id, file_name: "shot.nef".into(), source: Source::File { path }, format: Some("NEF".into()), kind: None }).unwrap();
+    s.catalog
+        .apply(Op::Relink {
+            id,
+            file_name: "shot.nef".into(),
+            source: Source::File { path },
+            format: Some("NEF".into()),
+            kind: None,
+            converted_from: None,
+        })
+        .unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
     let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1000.0, 700.0], 1.0);
     let r = h.app.run("photo.convertToDng", json!({})).unwrap();

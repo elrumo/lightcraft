@@ -289,6 +289,7 @@ mod tests {
                 source: lightcraft_catalog::Source::File { path: stand_in },
                 format: None,
                 kind: None,
+                converted_from: None,
             },
         )
         .unwrap();

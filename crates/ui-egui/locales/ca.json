@@ -588,6 +588,8 @@
   "Denoise Status": "Estat de la reducció de soroll",
   "Denoise all photos with an Amount": "Redueix el soroll de totes les fotos amb una quantitat",
   "Density": "Densitat",
+  "Fade": "Esvaïment",
+  "slideshow|Fade": "Fosa",
   "Depth": "Profunditat",
   "Depth Range": "Interval de profunditat",
   "Depth estimated by AI (Depth Anything 3).": "Profunditat estimada per IA (Depth Anything 3).",

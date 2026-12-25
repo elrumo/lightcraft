@@ -113,11 +113,11 @@ fn show_with_thumbnail(
     ui.painter().galley(pos2(cr.left() + 84.0, cr.center().y - g.size().y / 2.0), g, t.text_label);
     if shows_profile_amount(app, &d.profile.id) {
         super::edit::control(app, ui, &d, "profile.amount", true);
-        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
-        ui.add_space(gap.stack);
     } else {
         super::edit::end_hidden_drag(app, "profile.amount");
     }
+    super::edit::control(app, ui, &d, "profile.fade", true);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.stack);
     divider(ui);
     // (title, cell tag, imported LUT folder, profiles)
     let mut sections: Vec<(&str, &str, bool, Vec<(String, String, String)>)> = Vec::new();

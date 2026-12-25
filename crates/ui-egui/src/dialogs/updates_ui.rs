@@ -6,32 +6,35 @@
 
 use serde_json::Value;
 
+#[cfg(not(target_os = "ios"))]
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+#[cfg(not(target_os = "ios"))]
 use craft::ui::dialog::Dialog;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 use craft::ui::display::Spinner;
+#[cfg(not(target_os = "ios"))]
 use craft::ui::display::Text;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 use craft::ui::sections::{DialogRole, FooterButton};
 
 use crate::LightcraftApp;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 use craft::ui::dialog::DialogHost;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 use craft_update::updater::{Action, Status, Updater};
 
 /// The update windows' words in the interface language, for craft-update's startup prompt and for
 /// the result dialog here. The English text is the catalog key, as for [`crate::i18n::tr`]; the
 /// `{app}`-style placeholders are filled after the lookup, so a translation may put them anywhere
 /// in its sentence.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn translate(text: &str, args: &[(&str, &str)]) -> String {
     craft_update::translate::fill(crate::i18n::tr(text), args)
 }
 
 /// What the result dialog of a requested check answered.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CheckResultResponse {
     None,
@@ -40,19 +43,24 @@ enum CheckResultResponse {
     RestartToUpdate,
 }
 
+/// Whether the app looks for a newer release itself. Not on iOS: nothing downloaded there could install itself, an update
+/// comes the way the app did. (It also keeps `ring`, which needs Xcode to build for iOS, out of that build.)
+pub(crate) const AVAILABLE: bool = !cfg!(target_os = "ios");
+
+#[cfg(not(target_os = "ios"))]
 pub(crate) struct Runtime {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     updater: Updater,
     /// Where the updater puts its startup prompt; it runs on frames with no other LightCraft modal open.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     dialogs: DialogHost,
     /// The desktop app turns the check at start on; tests and the web build leave it off.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     startup_check: bool,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     check_requested: bool,
     /// The context of the last frame, to wake the UI when a check is queued from a menu callback.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     repaint: Option<egui::Context>,
     /// A requested check's result dialog is showing.
     #[cfg(target_arch = "wasm32")]
@@ -61,7 +69,7 @@ pub(crate) struct Runtime {
     pub(crate) status_message: Option<String>,
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "ios"))))]
 impl Runtime {
     /// Tests: show the startup prompt for `release`, as a startup check that found it would.
     pub(crate) fn offer(&mut self, release: craft_update::Release) {
@@ -69,18 +77,19 @@ impl Runtime {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 impl Default for Runtime {
     fn default() -> Self {
         Self {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             dialogs: DialogHost::new(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             startup_check: false,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             check_requested: false,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             repaint: None,
             #[cfg(target_arch = "wasm32")]
             manual_window_open: false,
@@ -92,14 +101,14 @@ impl Default for Runtime {
 
 impl LightcraftApp {
     /// Whether the app asks for a newer release when it starts (off until the desktop app turns it on).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     pub fn set_startup_update_check(&mut self, on: bool) {
         self.updates_rt.startup_check = on;
     }
 
     /// Starts the helper of a ready update, which installs it once the process has exited. Call it
     /// in `on_exit` when the process ends there without dropping the app.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     pub fn start_pending_update(&mut self) {
         if crate::channel::is_nightly() {
             return;
@@ -110,20 +119,20 @@ impl LightcraftApp {
 
 /// The SDK host cannot see LightCraft's separate modal stack. Leave it idle while a LightCraft
 /// dialog owns input rather than mounting two dialogs in the same stack position.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn another_modal_open(app: &LightcraftApp) -> bool {
     app.ui.dialog.is_some() || crate::panels::library_problem::blocks_dialog_input(app) || crate::panels::notices::blocks_input(app)
 }
 
 /// Modal update prompts and results own the keyboard; the installed-version notice stays modeless.
 pub(crate) fn blocks_input(app: &LightcraftApp) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     {
         !crate::channel::is_nightly()
             && !another_modal_open(app)
             && (app.updates_rt.updater.prompt_open() || !matches!(app.updates_rt.updater.status(), Status::Idle | Status::Updated(_)))
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
     {
         let _ = app;
         false
@@ -131,7 +140,7 @@ pub(crate) fn blocks_input(app: &LightcraftApp) -> bool {
 }
 
 pub(crate) fn check(app: &mut LightcraftApp) -> Result<Value, String> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     {
         if crate::channel::is_nightly() {
             // Also keeps a command-palette or shortcut invocation from asking the stable feed.
@@ -149,13 +158,18 @@ pub(crate) fn check(app: &mut LightcraftApp) -> Result<Value, String> {
         app.updates_rt.status_message = Some(crate::i18n::tr("Update check is not supported in the web browser.").into());
         Ok(Value::Null)
     }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = app;
+        Err("LightCraft doesn't look for updates itself on iPhone and iPad.".into())
+    }
 }
 
 pub(crate) fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     if craft::ui::runtime::measure::active(ctx) {
         return;
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     {
         if crate::channel::is_nightly() {
             return;
@@ -169,21 +183,21 @@ pub(crate) fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
         rt.updater.tick(ctx);
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
     let _ = (app, ctx);
 }
 
 /// Whether the result dialog shows: for every status but idle (a requested check, and the first
 /// start after an update, which reports that it installed or why it failed), and never over the
 /// startup prompt.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn result_window_shows(status: &Status, prompt_open: bool) -> bool {
     !prompt_open && !matches!(status, Status::Idle)
 }
 
 /// The startup offer stays with craft-update. Only the app's requested-check result is adapted
 /// here: retries queue a check for `tick`, and a restart still follows the updater's unsaved guard.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn show_result(ctx: &egui::Context, status: &Status) -> CheckResultResponse {
     use craft::ui::contract::overlay::Outside;
 
@@ -249,7 +263,7 @@ fn show_result(ctx: &egui::Context, status: &Status) -> CheckResultResponse {
 
 /// A primary click outside the result dialog: pressed outside it (the framework's modal takes that press from the
 /// window below and reports it to the dialog) and released in a later pass, as the old result card closed.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn outside_click(ui: &egui::Ui, dialog: &egui::Response) -> bool {
     let key = egui::Id::unique("lightcraft.updates.outside-press");
     let rect = dialog.rect;
@@ -264,7 +278,7 @@ fn outside_click(ui: &egui::Ui, dialog: &egui::Response) -> bool {
     released && !pressed && ui.data_mut(|d| d.remove_temp::<bool>(key)).unwrap_or(false)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn result_choices(status: &Status) -> Vec<(&'static str, &'static str, CheckResultResponse)> {
     if matches!(status, Status::Checking | Status::Idle) {
         return Vec::new();
@@ -280,7 +294,7 @@ fn result_choices(status: &Status) -> Vec<(&'static str, &'static str, CheckResu
     choices
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn result_body(ui: &mut egui::Ui, status: &Status) {
     ui.set_width(400.0_f32.min(ui.ctx().content_rect().width() - 64.0).max(160.0));
     let (app, version) = (crate::UPDATE_APP.name, env!("CARGO_PKG_VERSION"));
@@ -339,11 +353,13 @@ fn result_body(ui: &mut egui::Ui, status: &Status) {
 }
 
 pub(crate) fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
+    #[cfg(target_os = "ios")]
+    let _ = &app;
     // Measurement must not consume keys, dismiss outcomes, or start the retained updater's actions.
     if craft::ui::runtime::measure::active(ctx) {
         return;
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     {
         if crate::channel::is_nightly() {
             return;
@@ -420,7 +436,7 @@ fn show_web_result(ctx: &egui::Context, message: Option<&str>) -> bool {
     dismissed.get()
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "ios"))))]
 #[path = "updates_external155_tests.rs"]
 mod updates_external155_tests;
 
@@ -430,11 +446,21 @@ mod tests {
     use lightcraft_engine::Session;
 
     #[test]
+    fn check_for_updates_is_in_the_help_menu_where_the_app_looks_for_them() {
+        use crate::menus::menubar::{MenuNode, menu_bar};
+        let app = LightcraftApp::new(Session::new(), Default::default());
+        let help = menu_bar(&app).into_iter().find(|(title, _)| title == "Help").map(|(_, items)| items).unwrap_or_default();
+        let listed = help.iter().any(|n| matches!(n, MenuNode::Item { id, .. } if id == "app.checkForUpdates"));
+        assert_eq!((listed, crate::menus::ui_enabled(&app, "app.checkForUpdates")), (AVAILABLE, AVAILABLE));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "ios"))]
     fn default_runtime_is_idle() {
         let rt = Runtime::default();
         #[cfg(target_arch = "wasm32")]
         assert!(!rt.manual_window_open);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         {
             assert!(!rt.startup_check);
             assert!(!rt.updater.prompt_open());
@@ -446,7 +472,7 @@ mod tests {
     /// files for an offer on a thread of its own, which only answers; `tick` polls for the
     /// answer, as each frame does. The test fails when the launcher manages this copy or when the
     /// answered offer opens no prompt.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     fn offer_and_wait(updater: &mut Updater, release: craft_update::Release) {
         let ctx = egui::Context::default();
         updater.tick(&ctx);
@@ -461,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     fn startup_prompt_waits_for_the_app_dialog_to_close() {
         let mut app = LightcraftApp::new(Session::new(), Default::default());
         let ctx = egui::Context::default();
@@ -497,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     fn a_rate_limited_check_only_offers_dismissal() {
         let choices = result_choices(&Status::RateLimited);
         assert_eq!(choices.len(), 1);
@@ -505,7 +531,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     fn startup_prompt_keeps_cursor_visible_in_fullscreen_preview() {
         let lib = crate::tests::fixtures::SyntheticLibrary::with_photos("fullscreen-cursor-update", 1);
         let mut app = lib.app();
@@ -531,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     fn result_window_shows_every_status_but_idle() {
         let shown = [
             Status::Checking,

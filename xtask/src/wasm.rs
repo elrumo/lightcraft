@@ -40,6 +40,8 @@ pub(crate) fn cmd_wasm_for(only: Option<&std::collections::BTreeSet<String>>) ->
     check_target("wasm32-unknown-unknown", &set, true)
 }
 
+const IOS: &str = "aarch64-apple-ios";
+
 /// iOS device target. A type-check only: it proves the crates have no desktop-only code on the iOS path (the
 /// engine, GPU and egui shell all compile for it), not that an app links and runs; that needs macOS + Xcode.
 pub(crate) fn cmd_ios() -> Result<(), String> {
@@ -53,7 +55,13 @@ pub(crate) fn cmd_ios_for(only: Option<&std::collections::BTreeSet<String>>) -> 
         println!("aarch64-apple-ios check: no changed crate builds for iOS");
         return Ok(());
     }
-    check_target("aarch64-apple-ios", &set, false)
+    if std::env::var_os("CI").is_some() {
+        // (a runner's toolchain comes with the wasm target alone)
+        let mut add = std::process::Command::new("rustup");
+        add.args(["target", "add", IOS]);
+        run(add, &format!("rustup target add {IOS}"))?;
+    }
+    check_target(IOS, &set, false)
 }
 
 /// One `cargo check` (`clippy` with the clock lint) over the whole set for `target`.

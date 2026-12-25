@@ -91,7 +91,14 @@ fn recheck_reports_a_deferred_orf_preview_upgrade() {
     let s = &mut app.session;
     let photo = s.catalog.photo(id).unwrap().clone();
     s.catalog
-        .apply(Op::Relink { id, source: photo.source.clone(), file_name: photo.file_name.clone(), format: Some("ORF".into()), kind: None })
+        .apply(Op::Relink {
+            id,
+            source: photo.source.clone(),
+            file_name: photo.file_name.clone(),
+            format: Some("ORF".into()),
+            kind: None,
+            converted_from: None,
+        })
         .unwrap();
     let path = smart::sharded_file_path(s.media.smart_dir.as_ref().unwrap(), s.catalog.photo(id).unwrap());
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

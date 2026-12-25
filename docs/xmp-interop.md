@@ -714,6 +714,9 @@ again, and a save keeps the reference.
 `preset.import` lists these profiles under
 `lookProfiles`, and imports them before resolving the pack's presets. A library on disk keeps a copy of each file in
 `Profiles/`, and the list (with the settings) in its preferences.
+Fade (`profile.fade`, −100–100) follows the look, before the grain: below 0 it takes out the black the
+look lifts (at −100 the darkest tone is deep black again), above 0 it lifts the blacks further, and the tones from the
+middle up stay as they are. XMP has no field for it, so an exported Lightroom preset leaves it behind.
 
 ## Profiles: camera profiles (`.dcp`)
 

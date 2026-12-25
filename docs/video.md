@@ -13,7 +13,7 @@ previews a sync server builds. There is no player, trim, edit or export yet (see
 |---|---|---|
 | Containers | MP4, M4V, MOV (also QuickTime files that start with `moov`) | MKV, WebM, AVI, MPEG-TS |
 | Video | H.264 (Baseline, Main, High: 8-bit 4:2:0, progressive), HEVC (Main, Main 10: 4:2:0). With a frontend that brings the system's decoder, whatever that reads too: [A frontend's decoder](#a-frontends-decoder) | without one: AV1, VP9, ProRes, 4:2:2 / 4:4:4, 10-bit H.264, interlaced; these clips are catalogued with their length and size but have no picture (`video.info` names the format in `format` and says why in `unsupported`) |
-| Colour | BT.601 / 709 / 2020 matrices, limited and full range, sRGB-like SDR curves; PQ and HLG get a plain SDR mapping with a soft shoulder | exact HDR tone mapping, the `clap` clean aperture |
+| Colour | BT.601 / 709 / 2020 matrices, limited and full range, sRGB-like SDR curves; PQ and HLG get a plain SDR mapping with a soft shoulder; a clip written again (export, lighter copy) rolls its highlights off up to 1000 nits, so a bright sky keeps its detail | exact HDR tone mapping, the `clap` clean aperture |
 | Audio | none | decode, playback, export |
 
 Everything is decoded by [FilmCraft](https://github.com/storytold/filmcraft)'s clean-room pure-Rust demuxer and decoders
@@ -522,6 +522,7 @@ Photo movies) have not been tried.
 
 | Date | Change |
 |---|---|
+| 2026-12-25 | An HDR clip's highlights roll off up to 1000 nits when it is written as SDR (export, lighter copy), where everything above about twice SDR white was plain white. |
 | 2026-12-24 | `video.export` takes `fps` (this file's frame rate, the clip's setting left as it is) and `sound: false`. |
 | 2026-12-22 | A frontend's decoder (`files::set_host_clip_decoder`): clips only the system reads (4:2:2 HEVC, ProRes, 10-bit and interlaced H.264) get pictures, previews and the export; `video.info` names the format (`format`), and so does every refusal. |
 | 2026-12-20 | `video.stream`: where a native frontend's player streams a synced clip's original from the sync server. |

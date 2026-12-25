@@ -295,6 +295,7 @@ fn source_fact_upgrade_saves_the_committed_catalog_during_an_interaction() {
         source: Source::File { path: "new.dng".into() },
         format: Some("DNG".into()),
         kind: Some(MediaKind::Raw),
+        converted_from: None,
     };
     assert!(s.library.as_mut().unwrap().journal_mut().needs_snapshot_for(std::slice::from_ref(&classify)));
     store.set_failing(false);

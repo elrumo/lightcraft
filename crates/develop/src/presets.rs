@@ -224,6 +224,10 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     if let Some(color) = out.get_mut("color").and_then(Value::as_object_mut) {
         color.entry("density").or_insert(Value::from(0.0));
     }
+    // (and the Profile group's Fade, left out while 0, takes the Fade of the photo it lands on back to 0)
+    if let Some(profile) = out.get_mut("profile").and_then(Value::as_object_mut) {
+        profile.entry("fade").or_insert(Value::from(0.0));
+    }
     // (and the HDR group's SDR to HDR, left out while 0, takes that of the photo it lands on back to 0)
     if let Some(hdr) = out.get_mut("hdr").and_then(Value::as_object_mut) {
         hdr.entry("expand").or_insert(Value::from(0.0));
@@ -1036,7 +1040,7 @@ mod tests {
     #[test]
     fn grain_style_wire_names_and_copies() {
         use crate::GrainStyle::*;
-        for (id, style) in [("film", Film), ("digital", Digital), ("color", Color)] {
+        for (id, style) in [("film", Film), ("digital", Digital), ("color", Color), ("realistic", Realistic)] {
             let s: DevelopSettings = serde_json::from_value(json!({"grain": {"style": id}})).unwrap();
             assert_eq!(s.grain.style, style);
             assert_eq!(serde_json::to_value(s.grain.style).unwrap(), json!(id));

@@ -2160,6 +2160,7 @@ fn convert_to_dng_is_verified_and_atomic() {
             source: lightcraft_catalog::Source::File { path: path.clone() },
             format: Some("NEF".into()),
             kind: None,
+            converted_from: None,
         })
         .unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
@@ -2254,6 +2255,7 @@ fn converting_again_reuses_the_dng_already_written() {
                 source: lightcraft_catalog::Source::File { path: path.to_string_lossy().to_string() },
                 format: Some("NEF".into()),
                 kind: None,
+                converted_from: None,
             })
             .unwrap();
     };
@@ -2316,6 +2318,7 @@ fn converting_reuse_respects_deleted_holders_duplicates_and_later_candidates() {
                 source: lightcraft_catalog::Source::File { path: path.to_string_lossy().to_string() },
                 format: Some("NEF".into()),
                 kind: None,
+                converted_from: None,
             })
             .unwrap();
     };
@@ -2362,6 +2365,7 @@ fn converting_does_not_reuse_a_dng_with_other_raw_data() {
             source: lightcraft_catalog::Source::File { path: raw.to_string_lossy().to_string() },
             format: Some("NEF".into()),
             kind: None,
+            converted_from: None,
         })
         .unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
@@ -2385,6 +2389,7 @@ fn shot_nef_session(dir: &Path) -> (Session, PhotoId) {
             source: lightcraft_catalog::Source::File { path: raw.to_string_lossy().to_string() },
             format: Some("NEF".into()),
             kind: None,
+            converted_from: None,
         })
         .unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
@@ -2471,6 +2476,7 @@ fn converting_skips_a_new_or_reused_dng_replaced_before_commit() {
                 source: lightcraft_catalog::Source::File { path: other.to_string_lossy().into() },
                 format: Some("NEF".into()),
                 kind: None,
+                converted_from: None,
             })
             .unwrap();
         let destination = dir.join("shot.dng");
@@ -2557,6 +2563,7 @@ fn converting_skips_a_dng_another_photo_uses_under_another_name() {
             source: lightcraft_catalog::Source::File { path: alias.to_string_lossy().to_string() },
             format: Some("DNG".into()),
             kind: None,
+            converted_from: None,
         })
         .unwrap();
     s.execute("library.select", &json!({"ids": [id.0]})).unwrap();

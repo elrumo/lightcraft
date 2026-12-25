@@ -208,6 +208,7 @@ fn a_check_over_changing_photos_answers_what_still_holds() {
         source: Source::File { path: "/share/IMG_9998.jpg".into() },
         format: None,
         kind: None,
+        converted_from: None,
     };
     cat.apply(relinked).unwrap();
     cat.apply(Op::AddPhoto { photo: new_photo(PHOTOS + 1, "/share/IMG_0000x.jpg") }).unwrap();

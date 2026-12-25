@@ -39,7 +39,7 @@ pub(crate) fn reference(f: &Frame, factor: usize) -> Rgb32f {
             let r = (yn + cr_r * pr).clamp(0.0, 1.0);
             let g = (yn - cb_g * pb - cr_g * pr).clamp(0.0, 1.0);
             let b = (yn + cb_b * pb).clamp(0.0, 1.0);
-            let lin = [linear(tf, r), linear(tf, g), linear(tf, b)];
+            let lin = [r, g, b].map(|v| linear(tf, Shoulder::Short, v));
             out.data[oy * ow + ox] = [
                 m[0][0] * lin[0] + m[0][1] * lin[1] + m[0][2] * lin[2],
                 m[1][0] * lin[0] + m[1][1] * lin[1] + m[1][2] * lin[2],
@@ -107,7 +107,7 @@ fn the_fast_conversion_is_the_old_one() {
     for (n, (color, depth, tolerance)) in cases.into_iter().enumerate() {
         for (w, h, factor) in [(64, 48, 1), (67, 43, 1), (67, 43, 3), (128, 72, 4)] {
             let f = noise(w, h, depth, color, 7 + n as u32);
-            let (new, old) = (to_working_by(&f, factor, 0).unwrap(), reference(&f, factor));
+            let (new, old) = (to_working_by(&f, factor, 0, Shoulder::Short).unwrap(), reference(&f, factor));
             let d = max_diff(&new, &old);
             assert!(d <= tolerance, "case {n} {w}x{h} by {factor}: differs by {d}");
         }
@@ -116,14 +116,16 @@ fn the_fast_conversion_is_the_old_one() {
 
 #[test]
 fn the_curve_tables_follow_the_curves() {
-    for (code, tolerance) in [(1, 1e-6), (13, 1e-6), (8, 1e-6), (16, 5e-4), (18, 5e-4)] {
-        let table = curve_table(code);
-        assert_eq!(table.len(), CURVE_STEPS + 1);
-        let worst = (0..=9973).map(|i| i as f32 / 9973.0).map(|v| (lookup(table, v) - linear(code, v)).abs()).fold(0.0, f32::max);
-        assert!(worst <= tolerance, "curve {code} is off by {worst}");
+    for shoulder in [Shoulder::Short, Shoulder::Long] {
+        for (code, tolerance) in [(1, 1e-6), (13, 1e-6), (8, 1e-6), (16, 5e-4), (18, 5e-4)] {
+            let table = curve_table(code, shoulder);
+            assert_eq!(table.len(), CURVE_STEPS + 1);
+            let worst = (0..=9973).map(|i| i as f32 / 9973.0).map(|v| (lookup(table, v) - linear(code, shoulder, v)).abs()).fold(0.0, f32::max);
+            assert!(worst <= tolerance, "curve {code} is off by {worst}");
+        }
     }
     // outside 0..=1 is clamped, not read past the table
-    let table = curve_table(1);
+    let table = curve_table(1, Shoulder::Short);
     assert_eq!(lookup(table, -3.0), lookup(table, 0.0));
     assert_eq!(lookup(table, 9.0), lookup(table, 1.0));
 }
@@ -137,7 +139,39 @@ fn a_picture_is_reduced_to_within_twice_the_edge_asked() {
         assert!(long <= 2 * edge || long == w, "{w}x{h} for {edge}: {}x{}", within.width, within.height);
         assert!(long >= edge || long == w, "{w}x{h} for {edge}: {}x{}", within.width, within.height);
         // `to_working` keeps what it did: at least twice the edge when it can
-        let sharp = to_working(&f, edge, 0).unwrap();
+        let sharp = to_working(&f, edge, 0, Shoulder::Short).unwrap();
         assert!(sharp.width >= within.width && (sharp.width.max(sharp.height) >= 2 * edge || sharp.width == w), "{w}x{h} for {edge}");
     }
+}
+
+/// A clip written again for an SDR screen (card #1056): its shadows, mid-tones and faces as they were, and a sky above SDR white still
+/// told from a brighter one, up to HLG's brightest. An SDR clip is the same either way.
+#[test]
+fn a_clips_highlights_roll_off_and_keep_their_detail() {
+    let shown = |x: f32| (transfer::linear_to_srgb(x) * 255.0).round() as i32;
+    for i in 0..=120 {
+        let x = i as f32 / 200.0;
+        assert_eq!(roll_off(x), x, "up to 0.6 of SDR white they stay");
+    }
+    let (mut last, mut steps) = (0.6, 0);
+    for i in 1..=1000 {
+        let x = 0.6 + (BRIGHTEST - 0.6) * i as f32 / 1000.0;
+        let y = roll_off(x);
+        assert!(y >= last && y <= 1.0 + 1e-6 && y <= x, "{x}: {y} after {last}");
+        steps += i32::from(shown(y) != shown(last));
+        last = y;
+    }
+    assert!((last - 1.0).abs() < 1e-6 && roll_off(40.0) <= 1.0 + 1e-6, "HLG's brightest is white: {last}");
+    assert!(steps >= 45, "{steps} shades");
+    assert_eq!([1.0, 2.0, 3.0].map(|x| shown(roll_off(x))), [232, 248, 252]);
+    // twice and three times SDR white: one white by the poster's shoulder, apart by this one
+    assert!(shown(knee(3.0)) - shown(knee(2.0)) <= 1, "{} {}", shown(knee(2.0)), shown(knee(3.0)));
+    // (smooth where it starts: no edge in a face)
+    assert!(((roll_off(0.61) - 0.6) / 0.01 - 1.0).abs() < 0.03, "{}", roll_off(0.61));
+    for sdr in [1, 8, 13] {
+        assert_eq!(curve_table(sdr, Shoulder::Short), curve_table(sdr, Shoulder::Long));
+    }
+    let hdr = noise(64, 48, 10, Color { full_range: false, primaries: 9, transfer: 18, matrix: 9 }, 5);
+    let (poster, clip) = (to_working(&hdr, 64, 0, Shoulder::Short).unwrap(), to_working(&hdr, 64, 0, Shoulder::Long).unwrap());
+    assert!(max_diff(&poster, &clip) > 0.05);
 }

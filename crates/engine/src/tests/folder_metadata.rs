@@ -269,6 +269,7 @@ fn a_photo_relinked_while_the_job_runs_is_not_written() {
                 source: Source::File { path: format!("/nowhere/{path}") },
                 format: None,
                 kind: None,
+                converted_from: None,
             })?;
         }
         Ok(Value::Null)
