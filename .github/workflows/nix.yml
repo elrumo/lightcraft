@@ -2,12 +2,9 @@
 # when Cargo.lock gains something nix/package.nix can't vendor, and nothing else would notice.
 name: Nix
 
+# By hand only (maintainer decision, 2026-12-25): pushes, pull requests and the clock start nothing here. The check is
+# `cargo xtask ci` on a developer's machine.
 on:
-  push:
-    branches: [main]
-    paths: ["flake.nix", "flake.lock", "nix/**", "Cargo.lock", ".github/workflows/nix.yml"]
-  pull_request:
-    paths: ["flake.nix", "flake.lock", "nix/**", "Cargo.lock", ".github/workflows/nix.yml"]
   workflow_dispatch:
 
 permissions:

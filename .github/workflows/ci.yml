@@ -2,10 +2,9 @@ name: CI
 
 # Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
 # suite's shared gate workflow in craft-common-actions.
+# By hand only (maintainer decision, 2026-12-25): pushes, pull requests and the clock start nothing here. The check is
+# `cargo xtask ci` on a developer's machine.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:

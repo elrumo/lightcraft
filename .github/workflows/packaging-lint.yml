@@ -2,12 +2,9 @@
 # packaging shell/PowerShell scripts, and the Linux desktop/AppStream/Flatpak metadata.
 name: Packaging lint
 
+# By hand only (maintainer decision, 2026-12-25): pushes, pull requests and the clock start nothing here. The check is
+# `cargo xtask ci` on a developer's machine.
 on:
-  push:
-    branches: [main, release]
-    paths: [".github/workflows/**", "packaging/**", "assets/app-icon/**"]
-  pull_request:
-    paths: [".github/workflows/**", "packaging/**", "assets/app-icon/**"]
   workflow_dispatch:
 
 permissions:

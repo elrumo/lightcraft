@@ -1,18 +1,14 @@
 name: CI (Windows)
 
-# The Windows leg of the gate: clippy and the tests of the crates with Windows-only code, on pull
-# requests and pushes to main that touch that code, and on pull requests labelled `full-ci`.
-# The Linux gate (ci.yml) still runs everything else on every pull request.
+# The Windows leg of the gate: clippy and the tests of the crates with Windows-only code.
+# The Linux gate (ci.yml) runs everything else.
 #
 # Not the full `cargo xtask ci`: on a cold windows-latest runner that is well over an hour, and
 # its wasm, layers, assets and parity steps don't differ by platform. What does is the
 # `cfg(windows)` code (title bar theme, monitor profiles, file handling) and its tests.
+# By hand only (maintainer decision, 2026-12-25): pushes, pull requests and the clock start nothing here. The check is
+# `cargo xtask ci` on a developer's machine.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    # `labeled`: adding `full-ci` starts it. Other labels skip (see concurrency and the scope job).
-    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 permissions:

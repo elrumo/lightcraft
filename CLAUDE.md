@@ -179,9 +179,9 @@ of it.
 - **Resolution independence:** settings use normalized image coordinates and relative radii; previews and exports must match.
 - **Time goes through `chrono`** (workspace dependency). Never hand-roll UTC/calendar conversion (days-to-date algorithms, leap-year math); a crate owns only its output format string. The one exception is range extension: past the years chrono can represent, shift the date by whole 400-year Gregorian cycles (146,097 days, after which the calendar repeats), let chrono compute the month and day, and add the cycles back to the year (splitting seconds into hours, minutes and seconds is plain arithmetic).
 - **Quality gates** before every commit: `cargo xtask ci --quick` (fmt, clippy -D warnings, the changed packages'
-  tests, layers, assets, roots, and heif / parity / wasm / ios when touched). The `ios` step is a type-check for `aarch64-apple-ios` (`rustup target add aarch64-apple-ios`); see `docs/ios.md`. GitHub runs the full `cargo xtask ci` on every PR
-  (`.github/workflows/ci.yml`); run the full one locally before merging branches (below) or when `--quick` can't see
-  the risk. One `ci` runs at a time per machine; others wait their turn (`xtask/src/ci_lock.rs`). In a checkout other
+  tests, layers, assets, roots, and heif / parity / wasm / ios when touched). The `ios` step is a type-check for `aarch64-apple-ios` (`rustup target add aarch64-apple-ios`); see `docs/ios.md`. GitHub checks nothing
+  by itself (maintainer decision, 2026-12-25; its workflows start by hand): run the full `cargo xtask ci` locally before merging
+  branches (below) or when `--quick` can't see the risk. One `ci` runs at a time per machine; others wait their turn (`xtask/src/ci_lock.rs`). In a checkout other
   sessions edit at the same time, `ci --quick --only <package>[,…]` runs fmt, clippy and the tests of your packages alone
   (their dirty files don't widen it; nor does a `Cargo.lock` changed only in the working tree, even without `--only`).
 - **Commits:** one task id per commit (`M2.3: local Laplacian highlights/shadows`). Only green states. End messages with the attribution line required by the environment.
