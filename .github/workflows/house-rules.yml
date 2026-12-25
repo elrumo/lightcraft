@@ -1,17 +1,8 @@
 name: House rules
 
+# By hand only (maintainer decision, 2026-12-25): pushes, pull requests and the clock start nothing here. The check is
+# `cargo xtask ci` on a developer's machine.
 on:
-  push:
-    branches: [main]
-    paths:
-      - AGENTS.md
-      - CLAUDE.md
-      - .github/workflows/house-rules.yml
-  pull_request:
-    paths:
-      - AGENTS.md
-      - CLAUDE.md
-      - .github/workflows/house-rules.yml
   workflow_dispatch:
 
 permissions:
