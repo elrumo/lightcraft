@@ -442,6 +442,10 @@ A raw starts from the first of these that is available (`camera_preview::startin
 
 When the file's JPEG is black and white, step 3 fits the tone curve alone with the profile's colour; without a profile, or when that fit fails, 5 takes the tone curve fitted to it (see the black-and-white JPEG paragraph above). If every existing JPEG fit fails, a near-black frame may take the guarded tone-only fallback described above, after its spectral or neutral colour has been chosen. 
 
+A DNG the import made of a camera's raw is that raw here, not a DNG (step 1): it carries the raw's fits and takes them as long as
+fitting again would ask the same (`LOOK_VERSION`, the camera profiles, the lens data), and is fitted to its own preview after
+that (`camera_preview/kept.rs`, [`import-convert.md`](import-convert.md) → Raws).
+
 Apart from step 2, the spectral matrices only replace the neutral fallback: a photo whose JPEG fit is accepted (with or without a
 profile) renders exactly as before, and a covered model takes its spectral matrices only when that fit fails the
 gates or the file has no usable JPEG. White balance of a covered model is in Kelvin through its matrices whichever

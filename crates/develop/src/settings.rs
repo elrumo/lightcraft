@@ -2612,6 +2612,10 @@ pub enum MaskShape {
         angle: f64,
         feather: f64,
         invert: bool,
+        /// Roundness 0..100: 100, the ellipse, down to 0, the rectangle around it ([`crate::radial`]). Left out of the
+        /// JSON at 100, so an ellipse's settings (and the keys hashed from them) are as before there was one.
+        #[serde(default = "hundred", skip_serializing_if = "is_hundred")]
+        roundness: f64,
     },
     /// Colour range: sampled OkLab colours (at most [`MAX_COLOR_RANGE_SAMPLES`]) with a refine amount 0..100.
     ColorRange {
@@ -2702,6 +2706,20 @@ pub struct MaskComponent {
     #[serde(default)]
     pub invert: bool,
     pub shape: MaskShape,
+    /// A drawn part that follows the photo's depth ([`crate::depth_follow`]); `None`, and left out of the JSON, for the
+    /// plain shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<crate::DepthFollow>,
+}
+
+impl MaskComponent {
+    /// How it follows the photo's depth and the point it takes that depth at, when it does: a drawn shape with something
+    /// on ([`crate::DepthFollow::active`]).
+    pub fn follows(&self) -> Option<(crate::DepthFollow, Point)> {
+        let d = self.depth.filter(|d| d.active() && crate::depth_follow::can_follow(&self.shape))?;
+        let at = d.at.or_else(|| crate::mask_handles::pin(&self.shape))?;
+        (at.x.is_finite() && at.y.is_finite()).then_some((d, at))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2793,6 +2811,10 @@ impl Mask {
         }
         self.shift = -self.shift;
     }
+}
+
+fn hundred() -> f64 {
+    100.0
 }
 
 fn is_fifty(v: &f64) -> bool {

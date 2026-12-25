@@ -214,6 +214,11 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         Some(n) => usize::try_from(n).map_err(|_| bad("library.import", "renameStart is too large for this platform"))?,
         None => 1,
     };
+    let mut convert = crate::import::Convert::parse(p.get("convert")).map_err(|e| bad("library.import", e))?;
+    // (Copy as DNG, as it was before there was a choice)
+    if bool_or(p, "dng", false) && mode == crate::import::ImportMode::Copy && convert.is_off() {
+        convert = crate::import::Convert { raw: Some(crate::import::RawTo::Lossless), allow_bigger: true, ..convert };
+    }
     let opts = crate::import::ImportOptions {
         on_deleted,
         mode,
@@ -224,7 +229,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         rename: str_param(p, "rename").map(str::to_string),
         rename_start,
         metadata_preset,
-        convert_dng: bool_or(p, "dng", false),
+        convert,
         local: bool_or(p, "local", false),
         motions: motions_param(p)?,
         origin: None,

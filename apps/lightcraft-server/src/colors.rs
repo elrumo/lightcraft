@@ -11,17 +11,18 @@
 //! ```
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use lightcraft_catalog::Photo;
 use lightcraft_engine::guard;
 use lightcraft_vision::colors::{self, ColorIndex};
 use lightcraft_vision::{Error as VisionError, Key};
 
 use crate::State;
 use crate::accounts;
-use crate::api;
+use crate::counts;
+use crate::ledger::{Kind, Ledger};
+use crate::pass;
 
 /// Photos looked at in one pass over a user.
 const CHUNK: usize = 400;
@@ -36,8 +37,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 pub struct Colors {
     indexes: Mutex<HashMap<String, Arc<Mutex<ColorIndex>>>>,
-    /// Photos that could not be rendered (not retried until the server restarts).
-    failed: Mutex<HashSet<(String, Key)>>,
 }
 
 impl Colors {
@@ -73,15 +72,21 @@ impl Colors {
         self.index(data, user, false).ok().flatten().map_or(0, |ix| lock(&ix).len())
     }
 
-    /// Forget `user`'s palettes: the file goes, memory lets go of them and the photos that couldn't be done are tried again.
-    pub(crate) fn reset(&self, data: &Path, user: &str) -> Result<bool, String> {
+    /// The photos of `user`'s that have a palette.
+    pub(crate) fn have(&self, data: &Path, user: &str) -> Result<HashSet<Key>, String> {
+        Ok(self.index(data, user, false)?.map(|ix| lock(&ix).keys().collect()).unwrap_or_default())
+    }
+
+    /// Forget `user`'s palettes: the file goes, memory lets go of them and the photos that couldn't be done (`ledger`) are
+    /// tried again.
+    pub(crate) fn reset(&self, data: &Path, ledger: &Ledger, user: &str) -> Result<bool, String> {
         lock(&self.indexes).remove(user);
-        lock(&self.failed).retain(|(u, _)| u != user);
         let path = accounts::user_dir(data, user).join("search").join(format!("colors-{}.bin", colors::ENGINE));
         let existed = path.is_file();
         if existed {
             std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         }
+        ledger.start_over(user, Kind::Colors);
         log::info!("{user}: colours forgotten");
         Ok(existed)
     }
@@ -91,48 +96,33 @@ impl Colors {
 /// there are more.
 pub(crate) fn run_user(st: &Arc<State>, user: &str) -> Result<bool, String> {
     let v = &st.vision;
-    let c = &v.colors;
-    let lib = api::lib(st, user)?;
-    let (photos, blobs) = {
-        let l = lock(&lib);
-        (crate::vision::hashed(&l), l.dir.join("blobs"))
-    };
-    if photos.is_empty() {
+    let (work, more) = counts::ready(st, user, Kind::Colors, CHUNK)?;
+    if work.is_empty() {
         return Ok(false);
     }
-    let index = c.index(&st.data, user, true)?.ok_or("the colours are unavailable")?;
-    let failed = lock(&c.failed).clone();
-    let mut work: Vec<(Key, Arc<Photo>, PathBuf)> = Vec::new();
-    {
-        let ix = lock(&index);
-        for (key, photo) in photos {
-            if ix.contains(&key) || failed.contains(&(user.to_string(), key)) {
-                continue;
-            }
-            // (no mini preview yet: the search worker's turn comes after the previews are made)
-            if let Some(path) = photo.content_hash.as_deref().and_then(|h| api::blob_path(&blobs, "mini", h)).filter(|p| p.is_file()) {
-                work.push((key, photo, path));
-            }
-        }
-    }
-    let more = work.len() > CHUNK;
-    work.truncate(CHUNK);
+    let index = v.colors.index(&st.data, user, true)?.ok_or("the colours are unavailable")?;
     let started = std::time::Instant::now();
     let mut done = 0;
-    for (key, photo, path) in &work {
+    for r in &work {
         if v.stopping() {
             return Ok(false);
         }
-        let palette = lightcraft_engine::vision::neutral_from_preview(photo, path, EDGE)
-            .and_then(|img| guard::catch("reading colours", || colors::extract(&img)));
-        match palette {
-            Ok(p) if lock(&index).insert(*key, p).is_ok() => done += 1,
-            Ok(_) => {
-                lock(&c.failed).insert((user.to_string(), *key));
+        let img = match lightcraft_engine::vision::neutral_from_preview(&r.photo, &r.file, EDGE) {
+            Ok(img) => img,
+            Err(e) => {
+                pass::unreadable(st, user, Kind::Colors, r, &e);
+                continue;
+            }
+        };
+        match guard::catch("reading colours", || colors::extract(&img)) {
+            Ok(p) => {
+                // (a full disk is not the photo's fault: it is done again when there is room)
+                lock(&index).insert(r.key, p).map_err(|e| format!("a photo's colours can't be kept: {e}"))?;
+                st.ledger.done(user, Kind::Colors, &r.key);
+                done += 1;
             }
             Err(e) => {
-                log::debug!("{user}: can't read the colours of {}: {e}", path.display());
-                lock(&c.failed).insert((user.to_string(), *key));
+                st.ledger.failed(user, Kind::Colors, r.key, &r.photo.file_name, &e);
             }
         }
     }

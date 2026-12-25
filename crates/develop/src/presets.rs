@@ -554,7 +554,7 @@ mod tests {
     #[test]
     fn copied_selections_leave_their_pictures_and_are_found_again() {
         let seg = Some(crate::SegMask::from_logits(4, &[3.0; 16]));
-        let comp = |shape| crate::MaskComponent { name: None, op: Default::default(), invert: false, shape };
+        let comp = |shape| crate::MaskComponent { name: None, op: Default::default(), invert: false, shape, depth: None };
         let mut a = DevelopSettings::default();
         a.masks.push(crate::Mask {
             id: 7,

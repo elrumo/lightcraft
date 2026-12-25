@@ -2218,7 +2218,8 @@ fn render_to_dng_keeps_the_window_drawing() {
     let row = h.app.session.activity.list().into_iter().find(|r| r.kind == "renderDng").expect("its activity row");
     assert!(row.cancellable);
     let mut frames = 0;
-    while h.app.render_dng.is_some() && started.elapsed() < Duration::from_secs(120) {
+    // (four full-size pictures without optimization: two minutes were not enough on a busy Windows machine)
+    while h.app.render_dng.is_some() && started.elapsed() < Duration::from_secs(600) {
         h.step();
         frames += 1;
     }

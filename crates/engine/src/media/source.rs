@@ -657,6 +657,9 @@ pub struct ProbeInfo {
     /// `width` × `height` above are the camera's frame, as every photo imported before has them; a photo given the whole
     /// sensor's size and this frame as its import crop is what [`crate::import::commit_prepared`] makes of it.
     pub camera_crop: Option<CameraCrop>,
+    /// The camera's raw this DNG was made of by an import, when it says so ([`lightcraft_raw::made_from`]): it is developed
+    /// as that raw, and the photo has to know ([`lightcraft_catalog::Photo::converted_from`]).
+    pub converted_from: Option<lightcraft_catalog::ConvertedFrom>,
 }
 
 /// A raw its camera crops by itself, and the frame it crops to. A Panasonic's embedded JPEG shows the whole area its
@@ -682,6 +685,11 @@ impl ProbeInfo {
     /// are known (see [`crate::sidecar::SidecarData::set_frame`]).
     pub fn stored_frame(&self) -> Option<crate::sidecar::StoredFrame> {
         crate::sidecar::StoredFrame::of_shown(self.orientation?, f64::from(self.width), f64::from(self.height))
+    }
+
+    /// The format the file is developed as ([`lightcraft_catalog::Photo::camera_format`]).
+    pub fn camera_format(&self) -> &str {
+        lightcraft_catalog::camera_format(&self.format, self.converted_from.as_ref())
     }
 }
 

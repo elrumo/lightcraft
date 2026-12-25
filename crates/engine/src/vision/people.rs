@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use super::{FaceSpec, with_faces};
 use crate::Session;
+use crate::people_place::PeoplePlace;
 
 /// A region this much like a face (intersection over union) is that face.
 const SAME_FACE: f32 = 0.4;
@@ -131,8 +132,10 @@ impl Session {
     /// known (its status check didn't get through: a phone on a weak network, a server restarting), the people it listed
     /// last stay: this device's own faces, none, would empty the list and lose the person just tapped (HB-451).
     fn people_from_server(&self) -> bool {
-        // (faces found here, or that another device found and sent through iCloud: `portable`)
-        let local = (self.vision.faces_available() && self.vision.faces) || self.vision.faces_found() > 0;
+        // (faces found here, or that another device found and sent through iCloud: `portable`; not when the person chose
+        // the server for this, whatever this device had found before)
+        let chosen = self.vision.people_place == Some(PeoplePlace::Server) && self.people_place() == PeoplePlace::Server;
+        let local = !chosen && ((self.vision.faces_available() && self.vision.faces) || self.vision.faces_found() > 0);
         let r = &self.vision.remote;
         !local && (r.faces_enabled() || (r.status.is_none() && r.people.is_some()))
     }

@@ -728,7 +728,7 @@
   "Find Similar Photos": "Etsi samankaltaisia kuvia",
   "Find photos added to or missing from this folder on disk, and XMP sidecars changed by other apps": "Etsi tähän kansioon levyllä lisätyt tai siitä puuttuvat kuvat sekä muiden sovellusten muuttamat XMP-sivutiedostot",
   "Find tools and commands…": "Etsi työkaluja ja komentoja…",
-  "Finding faces": "Etsitään kasvoja",
+  "Finding people": "Etsitään henkilöitä",
   "Find…": "Etsi…",
   "First": "Ensimmäinen",
   "First commit": "Ensimmäinen commit",
@@ -2479,5 +2479,11 @@
   "Silver Retained": "Säilytetty hopea",
   "Faded Reel": "Haalistunut filmi",
   "Film Effects": "Filmitehosteet",
-  "Film for Clips": "Filmi leikkeille"
+  "Film for Clips": "Filmi leikkeille",
+  "Pause": "Keskeytä",
+  "Resume": "Jatka",
+  "Paused": "Keskeytetty",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Palvelimesi etsii henkilöt kuvistasi, joten tämä tietokone ei etsi niitä itse.",
+  "Look on this computer instead": "Etsi sen sijaan tällä tietokoneella",
+  "Leave it to the server": "Jätä palvelimelle"
 }

@@ -733,7 +733,7 @@
   "Find Similar Photos": "Cari foto serupa",
   "Find photos added to or missing from this folder on disk, and XMP sidecars changed by other apps": "Cari foto yang baru masuk ke atau hilang dari folder ini di disk, serta file sidecar XMP yang diubah oleh aplikasi lain",
   "Find tools and commands…": "Cari alat dan perintah…",
-  "Finding faces": "Mencari wajah",
+  "Finding people": "Mencari orang",
   "Find…": "Cari…",
   "First": "Pertama",
   "First commit": "Commit pertama",
@@ -2494,5 +2494,11 @@
   "Silver Retained": "Perak Tertahan",
   "Faded Reel": "Gulungan Pudar",
   "Film Effects": "Efek Film",
-  "Film for Clips": "Film untuk Klip"
+  "Film for Clips": "Film untuk Klip",
+  "Pause": "Jeda",
+  "Resume": "Lanjutkan",
+  "Paused": "Dijeda",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Server Anda menemukan orang di foto Anda, jadi komputer ini tidak mencarinya sendiri.",
+  "Look on this computer instead": "Cari di komputer ini saja",
+  "Leave it to the server": "Serahkan ke server"
 }

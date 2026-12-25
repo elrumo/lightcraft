@@ -253,6 +253,32 @@ fn v24_keeps_the_original_of_a_stand_in() {
     assert!(!serde_json::to_string(&photo(&mut Catalog::new())).unwrap().contains("stand_in_for"));
 }
 
+/// A photo an import converted keeps what its file was made from, through the log, the snapshot and the sync protocol, and is known
+/// by both contents.
+#[test]
+fn v25_keeps_what_a_photo_was_converted_from() {
+    let m = MemStore::new();
+    let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
+    let Op::AddPhoto { photo: mut added } = photo(&mut c) else { panic!("photo() adds a photo") };
+    let id = added.id;
+    let from = ConvertedFrom { hash: "aa11".into(), size: 25_000_000, name: "IMG_1.CR3".into(), format: "CR3".into() };
+    (added.content_hash, added.file_size, added.converted_from) = (Some("bb22".into()), 15_000_000, Some(Box::new(from.clone())));
+    let add = Op::AddPhoto { photo: added };
+    c.apply(add.clone()).unwrap();
+    j.append(std::slice::from_ref(&add)).unwrap();
+    drop(j);
+    let (mut j, from_log, _) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(from_log.photo(id).unwrap().converted_from.as_deref(), Some(&from), "from the log");
+    j.snapshot(&from_log).unwrap();
+    drop(j);
+    let (_, from_snapshot, _) = Journal::open(Box::new(m.clone())).unwrap();
+    let p = from_snapshot.photo(id).unwrap();
+    assert_eq!(p.converted_from.as_deref(), Some(&from), "from the snapshot");
+    assert_eq!(p.content_hashes().collect::<Vec<_>>(), [(15_000_000, "bb22"), (25_000_000, "aa11")]);
+    assert_eq!(crate::sync::portable(p).converted_from.as_deref(), Some(&from), "sent to the server");
+    assert!(!serde_json::to_string(&photo(&mut Catalog::new())).unwrap().contains("converted_from"), "nothing for another photo");
+}
+
 /// Before upstream's own format 9 (the preview-only stamp), this fork wrote `SetServerPath` as format 9:
 /// such a library opens with its server paths and is rewritten as format 10.
 #[test]
@@ -478,16 +504,16 @@ fn op_variants_are_versioned() {
     /// `Catalog.grids` / `SegMask.grid` and upstream's Lens Blur fields. Before it, v12 carried `DevelopSettings.video`,
     /// a clip's trim and poster frame, v13 wrote the snapshot's settings as what differs from its `defaults`
     /// (`crate::compact`), v14 carried `Photo.origin`, v16 `ExposureLayer.text` / `behind` and v17 `ExposureLayer.shape` /
-    /// `drawing`, v18 `LayerText`'s type options, v19 `ExposureLayer.style`, v20 `ExposureLayer.subject` and `name`, v21 `ExposureLayer.group` and `parent` and v23 `ExposureLayer.edits`: none has an op of its own
+    /// `drawing`, v18 `LayerText`'s type options, v19 `ExposureLayer.style`, v20 `ExposureLayer.subject` and `name`, v21 `ExposureLayer.group` and `parent` and v23 `ExposureLayer.edits`, v25 `Photo.converted_from`: none has an op of its own
     /// (v9 was upstream's `Photo.preview_checked`).
-    const NEWEST_FIELDS: u32 = 23;
+    const NEWEST_FIELDS: u32 = 25;
     let newest = since(&Op::SetStandIn { id: PhotoId(1), path: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
     // (v24's `SetStandIn` is this device's, like `Relink`: never synced, so it doesn't count for the sync protocol)
     assert!(crate::sync::key_of(&Op::SetStandIn { id: PhotoId(1), path: None }).is_none());
     let newest_synced = since(&Op::SetAlbumHidden { id: AlbumId(1), hidden: true });
-    /// The newest version whose ops or fields go over the sync protocol (v23's layer edits, v21's layer groups, v20's layer subjects and names, v19's layer styles, v18's type options, v17's shape and drawing layers, v16's text and behind-the-subject layers; v13
+    /// The newest version whose ops or fields go over the sync protocol (v25's originals of converted photos, v23's layer edits, v21's layer groups, v20's layer subjects and names, v19's layer styles, v18's type options, v17's shape and drawing layers, v16's text and behind-the-subject layers; v13
     /// is only how `catalog.snap` is written, and so is v15's shared grid table).
-    const NEWEST_SYNCED_FIELDS: u32 = 23;
+    const NEWEST_SYNCED_FIELDS: u32 = 25;
     assert_eq!(newest_synced.max(NEWEST_SYNCED_FIELDS), crate::journal::SYNC_VERSION, "a new op or synced field raises SYNC_VERSION");
 }

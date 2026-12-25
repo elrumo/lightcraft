@@ -417,6 +417,12 @@ pub(crate) struct FacesState {
 }
 
 impl FacesState {
+    /// The scan goes on after a pause: with the photos still missing, and its bar from where it was, of `total`.
+    pub fn resume(&mut self, total: u64) {
+        self.queue_stamp = None;
+        self.peak = total;
+    }
+
     /// Another library is being opened: what was learned about the old one is saved, and nothing of it is kept (photo
     /// ids are only unique within a library). The loaded model stays; the index is reloaded for the new library.
     pub fn library_changed(&mut self) {

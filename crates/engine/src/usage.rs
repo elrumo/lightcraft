@@ -107,6 +107,10 @@ pub fn measure(dirs: &LocalDirs) -> LocalUsage {
 pub fn disk_space(dir: &Path) -> Option<Disk> {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        // (Windows answers for the drive of a folder that isn't there)
+        if !dir.exists() {
+            return None;
+        }
         let s = fs4::statvfs(dir).ok()?;
         Some(Disk { total: s.total_space(), free: s.available_space().min(s.total_space()) })
     }

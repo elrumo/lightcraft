@@ -682,8 +682,8 @@ mod imp {
     }
 
     /// The scan's row in the activity stack: there while `pending` photos are left, its whole the most that were left at
-    /// once since the scan last finished (which it returns; 0 when none are left). It can't be stopped from there: the
-    /// scan is switched off in Settings.
+    /// once since the scan last finished (which it returns; 0 when none are left). It is paused and stopped from there as
+    /// the device's own work ([`crate::work::PEOPLE`]).
     fn track(s: &mut Session, pending: u64) -> u64 {
         if pending == 0 {
             s.faces.task = None;
@@ -691,14 +691,63 @@ mod imp {
             return 0;
         }
         s.faces.peak = s.faces.peak.max(pending);
-        let task = s.faces.task.get_or_insert_with(|| s.activity.start("faces", "Finding faces", crate::activity::Cancel::No));
+        let task = s.faces.task.get_or_insert_with(|| {
+            let row = s.activity.start("faces", "Finding people", crate::activity::Cancel::No);
+            row.set_work(crate::work::PEOPLE);
+            row
+        });
         task.progress(s.faces.peak.saturating_sub(pending), s.faces.peak);
         s.faces.peak
     }
 
+    /// Why this device doesn't look for people now though recognition is on: the person paused or stopped it, or the sync
+    /// server is the one to find them, whether or not it answers ([`Session::people_place`]).
+    fn held(s: &Session) -> Option<&'static str> {
+        if s.work_held(crate::work::PEOPLE) {
+            Some("held")
+        } else if s.people_place() == crate::people_place::PeoplePlace::Server {
+            Some("server")
+        } else {
+            None
+        }
+    }
+
+    /// The scan is held: no photo is started, those the workers have are finished and kept, and it has no row.
+    fn hold(s: &mut Session, pace: Pace, why: &str) -> Value {
+        let (embedded, _) = collect(s);
+        s.faces.queue.clear();
+        s.faces.queue_stamp = None;
+        let left = s.faces.in_flight.len();
+        if let Some(w) = &s.faces.worker {
+            // (the photos handed out already end, one at a time, whatever the pace: a stopped scan isn't left half done)
+            w.allow(1, pace);
+        }
+        if left == 0 {
+            s.faces.worker = None;
+            save(s);
+        }
+        track(s, 0);
+        json!({"active": false, "held": why, "inFlight": left, "embedded": embedded})
+    }
+
+    /// Writes the faces embedded and the photos searched since the last save.
+    fn save(s: &mut Session) {
+        if !(s.faces.index.has_unsaved() || s.faces.scanned.has_unsaved()) {
+            return;
+        }
+        if let Err(e) = s.faces.index.save() {
+            log::warn!("could not save the face embeddings: {e}");
+        }
+        if let Err(e) = s.faces.scanned.save() {
+            log::warn!("could not save the list of searched photos: {e}");
+        }
+        s.faces.saved_at = Some(Instant::now());
+    }
+
     /// `faces.pump`: cheap to call every frame. Takes in what the background worker has finished and, when it is idle,
     /// hands it the next photo with faces to embed. Does nothing (and says so) until recognition is switched on in
-    /// Settings with a model chosen.
+    /// Settings with a model chosen, while the person has it paused or stopped, and while the people are the sync
+    /// server's to find.
     pub fn pump(s: &mut Session, p: &Value) -> Result<Value> {
         const C: &str = "faces.pump";
         // how hard the scan may work now, from what the user is doing (the app says); nothing new is started while paused,
@@ -712,6 +761,9 @@ mod imp {
             track(s, 0);
             return Ok(json!({"active": false}));
         }
+        if let Some(why) = held(s) {
+            return Ok(hold(s, pace, why));
+        }
         if s.faces.retry_at.is_some_and(|t| Instant::now() < t) {
             track(s, 0);
             return Ok(json!({"active": false}));
@@ -724,14 +776,8 @@ mod imp {
         };
         s.faces.retry_at = None;
         let (embedded, _) = collect(s);
-        if (s.faces.index.has_unsaved() || s.faces.scanned.has_unsaved()) && s.faces.saved_at.is_none_or(|t| t.elapsed() >= SAVE_EVERY) {
-            if let Err(e) = s.faces.index.save() {
-                log::warn!("could not save the face embeddings: {e}");
-            }
-            if let Err(e) = s.faces.scanned.save() {
-                log::warn!("could not save the list of searched photos: {e}");
-            }
-            s.faces.saved_at = Some(Instant::now());
+        if s.faces.saved_at.is_none_or(|t| t.elapsed() >= SAVE_EVERY) {
+            save(s);
         }
         if s.faces.in_flight.is_empty() && s.faces.queue.is_empty() && s.faces.queue_stamp != Some(s.catalog.revision) {
             // the queue is taken from the end, so it is made last first
@@ -1211,7 +1257,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Index Faces in the Background",
             [],
             None,
-            "{pace?: pause | light | normal | full} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); inactive until face recognition is on in Settings with a model chosen",
+            "{pace?: pause | light | normal | full} → {active, held?: held | server, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); inactive until face recognition is on in Settings with a model chosen, while the person has it paused or stopped (`held`, activity.resume) and while the sync server is the one to find people (`server`, faces.place)",
             super::always,
             imp::pump
         ),

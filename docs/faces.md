@@ -286,9 +286,25 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   the running ones, so a worker that finishes has its next photo at once.
 - **Earlier scan speed (a different runner).** A mixed raw and JPEG library of 184 photos (the raws read through their embedded previews, 73 photos searched
   for faces) took about 29 seconds on that machine at full pace: roughly 6 photos a second, so the first scan of 10,000 photos
-  is a matter of half an hour; after that only new photos are looked at. Settings ▸ Faces shows how many are left, with a progress bar, and the activity stack shows "Finding faces" meanwhile. After you accept a model's terms
+  is a matter of half an hour; after that only new photos are looked at. Settings ▸ Faces shows how many are left, with a progress bar, and the activity stack shows "Finding people" meanwhile, where it can be paused and stopped
+  (`docs/background-tasks.md` → *Pause, stop and resume*). After you accept a model's terms
   you are returned to that tab, so the download and then the scan can be watched there; the main window has no status bar.
 - Opening another library starts a fresh scan state; nothing learned about one library is used in another.
+
+### On this device or on the server
+
+A device signed in to a sync server that finds people itself (`docs/search-people.md`) has no need to look through the same
+photos: the people come from the server. So one of the two looks, and `faces.place` says which:
+
+- **Chosen** (`faces.setPlace {place: server|device}`, saved with the library): what the person chose, whatever the server does.
+- **Not chosen** (`auto`): the server, unless it said that it doesn't find people for this account (its administrator
+  switched it off, or it has no models). The last thing it said is kept with the library, so an answer that doesn't come,
+  or an app that was restarted, changes nothing.
+- Signed out: this device. Also with *Search on this device only* or *Share my index*, which make this device the one that finds.
+
+While it is the server, `faces.pump` answers `{active: false, held: "server"}` and starts no photo, **also when the server
+can't be reached**: this device doesn't take the work over, it waits, and `activity.list` says so (`held`, state `server`). The
+photo-understanding run (`vision.index`) leaves its `faces` part out the same way. Photos looked at before are kept and used.
 
 ### The People view
 

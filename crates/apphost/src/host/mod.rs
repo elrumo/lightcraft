@@ -412,6 +412,8 @@ struct Engine {
     opened: Value,
     state: Option<HostState>,
     activity: Option<(Vec<lightcraft_engine::activity::TaskInfo>, Instant)>,
+    /// The held work sent with it.
+    held: Vec<lightcraft_engine::work::HeldWork>,
     /// `uiRequest`s sent to the frontend, by id, waiting for `ui.reply`.
     ui_pending: HashMap<u64, (u64, Sender<Event>)>,
     next_ui: u64,
@@ -632,6 +634,7 @@ impl Engine {
             opened,
             state: None,
             activity: None,
+            held: Vec::new(),
             ui_pending: HashMap::new(),
             next_ui: 0,
             busy: false,
@@ -1359,15 +1362,20 @@ impl Engine {
         }
         // a row that starts or ends is sent at once (a short export's row too); progress at most every ACTIVITY_EVERY; a row
         // whose age alone moved is not sent again: every 100 ms for as long as any work ran, each event made the frontend
-        // lay its views out and animate them again (a held index run cost a frontend 20 % of a core, card #516)
+        // lay its views out and animate them again (a held index run cost a frontend 20 % of a core, card #516);
+        // work that is paused, stopped or resumed shows at once
         let now = Instant::now();
         let tasks = self.session.activity.list();
-        let due = self.activity.as_ref().is_none_or(|(last, at)| {
-            !same_but_age(last, &tasks) && (now.duration_since(*at) >= ACTIVITY_EVERY || !last.iter().map(|t| t.id).eq(tasks.iter().map(|t| t.id)))
-        });
+        let held = self.session.held_work();
+        let due = held != self.held
+            || self.activity.as_ref().is_none_or(|(last, at)| {
+                !same_but_age(last, &tasks)
+                    && (now.duration_since(*at) >= ACTIVITY_EVERY || !last.iter().map(|t| t.id).eq(tasks.iter().map(|t| t.id)))
+            });
         if due {
-            self.events.push(Event::Activity { tasks: tasks.clone() }.to_value());
+            self.events.push(Event::Activity { tasks: tasks.clone(), held: held.clone() }.to_value());
             self.activity = Some((tasks, now));
+            self.held = held;
         }
     }
 

@@ -110,7 +110,7 @@ pub(super) fn virtual_copy(s: &mut Session, src: PhotoId, name: &str) -> Result<
     let mut c = (*orig).clone();
     c.id = id;
     c.copy_of = Some(master);
-    c.copy_name = Some(name.to_string());
+    c.copy_name = Some(name.into());
     c.versions.clear();
     c.history = vec![HistoryStep { label: "Virtual Copy".into(), settings: c.develop.clone(), at: Some((s.clock)()) }];
     c.deleted = false;

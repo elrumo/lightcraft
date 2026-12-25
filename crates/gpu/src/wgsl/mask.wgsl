@@ -9,7 +9,8 @@ fn pos(x: u32, y: u32) -> vec2<f32> {
 }
 
 // P: w, h, kind, invert, affine[6], then per kind:
-//   0 linear: a.xy, d.xy, |d|²         1 radial: centre.xy, cos, sin, rx, ry, feather, invert
+//   0 linear: a.xy, d.xy, |d|²         1 radial: centre.xy, cos, sin, rx, ry, feather, invert, then with a Roundness
+//                                        below 100 (`radial::RadialFade`): core, scale (0: the ellipse), mu, start
 //   2 luminance range: lo, hi, lo feather, hi feather, ev
 //   3 colour range: tol, gain, sample count (OkLab triples in aux)
 //   4 brush: stroke count (stroke records + dabs in aux)
@@ -51,9 +52,15 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
         let y = d.x * s + d.y * co;
         let qx = x / pf(14u);
         let qy = y / pf(15u);
-        let r = sqrt(qx * qx + qy * qy);
-        let f = pf(16u);
-        v = 1.0 - sstep(1.0 - max(f, 0.01), 1.0, r);
+        if (pf(19u) == 0.0) {
+            let r = sqrt(qx * qx + qy * qy);
+            let f = pf(16u);
+            v = 1.0 - sstep(1.0 - max(f, 0.01), 1.0, r);
+        } else {
+            let e = min(max(abs(vec2<f32>(qx, qy)) - pf(18u), vec2<f32>(0.0)) * pf(19u), vec2<f32>(1.0));
+            let q = e * e;
+            v = 1.0 - sstep(pf(21u), 1.0, sqrt(max(q.x + q.y - pf(20u) * q.x * q.y, 0.0)));
+        }
         if (pu(17u) != 0u) {
             v = 1.0 - v;
         }

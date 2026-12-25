@@ -634,9 +634,14 @@ mod tests {
         use lightcraft_geom::Point;
         let src = Rgb32f::from_fn(80, 40, |x, _| if x < 40 { [0.18, 0.18, 0.18] } else { [0.05, 0.1, 0.3] });
         let info = SourceInfo::default();
-        let shape = MaskShape::Radial { center: Point::new(0.25, 0.5), rx: 0.15, ry: 0.15, angle: 0.0, feather: 10.0, invert: false };
+        let shape =
+            MaskShape::Radial { center: Point::new(0.25, 0.5), rx: 0.15, ry: 0.15, angle: 0.0, feather: 10.0, invert: false, roundness: 100.0 };
         let mut s = DevelopSettings::default();
-        s.masks.push(Mask { id: 7, components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() });
+        s.masks.push(Mask {
+            id: 7,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None }],
+            ..Default::default()
+        });
         let plain = render(&src, &info, &s, &RenderRequest::fit(80, 40)).image;
         let shot = |s: &DevelopSettings, view: MaskView| {
             let o = Overlay::Mask { id: 7, view, color: [255, 0, 0], opacity: 100 };
@@ -675,19 +680,21 @@ mod tests {
         use lightcraft_geom::Point;
         let src = Rgb32f::from_fn(80, 40, |_, _| [0.1, 0.1, 0.1]);
         let info = SourceInfo::default();
-        let left = MaskShape::Radial { center: Point::new(0.25, 0.5), rx: 0.15, ry: 0.15, angle: 0.0, feather: 10.0, invert: false };
-        let right = MaskShape::Radial { center: Point::new(0.75, 0.5), rx: 0.15, ry: 0.15, angle: 0.0, feather: 10.0, invert: false };
+        let left =
+            MaskShape::Radial { center: Point::new(0.25, 0.5), rx: 0.15, ry: 0.15, angle: 0.0, feather: 10.0, invert: false, roundness: 100.0 };
+        let right =
+            MaskShape::Radial { center: Point::new(0.75, 0.5), rx: 0.15, ry: 0.15, angle: 0.0, feather: 10.0, invert: false, roundness: 100.0 };
         let mut s = DevelopSettings::default();
         s.masks.push(Mask {
             id: 1,
             visible: true,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: left }],
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: left, depth: None }],
             ..Default::default()
         });
         s.masks.push(Mask {
             id: 2,
             visible: true,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: right }],
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: right, depth: None }],
             ..Default::default()
         });
         let o = Overlay::AllMasks { view: MaskView::WhiteOnBlack, color: [255, 0, 0], opacity: 100 };

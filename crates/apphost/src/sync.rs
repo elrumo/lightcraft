@@ -239,6 +239,8 @@ pub fn summary(session: &Session) -> Option<serde_json::Value> {
         "remoteEdits": session.sync_remote_edits(),
         // the open photo's original (the photo screen's pill): `{state: original|loading|preview, progress?}`
         "original": session.active().and_then(|id| session.original_status(id)),
+        // the open photo's preview, while there is nothing to show of it (`sync_preview_status`): `{state, error?}`
+        "preview": session.active().and_then(|id| session.sync_preview_status(id)),
     }))
 }
 
@@ -275,6 +277,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("the cloud folder pass did not finish");
+    }
+
+    // The open photo's original is on the server and nothing of it is here: the summary says why its screen is empty
+    #[test]
+    fn the_summary_says_why_the_open_photo_has_nothing_to_show() {
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+        let root = std::env::temp_dir().join(format!("lc-apphost-open-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut s = session_in(&root);
+        s.sync_sign_in("https://photos.example.com", "ann", "a password", "iPhone").unwrap();
+        let hash = "0123456789abcdef0123456789abcdef";
+        let path = lightcraft_catalog::sync::original_path(hash, "a.jpg");
+        let mut photo = Photo::new(PhotoId(1), Source::File { path }, "a.jpg", "JPEG", 6000, 4000, "2026-01-01");
+        photo.content_hash = Some(hash.into());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        assert_eq!(summary(&s).unwrap()["preview"], serde_json::Value::Null, "no photo is open");
+        s.execute("library.select", &serde_json::json!({"ids": [1], "active": 1})).unwrap();
+        assert_eq!(summary(&s).unwrap()["preview"], serde_json::json!({"state": "signedOut"}));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // A library with a cloud folder runs passes by itself: its preset reaches the other library, and a long pass shows in the

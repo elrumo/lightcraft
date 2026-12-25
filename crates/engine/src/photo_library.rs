@@ -422,8 +422,9 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let info = probe(path, &s.known_hashes_for(path)).map_err(|e| bad(C, format!("{path}: {e}")))?;
     // a photo the library already has (imported before through the picker, or on another device)
     let hash = info.content_hash.clone();
-    let existing =
-        hash.as_deref().and_then(|h| s.catalog.photos().find(|p| !p.local && !p.deleted && p.content_hash.as_deref() == Some(h)).map(|p| p.id));
+    let existing = hash
+        .as_deref()
+        .and_then(|h| s.catalog.photos().find(|p| !p.local && !p.deleted && p.content_hashes().any(|(_, own)| own == h)).map(|p| p.id));
     if let Some(id) = existing {
         s.photo_library.insert(asset, Entry { id: id.0, hash, placed: false, cloud });
         s.save_photo_library();

@@ -793,7 +793,7 @@
   "Find Similar Photos": "მსგავსი ფოტოების მოძებნა",
   "Find photos added to or missing from this folder on disk, and XMP sidecars changed by other apps": "ამ საქაღალდეში დისკზე დამატებული ან მისგან გამქრალი ფოტოების და სხვა აპების მიერ შეცვლილი XMP თანმხლები ფაილების მოძებნა",
   "Find tools and commands…": "ხელსაწყოებისა და ბრძანებების ძებნა…",
-  "Finding faces": "სახეების ძებნა",
+  "Finding people": "ადამიანების ძებნა",
   "Find…": "ძებნა…",
   "First": "პირველი",
   "First commit": "პირველი კომიტი",
@@ -3849,5 +3849,11 @@
   "Silver Retained": "შენარჩუნებული ვერცხლი",
   "Faded Reel": "გაცრეცილი ფირი",
   "Film Effects": "ფირის ეფექტები",
-  "Film for Clips": "ფირი კლიპებისთვის"
+  "Film for Clips": "ფირი კლიპებისთვის",
+  "Pause": "პაუზა",
+  "Resume": "გაგრძელება",
+  "Paused": "შეჩერებულია",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "თქვენს ფოტოებზე ადამიანებს სერვერი ეძებს, ამიტომ ეს კომპიუტერი თავად არ ეძებს.",
+  "Look on this computer instead": "მოძებნა ამ კომპიუტერზე",
+  "Leave it to the server": "სერვერს მიანდეთ"
 }

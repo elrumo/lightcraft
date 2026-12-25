@@ -825,7 +825,7 @@
   "Find the people in your photos, and name them once for all their photos.": "Troba les persones de les teves fotos i posa'ls nom un cop per a totes les seves fotos.",
   "Find them in Presets:": "Els trobaràs a Predefinits:",
   "Find tools and commands…": "Cerca eines i ordres…",
-  "Finding faces": "Cercant cares",
+  "Finding people": "Cercant persones",
   "Finding people uses two small AI models: one finds the faces in your photos and one tells them apart. They aren't part of LightCraft, and everything else works without them.": "Trobar persones utilitza dos models d'IA petits: un troba les cares de les teves fotos i l'altre les distingeix. No formen part de LightCraft, i tota la resta funciona sense ells.",
   "Finding words in photos uses two small AI models that read text, in English, Chinese, Japanese and many other languages. They aren't part of LightCraft, and everything else works without them.": "Trobar paraules a les fotos utilitza dos models d'IA petits que llegeixen text, en anglès, xinès, japonès i molts altres idiomes. No formen part de LightCraft, i tota la resta funciona sense ells.",
   "Find…": "Cerca…",
@@ -2834,5 +2834,11 @@
   "Silver Retained": "Plata retinguda",
   "Faded Reel": "Bobina esvaïda",
   "Film Effects": "Efectes de pel·lícula",
-  "Film for Clips": "Pel·lícula per a clips"
+  "Film for Clips": "Pel·lícula per a clips",
+  "Pause": "Posa en pausa",
+  "Resume": "Reprèn",
+  "Paused": "En pausa",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "El teu servidor troba les persones de les fotos, així que aquest ordinador no les busca.",
+  "Look on this computer instead": "Busca en aquest ordinador",
+  "Leave it to the server": "Deixa-ho al servidor"
 }

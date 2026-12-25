@@ -9,13 +9,16 @@
 pub mod controls;
 pub mod curve_edit;
 pub mod deblur;
+pub mod depth_follow;
 pub mod mask_handles;
 pub mod presets;
+pub mod radial;
 pub mod segmask;
 pub mod settings;
 
 pub use controls::{CONTROLS, ControlSpec, Section, Track};
 pub use deblur::{Deblur, DeblurFill, DeblurKind, MAX_DEBLUR, MAX_DEBLUR_SIDE};
+pub use depth_follow::DepthFollow;
 pub use presets::{AiWork, Preset, SettingsGroup, ai_work, apply_partial, extract_groups};
 pub use segmask::{ChromaMap, DepthMap, ExpandFill, MATERIAL_PLANES, MaterialMap, NormalMap, SegMask, SpotFill, with_grid_interner};
 pub use settings::*;
@@ -383,7 +386,9 @@ mod tests {
                     angle: 10.0,
                     feather: 50.0,
                     invert: false,
+                    roundness: 100.0,
                 },
+                depth: None,
             }],
             ..Default::default()
         });
@@ -629,7 +634,13 @@ mod tests {
         let mut s = DevelopSettings::default();
         s.masks.push(Mask {
             id: 1,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::ColorRange { samples, refine: 50.0 } }],
+            components: vec![MaskComponent {
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::ColorRange { samples, refine: 50.0 },
+                depth: None,
+            }],
             ..Default::default()
         });
         s

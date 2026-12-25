@@ -181,6 +181,7 @@ fn refine_edges_on_an_enlarged_ai_mask_neither_halos_nor_tightens() {
             op: MaskOp::Add,
             invert: false,
             shape: MaskShape::Prompt { text: "disc".into(), seg: Some(seg.clone()), detail: vec![], edge: 0.0 },
+            depth: None,
         }],
         refine,
         ..Default::default()
@@ -238,12 +239,61 @@ fn radial_inside_and_invert() {
     let f = frame(100, 100);
     let img = Rgb32f::new(100, 100);
     let l = Plane::new(100, 100);
-    let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 20.0, invert: false };
+    let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 20.0, invert: false, roundness: 100.0 };
     let a = shape_alpha(&shape, &f, 100, 100, &img, &l, 0.0, None);
     assert!(a.get(50, 50) > 0.99 && a.get(5, 5) < 0.01);
-    let m = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: true, shape }], ..Default::default() };
+    let m = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: true, shape, depth: None }], ..Default::default() };
     let e = evaluate(&[m], &f, 100, 100, &img, &l, 0.0, None);
     assert!(e[0].alpha.get(50, 50) < 0.01);
+}
+
+/// Roundness (HB-1028): at 100 a radial is the ellipse it always was, to the bit; at 0 the rectangle around it, its feather
+/// a band as wide along a whole side.
+#[test]
+fn a_radials_roundness_goes_from_the_ellipse_to_the_rectangle() {
+    let (w, h) = (300, 200);
+    let f = frame(w, h);
+    let (img, l) = (Rgb32f::new(w, h), Plane::new(w, h));
+    let radial = |roundness: f64, feather: f64, angle: f64, invert: bool| {
+        let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.2, angle, feather, invert, roundness };
+        shape_alpha(&shape, &f, w, h, &img, &l, 0.0, None)
+    };
+    // the ellipse as it was written before there was a roundness
+    let (rx, ry) = (0.3f64, 0.2f64);
+    for feather in [0.0, 35.0, 100.0] {
+        for angle in [0.0f64, 25.0] {
+            let (s, co) = (-angle.to_radians()).sin_cos();
+            let fr = (feather / 100.0f64).clamp(0.0, 1.0) as f32;
+            let c = f.norm_to_long(Point::new(0.5, 0.5));
+            let mut want = Plane::new(w, h);
+            for_each_pos(&f, w, h, &mut want, None, |p| {
+                let d = p - c;
+                let (x, y) = (d.x * co - d.y * s, d.x * s + d.y * co);
+                let r = ((x / rx).powi(2) + (y / ry).powi(2)).sqrt() as f32;
+                1.0 - smooth(1.0 - fr.max(0.01), 1.0, r)
+            });
+            assert_eq!(radial(100.0, feather, angle, false).data, want.data, "feather {feather} angle {angle}");
+        }
+    }
+    // 0, hard: 180 × 120 px around the middle, its corners too
+    let hard = radial(0.0, 0.0, 0.0, false);
+    for (x, y, inside) in [(150, 100, true), (62, 42, true), (237, 157, true), (58, 100, false), (150, 38, false), (241, 161, false)] {
+        assert_eq!(hard.get(x, y), if inside { 1.0 } else { 0.0 }, "{x} {y}");
+    }
+    let covered = hard.data.iter().sum::<f32>();
+    assert!((covered - 180.0 * 120.0).abs() < 400.0, "{covered}");
+    // feathered, the side is as soft near a corner as in its middle, and no roundness takes away from a rounder one's
+    let soft = radial(0.0, 30.0, 0.0, false);
+    assert!((soft.get(70, 100) - soft.get(70, 70)).abs() < 1e-6 && (0.05..0.95).contains(&soft.get(70, 100)));
+    let mut last = radial(100.0, 60.0, 25.0, false);
+    for roundness in [75.0, 50.0, 25.0, 0.0] {
+        let a = radial(roundness, 60.0, 25.0, false);
+        assert!(a.data.iter().zip(&last.data).all(|(a, b)| *a >= *b - 2e-3), "roundness {roundness}");
+        assert!(a.data.iter().sum::<f32>() > last.data.iter().sum::<f32>());
+        let outside = radial(roundness, 60.0, 25.0, true);
+        assert!(outside.data.iter().zip(&a.data).all(|(o, a)| (o + a - 1.0).abs() < 1e-6));
+        last = a;
+    }
 }
 
 /// #1520: a caller that will not look past its own threshold builds to that threshold, not to
@@ -462,7 +512,13 @@ fn brush_and_subtract() {
     let stroke = BrushStroke { points: vec![Point::new(0.1, 0.5), Point::new(0.9, 0.5)], size: 0.05, ..Default::default() };
     let erase = BrushStroke { points: vec![Point::new(0.5, 0.5)], size: 0.05, erase: true, feather: 0.0, ..Default::default() };
     let m = Mask {
-        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke, erase] } }],
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Brush { strokes: vec![stroke, erase] },
+            depth: None,
+        }],
         ..Default::default()
     };
     let e = evaluate(&[m], &f, 200, 100, &img, &l, 0.0, None);
@@ -645,6 +701,7 @@ fn refine_edges_follows_the_photo() {
             op: MaskOp::Add,
             invert: false,
             shape: MaskShape::Linear { start: Point::new(0.75, 0.5), end: Point::new(0.25, 0.5) },
+            depth: None,
         }],
         ..Default::default()
     };
@@ -660,9 +717,16 @@ fn refine_edges_follows_the_photo() {
 /// A disc of radius `r` px around (cx, cy), hard edged.
 fn disc_mask(w: usize, h: usize, cx: f64, cy: f64, r: f64) -> Mask {
     let long = w.max(h) as f64;
-    let shape =
-        MaskShape::Radial { center: Point::new(cx / w as f64, cy / h as f64), rx: r / long, ry: r / long, angle: 0.0, feather: 0.0, invert: false };
-    Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() }
+    let shape = MaskShape::Radial {
+        center: Point::new(cx / w as f64, cy / h as f64),
+        rx: r / long,
+        ry: r / long,
+        angle: 0.0,
+        feather: 0.0,
+        invert: false,
+        roundness: 100.0,
+    };
+    Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None }], ..Default::default() }
 }
 
 /// The distance (px) from the centre of row `y` at which the alpha first drops under one half, walking right from `x0`.
@@ -695,7 +759,8 @@ fn shift_edge_grows_and_shrinks_a_mask_by_about_a_disc() {
             name: None,
             op: MaskOp::Add,
             invert: false,
-            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 60.0, invert: false },
+            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 60.0, invert: false, roundness: 100.0 },
+            depth: None,
         }],
         ..Default::default()
     };
@@ -863,9 +928,10 @@ fn people_and_subject_use_person_mattes() {
 #[test]
 fn alpha_keys_change_with_every_input_of_the_alpha() {
     let keys = AlphaKeys { geo: 1, image: 2 };
-    let comp = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let comp = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None };
     let one = |shape| Mask { components: vec![comp(shape)], ..Default::default() };
-    let radial = one(MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.2, angle: 0.0, feather: 50.0, invert: false });
+    let radial =
+        one(MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.2, angle: 0.0, feather: 50.0, invert: false, roundness: 100.0 });
     let lum = one(MaskShape::LuminanceRange { lo: 0.3, hi: 0.7, lo_feather: 0.1, hi_feather: 0.1 });
     let key = |m: &Mask| alpha_key(m, keys, 0.0);
     // a stored segmentation of the same size with other logits
@@ -890,7 +956,7 @@ fn alpha_keys_change_with_every_input_of_the_alpha() {
         },
         |m| {
             let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(0.0, 1.0) };
-            m.components.push(MaskComponent { name: None, op: MaskOp::Subtract, invert: false, shape });
+            m.components.push(MaskComponent { name: None, op: MaskOp::Subtract, invert: false, shape, depth: None });
         },
     ];
     for (i, edit) in edits.iter().enumerate() {
@@ -938,7 +1004,7 @@ fn many_far_flung_strokes_share_one_dab_budget() {
     let strokes = vec![s; 1000];
     let t = std::time::Instant::now();
     let mut out = Plane::new(w, h);
-    rasterize_brush(&strokes, &frame(w, h), w, h, &Rgb32f::new(w, h), &Plane::new(w, h), &mut out);
+    rasterize_brush(&strokes, &frame(w, h), w, h, &Rgb32f::new(w, h), &Plane::new(w, h), None, &mut out);
     assert!(t.elapsed().as_secs() < 30, "took {:?}", t.elapsed());
     assert!(out.data.iter().any(|&v| v > 0.0), "the strokes crossing the photo still paint it");
 }
@@ -977,8 +1043,8 @@ fn intersect_first_component_selects_its_shape() {
     let f = frame(100, 100);
     let img = Rgb32f::new(100, 100);
     let l = Plane::new(100, 100);
-    let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 20.0, invert: false };
-    let m = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Intersect, invert: false, shape }], ..Default::default() };
+    let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 20.0, invert: false, roundness: 100.0 };
+    let m = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Intersect, invert: false, shape, depth: None }], ..Default::default() };
     let a = evaluate_one(&m, &f, 100, 100, &img, &l, 0.0, None);
     assert!(a.get(50, 50) > 0.99 && a.get(5, 5) < 0.01, "intersect first: {} {}", a.get(50, 50), a.get(5, 5));
 }
@@ -989,8 +1055,9 @@ fn intersect_first_component_selects_its_shape() {
 fn an_inverted_mask_shows_the_inverse_and_later_parts_act_on_what_it_shows() {
     let (n, f) = (100, frame(100, 100));
     let (img, l) = (Rgb32f::new(n, n), Plane::new(n, n));
-    let disc = |x: f64, r: f64| MaskShape::Radial { center: Point::new(x, 0.5), rx: r, ry: r, angle: 0.0, feather: 0.0, invert: false };
-    let part = |op, shape| MaskComponent { name: None, op, invert: false, shape };
+    let disc =
+        |x: f64, r: f64| MaskShape::Radial { center: Point::new(x, 0.5), rx: r, ry: r, angle: 0.0, feather: 0.0, invert: false, roundness: 100.0 };
+    let part = |op, shape| MaskComponent { name: None, op, invert: false, shape, depth: None };
     let eval = |m: &Mask| evaluate_one(m, &f, n, n, &img, &l, 0.0, None);
     // hard parts of every kind, and Shift Edge (exact there: De Morgan holds on hard edges)
     let mut m = Mask {

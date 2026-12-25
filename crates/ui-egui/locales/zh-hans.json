@@ -2057,7 +2057,7 @@
   "Reading Lightroom catalog": "正在读取 Lightroom 目录",
   "Merging": "正在合并",
   "Downloading model": "正在下载模型",
-  "Finding faces": "正在查找人脸",
+  "Finding people": "正在查找人物",
   "Synchronizing folder": "正在同步文件夹",
   "Looking for changes": "正在查找更改",
   "This is a Lightroom catalog, not a LightCraft library. Import it into a LightCraft library instead?": "这是 Lightroom 目录，不是 LightCraft 图库。要改为将其导入 LightCraft 图库吗？",
@@ -2851,5 +2851,11 @@
   "Silver Retained": "留银",
   "Faded Reel": "褪色胶卷",
   "Film Effects": "胶片效果",
-  "Film for Clips": "片段胶片"
+  "Film for Clips": "片段胶片",
+  "Pause": "暂停",
+  "Resume": "继续",
+  "Paused": "已暂停",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "您的服务器会查找照片中的人物，因此这台电脑不会自行查找。",
+  "Look on this computer instead": "改为在这台电脑上查找",
+  "Leave it to the server": "交给服务器"
 }

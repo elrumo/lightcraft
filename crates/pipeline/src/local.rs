@@ -1555,7 +1555,7 @@ mod tests {
         use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
         use lightcraft_geom::Point;
         let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
-        let component = MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+        let component = MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None };
         let mut s = DevelopSettings::default();
         s.masks.push(Mask {
             visible: false,
@@ -1572,6 +1572,7 @@ mod tests {
             op: MaskOp::Add,
             invert: false,
             shape: MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) },
+            depth: None,
         });
         assert!(plane_sigmas(&s, 2000.0, Quality::Full).base.is_some());
     }

@@ -2083,7 +2083,7 @@
   "Reading Lightroom catalog": "Читання каталогу Lightroom",
   "Merging": "Об’єднання",
   "Downloading model": "Завантаження моделі",
-  "Finding faces": "Пошук облич",
+  "Finding people": "Пошук людей",
   "Synchronizing folder": "Синхронізація папки",
   "Looking for changes": "Пошук змін",
   "Arrange Panel": "Розташувати панель",
@@ -2705,5 +2705,11 @@
   "Silver Retained": "Збережене срібло",
   "Faded Reel": "Вицвіла плівка",
   "Film Effects": "Ефекти плівки",
-  "Film for Clips": "Плівка для кліпів"
+  "Film for Clips": "Плівка для кліпів",
+  "Pause": "Призупинити",
+  "Resume": "Відновити",
+  "Paused": "Призупинено",
+  "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Людей на ваших фото шукає сервер, тому цей комп'ютер сам їх не шукає.",
+  "Look on this computer instead": "Шукати на цьому комп'ютері",
+  "Leave it to the server": "Залишити це серверу"
 }
