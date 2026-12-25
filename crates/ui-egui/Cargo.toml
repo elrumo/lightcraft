@@ -58,5 +58,6 @@ pollster = { workspace = true }
 serde_json = { workspace = true }
 toml = "1"
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# (not on iOS: the app doesn't look for updates there, and craft-update's `ring` needs Xcode's tools to build for it)
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
 craft-update = { workspace = true }

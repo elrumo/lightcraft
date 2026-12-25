@@ -391,6 +391,8 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
     match id {
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
+        // (not on iOS)
+        "app.checkForUpdates" => crate::updates_ui::AVAILABLE,
         // iOS: the photo library
         "app.saveToPhotos" => app.services.save_to_photos.is_some(),
         // the host's own pickers replace the desktop's file and folder dialogs (iOS)

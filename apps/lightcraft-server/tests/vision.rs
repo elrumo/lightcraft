@@ -1071,6 +1071,8 @@ fn a_photo_the_model_cant_take_does_not_hold_up_the_others() {
 fn an_admin_turns_search_on_and_off_for_every_device() {
     let f = fixture("switch", Some(Arc::new(FakeEmbedder)));
     indexed(&f, 4);
+    // (the colours are worked out before the descriptions, so a photo whose preview comes in between has them a turn later)
+    colored(&f, 4);
     accounts::set_admin(&f.data, "ann", true).unwrap();
     let admin = admin_login(&f.server, "ann", "correct horse");
 
@@ -1651,6 +1653,9 @@ fn rebuild_all_goes_to_the_device_that_builds_the_previews() {
         if last["progress"]["previews"]["done"] == 4 {
             break;
         }
+        // (asking takes what is left, when the device hasn't yet: given back, or the device would wait for it in vain)
+        let back: Vec<Value> = keys_of(&last).iter().map(|k| json!({"part": "previews", "key": k})).collect();
+        post(&f.ann, "/api/work/release", json!({"items": back}).to_string().as_bytes());
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(last["progress"]["previews"], json!({"done": 4, "total": 4}), "{last}");
