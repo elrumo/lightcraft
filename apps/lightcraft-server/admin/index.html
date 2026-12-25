@@ -332,7 +332,7 @@
             <div><h2>Previews</h2><p class="job-sub">The smaller copies devices show instead of the originals. One user's can be built from their Folders page.</p></div>
           </header>
           <div class="fig" id="pvFig"></div>
-          <p class="job-detail" id="pvText"></p>
+          <div class="doing" id="pvWork"></div>
           <ul class="building" id="pvNow"></ul>
           <div class="job-actions">
             <button type="button" class="btn secondary" id="pvPause"><svg class="icon"><use href="#i-pause"/></svg><span>Pause</span></button>
@@ -358,20 +358,14 @@
             <label class="switch" for="vdSwitch"><input type="checkbox" id="vdSwitch" role="switch" aria-label="Make lighter copies of everyone's videos"></label>
           </header>
           <div class="fig" id="vdFig"></div>
-          <p class="job-detail" id="vdCover"></p>
-          <p class="job-detail" id="vdText"></p>
-          <ul class="building" id="vdNow"></ul>
-          <div class="alert info" id="vdWait" hidden><svg class="icon"><use href="#i-info"/></svg><div><b></b><p></p></div></div>
+          <div class="doing" id="vdWork"></div>
+          <div class="alert info" id="vdWait" hidden><svg class="icon"><use href="#i-info"/></svg><div><b></b><p></p><button type="button" class="btn secondary" id="vdHere">Let this server make them</button></div></div>
           <div class="job-actions">
             <button type="button" class="btn secondary" id="vdPause"><svg class="icon"><use href="#i-pause"/></svg><span>Pause</span></button>
             <button type="button" class="btn secondary" id="vdApply" title="Makes the copies again that were made with other settings than these, and looks again for originals that were missing"><svg class="icon"><use href="#i-refresh"/></svg><span>Encode existing videos now</span></button>
-            <button type="button" class="btn secondary" id="vdRetry" hidden><svg class="icon"><use href="#i-refresh"/></svg><span>Try the failed ones again</span></button>
+            <button type="button" class="btn quiet" id="vdAgain" hidden>Make them all again</button>
           </div>
           <div class="kvs" id="vdFacts"></div>
-          <div id="vdFailedBox" hidden>
-            <h3>Failed</h3>
-            <ul class="building failures" id="vdFailed"></ul>
-          </div>
           <details class="fold" open>
             <summary>Videos done</summary>
             <ul class="usage work" id="vdUsers"></ul>
@@ -392,6 +386,7 @@
             <label class="switch" for="srSwitch"><input type="checkbox" id="srSwitch" role="switch" aria-label="Search for everyone on this server"></label>
           </header>
           <div class="fig" id="srFig"></div>
+          <div class="doing" id="srWork"></div>
           <div class="sched" id="srSched"></div>
           <div class="fetch" id="srFetch" hidden>
             <div class="fetch-head"><span id="srFetchText"></span><span id="srFetchPct"></span></div>
@@ -414,6 +409,7 @@
             <label class="switch" for="txSwitch"><input type="checkbox" id="txSwitch" role="switch" aria-label="Find photos by the text printed in them"></label>
           </header>
           <div class="fig" id="txFig"></div>
+          <div class="doing" id="txWork"></div>
           <div class="sched" id="txSched"></div>
           <div class="fetch" id="txFetch" hidden>
             <div class="fetch-head"><span id="txFetchText"></span><span id="txFetchPct"></span></div>
@@ -435,6 +431,7 @@
             <label class="switch" for="snSwitch"><input type="checkbox" id="snSwitch" role="switch" aria-label="Flag photos that might be sensitive"></label>
           </header>
           <div class="fig" id="snFig"></div>
+          <div class="doing" id="snWork"></div>
           <div class="sched" id="snSched"></div>
           <div class="fetch" id="snFetch" hidden>
             <div class="fetch-head"><span id="snFetchText"></span><span id="snFetchPct"></span></div>
@@ -456,6 +453,7 @@
             <div><h2>People</h2><p class="job-sub">Finds the faces in a user's photos and groups them into people, which they name on their own devices. Faces are personal data: off for everyone until you turn it on for them, one person at a time.</p></div>
           </header>
           <div class="fig" id="fcFig"></div>
+          <div class="doing" id="fcWork"></div>
           <div class="sched" id="fcSched"></div>
           <div class="fetch" id="fcFetch" hidden>
             <div class="fetch-head"><span id="fcFetchText"></span><span id="fcFetchPct"></span></div>

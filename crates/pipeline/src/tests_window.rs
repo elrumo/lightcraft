@@ -208,7 +208,7 @@ fn mask_edge_refinement_does_not_depend_on_the_window() {
     let mut s = DevelopSettings::default();
     s.masks.push(Mask {
         id: 1,
-        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None }],
         adjust: LocalAdjustments { exposure: 1.5, ..Default::default() },
         refine: 100.0,
         ..Default::default()
@@ -225,7 +225,11 @@ fn a_mask_overlay_window_matches_the_whole_render() {
     use lightcraft_develop::{LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
     use lightcraft_geom::Point;
     let shapes = [
-        ("radial", MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.15, angle: 20.0, feather: 50.0, invert: false }, 0.0),
+        (
+            "radial",
+            MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.2, ry: 0.15, angle: 20.0, feather: 50.0, invert: false, roundness: 100.0 },
+            0.0,
+        ),
         ("linear refined", MaskShape::Linear { start: Point::new(0.45, 0.5), end: Point::new(0.55, 0.5) }, 100.0),
         ("sky", MaskShape::Sky, 0.0),
         // a model's grid, enlarged along the photo's edges (issue #3272)
@@ -235,7 +239,7 @@ fn a_mask_overlay_window_matches_the_whole_render() {
         let mut s = DevelopSettings::default();
         s.masks.push(Mask {
             id: 3,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None }],
             adjust: LocalAdjustments { exposure: 1.0, ..Default::default() },
             refine,
             ..Default::default()
@@ -261,14 +265,14 @@ fn an_all_masks_overlay_window_matches_the_whole_render() {
     use lightcraft_develop::{LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
     use lightcraft_geom::Point;
     let shapes = [
-        (3, MaskShape::Radial { center: Point::new(0.45, 0.5), rx: 0.2, ry: 0.15, angle: 20.0, feather: 50.0, invert: false }, 0.0),
+        (3, MaskShape::Radial { center: Point::new(0.45, 0.5), rx: 0.2, ry: 0.15, angle: 20.0, feather: 50.0, invert: false, roundness: 100.0 }, 0.0),
         (4, MaskShape::Linear { start: Point::new(0.4, 0.55), end: Point::new(0.6, 0.5) }, 100.0),
     ];
     let mut s = DevelopSettings::default();
     for (id, shape, refine) in shapes {
         s.masks.push(Mask {
             id,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape, depth: None }],
             adjust: LocalAdjustments { exposure: 1.0, ..Default::default() },
             refine,
             ..Default::default()
@@ -442,7 +446,7 @@ fn auto_mask_strokes_match_the_whole_render() {
     let strokes = vec![st(&[(0.2, 0.55), (0.5, 0.6), (0.8, 0.5)], true, false), st(&[(0.5, 0.58)], true, true)];
     let s = DevelopSettings {
         masks: vec![Mask {
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes } }],
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes }, depth: None }],
             adjust: LocalAdjustments { exposure: 1.0, saturation: -50.0, ..Default::default() },
             ..Default::default()
         }],

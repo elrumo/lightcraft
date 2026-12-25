@@ -142,6 +142,11 @@ impl Remote {
         self.supported() && self.status.as_ref().is_some_and(|s| s["faces"]["enabled"].as_bool() == Some(true))
     }
 
+    /// Whether the server answered when it was last asked (`None`: not asked yet).
+    pub fn answers(&self) -> Option<bool> {
+        self.status_at.map(|_| self.status.is_some())
+    }
+
     /// Takes `status` as the server's answer (tests of the UI).
     pub fn set_status(&mut self, status: Option<Value>) {
         self.status = status;
@@ -178,7 +183,7 @@ pub(super) fn why(d: &Done) -> String {
 
 impl Session {
     /// Whether this library is signed in to a server (the token is there).
-    pub(super) fn vision_signed_in(&self) -> bool {
+    pub(crate) fn vision_signed_in(&self) -> bool {
         self.sync.as_ref().is_some_and(|st| !st.config.token.is_empty())
     }
 
@@ -315,6 +320,11 @@ impl Session {
                 } else {
                     None
                 };
+                // (remembered: a server that doesn't answer later is still the one that does it, or doesn't)
+                if r.status.is_some() {
+                    let finds = r.faces_enabled();
+                    self.server_people_said(&st.config.server, &st.config.user, finds);
+                }
             }
             Aux::Search { seq, query } => {
                 if self.vision.remote.pending_seq == Some(seq) {

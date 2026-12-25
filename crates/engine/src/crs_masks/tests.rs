@@ -52,7 +52,7 @@ fn corrections_become_masks() {
     assert_eq!((start.y, end.y), (0.0, 0.6), "full effect at the Full point");
     let rad = &s.masks[1];
     assert_eq!((rad.name.as_str(), rad.adjust.contrast, rad.adjust.amount), ("Mask 2", 20.0, 50.0));
-    let MaskShape::Radial { center, rx, ry, angle, feather, invert } = &rad.components[0].shape else { panic!() };
+    let MaskShape::Radial { center, rx, ry, angle, feather, invert, .. } = &rad.components[0].shape else { panic!() };
     assert!((center.x - 0.5).abs() < 1e-9 && (center.y - 0.5).abs() < 1e-9);
     assert!((rx - 0.3).abs() < 1e-9 && (ry - 0.2 / 1.5).abs() < 1e-9, "radii in long-edge units: {rx} {ry}");
     assert_eq!((*angle, *feather, *invert), (10.0, 40.0, false), "Flipped=\"true\" is Lightroom's ordinary radial: effect inside");

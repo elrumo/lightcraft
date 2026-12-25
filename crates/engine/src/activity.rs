@@ -7,10 +7,14 @@
 //! check between files or photos: the guard adopts it ([`Cancel::Flag`]), so the stack's ✕, `activity.cancel` and the
 //! job's own Cancel all set the same atomic. Numbers are worded by the frontend from `done`, `total` and [`Unit`]; a
 //! detail set here is a name (a file, a model), never a sentence, so the frontend can translate everything else.
+//!
+//! Work the device does by itself (finding people, indexing photos, the server's photos) also carries a [`TaskInfo::work`]
+//! key: the person can pause or stop it for good, not only this run (`activity.pause`, `activity.stop`,
+//! `activity.resume`; [`crate::work`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use serde::Serialize;
 
@@ -42,7 +46,8 @@ struct Turns {
 
 /// How a task can be cancelled.
 pub enum Cancel {
-    /// Not at all (no ✕): the face scan, AI Denoise.
+    /// Not at all (no ✕): AI Denoise. (Finding people has no cancel flag either: it is paused and stopped as the
+    /// device's own work, [`TaskGuard::set_work`].)
     No,
     /// With a flag of its own ([`TaskGuard::cancel_flag`]).
     Yes,
@@ -115,6 +120,11 @@ pub struct TaskInfo {
     /// failed rather than done; Stop is not a failure). At most [`MAX_FAILED`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<u64>,
+    /// The device's own work behind the row ([`crate::work`]: `people`, `index`, `helper:faces`…), when it can be paused
+    /// (`activity.pause`), stopped until it is started again (`activity.stop`) and resumed (`activity.resume`). A plain
+    /// [`Activity::cancel`] only ends the run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<&'static str>,
 }
 
 /// The most photos a row lists as failed ([`TaskInfo::failed`]): the row is sent to the frontend again and again.
@@ -179,6 +189,8 @@ struct Entry {
     photo: AtomicU64,
     /// [`TaskInfo::failed`] ([`TaskHandle::set_failed`]).
     failed: Mutex<Vec<u64>>,
+    /// [`TaskInfo::work`] ([`TaskGuard::set_work`]).
+    work: OnceLock<&'static str>,
     cancel: Option<Arc<AtomicBool>>,
     cancellable: AtomicBool,
     queued: AtomicBool,
@@ -272,6 +284,7 @@ impl Entry {
             age_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             photo: Some(self.photo.load(Ordering::Relaxed)).filter(|&p| p != 0),
             failed: lock(&self.failed).clone(),
+            work: self.work.get().copied(),
         }
     }
 }
@@ -297,6 +310,7 @@ impl Activity {
             detail: Mutex::new(String::new()),
             photo: AtomicU64::new(0),
             failed: Mutex::new(Vec::new()),
+            work: OnceLock::new(),
             cancellable: AtomicBool::new(cancel.is_some()),
             cancel,
             queued: AtomicBool::new(false),
@@ -319,6 +333,11 @@ impl Activity {
         let tasks = lock(&self.inner.tasks);
         let entry = tasks.iter().find(|e| e.id == id).ok_or_else(|| format!("no task {id}"))?;
         if entry.try_cancel() { Ok(()) } else { Err(format!("{} can't be cancelled", entry.label)) }
+    }
+
+    /// The row `id`, when it is in flight.
+    pub fn task(&self, id: u64) -> Option<TaskInfo> {
+        lock(&self.inner.tasks).iter().find(|e| e.id == id).map(|e| e.info())
     }
 
     /// Ask every cancellable task to stop; returns how many were asked.
@@ -417,6 +436,12 @@ impl TaskGuard {
     /// The photo the task works on, for a frontend that shows its thumbnail and opens it.
     pub fn set_photo(&self, id: u64) {
         self.entry.photo.store(id, Ordering::Relaxed);
+    }
+
+    /// The row is the device's own work `key` ([`crate::work`]): it can be paused, stopped and resumed. Set once, when the
+    /// row is made.
+    pub fn set_work(&self, key: &'static str) {
+        let _ = self.entry.work.set(key);
     }
 
     /// How fast `done` grows, in units a second, as the task measures it (work that comes in slow batches: the
@@ -554,7 +579,7 @@ mod tests {
     fn cancel_errors_instead_of_panicking() {
         let a = Activity::default();
         assert!(a.cancel(42).is_err());
-        let g = a.start("faces", "Finding faces", Cancel::No);
+        let g = a.start("faces", "Finding people", Cancel::No);
         assert!(a.cancel(g.id()).is_err());
         let h = a.start("lightroom", "Importing Lightroom catalog", Cancel::Yes);
         h.set_cancellable(false);

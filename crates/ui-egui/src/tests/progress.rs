@@ -282,6 +282,7 @@ fn an_activity_bar_is_named_after_its_task() {
         age_ms: 600,
         photo: None,
         failed: Vec::new(),
+        work: None,
     };
     let (nodes, _, _) = frames(Vec::new(), |ui| crate::panels::activity::bar(ui, &task, 200.0).rect.width());
     let bar = nodes.iter().find(|n| n.role == "ProgressIndicator").unwrap_or_else(|| panic!("{nodes:?}"));

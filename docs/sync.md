@@ -186,6 +186,17 @@ screens, tabs on a phone), follows the system's light or dark mode, and confirms
   opens with a strip of the six jobs (previews, videos, descriptions, words, sensitive content, people) with their
   percent, state and time left; below, one card per job holds its switch, schedule, per-user progress and its model
   (size, licence, in memory or not, Process again, Remove). It uses the width of a big screen.
+- **Processing, what a card says:** every kind of work says one thing it is doing: working (on which photo, how fast, the
+  time left), paused, up to date, finished with photos that couldn't be done, may be stuck (and why), or waiting, and for
+  what: its hours, its turn, a user's device that took it over, previews still being built, the next try of what failed,
+  originals this server doesn't have. The bar measures what can be done here, so it is full when nothing is left to do.
+  Below it are the photos that aren't done, in three lists that open: **couldn't be done** (each with the reason, how
+  often it was tried and when it is tried next), **waiting for something**, and **skipped**. A photo that fails is tried
+  three times, further apart each time (ten minutes, then an hour), after the photos that haven't failed, and never holds
+  them up; a model that doesn't work at all blames no photo and is tried again a little later. **Try again** and **Skip**
+  work on one photo or all of them, **Skip the ones without an original** settles photos whose original isn't coming,
+  and **Take up again** undoes a skip. A user whose device took a kind of work over and went away has **Continue here**,
+  which gives it back to the server. Pauses, skips and failures are kept over a restart.
 - **Processing ▸ Videos:** lighter copies of the library's videos ([docs/video.md](video.md#lighter-copies)). A switch
   turns them on for everyone (off by default) and a form sets the format (H.264, or HEVC for a Mac helper), the
   biggest size (as the video is, 1080p, 720p, 480p), the quality (smaller, balanced, better: a bitrate worked out
@@ -193,10 +204,10 @@ screens, tabs on a phone), follows the system's light or dark mode, and confirms
   copies at least 15% smaller than the video, whether a Mac helper may make them and whether the server may when none
   does. The panel shows how many videos are done of how many, how many are left with the time that takes at the
   pace so far, what is being made now, the originals' size against the copies' and what they saved, the helper
-  ("none has asked yet" or when it last did), a list of the videos that failed with the reason each, and **Pause** /
-  **Resume**, **Encode existing videos now** (makes the copies again that were made with other settings) and **Try the
-  failed ones again**. With nothing to make them (no helper has asked, the server's own encoding off) it says it is
-  waiting for a helper.
+  ("none has asked yet" or when it last did), the videos that couldn't be made with the reason each, and **Pause** /
+  **Resume**, **Encode existing videos now** (makes the copies again that were made with other settings) and **Make them
+  all again**. With nothing to make them (no helper has asked, the server's own encoding off) it says it is waiting for a
+  helper, with a button that lets this server make them.
 - **Storage:** the disk holding the data folder (used and free), how many photos and videos the users have (and, once the server
   keeps lighter copies of videos, the originals' size, the copies' and what they saved), storage used by each user (as above; hover a name for
   the split), and photo-file clean-up
@@ -624,13 +635,42 @@ web app keeps giving new files the old hash (its browser storage is keyed by it)
 - **Make Available Offline:** right-click an album (✓ marks it in the sidebar), or **Photo ▸ Make Available Offline**
   for selected photos: their smart previews stay on the device, so they open and edit without a network.
   `photo.makeAvailableOffline {ids, on: false}` on a photo that an offline album holds leaves just that photo out of the
-  album's copy (the album switched off and on brings it back). An album can keep its photos' originals here too, those it
+  album's copy (the album switched off and on brings it back); a photo kept by itself and by an album stays until both
+  are off. An album can keep its photos' originals here too, those it
   gains later as well (`album.makeAvailableOffline {originals: true}`, *Everything, Including Originals* in the album's
-  menu; without it, *Smart Previews Only*); the choice is the album's, and `sync.status` → `offlineOriginals` lists the
-  albums that keep their originals, so a menu can tick the one each album has. `sync.offline` says how far it has come: per offline
-  album the photos it holds and how many are here (a smart preview or the original is on this device), and the ids of
-  the photos kept offline that are here (`ready`) and still to come (`waiting`), for a native frontend's album rows,
-  photo marks and sync popover. It walks every photo kept offline: ask when the sync state moves, not every frame.
+  menu; without it, *Smart Previews Only*), and so can photos kept by themselves (`photo.makeAvailableOffline {originals:
+  true}`); the choice is the album's, and `sync.status` → `offlineOriginals` lists the
+  albums that keep their originals, so a menu can tick the one each album has. All of it is this device's own choice, in
+  the library's sync settings (`sync.json`): not an edit, so not undone, and not sent to other devices.
+- **How the offline downloads stand:** `sync.offline` says it per offline album, and for the photos kept by themselves
+  as one row (`photos`): the photos it holds (`total`), how many have all that is kept of them here (`done`: the
+  original too where originals are kept), and where the others are. A photo is here, on its way (`downloading`,
+  `queued`, `building`: the server is making its preview) or has a reason: `notUploaded` (the device that has the file
+  hasn't sent it), `cantPreview` (the server can't read the file; its original is fetched instead when the server has
+  it), `noSpace` on this device, `damaged` (what came isn't the photo's file) or `failed`, with the last `error`. None is
+  ever just left out. `connection` says whether the server answers at all, `speed` how fast files arrive, and `ready` /
+  `waiting` / `originals` list the photos themselves, for a native frontend's album rows and photo marks. It walks every
+  photo kept offline: ask when the sync state moves, not every frame; `sizes: true` adds what each row takes here.
+  `sync.offlineItems` lists the photos that aren't here, with why, a page at a time.
+  - `sync.offlinePause {album | photos | all, on}` has a row's downloads wait, across restarts too; a photo another row
+    keeps, or the one that is open, still comes. `sync.offlineRetry` asks again now for what failed.
+  - `sync.offlineRemove {album | photos | ids | all}` takes them out of offline use and deletes their files here:
+    smart previews and downloaded originals the server has, never this device's own originals, the photo on screen, or
+    what another offline album (or the photo kept by itself) still keeps. `preview: true` says how many files and bytes that
+    is and changes nothing, for the question before it.
+- **The photo on screen comes first:** what the open photo needs is fetched at once, ahead of everything queued: its smart
+  preview (and small preview, whichever lands first is shown), then its original. It doesn't wait for a place: beside the transfers that run at once
+  there are places only it may take, and with those taken a running download of another photo is stopped for it (an original goes on
+  later from where it stopped). The photos beside it come next, then the rest. A frontend says what is on screen with
+  `sync.opened {id, near: [ids]}`, and `{id: null}` when it closes; without it, the active photo is the open one,
+  with none beside it.
+  While there is nothing to show of it, the sync summary's `preview` (`Session::sync_preview_status`) says whether it
+  is `coming` or `building`, or why nothing comes: `notUploaded`, `cantPreview`, `offline`, `error`, `paused`,
+  `signedOut`, `noSpace`, `failed`.
+- **A transfer that goes quiet** (30 seconds without a byte either way) is given up and tried again: a connection that
+  died without saying so would hold its place forever, and four of them stopped every download. A file that keeps
+  failing is asked for less and less often, from one minute to ten; when the server can't be reached, from ten
+  seconds to one minute.
 - A downloaded original (`<library>/sync/originals/<hash>/<name>`) becomes the photo's file on this device only. It is
   checked against the photo's content hash before it is used, and a download that breaks off is continued, not started
   again (`<name>.part`); an upload that breaks off is continued from what the server kept.
@@ -1212,6 +1252,7 @@ Big JSON answers (the library, pulled changes, the presets; 16 KiB and up) come 
 | `GET`/`POST /api/admin/users/{name}/check` | (admin session) the check of the user's originals for files cut short: `POST` starts one (`409` while one runs), `GET` answers `{running, done, total, report}`, `report` the last finished check (`{finished, files, unchecked, cut: [{path, size, missing?, why, photos}], unreadable}`; `path` is a library-folder place, or `uploads/<hash>` for the server's own copy) |
 | `POST /api/admin/users/{name}/scan`, `…/rescan`, `…/previews/{generate\|rebuild\|pause\|resume}` | (admin session) the user's library folders: `scan` reads the files that are new or changed; `rescan` reads every file again; `previews/generate` builds the previews that are missing (and tries again the ones that failed); `previews/rebuild` builds every preview again (the library folders' photos and the originals devices uploaded; a device's to build when the user's previews are left to a device), replacing the ones there only as each new one is written (so a photo that can't be read keeps its preview), and is kept in the user's folder (`previews-rebuild.json`) until none is left, so a restart goes on with the previews older than the request; `pause`/`resume` stop and go on, for every user. The answer is the user's folders with their scan status (`full`: this scan reads every file; `previewsRebuilding`) |
 | `GET`/`PUT /api/admin/video`, `POST /api/admin/video/{apply\|pause\|resume\|retry-failed}` | (admin session) lighter videos ([`video.rs`](../apps/lightcraft-server/src/video.rs), [docs/video.md](video.md#lighter-copies)). `GET` answers `{settings: {enabled, codec: "h264"\|"hevc", maxHeight: "original"\|1080\|720\|480, quality: "smaller"\|"balanced"\|"better", skipIfSmaller, serverFallback, helper}, state: "off"\|"idle"\|"paused"\|"encoding"\|"waiting", waitingFor: "helper"\|"nothing"\|null, paused, total, have, efficient, failed, noOriginal, left, queuedAgain, etaSecs, perMinute, bytes: {originals, encoded, saved}, serverCanEncode, helper: {seen, there}, encoding: [{user, name, done, total}], users: [{name, total, have, efficient, failed, noOriginal, left}], failures: [{user, hash, name, kind: "unsupported"\|"unreadable"\|"encoder", reason, at}]}`. `PUT` takes the fields to change (a field that is not one, or a value that is not one of its choices, is `400` and names it) and answers the same; the settings are kept in `<data>/video.json`, and a damaged file means the defaults. `apply` makes the copies again that were made with other settings (and the clips judged already efficient under other ones, or with *Keep only copies at least 15% smaller* since turned off) and looks again for originals the server did not have (`409` while lighter videos are off); `pause` and `resume` stop and go on (a pause stops the video being made, which starts again); `retry-failed` puts the failed videos back in the queue. Each answers the same as `GET` |
+| `GET /api/admin/work`, `GET /api/admin/work/{kind}/{failed\|waiting\|skipped}`, `POST /api/admin/work/{kind}/{action}` | (admin session) every kind of work on photos in one shape ([`processing.rs`](../apps/lightcraft-server/src/processing.rs)); `kind` is `previews`, `search`, `text`, `faces`, `sensitive` or `video`. `GET work` (also `work` in `GET /api/admin/search`, and one of them in `GET /api/admin/video`) answers `{kind: {state: "off"\|"paused"\|"working"\|"waiting"\|"finished"\|"problems"\|"stuck", waitingFor: "hours"\|"turn"\|"device"\|"previews"\|"retry"\|"originals"\|"helper"\|"nothing"\|null, problem, retrySecs, on, paused, first, counting, total, done, left, waiting, failed, skipped, waits: {preview, original, device, retry}, doable, kept, running, devices, perMinute, etaSecs, lastSecs, now: [{user, name, photos, secs, done, total}], again: {done, total}\|null, actions: [action], users: [{name, the same counts, moved, away, seenSecs, problem, again}]}}`: each photo of the library that isn't deleted is in exactly one of `done`, `left`, `waiting`, `failed` and `skipped`, which add up to `total`; `doable` is what can be done here at all, `kept` previews that are there and couldn't be built again, `again` a rebuild of every preview. A list (`?offset=&limit=&user=`, 50 at a time, 500 at most) answers `{total, offset, photos: [{user, key, name, path, why: "failed"\|"retry"\|"preview"\|"original"\|"device"\|"skipped", reason, tries, at, retryAt}]}`; `failed` has the photos that are tried again too (`retry`). The actions are `pause`, `resume`, `first` (before the other models' work), `retry`, `skip`, `unskip`, `restart` (do every photo again) and `here` (take it back from the users' devices), with an optional body `{user?, keys?, list?}`: one user's photos, some of them by `key` (`retry`, `skip`, `unskip`), and for `skip` the list to skip (`failed`, or `waiting` for the photos without an original). They answer like `GET work`. What is kept: `<data>/users/<name>/processing.json` (failures and skips) and `<data>/processing/` (pauses, what was being done when the server stopped). A server from before answers `404` and sends no `work` |
 | `GET`/`PUT /api/admin/presets`, `POST /api/admin/presets/import` | (admin session) the shared presets plus the built-in list (`builtin: [{id, name, group}]`); `PUT {version, items}` replaces them (a preset may carry `disabled: true`: kept here, not served to devices; `412` with the current document when stale; `400` naming a bad item); `import {files: [{name, data: base64}], group?}` → `{version, added, skipped, failed}` |
 | `POST /api/render` | `{hash, name, settings, export}` → the encoded image (`X-LightCraft-Size: WxH`): the photo with this original, rendered with these edits and [export options](#exporting-on-the-server) · `404` no such original (or a server older than the route) · `422` can't be rendered · `503` busy, `Retry-After` |
 | `GET /api/health` | `{ok, version}` (no sign-in) |

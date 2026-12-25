@@ -1233,7 +1233,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 .ok_or_else(|| error("virtual copy master is unavailable"))?;
             p.id = s.catalog.alloc_photo_id();
             p.copy_of = Some(master_id);
-            p.copy_name = Some(text(&src.image, "copyName").to_string());
+            p.copy_name = Some(text(&src.image, "copyName").into());
             // a new copy of a master in Recently Deleted is imported, not trashed with it
             p.deleted = false;
             p

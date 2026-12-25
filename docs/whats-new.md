@@ -1,5 +1,17 @@
 # What's new in LightCraft
 
+## 2026-12-24
+
+### Convert files as they are imported
+- `library.import` (commands, `lightcraft-cli`, MCP) takes `convert`: camera raws become DNG files (uncompressed, lossless JPEG,
+  lossless JPEG XL or three sizes of lossy JPEG XL, always with the sensor's mosaic kept), and pictures become JPEG or JPEG XL files.
+  A JPEG can go into a JPEG XL without losing anything, and comes back out byte for byte.
+- Each converted file is read back and compared with its original before the library uses it. A photo that would lose
+  something (HDR, transparency, a Live Photo's clip) or save nothing is imported as it is, and the answer says why.
+- A photo converted on import is still recognised when its original turns up again.
+- Raw files ▸ Copy as DNG now carries the camera's own Exif, GPS, maker notes and preview into the DNG.
+  See [converting on import](import-convert.md).
+
 ## 2026-11-15
 
 ### Glow looks like Lightroom's

@@ -33,6 +33,10 @@ const IFD0_TAGS: [u16; 10] = [
     t::NOISE_PROFILE,
 ];
 
+/// IFD0 tags of any source that describe the picture and that the writer does not set: `ImageDescription`, `DateTime`, `Artist`,
+/// `Copyright`.
+const DESCRIBING_TAGS: [u16; 4] = [270, 306, 315, 33432];
+
 /// Tags that point at another IFD (rebuilt as children, never copied as a number).
 const POINTER_TAGS: [u16; 4] = [t::EXIF_IFD, t::GPS_IFD, t::INTEROP_IFD, t::SUB_IFDS];
 
@@ -49,6 +53,11 @@ pub struct DngCarry {
     pub masks: Vec<crate::SemanticMask>,
     /// The source's JPEG preview, as it is.
     pub preview: Option<Vec<u8>>,
+    /// Where the maker note in [`Self::exif`] lay in the block it came from: most makers count its offsets from that block's start, and
+    /// the writer moves them along (`makernote::rebase`).
+    pub note_at: Option<u64>,
+    /// The byte order the file must have for that maker note to be read (`None`: any).
+    pub order: Option<ByteOrder>,
 }
 
 fn entries_of(ifd: &Ifd, budget: &mut usize) -> Vec<(u16, Value)> {
@@ -73,34 +82,131 @@ impl DngCarry {
     /// one is made from `metadata` (what decoding read from it).
     pub fn from_dng(source: &[u8], metadata: &lightcraft_meta::Metadata) -> Self {
         let mut carry = Self::default();
-        let opts = ParseOptions { max_ifds: 256, ..Default::default() };
-        let Ok(tiff) = Tiff::parse_with(source, &opts) else { return carry };
-        let mut budget = MAX_CARRY_BYTES;
-        for tag in IFD0_TAGS {
-            if let Some(e) = tiff.find(tag)
-                && e.value.count().saturating_mul(8) <= MAX_VALUE_BYTES.min(budget)
-            {
-                budget -= e.value.count().saturating_mul(8);
-                carry.ifd0.push((tag, e.value.clone()));
-            }
+        if !carry.read_block(source, &IFD0_TAGS) {
+            return carry;
         }
-        carry.exif = tiff.exif().map(|i| entries_of(i, &mut budget)).unwrap_or_default();
-        carry.gps = tiff.gps().map(|i| entries_of(i, &mut budget)).unwrap_or_default();
         if carry.exif.is_empty() && carry.gps.is_empty() {
-            // no Exif IFD in the source: the capture date, GPS and lens that decoding read go into one
-            if let Ok(made) = Tiff::parse(&lightcraft_meta::write_exif(metadata)) {
-                carry.exif = made.exif().map(|i| entries_of(i, &mut budget)).unwrap_or_default();
-                carry.gps = made.gps().map(|i| entries_of(i, &mut budget)).unwrap_or_default();
-            }
+            carry.exif_or(metadata);
         }
         carry.masks = craft_raw::semantic_masks(source);
-        carry.preview = craft_raw::embedded_preview(source).filter(|p| p.len() <= MAX_PREVIEW_BYTES && craft_raw::preview::jpeg_frame(p).is_some());
+        carry.preview = craft_raw::embedded_preview(source).filter(|p| usable_preview(p));
         carry
     }
 
+    /// What a camera's own raw holds beyond its decoded [`RawImage`], for a DNG made of it: its Exif and GPS IFDs with the maker note
+    /// (a CR3's lies in a block of its own, an RW2's in its JPEG), who made it and its JPEG preview. Fields its Exif lacks but decoding found
+    /// (`metadata`: a lens named in the maker note only) are filled in.
+    pub fn from_raw(source: &[u8], metadata: &lightcraft_meta::Metadata) -> Self {
+        let mut carry = Self::default();
+        if let Some(block) = lightcraft_meta::exif_block(source) {
+            carry.read_block(&block, &[]);
+        }
+        if !carry.exif.iter().any(|(tag, _)| *tag == t::MAKER_NOTE)
+            && let Some(note) = lightcraft_meta::cr3::parse_cr3(source).and_then(|c| c.cmt[2])
+        {
+            carry.canon_note(note);
+        }
+        carry.preview = craft_raw::embedded_preview(source).filter(|p| usable_preview(p));
+        // (Panasonic's RW2: the maker note is in its JPEG's Exif block only)
+        if carry.note_at.is_none()
+            && let Some(block) = carry.preview.as_deref().and_then(lightcraft_meta::exif_block)
+        {
+            let mut of_jpeg = Self::default();
+            of_jpeg.read_block(&block, &[]);
+            if let Some(note) = of_jpeg.exif.into_iter().find(|(tag, _)| *tag == t::MAKER_NOTE) {
+                carry.exif.push(note);
+                (carry.note_at, carry.order) = (of_jpeg.note_at, of_jpeg.order.or(carry.order));
+            }
+        }
+        carry.exif_or(metadata);
+        // (what the file says outside its Exif, which decoding may not look for: an RW2's ISO is a tag of the raw's own)
+        carry.exif_or(&lightcraft_meta::extract(source));
+        carry
+    }
+
+    /// Say what the file the DNG is made of was called (`OriginalRawFileName`).
+    pub fn original_name(&mut self, name: &str) {
+        self.ifd0.retain(|(tag, _)| *tag != t::ORIGINAL_RAW_FILE_NAME);
+        self.ifd0.push((t::ORIGINAL_RAW_FILE_NAME, Value::Ascii(name.to_string())));
+    }
+
+    /// How to write a DNG with this in it: in the byte order the maker note needs.
+    pub fn options(&self, compression: DngCompression, xmp: Option<String>) -> crate::DngWriteOptions {
+        crate::DngWriteOptions { compression, order: self.order.unwrap_or(ByteOrder::Little), xmp }
+    }
+
+    /// Read the Exif and GPS IFDs of the TIFF stream `block`, and `tags` and [`DESCRIBING_TAGS`] of its first IFDs. False when it is no TIFF.
+    fn read_block(&mut self, block: &[u8], tags: &[u16]) -> bool {
+        let opts = ParseOptions { max_ifds: 256, ..Default::default() };
+        let Ok(tiff) = Tiff::parse_with(block, &opts) else { return false };
+        let mut budget = MAX_CARRY_BYTES;
+        let described = |tag: u16| tiff.ifds.first().and_then(|ifd| ifd.get(tag)).map(|e| (tag, &e.value));
+        for (tag, value) in
+            tags.iter().filter_map(|&tag| tiff.find(tag).map(|e| (tag, &e.value))).chain(DESCRIBING_TAGS.into_iter().filter_map(described))
+        {
+            let bytes = value.count().saturating_mul(8);
+            if bytes <= MAX_VALUE_BYTES.min(budget) {
+                budget -= bytes;
+                self.ifd0.push((tag, value.clone()));
+            }
+        }
+        self.exif = tiff.exif().map(|i| entries_of(i, &mut budget)).unwrap_or_default();
+        self.gps = tiff.gps().map(|i| entries_of(i, &mut budget)).unwrap_or_default();
+        let note = tiff.exif().and_then(|i| i.get(t::MAKER_NOTE)).filter(|_| self.exif.iter().any(|(tag, _)| *tag == t::MAKER_NOTE));
+        if let Some((e, bytes)) = note.and_then(|e| e.value.as_bytes().map(|b| (e, b))) {
+            self.note_at = Some(e.offset);
+            self.order = crate::makernote::needs_order(bytes).then_some(tiff.order);
+        }
+        true
+    }
+
+    /// The Canon maker note of a CR3 (`CMT3`): a TIFF stream whose one IFD is the note, its offsets counted from that stream's start.
+    fn canon_note(&mut self, block: &[u8]) {
+        let Ok(tiff) = Tiff::parse(block) else { return };
+        let Some(at) = tiff.order.read_u32(block, 4) else { return };
+        let Some(note) = usize::try_from(at).ok().and_then(|at| block.get(at..)).filter(|n| n.len() <= MAX_VALUE_BYTES) else { return };
+        self.exif.push((t::MAKER_NOTE, Value::Undefined(note.to_vec())));
+        self.note_at = Some(u64::from(at));
+        self.order = Some(tiff.order);
+    }
+
+    /// The capture date, exposure, GPS and lens that decoding read (`metadata`), where the source's own IFDs lack them.
+    fn exif_or(&mut self, metadata: &lightcraft_meta::Metadata) {
+        let made = lightcraft_meta::write_exif(metadata);
+        let Ok(made) = Tiff::parse(&made) else { return };
+        let mut budget = MAX_CARRY_BYTES;
+        let fill = |have: &mut Vec<(u16, Value)>, made: Vec<(u16, Value)>| {
+            for (tag, value) in made {
+                if !have.iter().any(|(t, _)| *t == tag) {
+                    have.push((tag, value));
+                }
+            }
+            have.sort_by_key(|(tag, _)| *tag);
+        };
+        fill(&mut self.exif, made.exif().map(|i| entries_of(i, &mut budget)).unwrap_or_default());
+        if self.gps.is_empty() {
+            self.gps = made.gps().map(|i| entries_of(i, &mut budget)).unwrap_or_default();
+        }
+    }
+
+    /// Point the maker note of the written file `dng` at its own values: it lies elsewhere than in its source.
+    pub(crate) fn settle_note(&self, dng: &mut [u8]) -> Result<()> {
+        let Some(from) = self.note_at else { return Ok(()) };
+        let (at, len, order) = {
+            let tiff = Tiff::parse(dng)?;
+            let Some(e) = tiff.exif().and_then(|i| i.get(t::MAKER_NOTE)) else { return Ok(()) };
+            (e.offset, e.value.as_bytes().map_or(0, <[u8]>::len), tiff.order)
+        };
+        let note = usize::try_from(at).ok().and_then(|at| dng.get_mut(at..at.checked_add(len)?));
+        if let Some(note) = note {
+            crate::makernote::rebase(note, from, at, order);
+        }
+        Ok(())
+    }
+
     /// Put the carried parts into `ifd` (the raw IFD, IFD0): the Exif and GPS IFDs (with the picture's final size in
-    /// `PixelXDimension` / `PixelYDimension` where the source gave them), the raw-IFD tags the writer did not set, and
-    /// the semantic masks when `keep_geometry`. Returns how many masks were written.
+    /// `PixelXDimension` / `PixelYDimension` where the source gave them and the rewrite changed it), the raw-IFD tags the
+    /// writer did not set, and the semantic masks when `keep_geometry`. Returns how many masks were written.
     pub(crate) fn apply(&self, ifd: &mut IfdBuilder, size: (usize, usize), keep_geometry: bool, order: ByteOrder) -> usize {
         for (tag, value) in &self.ifd0 {
             ifd.entries.entry(*tag).or_insert_with(|| value.clone());
@@ -111,7 +217,7 @@ impl DngCarry {
                 exif.set(*tag, value.clone());
             }
             for (tag, v) in [(t::PIXEL_X_DIMENSION, size.0), (t::PIXEL_X_DIMENSION + 1, size.1)] {
-                if exif.entries.contains_key(&tag) {
+                if !keep_geometry && exif.entries.contains_key(&tag) {
                     exif.set(tag, Value::Long(vec![u32::try_from(v).unwrap_or(u32::MAX)]));
                 }
             }
@@ -136,6 +242,11 @@ impl DngCarry {
         }
         written
     }
+}
+
+/// Whether an embedded JPEG can go into a DNG as its preview.
+fn usable_preview(jpeg: &[u8]) -> bool {
+    jpeg.len() <= MAX_PREVIEW_BYTES && craft_raw::preview::jpeg_frame(jpeg).is_some()
 }
 
 /// A semantic mask as the sub-IFD DNG 1.6 describes: one 16-bit plane, deflate strip, named.
@@ -234,7 +345,9 @@ pub fn verify_rewrite(
                 max = max.max(d);
                 sum += f64::from(d);
             }
-            (max as f32 / 65535.0, (sum / a.len().max(1) as f64 / 65535.0) as f32)
+            // (a share of what the sensor can give: 14-bit values fill a quarter of the 16-bit range)
+            let range = f64::from((source.white_at(0) - source.black.values.iter().copied().fold(f32::MAX, f32::min)).clamp(1.0, 65535.0));
+            ((f64::from(max) / range) as f32, (sum / a.len().max(1) as f64 / range) as f32)
         }
         (RawData::F32(a), RawData::F32(b)) if a.len() == b.len() => {
             let white = source.white_at(0).max(f32::MIN_POSITIVE);
@@ -265,9 +378,13 @@ pub fn verify_rewrite(
 /// for lossless) keeping its Exif IFD, maker note, DNG private data, noise profile, semantic masks and preview, and
 /// check the result by decoding it again ([`verify_rewrite`]). A failed check is an error and no bytes.
 pub fn write_dng_smaller(source: &[u8], compression: DngCompression) -> Result<SmallerDng> {
-    let raw = crate::decode(source)?;
-    let carry = DngCarry::from_dng(source, &raw.metadata);
-    let opts = crate::DngWriteOptions { compression, ..Default::default() };
+    let raw = crate::convert::decode_as_written(source)?;
+    let mut carry = DngCarry::from_dng(source, &raw.metadata);
+    // (a developed picture isn't the camera's raw it was made of any more)
+    if matches!(compression, DngCompression::LossyJpeg { .. }) {
+        carry.drop_made_from();
+    }
+    let opts = crate::DngWriteOptions { compression, order: carry.order.unwrap_or(ByteOrder::Little), ..Default::default() };
     let (bytes, masks) = crate::dngwrite::write_dng_inner(&raw, &opts, carry.preview.as_deref(), Some(&carry))?;
     let error = verify_rewrite(&raw, &bytes, compression, Some(&carry), masks)?;
     Ok(SmallerDng { bytes, error, masks })

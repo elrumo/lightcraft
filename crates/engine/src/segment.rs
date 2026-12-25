@@ -886,7 +886,7 @@ mod tests {
         let mut d = (*s.develop_of(id).unwrap()).clone();
         d.masks.push(Mask {
             id: 3,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: waiting() }],
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: waiting(), depth: None }],
             ..Default::default()
         });
         s.set_develop(id, d, "test").unwrap();

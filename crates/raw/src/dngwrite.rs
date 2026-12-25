@@ -33,8 +33,9 @@ pub enum DngCompression {
         quality: u8,
         long_edge: Option<u32>,
     },
-    /// JPEG XL tiles of `tile × tile` pixels (DNG 1.7 compression 52546) of three-sample 16-bit linear data (Apple
-    /// ProRAW and the other `LinearRaw` DNGs; mosaic and float data are refused). `distance` `None`: lossless
+    /// JPEG XL tiles of `tile × tile` pixels (DNG 1.7 compression 52546) of 16-bit integer data: three-sample linear data
+    /// (Apple ProRAW and the other `LinearRaw` DNGs) as it is, a mosaic as a mosaic, its colour planes stored side by side
+    /// (DNG 1.7.1 `RowInterleaveFactor` / `ColumnInterleaveFactor`). Float data is refused. `distance` `None`: lossless
     /// (bit-exact). `Some(d)`: a butteraugli distance, clamped to 0.05–15 (1 is visually lossless, 0.5 close to
     /// it); the samples are stored on a gamma curve that a 65536-entry `LinearizationTable` maps back, so shadows keep
     /// their precision. Written by `jixel`; read by every JPEG XL DNG reader that follows the DNG 1.7 specification.
@@ -189,6 +190,57 @@ fn rat_vec(v: &[f64]) -> Value {
     Value::Rational(v.iter().map(|&x| rational(x)).collect())
 }
 
+/// `DNGVersion` and `DNGBackwardVersion` of `raw` stored with `compression`: the oldest version whose readers can read it (DNG 1.7.1
+/// Appendix A: float data, deflate and lossy JPEG need 1.4, JPEG XL 1.7, interleaved fields 1.7.1).
+fn versions(raw: &RawImage, compression: DngCompression, interleave: (usize, usize)) -> ([u8; 4], [u8; 4]) {
+    match compression {
+        DngCompression::Jxl { .. } if interleave != (1, 1) => ([1, 7, 1, 0], [1, 7, 1, 0]),
+        DngCompression::Jxl { .. } => ([1, 7, 1, 0], [1, 7, 0, 0]),
+        DngCompression::Deflate { .. } | DngCompression::LossyJpeg { .. } => ([1, 4, 0, 0], [1, 4, 0, 0]),
+        _ if matches!(raw.data, RawData::F32(_)) => ([1, 4, 0, 0], [1, 4, 0, 0]),
+        DngCompression::Uncompressed | DngCompression::Lj92 { .. } => ([1, 4, 0, 0], [1, 3, 0, 0]),
+    }
+}
+
+/// What a [`DngCompression::Jxl`] asks for, its distance cleaned.
+struct JxlTiles {
+    tile: u32,
+    distance: Option<f32>,
+    slow: bool,
+}
+
+/// The JPEG XL tiles of `raw`'s `samples`, a mosaic's colour planes stored apart (`interleave`), and the tags they need.
+fn write_jxl_image(ifd: &mut IfdBuilder, raw: &RawImage, samples: &[u16], interleave: (usize, usize), how: JxlTiles) -> Result<()> {
+    use crate::dngjxl::{Curve, Tiling, encode_tiles, fit_tile, interleaved, palette};
+    let (w, h, cpp) = (raw.width, raw.height, raw.cpp);
+    ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![16; cpp]));
+    ifd.set(t::COMPRESSION, Value::Short(vec![compression::JPEG_XL]));
+    ifd.set(JXL_DISTANCE, Value::Float(vec![how.distance.unwrap_or(0.0)]));
+    let planes = (interleave != (1, 1)).then(|| {
+        ifd.set(t::ROW_INTERLEAVE_FACTOR, Value::Short(vec![interleave.0 as u16]));
+        ifd.set(t::COLUMN_INTERLEAVE_FACTOR, Value::Short(vec![interleave.1 as u16]));
+        interleaved(samples, w, h, interleave)
+    });
+    let samples = planes.as_deref().unwrap_or(samples);
+    let tile = fit_tile(how.tile, w, h);
+    let lossy = how.distance.map(|d| (d, Curve::of(samples)));
+    let tiling = Tiling { cpp, tile, lossy, slow: how.slow };
+    let tiles = if let Some((_, curve)) = lossy {
+        ifd.set(t::LINEARIZATION_TABLE, Value::Short(curve.linearization()));
+        encode_tiles(samples, w, h, tiling)?
+    } else if let Some((table, codes)) = palette(samples) {
+        ifd.set(t::LINEARIZATION_TABLE, Value::Short(table));
+        encode_tiles(&codes, w, h, tiling)?
+    } else {
+        encode_tiles(samples, w, h, tiling)?
+    };
+    ifd.set_image(ImageData::Tiles { tile_width: tile as u32, tile_height: tile as u32, tiles });
+    Ok(())
+}
+
+/// `JXLDistance` (DNG 1.7.1, tag 52553): the butteraugli distance the tiles were coded with, 0 for lossless.
+const JXL_DISTANCE: u16 = 52553;
+
 /// Serialise `raw` as a DNG.
 pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
     write_dng_with_preview(raw, opts, None)
@@ -218,8 +270,9 @@ pub(crate) fn write_dng_inner(
 ) -> Result<(Vec<u8>, usize)> {
     raw.validate()?;
     if let DngCompression::Jxl { distance, .. } = opts.compression {
-        if raw.cfa.is_some() || raw.cpp != 3 || !matches!(raw.data, RawData::U16(_)) {
-            return Err(RawError::Unsupported("JPEG XL tiles of mosaic or float data (only 16-bit three-sample linear data)".into()));
+        let shape = if raw.cfa.is_some() { raw.cpp == 1 } else { matches!(raw.cpp, 1 | 3) };
+        if !shape || !matches!(raw.data, RawData::U16(_)) {
+            return Err(RawError::Unsupported("JPEG XL tiles of float data (only 16-bit integer data, 1 or 3 samples a pixel)".into()));
         }
         if let Some(d) = distance {
             crate::dngjxl::clean_distance(d)?;
@@ -241,8 +294,13 @@ pub(crate) fn write_dng_inner(
     ifd.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![cpp as u16]));
     ifd.set(t::PLANAR_CONFIGURATION, Value::Short(vec![1]));
     ifd.set(t::PHOTOMETRIC, Value::Short(vec![if raw.cfa.is_some() { photometric::CFA } else { photometric::LINEAR_RAW }]));
-    ifd.set(t::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]));
-    ifd.set(t::DNG_BACKWARD_VERSION, Value::Byte(vec![1, 3, 0, 0]));
+    let interleave = match (&raw.cfa, opts.compression) {
+        (Some(cfa), DngCompression::Jxl { .. }) => crate::dngjxl::planes_of(cfa),
+        _ => (1, 1),
+    };
+    let (version, backward) = versions(raw, opts.compression, interleave);
+    ifd.set(t::DNG_VERSION, Value::Byte(version.to_vec()));
+    ifd.set(t::DNG_BACKWARD_VERSION, Value::Byte(backward.to_vec()));
     let make = raw.metadata.make.as_deref().unwrap_or_default();
     let model = raw.metadata.model.as_deref().unwrap_or_default();
     if !make.is_empty() {
@@ -415,22 +473,8 @@ pub(crate) fn write_dng_inner(
             ifd.set_image(ImageData::Tiles { tile_width: tile as u32, tile_height: tile as u32, tiles });
         }
         (RawData::U16(v), DngCompression::Jxl { tile, distance, slow }) => {
-            let tile = crate::dngjxl::fit_tile(tile, w, h);
             let distance = distance.map(crate::dngjxl::clean_distance).transpose()?;
-            ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![16; cpp]));
-            ifd.set(t::COMPRESSION, Value::Short(vec![compression::JPEG_XL]));
-            let palette = if distance.is_none() { crate::dngjxl::palette(v) } else { None };
-            if distance.is_some() {
-                ifd.set(t::LINEARIZATION_TABLE, Value::Short(crate::dngjxl::linearization()));
-            }
-            let tiles = match palette {
-                Some((table, codes)) => {
-                    ifd.set(t::LINEARIZATION_TABLE, Value::Short(table));
-                    crate::dngjxl::encode_tiles(&codes, w, h, tile, None, slow)?
-                }
-                None => crate::dngjxl::encode_tiles(v, w, h, tile, distance, slow)?,
-            };
-            ifd.set_image(ImageData::Tiles { tile_width: tile as u32, tile_height: tile as u32, tiles });
+            write_jxl_image(&mut ifd, raw, v, interleave, JxlTiles { tile, distance, slow })?;
         }
         (RawData::U16(v), _) => {
             let maxv = v.iter().copied().max().unwrap_or(0);
@@ -533,7 +577,11 @@ pub(crate) fn write_dng_inner(
         sub.set_image(ImageData::Strips { rows_per_strip: ph, strips: vec![jpeg.to_vec()] });
         ifd.add_sub_ifd(sub);
     }
-    Ok((TiffWriter::new(opts.order, false).write(&[ifd])?, masks))
+    let mut bytes = TiffWriter::new(opts.order, false).write(&[ifd])?;
+    if let Some(carry) = carry {
+        carry.settle_note(&mut bytes)?;
+    }
+    Ok((bytes, masks))
 }
 
 fn write_profile_tags(ifd: &mut IfdBuilder, raw: &RawImage, order: ByteOrder) {

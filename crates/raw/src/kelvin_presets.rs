@@ -360,6 +360,14 @@ impl KelvinPresets {
         ok.then(|| KelvinPresets { points: points.into_iter().map(|(k, m)| (k, [m[0] / m[1], 1.0, m[2] / m[1]])).collect(), pair: None })
     }
 
+    /// Presets read back from a file, made again of what they say: `None` unless they make a curve.
+    pub(crate) fn checked(self) -> Option<KelvinPresets> {
+        match self.pair {
+            Some([a, d65]) => Self::from_neutral_pair(a, d65),
+            None => Self::new(self.points),
+        }
+    }
+
     /// A curve from presets in any order, as a camera lists them by name (Canon's Daylight, Shade, Cloudy, …):
     /// sorted by Kelvin, a repeated temperature kept once, unusable points and any that would turn the curve back
     /// (red not rising or blue not falling from the warmer neighbour kept) dropped; then [`Self::new`].

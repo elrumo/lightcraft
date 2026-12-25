@@ -454,6 +454,15 @@ struct PrefsFile {
     search_helper_once: Vec<String>,
     /// How much of the device that work may take (`vision.setHelperUsage`; missing = auto).
     search_helper_usage: Option<String>,
+    /// The device's own work the person paused or stopped (`activity.pause`, `activity.stop`).
+    #[serde(skip_serializing_if = "crate::work::Holds::is_empty", deserialize_with = "crate::work::lenient")]
+    work_held: crate::work::Holds,
+    /// Where people are found, `server` or `device` (`faces.setPlace`; missing = as the server has it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    people_place: Option<String>,
+    /// What the sync server last said of finding this user's people.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_people: Option<crate::people_place::ServerPeople>,
     /// Blur the possibly sensitive photos in the grid (`library.setBlurSensitive`; missing = on).
     blur_sensitive: Option<bool>,
     /// Photos pinned to an older rendering process, by id (`develop.setProcess`): the automatic update leaves them.
@@ -834,6 +843,9 @@ impl Session {
         self.vision.helper_paused = prefs.search_helper_paused;
         self.vision.helper_once = prefs.search_helper_once;
         self.vision.helper_usage = prefs.search_helper_usage.as_deref().and_then(crate::vision::HelperUsage::from_key).unwrap_or_default();
+        self.holds = prefs.work_held;
+        self.vision.people_place = prefs.people_place.as_deref().and_then(crate::people_place::PeoplePlace::from_key);
+        self.vision.server_people = prefs.server_people;
         self.vision.sensitive = prefs.search_sensitive;
         self.vision.sensitive_backend =
             prefs.search_sensitive_backend.filter(|b| matches!(b.as_str(), "auto" | "cpu" | "gpu")).unwrap_or_else(|| "auto".into());
@@ -1470,6 +1482,9 @@ impl Session {
             search_helper_paused: self.vision.helper_paused.clone(),
             search_helper_once: self.vision.helper_once.clone(),
             search_helper_usage: Some(self.vision.helper_usage.key().to_string()),
+            work_held: self.holds.clone(),
+            people_place: self.vision.people_place.map(|p| p.key().to_string()),
+            server_people: self.vision.server_people.clone(),
             blur_sensitive: Some(self.blur_sensitive),
             process_pins: self.process_pins.iter().map(|(id, v)| (id.0, *v)).collect(),
             sensitive_marks: self.vision.sensitive_marks.clone(),

@@ -31,6 +31,8 @@ jxl-oxide = { workspace = true, optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 craft-video = { workspace = true, optional = true }
 craft-image-codecs = { workspace = true, optional = true, features = ["avif", "threads"] }
+# a JPEG repacked as JPEG XL without loss (`jpeg_to_jxl`); the encoder is not built for wasm32
+jixel = { workspace = true, optional = true }
 
 avif-serialize = { workspace = true, optional = true }
 rav1e = { workspace = true, optional = true }
@@ -39,7 +41,7 @@ ravif = { workspace = true, optional = true }
 default = ["parallel", "jxl", "avif", "heif"]
 parallel = ["dep:rayon", "lightcraft-raster/parallel", "craft-jpeg/parallel"]
 ## JPEG XL decoding and encoding via the shared craft-jxl codec.
-jxl = ["dep:craft-jxl", "dep:jxl-oxide"]
+jxl = ["dep:craft-jxl", "dep:jxl-oxide", "dep:jixel"]
 # HEIC/HEIF decode via the optional craft-heif crate (heic-rs, pure Rust). This fork enables it by
 # default because phone imports need HEIC support; `--no-default-features` opts out (HEVC patent
 # policy stays with distributors).

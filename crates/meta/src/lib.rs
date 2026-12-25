@@ -62,6 +62,13 @@ fn embedded_parts(bytes: &[u8]) -> (Embedded, bool) {
     }
     craft_metadata::embedded_parts(bytes)
 }
+
+/// The file's Exif block, a TIFF stream: the file itself for a TIFF-based one (TIFF, DNG, most raws; no copy is made), else the block
+/// its container holds. `None` when there is none.
+pub fn exif_block(bytes: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    let (e, whole) = embedded_parts(bytes);
+    if whole { Some(std::borrow::Cow::Borrowed(bytes)) } else { e.exif.map(std::borrow::Cow::Owned) }
+}
 pub use exif::{from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_exif_with, write_exif};
 pub use focus::FocusPoint;
 pub use iptc::parse_iptc;

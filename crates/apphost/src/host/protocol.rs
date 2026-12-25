@@ -3,6 +3,7 @@
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_engine::activity::TaskInfo;
+use lightcraft_engine::work::HeldWork;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -228,8 +229,9 @@ pub enum Event {
     RenderFailed { slot: String, photo: PhotoId, key: u64, error: String },
     /// The library or the view changed.
     State { state: HostState },
-    /// The background tasks (import, export, sync…), as `activity.list` gives them.
-    Activity { tasks: Vec<TaskInfo> },
+    /// The background tasks (import, export, sync…) and the device's own work that is paused, stopped or left to the
+    /// sync server, as `activity.list` gives them.
+    Activity { tasks: Vec<TaskInfo>, held: Vec<HeldWork> },
     /// Something to tell the user (English: the key the frontend translates).
     Message { text: String, level: String },
     /// Put `text` on the clipboard (a share link just made).

@@ -574,9 +574,13 @@ fn a_frontends_stable_diffusion_is_offered_downloaded_and_used_first() {
     // no frontend runs models: the engine's own copy needs 4 GB, which this phone may not use
     set_runner(None);
     assert!(!s.expand_available(ExpandModel::Sd15) && !choice(&s).available);
+    // (outside Apple's systems the conversion isn't in the list until a frontend offers it)
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    assert!(!s.enhancer.status().iter().any(|m| m.id == id) && !s.models().iter().any(|m| m.id == id));
     set_runner(Some(std::sync::Arc::new(|_: &Request<'_>| Err("not run here".to_string()))));
     // (the app's `hostModels` offers it)
     s.enhancer.host_models.insert(id.into(), Vec::new());
+    assert!(s.models().iter().any(|m| m.id == id && m.available));
     assert!(s.expand_available(ExpandModel::Sd15), "the accelerator's copy needs 2 GB, not 4");
     s.set_device(phone(1));
     assert!(!s.expand_available(ExpandModel::Sd15), "1 GB is too little even for it");

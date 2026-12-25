@@ -691,6 +691,11 @@ pub(super) fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: u
                 let out = slider(ui, &spec, v, true, None);
                 apply_slider_out(app, &spec, out, |app, v| set(app, "feather", v));
             }
+            // Roundness: the rectangle around it (0) … the ellipse (100)
+            if let Some((spec, v)) = spec("roundness") {
+                let out = slider(ui, &spec, v, true, None);
+                apply_slider_out(app, &spec, out, |app, v| set(app, "roundness", v));
+            }
         }
         MaskShape::Object { .. } | MaskShape::Prompt { .. } => {
             // Edge: how crisp the selection's border is (−100 hard … 0 as computed … 100 soft)

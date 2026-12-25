@@ -200,7 +200,9 @@ pub fn frame(app: &mut LightcraftApp, ctx: &egui::Context) {
         app.session.vision_catch_up();
     }
     let v = &app.session.vision;
-    if app.ui.ai_search && !app.ui.ai_search_autostarted && v.installed() && idle && !downloading {
+    // (not while the person has it paused or stopped)
+    let held = app.session.work_held(lightcraft_engine::work::INDEX);
+    if app.ui.ai_search && !app.ui.ai_search_autostarted && !held && v.installed() && idle && !downloading {
         app.ui.ai_search_autostarted = true;
         let (indexed, total) = (v.indexed(), total_photos(app));
         let unread = app.session.vision.text_ready() && app.session.vision.text_indexed() < total;

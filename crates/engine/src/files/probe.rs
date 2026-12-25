@@ -252,7 +252,14 @@ pub fn probe_bytes_in(name: &str, bytes: &[u8], known: &lightcraft_preview::Know
             all.crop = whole;
             crate::lens_profiles::for_raw(&all, || m.clone())
         });
+        // (the decoder gives a DNG made of a camera's raw back as that raw)
+        let of_a_raw = found == lightcraft_raw::RawFormat::Dng && raw.format != found;
+        let converted_from = of_a_raw.then(|| lightcraft_raw::made_from(bytes)).flatten().map(|of| {
+            let lightcraft_raw::SourceFile { name, size, hash, format } = of.file;
+            lightcraft_catalog::ConvertedFrom { hash, size, name, format }
+        });
         return Ok(ProbeInfo {
+            converted_from,
             embedded_lens,
             default_crop,
             camera_crop,
@@ -321,6 +328,7 @@ pub fn probe_bytes_in(name: &str, bytes: &[u8], known: &lightcraft_preview::Know
         duration: None,
         default_crop: None,
         camera_crop: None,
+        converted_from: None,
     })
 }
 

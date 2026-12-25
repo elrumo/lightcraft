@@ -121,6 +121,134 @@ fn a_radial_gradient_has_a_feather_control() {
     assert_eq!(feather, 100.0, "clamped");
 }
 
+/// HB-1028: a radial's Roundness, made with it, set on it, dragged with it, and kept by the sidecar's settings; the outline
+/// `mask.handles` gives is the shape's.
+#[test]
+fn a_radial_gradient_has_a_roundness() {
+    let mut s = Session::with_demo();
+    s.execute("mask.add", &json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.2, "ry": 0.1})).unwrap();
+    let stored = |s: &Session| s.develop_of(s.active().unwrap()).unwrap().to_json()["masks"][0]["components"][0]["shape"].clone();
+    assert!(stored(&s).get("roundness").is_none(), "an ellipse is stored as it always was");
+    let c = s.execute("mask.shapeControls", &json!({})).unwrap();
+    let ctl = &c["components"][0]["controls"][1];
+    assert_eq!((ctl["id"].as_str(), ctl["value"].as_f64(), ctl["default"].as_f64()), (Some("roundness"), Some(100.0), Some(100.0)), "{c}");
+    let ellipse = s.execute("mask.handles", &json!({})).unwrap();
+    s.execute("mask.setShapeControl", &json!({"component": 0, "control": "roundness", "value": 0})).unwrap();
+    assert_eq!(stored(&s)["roundness"], 0.0);
+    let square = s.execute("mask.handles", &json!({})).unwrap();
+    assert_eq!(square["grips"], ellipse["grips"], "the handles stay where they are");
+    assert_ne!(square["outlines"], ellipse["outlines"]);
+    // a press in its corner takes it, as one in the ellipse does
+    let long: Vec<f64> = serde_json::from_value(square["long"].clone()).unwrap();
+    let corner = json!({"at": [0.5 + 0.19 * long[0], 0.5 + 0.095 * long[1]], "reach": 0.001, "pins": false});
+    let grab = s.execute("mask.grab", &corner).unwrap();
+    assert_eq!(grab["handle"], 0, "{grab}");
+    s.execute("mask.drag", &json!({"id": grab["mask"], "component": 0, "handle": 0, "from": [0.5, 0.5], "to": [0.55, 0.5], "shape": grab["shape"]}))
+        .unwrap();
+    assert_eq!(stored(&s)["roundness"], 0.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.execute("mask.grab", &corner).unwrap().is_null());
+    // made with one
+    s.execute("mask.addComponent", &json!({"kind": "radial", "op": "add", "roundness": -3})).unwrap();
+    assert!(matches!(masks(&s)[0].components[1].shape, MaskShape::Radial { roundness, .. } if roundness == 0.0));
+}
+
+/// HB-1038: a drawn part follows the photo's depth: made with it, its sliders set, its depth point picked, dragged and taken
+/// along, and taken off again; on a photo with depth the mask then leaves out what lies at other depths.
+#[test]
+fn a_drawn_part_follows_the_photos_depth() {
+    let mut s = Session::with_demo();
+    let mut d = (*s.develop_of(s.active().unwrap()).unwrap()).clone();
+    // near on the left, far on the right
+    let v: Vec<f32> = (0..32 * 24).map(|i| if i % 32 < 16 { 0.9 } else { 0.2 }).collect();
+    d.lens_blur.depth = lightcraft_develop::DepthMap::from_nearness(32, 24, &v);
+    let id = s.active().unwrap();
+    s.set_develop(id, d, "Estimate Depth").unwrap();
+
+    // a plain part is stored as it always was, and says that it can
+    s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+    let stored = |s: &Session, m: usize, k: usize| s.develop_of(s.active().unwrap()).unwrap().to_json()["masks"][m]["components"][k].clone();
+    assert!(stored(&s, 0, 0).get("depth").is_none());
+    let c = s.execute("mask.shapeControls", &json!({})).unwrap()["components"][0].clone();
+    assert_eq!((c["canFollowDepth"].clone(), c["depth"].is_null(), c["controls"].as_array().map(Vec::len)), (json!(true), true, Some(0)), "{c}");
+
+    // a line made to follow depth: a strip with its four sliders
+    s.execute("mask.add", &json!({"kind": "line", "center": [0.3, 0.5], "rx": 0.6, "ry": 0.1, "depth": {"wrap": 0, "shading": 0}})).unwrap();
+    assert!(matches!(masks(&s)[1].components[0].shape, MaskShape::Radial { roundness, .. } if roundness == 0.0));
+    let on = masks(&s)[1].components[0].depth.unwrap();
+    assert_eq!((on.at, on.reach, on.wrap, on.shading), (None, 30.0, 0.0, 0.0));
+    let ids = |s: &mut Session| -> Vec<String> {
+        let c = s.execute("mask.shapeControls", &json!({})).unwrap();
+        c["components"][0]["controls"].as_array().unwrap().iter().map(|v| v["id"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(ids(&mut s), ["feather", "roundness", "depth_reach", "depth_wrap", "depth_shading", "depth_angle"]);
+    s.execute("mask.setShapeControl", &json!({"component": 0, "control": "depth_reach", "value": -4})).unwrap();
+    assert_eq!(masks(&s)[1].components[0].depth.unwrap().reach, 0.0);
+
+    // what it selects: the near half, not the far one
+    s.execute("mask.setShapeControl", &json!({"component": 0, "control": "depth_reach", "value": 40})).unwrap();
+    s.execute("mask.adjust", &json!({"values": {"exposure": 3}})).unwrap();
+    let bright = |s: &mut Session, on: bool| -> (f64, f64) {
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        if !on {
+            d.masks.clear();
+        }
+        let src = s.source_now(id, crate::SourceLevel::Preview).unwrap();
+        let info = s.source_info(id);
+        let img = lightcraft_pipeline::render(&src, &info, &d, &lightcraft_pipeline::RenderRequest::fit(240, 240)).image;
+        let row = img.height / 2;
+        let mean = |a: usize, b: usize| (a..b).map(|x| f64::from(img.data[row * img.width + x][1])).sum::<f64>() / (b - a) as f64;
+        (mean(img.width / 5, img.width * 2 / 5), mean(img.width * 3 / 5, img.width * 7 / 10))
+    };
+    let (with, without) = (bright(&mut s, true), bright(&mut s, false));
+    assert!(with.0 > without.0 + 10.0 && (with.1 - without.1).abs() < 1.5, "{with:?} {without:?}");
+
+    // its depth point: its pin until it has one of its own, which a press takes, a drag moves and a move of the part takes along
+    let points = |s: &mut Session| -> Vec<serde_json::Value> {
+        let h = s.execute("mask.handles", &json!({})).unwrap();
+        h["grips"].as_array().unwrap().iter().filter(|g| g["handle"] == 6).cloned().collect()
+    };
+    assert!(points(&mut s).is_empty());
+    let r = s.execute("mask.setDepth", &json!({"at": [0.8, 0.25]})).unwrap();
+    assert_eq!((r["hasDepth"].clone(), r["depth"]["reach"].clone()), (json!(true), json!(40.0)), "{r}");
+    let p = points(&mut s);
+    assert_eq!((p.len(), p[0]["kind"].clone(), p[0]["at"].clone()), (1, json!("depth"), json!([0.8, 0.25])), "{p:?}");
+    let grab = s.execute("mask.grab", &json!({"at": [0.81, 0.25], "reach": 0.03})).unwrap();
+    assert_eq!((grab["handle"].clone(), grab["at"].clone()), (json!(6), json!([0.8, 0.25])), "{grab}");
+    let drag = json!({"id": grab["mask"], "component": 0, "handle": 6, "from": [0.81, 0.25], "to": [0.61, 0.35], "grip": grab["at"], "shape": grab["shape"]});
+    s.execute("mask.drag", &drag).unwrap();
+    let at = |s: &Session| masks(s)[1].components[0].depth.unwrap().at.unwrap();
+    assert!((at(&s).x - 0.6).abs() < 1e-9 && (at(&s).y - 0.35).abs() < 1e-9, "{:?}", at(&s));
+    assert!(matches!(masks(&s)[1].components[0].shape, MaskShape::Radial { center, .. } if center.x == 0.3), "the part stays");
+    let whole = json!({"id": grab["mask"], "component": 0, "handle": 0, "from": [0.3, 0.5], "to": [0.4, 0.5], "shape": grab["shape"]});
+    s.execute("mask.drag", &whole).unwrap();
+    s.execute("mask.drag", &whole).unwrap();
+    assert!((at(&s).x - 0.7).abs() < 1e-9, "once, however often the drag is told: {:?}", at(&s));
+    // the photo turned: the point and the light turn with it
+    let angle = masks(&s)[1].components[0].depth.unwrap().angle;
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    assert!((at(&s).x - 0.65).abs() < 1e-9 && (at(&s).y - 0.7).abs() < 1e-9, "{:?}", at(&s));
+    assert_eq!(masks(&s)[1].components[0].depth.unwrap().angle, angle + 90.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // back to the pin, off, and on again with a new part's settings
+    s.execute("mask.setDepth", &json!({"at": null})).unwrap();
+    assert!(points(&mut s).is_empty());
+    s.execute("mask.setDepth", &json!({"on": false})).unwrap();
+    assert!(stored(&s, 1, 0).get("depth").is_none());
+    s.execute("mask.setDepth", &json!({})).unwrap();
+    assert_eq!(masks(&s)[1].components[0].depth, Some(lightcraft_develop::DepthFollow::for_new(&masks(&s)[1].components[0].shape)));
+
+    // what can't: a selection, a word for a number, a point that isn't one
+    s.execute("mask.addComponent", &json!({"kind": "brush", "op": "add", "depth": true})).unwrap();
+    assert_eq!(masks(&s)[1].components[1].depth.map(|d| d.wrap), Some(0.0), "a brush lands where it is painted");
+    assert!(s.execute("mask.add", &json!({"kind": "subject", "depth": true})).is_err());
+    for bad in [json!({"reach": "far"}), json!({"at": 3}), json!({"component": 9})] {
+        assert!(s.execute("mask.setDepth", &bad).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn a_whole_mask_has_refine_shift_edge_and_feather() {
     let mut s = Session::with_demo();

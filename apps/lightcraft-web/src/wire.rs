@@ -613,7 +613,8 @@ mod tests {
         let mut wire = WireJob::from_job(&s.thumb_job(id, 128).unwrap(), false, "Thumb");
         let points = serde_json::from_value(serde_json::json!([{"x": -4000.0, "y": 0.5}, {"x": 4000.0, "y": 0.5}])).unwrap();
         let far = BrushStroke { points, size: 0.05, ..Default::default() };
-        let component = MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes: vec![far; 10] } };
+        let component =
+            MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes: vec![far; 10] }, depth: None };
         Arc::make_mut(&mut wire.settings).masks.push(Mask { visible: true, components: vec![component], ..Default::default() });
         let err = WorkerCore::default().render(&wire, None).err().unwrap_or_default();
         assert!(err.contains("dabs"), "{err}");

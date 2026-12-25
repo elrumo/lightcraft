@@ -36,7 +36,9 @@ use sha2::Digest;
 use crate::State;
 use crate::accounts::{self, LoginError};
 use crate::api::{Resp, error, header, header_value, json, read_json, read_small_json};
+use crate::ledger::Kind;
 use crate::switch::Part;
+use crate::{counts, processing};
 
 const INDEX: &str = include_str!(concat!(env!("OUT_DIR"), "/index.html"));
 const SCRIPT: &str = include_str!(concat!(env!("OUT_DIR"), "/admin.js"));
@@ -479,10 +481,13 @@ pub fn api(st: &State, req: &mut Request, method: &Method, rest: &str) -> Resp {
         (Method::Post, ["previews", action @ ("pause" | "resume" | "generate" | "rebuild")]) => {
             let names: Vec<String> = accounts::read_users(&st.data).map(|f| f.users.into_keys().collect()).unwrap_or_default();
             match *action {
-                "pause" => st.folders.pause(true),
-                "resume" => st.folders.pause(false),
-                "rebuild" => names.iter().for_each(|n| st.folders.rebuild_all(&st.data, n)),
-                _ => names.iter().for_each(|n| st.folders.generate_all(n)),
+                "pause" | "resume" => {
+                    if let Err(e) = processing::pause(st, Kind::Previews, *action == "pause") {
+                        return error(500, e);
+                    }
+                }
+                "rebuild" => names.iter().for_each(|n| st.folders.rebuild_all(st, n)),
+                _ => names.iter().for_each(|n| st.folders.generate_all(st, n)),
             }
             log::info!("admin {me}: {action} previews (everyone)");
             Ok(search(st))
@@ -490,10 +495,13 @@ pub fn api(st: &State, req: &mut Request, method: &Method, rest: &str) -> Resp {
         // `generate`: the previews that are missing; `rebuild`: every preview, the ones there too
         (Method::Post, ["users", name, "previews", action @ ("pause" | "resume" | "generate" | "rebuild")]) => {
             match *action {
-                "pause" => st.folders.pause(true),
-                "resume" => st.folders.pause(false),
-                "rebuild" => st.folders.rebuild_all(&st.data, name),
-                _ => st.folders.generate_all(name),
+                "pause" | "resume" => {
+                    if let Err(e) = processing::pause(st, Kind::Previews, *action == "pause") {
+                        return error(500, e);
+                    }
+                }
+                "rebuild" => st.folders.rebuild_all(st, name),
+                _ => st.folders.generate_all(st, name),
             }
             log::info!("admin {me}: {action} previews ({name})");
             folders(st, name)
@@ -545,8 +553,11 @@ pub fn api(st: &State, req: &mut Request, method: &Method, rest: &str) -> Resp {
                         let n = st.video.apply(st);
                         log::info!("admin {me}: lighter videos: {n} clips queued again for other settings");
                     }
-                    "pause" => st.video.pause(true),
-                    "resume" => st.video.pause(false),
+                    "pause" | "resume" => {
+                        if let Err(e) = processing::pause(st, Kind::Video, *action == "pause") {
+                            return error(500, e);
+                        }
+                    }
                     _ => {
                         let n = st.video.retry_failed(st);
                         log::info!("admin {me}: lighter videos: {n} failed clips tried again");
@@ -559,6 +570,15 @@ pub fn api(st: &State, req: &mut Request, method: &Method, rest: &str) -> Resp {
             }
         }
         (Method::Get, ["search"]) => Ok(search(st)),
+        // every kind of work the server does on the photos: its state, counts and pace, the photos it couldn't do or that wait,
+        // and what an admin may do about it (`processing`)
+        (Method::Get, ["work"]) => Ok(processing::all(st)),
+        (Method::Get, ["work", kind, list]) => processing::list(st, kind, list, req.url().split_once('?').map_or("", |u| u.1)).map_err(Ok),
+        (Method::Post, ["work", kind, action]) => ask_of(req).map_err(Err).and_then(|ask| {
+            let done = processing::act(st, kind, action, &ask).map_err(Ok)?;
+            log::info!("admin {me}: {done}");
+            Ok(search(st))
+        }),
         (Method::Put, ["search"]) => read_json::<Enabled>(req).map_err(Err).and_then(|b| {
             st.vision.set_enabled(b.enabled).map_err(|e| Ok((500, e)))?;
             log::info!("admin {me}: search by description turned {}", if b.enabled { "on" } else { "off" });
@@ -578,10 +598,12 @@ pub fn api(st: &State, req: &mut Request, method: &Method, rest: &str) -> Resp {
         // (a part a device was left with, taken back: a device that never comes would leave it waiting for good)
         (Method::Post, ["users", name, "search", kind, "here"]) => match Part::from_key(kind) {
             None => Err(Ok((404, "no such part".to_string()))),
-            Some(part) => known_user(st, name).and_then(|()| st.vision.work.take_back(name, part).map_err(|e| Ok((500, e)))).map(|()| {
+            Some(part) => known_user(st, name).and_then(|()| {
+                st.vision.work.take_back(name, Kind::Model(part)).map_err(|e| Ok((500, e)))?;
                 log::info!("admin {me}: {name}'s {kind} work taken back from their devices");
+                st.ledger.touch(name);
                 st.vision.wake();
-                search(st)
+                Ok(search(st))
             }),
         },
         // (take the next chunks of one part before the others': it starts now instead of waiting for its turn)
@@ -594,7 +616,9 @@ pub fn api(st: &State, req: &mut Request, method: &Method, rest: &str) -> Resp {
                 let users = accounts::read_users(&st.data).map(|f| f.users.into_keys().collect::<Vec<_>>()).unwrap_or_default();
                 for user in st.vision.work.take_back_idle(&users, part) {
                     log::info!("admin {me}: {user}'s {kind} work taken back from their idle devices");
+                    st.ledger.touch(&user);
                 }
+                st.vision.mended(part);
                 st.vision.switch.set_first(Some(part));
                 st.vision.wake();
                 Ok(search(st))
@@ -604,6 +628,9 @@ pub fn api(st: &State, req: &mut Request, method: &Method, rest: &str) -> Resp {
             None => Err(Ok((404, "no such part".to_string()))),
             Some(part) => read_json::<Schedule>(req).map_err(Err).and_then(|b| {
                 st.vision.switch.set_schedule(part, b.paused, b.from.zip(b.to)).map_err(|e| Ok((400, e)))?;
+                if !b.paused {
+                    st.vision.mended(part);
+                }
                 log::info!(
                     "admin {me}: {kind} index {}{}",
                     if b.paused { "paused" } else { "not paused" },
@@ -632,7 +659,7 @@ pub fn api(st: &State, req: &mut Request, method: &Method, rest: &str) -> Resp {
         (Method::Delete, ["search", "results", kind]) => match Part::from_key(kind) {
             None => Err(Ok((404, "no such part".to_string()))),
             Some(part) => accounts::read_users(&st.data)
-                .and_then(|f| f.users.keys().try_for_each(|name| st.vision.reset_results(&st.data, name, part).map(drop)))
+                .and_then(|f| f.users.keys().try_for_each(|name| st.vision.reset_results(&st.data, &st.ledger, name, part).map(drop)))
                 .map_err(|e| Ok((500, e)))
                 .map(|()| {
                     log::info!("admin {me}: the {kind} results of every user are forgotten: processing them again");
@@ -709,6 +736,13 @@ pub fn api(st: &State, req: &mut Request, method: &Method, rest: &str) -> Resp {
         Err(Ok((status, msg))) => error(status, msg),
         Err(Err(resp)) => resp,
     }
+}
+
+/// What an action on a kind of work is about (no body: everyone's photos).
+fn ask_of(req: &mut Request) -> std::result::Result<processing::Ask, Resp> {
+    // (no body, or `null`: everything)
+    let ask: Option<processing::Ask> = if req.body_length().is_none_or(|n| n == 0) { None } else { read_json(req)? };
+    Ok(ask.unwrap_or_default())
 }
 
 /// An error: a status and message, or a response made already (a body that didn't read).
@@ -932,66 +966,64 @@ fn search(st: &State) -> Value {
     let v = &st.vision;
     let (model, dim) = v.spec();
     // (what the server has indexed only matters while it does something)
+    let parts = [Part::Search, Part::Text, Part::Faces, Part::Sensitive];
     let busy = v.installed() || v.text_installed() || v.faces_installed() || v.sensitive_installed();
     let users: Vec<Value> = accounts::read_users(&st.data)
         .map(|f| f.users.into_iter().map(|(name, u)| (name, u.faces)).collect::<Vec<_>>())
         .unwrap_or_default()
         .into_iter()
         .map(|(name, faces)| {
-            let lib = busy.then(|| crate::api::lib(st, &name).ok()).flatten();
-            let (a, b, c) = match &lib {
-                Some(lib) => crate::vision::progress(st, lib, &name),
-                None => (None, None, None),
-            };
-            // (every photo, also those a part couldn't do: `progress` leaves them out of its totals, but here and on
-            // the page `failed` is taken off what is left)
-            let any = a.is_some() || b.is_some() || c.is_some();
-            let total = lib.as_ref().filter(|_| any).map(|l| crate::vision::hashed(&l.lock().unwrap_or_else(PoisonError::into_inner)).len());
-            let checked = v.sensitive_installed().then(|| v.sensitive.index(&st.data, &name, false).ok().flatten().map_or(0, |ix| ix.lock().unwrap_or_else(PoisonError::into_inner).len()));
-            // (how the worker gets on with this user's photos: its pace, what waits for previews, what it couldn't do and why)
+            let photos = busy.then(|| crate::vision::photos(st, &name)).flatten();
+            let tallies = parts.map(|part| {
+                let on = photos.is_some() && crate::vision::on(st, &name, part);
+                on.then(|| counts::tally_or_guess(st, &name, Kind::Model(part), photos.unwrap_or(0)))
+            });
+            let tally = |part: Part| parts.iter().position(|p| *p == part).and_then(|i| tallies.get(i).copied().flatten());
+            let done = |part: Part| tally(part).map(|t| t.done);
+            let total = tallies.iter().flatten().map(|t| t.total()).max().or(photos);
+            // (how the worker gets on with this user's photos: its pace, what waits for something else, what it couldn't do and
+            // why; `processing` tells these apart)
             let work = |part: Part| {
+                let t = tally(part).unwrap_or_default();
                 json!({
-                    "perMinute": v.switch.per_minute(part, Some(&name)),
-                    "waiting": v.switch.waiting(part, &name),
-                    "failed": crate::vision::failed(st, part, &name),
+                    "perMinute": v.switch.pace(part).per_minute(Some(&name)),
+                    "waiting": t.preview + t.original,
+                    "failed": t.failed + t.retry + t.skipped,
+                    "left": t.left + t.preview + t.device, "ready": t.left,
                     "problem": crate::vision::problem(st, part, &name),
                     // (a device does this one for them: the worker here leaves it be)
                     "device": v.work.moved(&name, part).then(|| json!({"seenSecs": v.work.helper_seen(&name).map(|d| d.as_secs())})),
                 })
             };
             let work = json!({"search": work(Part::Search), "text": work(Part::Text), "faces": work(Part::Faces), "sensitive": work(Part::Sensitive)});
-            json!({"name": name, "faces": faces, "total": total, "indexed": a.map(|p| p.done), "read": b.map(|p| p.done), "found": c.map(|p| p.done), "checked": checked, "colors": v.colors.analysed(&st.data, &name), "work": work})
+            json!({"name": name, "faces": faces, "total": total, "indexed": done(Part::Search), "read": done(Part::Text), "found": done(Part::Faces), "checked": done(Part::Sensitive), "colors": v.colors.analysed(&st.data, &name), "work": work})
         })
         .collect();
-    // paused / window / time left for one part; `ready` is the photos left that have their previews
-    // and weren't given up on, which the time left is worked out from (at the pace of the last ten minutes)
+    // paused / window / time left for one part; `left` is the photos that will be done (not the ones that couldn't be, nor
+    // those whose original isn't here), `ready` the ones that can be done now, which the time left is worked out from (at the
+    // pace of the last ten minutes)
     let now = v.switch.now();
-    let schedule = |part: Part, done: fn(&Value) -> Option<u64>| {
-        let left: u64 = users.iter().filter_map(|u| Some(u["total"].as_u64()?.saturating_sub(done(u)?))).sum();
-        let stuck: u64 = users
-            .iter()
-            .filter(|u| done(u).is_some())
-            .map(|u| &u["work"][part.key()])
-            .map(|w| w["waiting"].as_u64().unwrap_or(0) + w["failed"].as_u64().unwrap_or(0))
-            .sum();
+    let schedule = |part: Part| {
+        let sum = |field: &str| users.iter().filter_map(|u| u["work"][part.key()][field].as_u64()).fold(0, u64::saturating_add);
         let w = v.switch.window(part);
         json!({
             "paused": v.switch.paused(part),
             "from": w.map(|w| w.0), "to": w.map(|w| w.1),
             "runsNow": v.switch.may_run(part),
             "first": v.switch.first() == Some(part),
-            "left": left,
-            "ready": left.saturating_sub(stuck),
-            "perMinute": v.switch.per_minute(part, None),
-            "lastSecs": v.switch.last(part).map(|d| d.as_secs()),
+            "left": sum("left"),
+            "ready": sum("ready"),
+            "perMinute": v.switch.pace(part).per_minute(None),
+            "lastSecs": v.switch.pace(part).last(None).map(|d| d.as_secs()),
             // (how long ago the most recent device that does this part for a user claimed photos)
             "deviceSecs": users.iter().filter_map(|u| u["work"][part.key()]["device"]["seenSecs"].as_u64()).min(),
             "now": now.as_ref().filter(|n| n.0 == part).map(|(_, user, since)| json!({"user": user, "secs": since.as_secs()})),
         })
     };
     json!({
+        "work": processing::all(st),
         "previews": previews(st),
-        "schedule": schedule(Part::Search, |u| u["indexed"].as_u64()),
+        "schedule": schedule(Part::Search),
         "enabled": v.switch.enabled(),
         "installed": v.files_installed(),
         "active": v.installed(),
@@ -1012,14 +1044,14 @@ fn search(st: &State) -> Value {
             "license": TEXT_LICENSE_NAME,
             "licenseUrl": TEXT_LICENSE_URL,
             "download": v.switch.status(Part::Text),
-            "schedule": schedule(Part::Text, |u| u["read"].as_u64()),
+            "schedule": schedule(Part::Text),
         },
         "faces": {
             "installed": v.faces_installed(),
             "sizeBytes": FACE_BYTES,
             "licenses": FACE_LICENSES.iter().map(|(name, url)| json!({"name": name, "url": url})).collect::<Vec<_>>(),
             "download": v.switch.status(Part::Faces),
-            "schedule": schedule(Part::Faces, |u| u["found"].as_u64()),
+            "schedule": schedule(Part::Faces),
         },
         "sensitive": {
             "enabled": v.switch.sensitive_enabled(),
@@ -1029,7 +1061,7 @@ fn search(st: &State) -> Value {
             "license": lightcraft_engine::vision::SENSITIVE_LICENSE_NAME,
             "licenseUrl": lightcraft_engine::vision::SENSITIVE_LICENSE_URL,
             "download": v.switch.status(Part::Sensitive),
-            "schedule": schedule(Part::Sensitive, |u| u["checked"].as_u64()),
+            "schedule": schedule(Part::Sensitive),
         },
         // (the colours of the photos: no model, always on; `analysed` adds up the users' photos)
         "colors": {
@@ -1067,7 +1099,8 @@ fn previews(st: &State) -> Value {
     let (mut building, mut users, mut last, mut rebuilding) = (Vec::new(), Vec::new(), None::<(usize, u64)>, false);
     for name in &names {
         let s = st.folders.status(name);
-        let cov = st.folders.coverage(st, name);
+        // (counted over the photos of the library, as every other kind of work is)
+        let cov = counts::tally(st, name, Kind::Previews).map(|t| (t.done, t.total()));
         counted &= cov.is_some();
         let (h, p) = cov.unwrap_or((0, 0));
         // (previews a device builds again count as waiting, and as done once it has put them here)
@@ -1086,7 +1119,7 @@ fn previews(st: &State) -> Value {
         building.extend(s.previews_building.iter().cloned());
         // (`device`: their devices build them, as the model parts' `work.<part>.device`)
         let by_device = st.vision.work.previews_moved(name).then(|| json!({"seenSecs": st.vision.work.helper_seen(name).map(|d| d.as_secs())}));
-        users.push(json!({"name": name, "left": s.previews + device, "done": s.previews_done + device_done, "total": s.previews_total, "have": cov.map(|c| c.0), "photos": cov.map(|c| c.1), "errors": s.preview_errors.len(), "device": by_device}));
+        users.push(json!({"name": name, "left": s.previews + device, "done": s.previews_done + device_done, "total": s.previews_total, "have": cov.map(|c| c.0), "photos": cov.map(|c| c.1), "errors": st.ledger.unable(name, Kind::Previews), "device": by_device}));
     }
     building.sort();
     json!({
@@ -1128,7 +1161,7 @@ fn users(st: &State) -> AdminResult {
             // (their storage limit counts the files kept for them only)
             "quota": u.quota,
             "shares": st.shares.lock().unwrap_or_else(PoisonError::into_inner).list(name).len(),
-            "folders": folders, "scan": st.folders.status(name),
+            "folders": folders, "scan": crate::folders::status_of(st, name),
         }));
     }
     Ok(Value::Array(out))
@@ -1192,8 +1225,7 @@ fn folders(st: &State, name: &str) -> AdminResult {
             })
         })
         .collect();
-    let mut scan = st.folders.status(name);
-    (scan.previews_have, scan.previews_photos) = st.folders.coverage(st, name).unzip();
+    let scan = crate::folders::status_of(st, name);
     Ok(json!({"folders": list, "ignore": u.ignore, "scan": scan}))
 }
 

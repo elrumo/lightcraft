@@ -675,10 +675,9 @@ main > section { animation: enter 0.18s ease-out; }
 .people .bytes { color: var(--text-3); font-variant-numeric: tabular-nums; text-align: right; }
 
 .sched { margin: 12px 0 4px; }
-.sched .eta { margin: 0 0 8px; font-size: 12.5px; color: var(--text-3); }
 
 /* the worker at it: a dot that breathes while photos are being done, and a shimmer on the bars it fills */
-.sched .live { display: flex; align-items: baseline; gap: 8px; margin: 0 0 4px; font-size: 13px; color: var(--text-2); }
+.live { display: flex; align-items: baseline; gap: 8px; margin: 0; font-size: 13px; color: var(--text-2); overflow-wrap: anywhere; }
 .live .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); transform: translateY(-1px); }
 .live.on .dot { background: var(--positive); animation: breathe 1.6s ease-out infinite; }
 .live.stuck .dot { background: var(--notice); }
@@ -689,7 +688,8 @@ main > section { animation: enter 0.18s ease-out; }
 /* a user's row in a search list: name and count, the bar under them, then time left and problems */
 .usage.work li, .people li { row-gap: 6px; }
 .usage.work li { grid-template-columns: 28px minmax(0, 1fr) auto; }
-.usage.work .meter, .usage .sub, .people .sub { grid-column: 2 / -1; }
+.usage.work .meter, .people .meter, .usage .sub, .people .sub { grid-column: 2 / -1; }
+.usage.work .btn, .people li > .btn { grid-column: 2 / -1; justify-self: start; height: 28px; padding: 0 10px; margin-left: -10px; font-size: 12.5px; }
 .usage .sub, .people .sub { margin: 0; font-size: 12.5px; color: var(--text-3); overflow-wrap: anywhere; }
 .usage .sub.problem, .people .sub.problem { color: var(--negative-text); }
 .sched .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -725,7 +725,7 @@ main:has(> [data-view="processing"]:not([hidden])) { max-width: 1840px; }
 
 /* states, one set of colours for the strip and the cards: blue works, green is done, amber waits for you, red is wrong */
 .chip { display: inline-flex; align-items: center; gap: 7px; height: 24px; padding: 0 10px 0 9px; border-radius: 12px; font-size: 12.5px; font-weight: 600; white-space: nowrap; background: var(--fill); color: var(--text-2); --c: var(--text-3); }
-.chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--c); }
+.chip::before { flex: none; content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--c); }
 .chip.on { --c: var(--accent); background: var(--accent-subtle); color: var(--accent-text); }
 .chip.on::before { animation: breathe-c 1.6s ease-out infinite; }
 .chip.idle { --c: var(--positive); background: var(--positive-subtle); color: var(--positive); }
@@ -739,15 +739,16 @@ main:has(> [data-view="processing"]:not([hidden])) { max-width: 1840px; }
 .tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; margin-bottom: 24px; overflow: hidden; border-radius: 16px; background: var(--line); box-shadow: var(--shadow); }
 @media (min-width: 640px) { .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (min-width: 1240px) { .tiles { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
-.tile { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 8px; padding: 10px 14px 14px; border: 0; background: var(--surface); font: inherit; text-align: left; color: var(--text); cursor: pointer; transition: background-color 0.13s; }
+.tile { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; align-content: start; gap: 4px 8px; padding: 10px 14px 14px; border: 0; background: var(--surface); font: inherit; text-align: left; color: var(--text); cursor: pointer; transition: background-color 0.13s; }
 .tile:hover { background: var(--fill); }
 .tile:focus-visible { outline-offset: -3px; }
 .tile-note:empty { display: none; }
-.tile .chip { justify-self: start; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.tile .chip, .tile-note { grid-column: 1 / -1; }
+.tile .chip { justify-self: start; max-width: 100%; gap: 5px; padding-inline: 7px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
 .tile-name { font-weight: 600; color: var(--text-2); }
 .tile-pct { font-size: 20px; line-height: 1.1; font-weight: 650; letter-spacing: -0.02em; color: var(--heading); font-variant-numeric: tabular-nums; }
 .tile.off .tile-pct { color: var(--text-3); }
-.tile-note { font-size: 12px; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.tile-note { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .tile-bar { position: absolute; inset: auto 0 0 0; height: 4px; background: var(--track); overflow: hidden; }
 .tile-bar i { display: block; height: 100%; background: var(--text-3); transition: width 0.4s ease; }
 .tile.on .tile-bar i { background: var(--accent); }
@@ -799,8 +800,22 @@ main:has(> [data-view="processing"]:not([hidden])) { max-width: 1840px; }
 .job .sched .row { gap: 6px; }
 .job .sched select, .job .sched input[type=time] { width: auto; height: 32px; padding: 0 12px; border: 0; border-radius: 16px; background: var(--fill-hover); font-weight: 600; font-size: 13px; }
 .job .sched input[type=time] { padding: 0 8px; }
-.job .sched .live { margin-bottom: 6px; }
-.job .sched .eta { margin-bottom: 6px; }
+
+/* what a kind of work is doing: the line with the dot, the counts, and the photos that need a look, folded */
+.doing { display: grid; gap: 6px; margin-top: -6px; }
+.doing:empty { display: none; }
+.doing .counts { margin: 0; font-size: 12.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.doing .counts:empty { display: none; }
+.trouble { margin-top: 6px; transition: opacity 0.25s ease-out, translate 0.25s ease-out; }
+@starting-style { .trouble { opacity: 0; translate: 0 -6px; } }
+@media (prefers-reduced-motion: reduce) { .trouble { transition: none; } }
+.trouble + .trouble { margin-top: 0; }
+.job .trouble > .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 12px; }
+.trouble .btn-row:not(:has(> :not([hidden]))) { display: none; }
+.trouble .building { gap: 10px; max-height: 420px; overflow-y: auto; overscroll-behavior: contain; }
+.trouble .building li { align-items: center; gap: 2px 8px; }
+.trouble .building code { flex: 1 1 0; min-width: 0; padding: 0; background: none; }
+.trouble .building .btn { height: 28px; padding: 0 10px; font-size: 12.5px; }
 
 /* the model: one line at the foot of its card */
 .model { margin-top: auto; padding-top: 16px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; font-size: 13px; }

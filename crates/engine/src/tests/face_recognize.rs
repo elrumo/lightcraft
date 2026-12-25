@@ -47,7 +47,7 @@ pub(crate) fn setup(d: &std::path::Path, dim: u64) -> (Session, String) {
 /// A fresh empty library with the tiny model installed and chosen. The tests below only need a decodable
 /// picture (and enough pixels for an optional real detector), not the demo's 12 procedural 24 MP scenes:
 /// each demo photo costs a full develop render before the 112 px model input.
-fn fresh_library(d: &std::path::Path, dim: u64) -> (Session, PathBuf) {
+pub(crate) fn fresh_library(d: &std::path::Path, dim: u64) -> (Session, PathBuf) {
     let lib = d.join("lib");
     let mut s = Session::new().with_fs();
     s.face_models_dir = Some(d.join("models"));
@@ -72,7 +72,7 @@ fn write_photo(path: &std::path::Path, seed: u8) {
 }
 
 /// Import three distinct real file-backed photos: two for faces and one with none for the optional detector.
-fn import_three_photos(s: &mut Session, d: &std::path::Path) -> (PhotoId, PhotoId, PhotoId) {
+pub(crate) fn import_three_photos(s: &mut Session, d: &std::path::Path) -> (PhotoId, PhotoId, PhotoId) {
     let mut paths = Vec::new();
     for (i, name) in ["ann.png", "bea.png", "empty.png"].iter().enumerate() {
         let path = d.join("photos").join(name);
@@ -598,7 +598,7 @@ fn face_scan_row_follows_pending_photos() {
         if last["pendingPhotos"].as_u64().unwrap_or(0) > 0 {
             // while photos are left: one row, not cancellable, its whole the most photos left at once
             assert_eq!(rows.len(), 1, "{last}");
-            assert_eq!((rows[0].label.as_str(), rows[0].cancellable), ("Finding faces", false));
+            assert_eq!((rows[0].label.as_str(), rows[0].cancellable), ("Finding people", false));
             assert_eq!(rows[0].total, last["peak"].as_u64().unwrap(), "{last}");
             assert_eq!(rows[0].done, rows[0].total - last["pendingPhotos"].as_u64().unwrap());
             shown = true;
