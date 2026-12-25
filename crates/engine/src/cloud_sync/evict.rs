@@ -148,7 +148,13 @@ impl Session {
             .filter(|p| blob_key(p).as_deref() == Some(h.key.as_str()))
             .filter_map(|p| match &p.source {
                 Source::File { path } if Path::new(path).starts_with(&h.dir) => Some((
-                    Op::Relink { id: p.id, file_name: p.file_name.clone(), source: Source::File { path: content_path(p)? }, format: None },
+                    Op::Relink {
+                        id: p.id,
+                        file_name: p.file_name.clone(),
+                        source: Source::File { path: content_path(p)? },
+                        format: None,
+                        converted_from: None,
+                    },
                     path.clone(),
                 )),
                 _ => None,

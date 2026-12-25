@@ -106,7 +106,8 @@ impl Session {
                 continue;
             };
             let old = path.clone();
-            let op = Op::Relink { id, file_name: p.file_name.clone(), source: Source::File { path: server_path }, format: None };
+            let op =
+                Op::Relink { id, file_name: p.file_name.clone(), source: Source::File { path: server_path }, format: None, converted_from: None };
             if let Err(e) = self.catalog.apply(op.clone()) {
                 skipped.push(skip(id, &e.to_string()));
                 continue;

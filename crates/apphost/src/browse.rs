@@ -288,6 +288,7 @@ mod tests {
                 file_name: "a.png".into(),
                 source: lightcraft_catalog::Source::File { path: stand_in },
                 format: None,
+                converted_from: None,
             },
         )
         .unwrap();
