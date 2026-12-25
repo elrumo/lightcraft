@@ -1,50 +1,53 @@
 //! Steps that take long get a line in the log (card #631): a command that takes [`SLOW_STEP`] or longer is logged
 //! with its id and the library's counts, a fast one is not.
 
-use std::sync::{Mutex, PoisonError};
-
-use lightcraft_catalog::slow::{SLOW_STEP, TARGET};
+use lightcraft_catalog::slow::SLOW_STEP;
 use serde_json::Value;
 
 use crate::Session;
 
-/// Every slow-step line logged in this test binary (tests run side by side: each looks for its own step).
-static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-struct Capture;
-
-impl log::Log for Capture {
-    fn enabled(&self, m: &log::Metadata) -> bool {
-        m.target() == TARGET
-    }
-    fn log(&self, r: &log::Record) {
-        if self.enabled(r.metadata()) {
-            LINES.lock().unwrap_or_else(PoisonError::into_inner).push(r.args().to_string());
+/// The records logged on this thread while `f` runs. A process has one logger and the engine's tests share one process, so
+/// every test of what the engine logs goes through this one (two of their own: whichever ran second failed).
+pub(crate) fn logged_during(f: impl FnOnce()) -> Vec<String> {
+    use std::cell::RefCell;
+    thread_local! { static LINES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) }; }
+    struct Capture;
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
         }
+        fn log(&self, r: &log::Record) {
+            LINES.with(|l| {
+                if let Some(v) = l.borrow_mut().as_mut() {
+                    v.push(r.args().to_string());
+                }
+            });
+        }
+        fn flush(&self) {}
     }
-    fn flush(&self) {}
-}
-
-fn lines(what: &str) -> Vec<String> {
-    static LOGGER: Capture = Capture;
-    if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(log::LevelFilter::Warn);
-    }
-    LINES.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|l| l.contains(what)).cloned().collect()
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&Capture).expect("no other logger in the engine's tests");
+        log::set_max_level(log::LevelFilter::Debug);
+    });
+    LINES.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    f();
+    LINES.with(|l| l.borrow_mut().take()).unwrap_or_default()
 }
 
 #[test]
 fn a_slow_command_is_logged_with_its_id_and_a_fast_one_is_not() {
-    lines("");
     let mut s = Session::new();
-    s.execute_fn("test.fastStep", |_| Ok(Value::Null)).unwrap();
-    s.execute_fn("test.slowStep", |_| {
-        std::thread::sleep(SLOW_STEP);
-        Ok(Value::Null)
-    })
-    .unwrap();
-    assert!(lines("test.fastStep").is_empty());
-    let slow = lines("test.slowStep");
-    assert_eq!(slow.len(), 1, "{slow:?}");
+    let lines = logged_during(|| {
+        s.execute_fn("test.fastStep", |_| Ok(Value::Null)).unwrap();
+        s.execute_fn("test.slowStep", |_| {
+            std::thread::sleep(SLOW_STEP);
+            Ok(Value::Null)
+        })
+        .unwrap();
+    });
+    assert!(!lines.iter().any(|l| l.contains("test.fastStep")), "{lines:?}");
+    let slow: Vec<_> = lines.iter().filter(|l| l.contains("test.slowStep")).collect();
+    assert_eq!(slow.len(), 1, "{lines:?}");
     assert!(slow[0].starts_with("command test.slowStep (0 photos, 0 selected) took "), "{slow:?}");
 }

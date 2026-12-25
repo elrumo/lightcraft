@@ -1967,7 +1967,7 @@ mod tests {
         assert_eq!(s.hidden_presets.groups, ["Travel"]);
         assert!(s.presets.iter().filter(|p| p.group == "Travel").count() == 2);
         let details = s.execute("presets.groups", &json!({"details": true})).unwrap();
-        assert_eq!(details[0], json!({"name": "Travel", "hidden": true, "builtin": false, "user": true}));
+        assert_eq!(details[0], json!({"name": "Travel", "hidden": true, "builtin": false, "user": true, "favorite": false}));
         assert!(details.as_array().unwrap().iter().any(|g| g["name"] == "B&W" && g["builtin"] == true && g["user"] == false));
         // into a group that is already there: merged
         s.execute("preset.renameGroup", &json!({"group": "Mine", "name": "Travel"})).unwrap();
@@ -2014,36 +2014,6 @@ mod tests {
         assert_eq!(dv.light.whites, 20.0, "a setting the color preset doesn't name keeps the B&W preset's value");
     }
 
-    /// A manual edit to a setting a preset does not name survives it, though the preset styles
-    /// the same group (Bright & Airy names exposure, contrast, highlights, shadows and whites).
-    /// The records logged on this thread while `f` runs (the engine's tests run on many threads).
-    fn logged_during(f: impl FnOnce()) -> Vec<String> {
-        use std::cell::RefCell;
-        thread_local! { static LINES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) }; }
-        struct Capture;
-        impl log::Log for Capture {
-            fn enabled(&self, _: &log::Metadata) -> bool {
-                true
-            }
-            fn log(&self, r: &log::Record) {
-                LINES.with(|l| {
-                    if let Some(v) = l.borrow_mut().as_mut() {
-                        v.push(r.args().to_string());
-                    }
-                });
-            }
-            fn flush(&self) {}
-        }
-        static INSTALL: std::sync::Once = std::sync::Once::new();
-        INSTALL.call_once(|| {
-            log::set_logger(&Capture).expect("no other logger in the engine's tests");
-            log::set_max_level(log::LevelFilter::Debug);
-        });
-        LINES.with(|l| *l.borrow_mut() = Some(Vec::new()));
-        f();
-        LINES.with(|l| l.borrow_mut().take()).unwrap_or_default()
-    }
-
     /// A preset whose settings do not merge and whose mask does not parse (hand-written for this
     /// test): previewing it on every frame logs nothing, and an explicit apply reports each category
     /// once, without the preset's values or name, and keeps the photo's settings.
@@ -2061,13 +2031,13 @@ mod tests {
         };
         s.presets.push(preset.clone());
         let before = s.develop_of(id).unwrap();
-        let previews = logged_during(|| {
+        let previews = crate::tests_slow_steps::logged_during(|| {
             for _frame in 0..5 {
                 assert_eq!(s.preset_composed(id, &preset, 1.0).as_ref(), Some(&*before), "the preview falls back to the photo's settings");
             }
         });
         assert!(previews.is_empty(), "previews logged: {previews:?}");
-        let applied = logged_during(|| {
+        let applied = crate::tests_slow_steps::logged_during(|| {
             let _ = s.execute("preset.apply", &json!({"id": "user.fallback", "ids": [id.0]}));
         });
         assert_eq!(s.develop_of(id).unwrap(), before, "the apply keeps the photo's settings");
@@ -2079,6 +2049,8 @@ mod tests {
         }
     }
 
+    /// A manual edit to a setting a preset does not name survives it, though the preset styles
+    /// the same group (Bright & Airy names exposure, contrast, highlights, shadows and whites).
     #[test]
     fn a_preset_keeps_a_setting_it_does_not_name_in_the_group_it_styles() {
         let mut s = Session::with_demo();
