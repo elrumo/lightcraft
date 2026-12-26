@@ -376,7 +376,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         let queue: Vec<String> =
             out.candidates.iter().filter(|c| c.duplicate != Some("path".into()) && c.error.is_none()).map(|c| c.path.clone()).collect();
         if !queue.is_empty() {
-            let undo0 = app.session.undo.len();
+            let undo0 = app.session.undo_depth();
             let total = queue.len();
             let _ = total;
             app.import = Some(ImportTask::new(queue, json!({"mode": "add", "local": true}), undo0, true));

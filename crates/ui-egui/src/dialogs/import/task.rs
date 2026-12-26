@@ -121,7 +121,7 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
     if queue.is_empty() {
         return Err("no photos selected".into());
     }
-    let undo0 = app.session.undo.len();
+    let undo0 = app.session.undo_depth();
     let params = import_params(app, d)?;
     let total = queue.len();
     app.import = Some(ImportTask::new(queue, params, undo0, false));
@@ -193,7 +193,7 @@ fn start_with(app: &mut LightcraftApp, paths: Vec<String>, album: Option<u64>, t
     if running(app) {
         return Err(crate::i18n::tr("An import is running").to_string());
     }
-    let undo0 = app.session.undo.len();
+    let undo0 = app.session.undo_depth();
     let total = paths.len();
     let mut params = json!({"mode": "add"});
     if let Some(a) = album {
@@ -353,7 +353,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     {
         log::warn!("{}: {e}", dir.display());
     }
-    let steps = app.session.undo.len().saturating_sub(task.undo0);
+    let steps = app.session.undo_depth().saturating_sub(task.undo0);
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     let label = if task.tally.imported == 0 && task.tally.restored > 0 {
         crate::i18n::tr_format!("Restore {} Photo{}", task.tally.restored, plural(task.tally.restored))

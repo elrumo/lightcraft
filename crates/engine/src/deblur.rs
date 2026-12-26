@@ -274,7 +274,7 @@ impl Session {
         let row = self.spawn_deblur(DeblurJob { new: true, ..job })?;
         self.set_develop(id, d, STEP).map_err(|e| e.to_string())?;
         self.active_deblur = last;
-        let step = Some((self.commits, self.undo.len()));
+        let step = Some((self.commits, self.undo_depth()));
         if let Some(t) = self.deblur.0.lock().unwrap_or_else(PoisonError::into_inner).last_mut() {
             t.step = step;
         }
@@ -332,11 +332,11 @@ impl Session {
         let at = d.deblur.iter().position(|a| if t.new { t.key.waits(a) } else { t.key.is(a) });
         let Some(area) = at.and_then(|i| d.deblur.get_mut(i)) else { return Ok(()) };
         made.store(area, t.kind);
-        let joins = t.step == Some((self.commits, self.undo.len()));
-        let steps = self.undo.len();
+        let joins = t.step == Some((self.commits, self.undo_depth()));
+        let steps = self.undo_depth();
         self.set_develop(t.photo, d, STEP)?;
         // (nothing else was done since it was painted: one Undo takes back the area, not its picture first)
-        if joins && self.undo.len() == steps + 1 {
+        if joins && self.undo_depth() == steps + 1 {
             self.merge_undo(2, STEP);
         }
         Ok(())
