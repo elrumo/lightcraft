@@ -669,14 +669,16 @@ pub struct Session {
     /// Photos in the current source with no filter on (cached like `visible`).
     total: Option<((lightcraft_catalog::ViewRevision, String), usize, Option<String>)>,
     pub undo: Vec<UndoEntry>,
-    /// Undo steps committed in this session, ever (the history drops its oldest past 1000, so
-    /// its length can't tell how many steps a command just made; see [`Session::commits`]).
+    /// Steps the history let go of past [`UNDO_LIMIT`] ([`Session::undo_depth`]).
+    undo_dropped: usize,
+    /// Undo steps committed in this session, ever (undo and redo leave it alone, unlike the
+    /// history's depth; see [`Session::commits`]).
     commits: u64,
     /// The last step [`Session::join_repeated`] saw: its photo and label, and `commits` and the
-    /// history's length right after it.
+    /// history's depth right after it.
     repeated: Option<(PhotoId, &'static str, u64, usize)>,
     /// The step the AI work a paste left to be made again joins (`develop.paste` → `ai`): `commits` and the history's
-    /// length right after the paste, moved on by each edit made [`Session::joining`] it.
+    /// depth right after the paste, moved on by each edit made [`Session::joining`] it.
     paste_step: Option<(u64, usize)>,
     pub redo: Vec<UndoEntry>,
     /// Exact filesystem repairs from discarded history; catalog inverses stay discarded.
@@ -1072,6 +1074,7 @@ impl Session {
             visible_copies: 0,
             total: None,
             undo: Vec::new(),
+            undo_dropped: 0,
             commits: 0,
             repeated: None,
             paste_step: None,
@@ -1568,6 +1571,7 @@ impl Session {
         self.commits = self.commits.wrapping_add(1);
         if self.undo.len() > UNDO_LIMIT {
             let mut dropped = self.undo.remove(0);
+            self.undo_dropped = self.undo_dropped.saturating_add(1);
             self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
         }
         let redo = std::mem::take(&mut self.redo);
@@ -1885,12 +1889,25 @@ impl Session {
         self.commits
     }
 
+    /// How deep the undo history is, counting the steps it let go of past [`UNDO_LIMIT`]: taken before some edits, it still
+    /// says how many steps they made after them. The length of [`Session::undo`] stops growing at the cap, so it can't:
+    /// a tool's Cancel (`edit.undoTo`) took nothing back once a session had made that many.
+    pub fn undo_depth(&self) -> usize {
+        self.undo_dropped.saturating_add(self.undo.len())
+    }
+
+    /// Forget the steps made since the history was `depth` deep ([`Session::undo_depth`]), their edits staying: for work
+    /// that is not the user's to undo.
+    pub(crate) fn forget_undo_past(&mut self, depth: usize) {
+        self.undo.truncate(depth.saturating_sub(self.undo_dropped));
+    }
+
     /// Several edits of one kind to one photo in a row are one undo step (trimming a clip): call right
-    /// after the edit, with `before` = ([`Session::commits`], the history's length) from just before it.
+    /// after the edit, with `before` = ([`Session::commits`], [`Session::undo_depth`]) from just before it.
     /// The step it made joins the one before when that was the same `label` on the same photo and
     /// nothing came between: no other step, undo or redo.
     pub(crate) fn join_repeated(&mut self, id: PhotoId, label: &'static str, before: (u64, usize)) {
-        let committed = self.commits == before.0.wrapping_add(1) && self.undo.len() == before.1.saturating_add(1);
+        let committed = self.commits == before.0.wrapping_add(1) && self.undo_depth() == before.1.saturating_add(1);
         if !committed {
             self.repeated = None;
             return;
@@ -1918,13 +1935,13 @@ impl Session {
                 older.op = Op::Batch { ops };
             }
         }
-        self.repeated = Some((id, label, self.commits, self.undo.len()));
+        self.repeated = Some((id, label, self.commits, self.undo_depth()));
     }
 
     /// The step just committed is a paste whose AI work is made again after it (`develop.paste` → `ai`): the edits that
     /// make it again ([`Session::joining`]) join its undo step.
     pub(crate) fn open_paste_step(&mut self) {
-        self.paste_step = Some((self.commits, self.undo.len()));
+        self.paste_step = Some((self.commits, self.undo_depth()));
     }
 
     /// Run `edit`, which commits at most one step, as part of the paste whose AI work it makes again (card #898): when
@@ -1932,14 +1949,14 @@ impl Session {
     /// back the paste and what was made again for it, and one Redo brings both back. Otherwise it stays a step of its
     /// own, which the next edit made joining joins.
     pub(crate) fn joining<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let before = (self.commits, self.undo.len());
+        let before = (self.commits, self.undo_depth());
         let out = edit(self)?;
         if self.commits == before.0.wrapping_add(1) {
             let older = self.undo.len().checked_sub(2).and_then(|i| self.undo.get(i)).map(|e| e.label.clone());
             if let (true, Some(label)) = (self.paste_step == Some(before), older) {
                 self.merge_undo(2, &label);
             }
-            self.paste_step = Some((self.commits, self.undo.len()));
+            self.paste_step = Some((self.commits, self.undo_depth()));
         }
         Ok(out)
     }
@@ -1949,7 +1966,9 @@ impl Session {
     /// part or switched the sort ([`UndoEntry::sort`]: a merged step has no one sort to put back), or when the files
     /// they moved can't each be moved back by one move as undoing them one by one would ([`Session::merged_stem_shares`]).
     pub fn merge_undo(&mut self, n: usize, label: &str) {
-        if n < 2 || n > self.undo.len() {
+        // (more steps than the history keeps: all it still has of them)
+        let n = n.min(self.undo.len());
+        if n < 2 {
             return;
         }
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
@@ -2060,6 +2079,7 @@ impl Session {
         }
         while self.undo.len() > UNDO_LIMIT {
             let mut dropped = self.undo.remove(0);
+            self.undo_dropped = self.undo_dropped.saturating_add(1);
             self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
         }
         if self.commits == commits {

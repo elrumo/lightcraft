@@ -1499,7 +1499,7 @@ fn apply(s: &mut crate::Session, data: CatalogImport, update_existing: bool) -> 
         .as_ref()
         .map(|dir| crate::lightroom_archive::store(dir, &data).map(|stored| stored.path).map_err(|e| error(e.to_string())))
         .transpose()?;
-    let undo0 = s.undo.len();
+    let undo0 = s.undo_depth();
     let existing: HashMap<_, _> =
         s.catalog.photos().filter(|p| p.copy_of.is_none()).filter_map(|p| source_path(p).map(|path| (key(path), p.id))).collect();
     let paths: Vec<_> = data
@@ -2002,7 +2002,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // (the catalog's settings bring their own white balance, an Auto one included: it is stored as it comes, not read from the files here)
         s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;
     }
-    s.merge_undo(s.undo.len().saturating_sub(undo0), "Import Lightroom Catalog");
+    s.merge_undo(s.undo_depth().saturating_sub(undo0), "Import Lightroom Catalog");
     let mut report = json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":albums.albums.len(),"smartAlbums":made.smart,"smartAsStatic":made.smart_as_static,"smartKept":made.smart_kept,"stacks":stacks,"preservedExistingEdits":preserved,"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids});
     // (photos that kept their own profile, the one the default preset, the sidecar or the catalogue carried being made
     // for another camera, as a file import says)

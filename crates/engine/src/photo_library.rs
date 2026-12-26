@@ -465,11 +465,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let dst = placed.dst.to_string_lossy().to_string();
     s.import_probes.insert(dst.clone(), info);
     // opening isn't a step to undo (Undo would take away the photo being looked at), and leaves redo as it was
-    let (undo0, redo) = (s.undo.len(), std::mem::take(&mut s.redo));
+    let (undo0, redo) = (s.undo_depth(), std::mem::take(&mut s.redo));
     // ponytail: an import job snapshots the catalog (~ms per 10k photos); a staged-file fast path if big libraries feel it
     let opts = ImportOptions { mode: ImportMode::Add, local: true, on_deleted: OnDeleted::Skip, origin, ..Default::default() };
     let report = import_with(s, std::slice::from_ref(&dst), &opts).map(|r| r.imported.first().copied());
-    s.undo.truncate(undo0);
+    s.forget_undo_past(undo0);
     s.redo = redo;
     let id = match report {
         Ok(Some(id)) => PhotoId(id),

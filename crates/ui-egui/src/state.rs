@@ -414,7 +414,7 @@ pub struct UiState {
     /// Compact layout: the crop screen's tab, Aspect (false) or Geometry (true).
     #[serde(skip)]
     pub crop_geometry: bool,
-    /// Compact layout: how many undo steps there were when a tool's screen (Crop, Remove, Masking)
+    /// Compact layout: how deep the undo history was (`Session::undo_depth`) when a tool's screen (Crop, Remove, Masking)
     /// opened; its ✕ goes back to there.
     #[serde(skip)]
     pub screen_undo_base: Option<usize>,

@@ -498,7 +498,7 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
 
     // (set aside first: the undo mark below is taken with the oldest step out, as the import's commits will see it)
     let before = s.before_step();
-    let undo0 = s.undo.len();
+    let undo0 = s.undo_depth();
     prepared.normal.revalidate_add(s);
     let options = ImportOptions { mode: ImportMode::Add, on_deleted: crate::import::OnDeleted::Skip, ..ImportOptions::default() };
     let now = prepared.now.clone();
@@ -947,6 +947,7 @@ mod tests {
             s.undo.push(last);
             assert_eq!((s.undo.len(), s.redo.len()), (crate::UNDO_LIMIT, 1));
             let (undo, redo) = (labels(&s.undo), labels(&s.redo));
+            let depth = s.undo_depth();
             let before = s.before_step();
             let id = album_step(&mut s, "import");
             if kept {
@@ -955,12 +956,14 @@ mod tests {
                 let mut want = undo[1..].to_vec();
                 want.push("import".into());
                 assert_eq!(labels(&s.undo), want, "only the oldest step is dropped");
+                assert_eq!(s.undo_depth(), depth + 1, "and the depth counts it, so a Cancel still finds its steps");
                 assert!(s.redo.is_empty(), "the commit cleared the redo history");
             } else {
                 let step = s.committed_step(&before).unwrap();
                 s.take_back(step, before).unwrap();
                 assert!(s.catalog.album(id).is_none());
                 assert_eq!((labels(&s.undo), labels(&s.redo)), (undo, redo));
+                assert_eq!(s.undo_depth(), depth);
             }
         }
     }

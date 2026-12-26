@@ -275,10 +275,10 @@ impl Session {
         if !fresh.is_empty() {
             // added where it is, as an import in place; not an undo step (Undo would remove it from every device), and redo
             // stays as it was
-            let (undo0, redo) = (self.undo.len(), std::mem::take(&mut self.redo));
+            let (undo0, redo) = (self.undo_depth(), std::mem::take(&mut self.redo));
             let opts = crate::import::ImportOptions { mode: crate::import::ImportMode::Add, ..Default::default() };
             let report = crate::import::import_with(self, &fresh, &opts);
-            self.undo.truncate(undo0);
+            self.forget_undo_past(undo0);
             self.redo = redo;
             let report = report?;
             for id in report.imported.iter().map(|id| PhotoId(*id)) {

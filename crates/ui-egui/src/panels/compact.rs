@@ -143,7 +143,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 fn track_screen(app: &mut LightcraftApp, open: bool) {
     match (open, app.ui.screen_undo_base) {
         (true, None) => {
-            app.ui.screen_undo_base = Some(app.session.undo.len());
+            app.ui.screen_undo_base = Some(app.session.undo_depth());
             app.ui.crop_geometry = false;
         }
         (false, Some(_)) => app.ui.screen_undo_base = None,
@@ -154,8 +154,8 @@ fn track_screen(app: &mut LightcraftApp, open: bool) {
 /// A tool screen's ✕: undo every step taken since it opened, then back to Edit.
 pub(super) fn cancel_screen(app: &mut LightcraftApp) {
     let _ = app.session.end_interaction();
-    let base = app.ui.screen_undo_base.unwrap_or(app.session.undo.len());
-    while app.session.undo.len() > base && app.run("edit.undo", json!({})).is_ok() {}
+    let base = app.ui.screen_undo_base.unwrap_or(app.session.undo_depth());
+    while app.session.undo_depth() > base && !app.session.undo.is_empty() && app.run("edit.undo", json!({})).is_ok() {}
     app.ui.tool.clear();
     app.gesture = None;
     app.ui.right = RightPanel::Edit;

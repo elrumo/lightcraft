@@ -4930,11 +4930,14 @@ struct SmartLookCase {
     new: lightcraft_pipeline::tone::CameraTone,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     plain_loader: crate::media::FileLoader,
+    /// A frontend's developer another test sets is the whole process's: each raw would be read twice, and the reads are counted.
+    _turn: std::sync::MutexGuard<'static, ()>,
 }
 
 impl SmartLookCase {
     /// `tag`: a test's own folders, apart from another's running beside it.
     fn new(format: &str, tag: &str) -> Self {
+        let turn = crate::smart::DEVELOPER_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let src = temp_dir(&format!("smartlook-src-{tag}{format}"));
         let lib = temp_dir(&format!("smartlook-lib-{tag}{format}"));
         std::fs::write(src.join("a.dng"), crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
@@ -4960,7 +4963,7 @@ impl SmartLookCase {
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let plain_loader = session.media.file_loader.clone().unwrap();
         session.media.file_loader = Some(look_loader(plain_loader.clone(), old, calls.clone()));
-        Self { src, lib, session, id, dir, file, png_file, old, new, calls, plain_loader }
+        Self { src, lib, session, id, dir, file, png_file, old, new, calls, plain_loader, _turn: turn }
     }
 }
 
@@ -5307,10 +5310,13 @@ struct SmartFixture {
     dir: PathBuf,
     files: [PathBuf; 3],
     ids: [PhotoId; 3],
+    /// As [`SmartLookCase`]'s.
+    _turn: std::sync::MutexGuard<'static, ()>,
 }
 
 impl SmartFixture {
     fn new(tag: &str) -> SmartFixture {
+        let turn = crate::smart::DEVELOPER_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let storage = super::TestDir::new(tag);
         let src = storage.join("src");
         std::fs::create_dir(&src).unwrap();
@@ -5336,7 +5342,7 @@ impl SmartFixture {
         let files = ids.map(|id| crate::smart::sharded_file_path(&dir, s.catalog.photo(id).unwrap()));
         let r = s.execute("library.smartPreviews", &json!({})).unwrap();
         assert_eq!((r["built"].as_u64(), r["refreshed"].as_u64()), (Some(3), Some(0)), "{r}");
-        SmartFixture { s, _storage: storage, dir, files, ids }
+        SmartFixture { s, _storage: storage, dir, files, ids, _turn: turn }
     }
 }
 

@@ -180,7 +180,7 @@ fn set_trim(s: &mut Session, p: &Value) -> Result<Value> {
     }
     d.video = Some(v).filter(|v| !v.is_empty());
     // (trims of one clip in a row are one undo step: a frontend's trim bar sends one per drag)
-    let before = (s.commits(), s.undo.len());
+    let before = (s.commits(), s.undo_depth());
     s.set_develop(id, d, "Trim Video")?;
     s.join_repeated(id, "Trim Video", before);
     Ok(json!({"photo": id.0, "start": v.trim_start, "end": v.trim_end, "length": v.trim_end.unwrap_or(length) - v.trim_start.unwrap_or(0.0)}))
@@ -236,7 +236,7 @@ fn change_video(
         return Ok((v, false));
     }
     d.video = Some(v).filter(|v| !v.is_empty());
-    let before = (s.commits(), s.undo.len());
+    let before = (s.commits(), s.undo_depth());
     s.set_develop(id, d, label)?;
     if join {
         s.join_repeated(id, label, before);

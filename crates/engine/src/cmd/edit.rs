@@ -14,12 +14,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Undo Stack",
             [],
             None,
-            "{} → {depth, undo: [labels, newest first], redo: [labels, next first]} what Undo and Redo would take back and put back (depth: steps there are to undo, for `edit.undoTo`)",
+            "{} → {depth, undo: [labels, newest first], redo: [labels, next first]} what Undo and Redo would take back and put back (depth: how deep the history is, for `edit.undoTo`; it counts the oldest steps the history let go of, which `undo` no longer lists)",
             always,
             |s, _| {
                 let undo: Vec<&str> = s.undo.iter().rev().map(|u| u.label.as_str()).collect();
                 let redo: Vec<&str> = s.redo.iter().rev().map(|u| u.label.as_str()).collect();
-                Ok(json!({"depth": s.undo.len(), "undo": undo, "redo": redo}))
+                Ok(json!({"depth": s.undo_depth(), "undo": undo, "redo": redo}))
             }
         ),
         cmd!(
@@ -27,13 +27,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "Undo to Step",
             [],
             None,
-            "{depth} — undo until `depth` steps are left (a tool screen's Cancel takes back everything done since it opened, as `edit.stack` gave its depth); → {undone: n}",
+            "{depth} — undo until the history is `depth` deep again, or has nothing left to undo (a tool screen's Cancel takes back everything done since it opened, as `edit.stack` gave its depth); → {undone: n}",
             always,
             |s, p| {
                 let depth = p.get("depth").and_then(Value::as_u64).ok_or_else(|| bad("edit.undoTo", "missing `depth`"))? as usize;
                 s.end_interaction()?;
                 let mut undone = 0;
-                while s.undo.len() > depth {
+                while s.undo_depth() > depth && !s.undo.is_empty() {
                     s.undo_step()?;
                     undone += 1;
                 }

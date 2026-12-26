@@ -417,7 +417,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     }
     // (the new album the review names is created now: one undo step with the import)
-    let undo0 = app.session.undo.len();
+    let undo0 = app.session.undo_depth();
     let started = crate::import::import_params(app, &task.dialog).map(|params| {
         let mut t = crate::import::ImportTask::new(copied.files, params, undo0, false);
         t.cleanup = Some(task.dir.clone());

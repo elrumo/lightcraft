@@ -2471,6 +2471,8 @@ mod smart_provenance_tests {
 
     #[test]
     fn smart_command_reads_original_instead_of_cached_pixels() {
+        // (a developer another test sets would have the original read twice)
+        let _turn = crate::smart::DEVELOPER_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = temp("fresh-original").unwrap();
         let photo = Photo::new(
             PhotoId(1),
@@ -2516,6 +2518,8 @@ mod smart_provenance_tests {
 
     #[test]
     fn fresh_smart_build_and_refresh_keep_the_photos_hot_pixel_decode() {
+        // (a developer another test sets would have the original read twice)
+        let _turn = crate::smart::DEVELOPER_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for outliers in [false, true] {
             let dir = temp(if outliers { "fresh-hot-on" } else { "fresh-hot-off" }).unwrap();
             let mut photo = Photo::new(

@@ -927,7 +927,10 @@ fn a_raw_the_frontend_develops_is_decoded_here_at_thumbnail_size_only() {
     let seen = asked.clone();
     let mine = path.clone();
     set_host_developer(Some(Arc::new(move |ask: &HostDevelop<'_>| {
-        seen.lock().unwrap().push((ask.original == mine, ask.edge, ask.reference["level"].is_array()));
+        // (the developer is the whole process's: a test beside this one may build a preview meanwhile)
+        if ask.original == mine || ask.original == "/nowhere/another.dng" {
+            seen.lock().unwrap().push((ask.original == mine, ask.edge, ask.reference["level"].is_array()));
+        }
         if ask.original != mine {
             return Err("not this test's".into());
         }
