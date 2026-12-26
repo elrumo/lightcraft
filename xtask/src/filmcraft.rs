@@ -18,7 +18,7 @@ const REMOTE: &str = "https://github.com/storytold/filmcraft";
 /// Files that carry the pin: the workspace, and the measurement crate that must build with the same decoders.
 const PIN_FILES: &[&str] = &["Cargo.toml", "crates/video/hw-bench/Cargo.toml"];
 /// FilmCraft crates the product uses (a change elsewhere in FilmCraft cannot change a picture we decode).
-const USED_CRATES: &[&str] = &["isobmff", "h264", "hevc", "av1", "aac", "h264enc", "bitstream", "frame", "color", "time"];
+const USED_CRATES: &[&str] = &["isobmff", "h264", "av1", "aac", "h264enc", "bitstream", "frame", "color", "time"];
 /// The most commit subjects listed.
 const LIST_MAX: usize = 40;
 /// Tests that must stay green across a bump (golden pictures, hostile files, the engine's import path).

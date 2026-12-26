@@ -6,11 +6,12 @@
 //!   skipping black frames) and [`Clip::frame_at`] (seek to the key frame before a time, decode forward). Pictures
 //!   come back as linear Rec.2020 [`Rgb32f`], the develop working space, in display orientation.
 //!
-//! FilmCraft's clean-room demuxer and decoders do the work ([`filmcraft_isobmff`], `filmcraft-h264`,
-//! `filmcraft-hevc`); this crate adds the colour conversion, the seeking policy and the guard rails: every call runs
-//! under `catch_unwind`, sizes read from the file are capped before anything is allocated, and a clip nobody can decode
-//! (4:2:2, interlaced, a codec not built in) is an [`Error::Unsupported`] with a reason, never a panic. A frontend with a
-//! decoder of its own (the system's) is asked for the pictures these decoders don't take ([`set_host_decoder`]).
+//! FilmCraft's clean-room demuxer and H.264 decoder ([`filmcraft_isobmff`], `filmcraft-h264`) and craft-libs' HEVC
+//! decoder (`craft-video`, which grew out of FilmCraft's and reads 4:2:2 too) do the work; this crate adds the colour
+//! conversion, the seeking policy and the guard rails: every call runs under `catch_unwind`, sizes read from the file
+//! are capped before anything is allocated, and a clip nobody can decode (4:4:4, 4:2:2 H.264, interlaced, a codec not
+//! built in) is an [`Error::Unsupported`] with a reason, never a panic. A frontend with a decoder of its own (the
+//! system's) is asked for the pictures these decoders don't take ([`set_host_decoder`]).
 //!
 //! Not here yet: audio, playback, AV1 / VP9, the `clap` clean aperture, and exact HDR tone mapping (PQ and HLG
 //! clips get a plain SDR mapping, enough for a poster).

@@ -1067,6 +1067,43 @@ fn video_clips_in_a_library_folder_are_listed_with_posters() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A camera's 4:2:2 10-bit HEVC clip in a library folder: no device has the file, so the server makes its previews itself, and an
+/// album kept offline as smart previews gets all of its photos (it used to end as "the server can't make a preview").
+#[test]
+fn a_cameras_422_clip_in_a_library_folder_can_be_kept_offline() {
+    let root = temp("video422");
+    let photos = root.join("nas/camera");
+    std::fs::create_dir_all(&photos).unwrap();
+    std::fs::write(photos.join("CAM_0001.MP4"), lightcraft_video::testdata::clip_422()).unwrap();
+    let data = root.join("data");
+    accounts::set_user(&data, "ann", "correct horse", false).unwrap();
+    accounts::add_folder(&data, "ann", &photos.to_string_lossy(), Some("Camera")).unwrap();
+    let mut cfg = Config::new(&data, "127.0.0.1:0");
+    cfg.scan_interval = None;
+    cfg.preview_threads = Some(1);
+    let server = Server::start(cfg).unwrap();
+    let st = scanned(&server, 0);
+    assert_eq!((st.files, st.added, st.failed), (1, 1, 0), "{st:?}");
+
+    let mut dev = Session::new().with_fs();
+    dev.open_library(root.join("device"), false).unwrap();
+    let url = format!("http://{}", server.addr());
+    dev.execute("sync.signIn", &json!({"server": url, "user": "ann", "password": "correct horse", "device": "test"})).unwrap();
+    sync(&mut dev);
+    let id = by_place(&dev, "Camera/CAM_0001.MP4").expect("the clip is a photo").id.0;
+    let album = dev.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    dev.execute("album.addPhotos", &json!({"id": album, "ids": [id]})).unwrap();
+    dev.execute("album.makeAvailableOffline", &json!({"id": album, "on": true})).unwrap();
+    sync(&mut dev);
+    let offline = dev.execute("sync.offline", &json!({})).unwrap();
+    let row = &offline["albums"][0];
+    assert_eq!((&row["total"], &row["done"], &row["cantPreview"]), (&json!(1), &json!(1), &json!(0)), "{offline}");
+    let blobs = data.join("users/ann/blobs");
+    assert_eq!((files_in(&blobs.join("original")), files_in(&blobs.join("smart")), files_in(&blobs.join("mini"))), (0, 1, 1));
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A synthetic Olympus file (`lightcraft_engine::testdata`): a 48 x 36 sensor, shot at the aspect ratio `frame` states.
 /// `compressed` is a strip of the compressed coding's size class (preview-only), else uncompressed 16-bit words (a raw);
 /// `seed` makes the content differ (the library keeps one photo of a content).

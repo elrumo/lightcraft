@@ -142,7 +142,6 @@ base64 = "0.23" # files handed to commands by content (`files: [{name, data}]`)
 candle-transformers = { version = "=0.9.2", default-features = false } # SigLIP 2 (lightcraft-vision)
 filmcraft-h264 = { git = "https://github.com/storytold/filmcraft", rev = "d643a886650bfbf16f24762274054575aa1e8f20" }
 filmcraft-h264enc = { git = "https://github.com/storytold/filmcraft", rev = "d643a886650bfbf16f24762274054575aa1e8f20" }
-filmcraft-hevc = { git = "https://github.com/storytold/filmcraft", rev = "d643a886650bfbf16f24762274054575aa1e8f20" }
 filmcraft-isobmff = { git = "https://github.com/storytold/filmcraft", rev = "d643a886650bfbf16f24762274054575aa1e8f20" }
 flate2 = "1"
 getrandom = "0.3"

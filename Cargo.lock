@@ -2689,16 +2689,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "filmcraft-hevc"
-version = "0.10.0"
-source = "git+https://github.com/storytold/filmcraft?rev=d643a886650bfbf16f24762274054575aa1e8f20#d643a886650bfbf16f24762274054575aa1e8f20"
-dependencies = [
- "filmcraft-bitstream",
- "rayon",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "filmcraft-isobmff"
 version = "0.10.0"
 source = "git+https://github.com/storytold/filmcraft?rev=d643a886650bfbf16f24762274054575aa1e8f20#d643a886650bfbf16f24762274054575aa1e8f20"
@@ -5438,9 +5428,9 @@ dependencies = [
 name = "lightcraft-video"
 version = "0.21.1"
 dependencies = [
+ "craft-video",
  "filmcraft-h264",
  "filmcraft-h264enc",
- "filmcraft-hevc",
  "filmcraft-isobmff",
  "lightcraft-color",
  "lightcraft-raster",

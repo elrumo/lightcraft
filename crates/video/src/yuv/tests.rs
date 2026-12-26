@@ -114,6 +114,22 @@ fn the_fast_conversion_is_the_old_one() {
     }
 }
 
+/// 4:2:2 has a chroma row for every row of luma: a 4:2:0 picture whose chroma rows are each written twice is the same picture.
+#[test]
+fn chroma_as_tall_as_the_luma_is_read_row_by_row() {
+    for (w, h, factor) in [(64, 48, 1), (67, 43, 1), (67, 43, 3), (128, 72, 4), (6, 1, 1)] {
+        let half = noise(w, h, 10, Color::UNSPECIFIED, 11);
+        let twice = |p: &Plane| match p {
+            Plane::U8(v) => Plane::U8(v.chunks(half.uv_stride).flat_map(|r| [r, r]).take(h).flatten().copied().collect()),
+            Plane::U16(v) => Plane::U16(v.chunks(half.uv_stride).flat_map(|r| [r, r]).take(h).flatten().copied().collect()),
+        };
+        let (u, v) = (twice(&half.u), twice(&half.v));
+        let small = to_working_by(&half, factor, 0, Shoulder::Short).unwrap();
+        let full = to_working_by(&Frame { chroma_height: h, u, v, ..half }, factor, 0, Shoulder::Short).unwrap();
+        assert_eq!(max_diff(&small, &full), 0.0, "{w}x{h} by {factor}");
+    }
+}
+
 #[test]
 fn the_curve_tables_follow_the_curves() {
     for shoulder in [Shoulder::Short, Shoulder::Long] {

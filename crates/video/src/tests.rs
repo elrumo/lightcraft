@@ -120,6 +120,30 @@ fn damaged_files_are_errors_not_panics() {
     assert!(!is_video(b"\xFF\xD8\xFF\xE0\0\x10JFIF\0\x01\x01"));
 }
 
+/// The same for the HEVC decoder: every byte of a 4:2:2 clip turned over in its turn, and the file cut at every 64th.
+#[cfg(all(feature = "hevc", feature = "encode"))]
+#[test]
+fn a_damaged_422_clip_is_an_error_not_a_panic() {
+    let data = crate::testdata::clip_422();
+    let read = |bytes: Vec<u8>| {
+        let clip = Clip::open(bytes)?;
+        clip.poster(64)?;
+        clip.frame_at(0.3, 64)
+    };
+    let bent = (0..data.len()).map(|i| {
+        let mut bad = data.clone();
+        bad[i] ^= 0xFF;
+        bad
+    });
+    let cut = (0..data.len()).step_by(64).map(|n| data[..n].to_vec());
+    for (n, bytes) in bent.chain(cut).enumerate() {
+        // (a panic in the decoder is caught and reported in these words: none is needed)
+        if let Err(Error::Malformed(why)) = read(bytes) {
+            assert!(!why.starts_with("the video decoder failed while"), "damage {n}: {why}");
+        }
+    }
+}
+
 #[test]
 fn only_movie_files_are_videos() {
     assert!(is_video(b"\0\0\0\x20ftypisom\0\0\x02\0"));
@@ -186,6 +210,43 @@ fn a_picture_with_short_planes_is_refused() {
     let mut h = frame(8, 8, 100, 128, Color::UNSPECIFIED);
     h.bit_depth = 31;
     assert!(to_working(&h, 64, 0, Shoulder::Short).is_err());
+}
+
+/// A camera's 4:2:2 10-bit HEVC gets its pictures from this crate's own decoder: right way up, in the right colours, each at its
+/// own time (a sync server has no other decoder to ask).
+#[cfg(all(feature = "hevc", feature = "encode"))]
+#[test]
+fn a_cameras_422_hevc_is_decoded() {
+    use crate::testdata::{H_422, W_422, clip_422};
+
+    let clip = Clip::open(clip_422()).unwrap();
+    let info = clip.info();
+    assert_eq!((info.codec, info.format.as_str(), info.bit_depth), ("hevc", "10-bit 4:2:2 HEVC", 10));
+    assert_eq!((info.width, info.height, info.unsupported.clone()), (W_422 as u32, H_422 as u32, None));
+
+    // red over blue, at `signal` of full signal: linear BT.709 there and nothing in the other channels
+    let check = |img: &lightcraft_raster::Rgb32f, signal: f32| {
+        assert_eq!((img.width, img.height), (W_422, H_422));
+        let to_709 = lightcraft_color::WORKING.to_space(&lightcraft_color::SRGB).to_f32();
+        let light = lightcraft_color::transfer::srgb_to_linear(signal);
+        for (row, want) in [(0, [light, 0.0, 0.0]), (20, [light, 0.0, 0.0]), (27, [0.0, 0.0, light]), (47, [0.0, 0.0, light])] {
+            for col in [0, 31, 63] {
+                let p = img.data[row * W_422 + col];
+                let got = to_709.map(|m| m[0] * p[0] + m[1] * p[1] + m[2] * p[2]);
+                assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.02), "row {row} column {col} at {signal}: {got:?}, not {want:?}");
+            }
+        }
+    };
+    check(&clip.poster(64).unwrap(), 0.4);
+    check(&clip.frame_at(0.3, 64).unwrap(), 0.85);
+    let mut times = Vec::new();
+    clip.for_each_frame(0.0, 1.0, 64, |t, img| {
+        check(&img, 0.4 + 0.15 * times.len() as f32);
+        times.push(t);
+        Ok(true)
+    })
+    .unwrap();
+    assert!(times.len() == 4 && times.iter().zip([0.0, 0.1, 0.2, 0.3]).all(|(a, b)| (a - b).abs() < 1e-6), "{times:?}");
 }
 
 #[cfg(feature = "encode")]
