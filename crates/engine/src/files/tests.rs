@@ -280,6 +280,9 @@ struct Fixture {
     orientation: Option<u16>,
     /// EXIF `ColorSpace` (0xA001): 1 = sRGB, 0xFFFF with an "R03" InteropIndex = Adobe RGB.
     color_space: Option<u16>,
+    /// The sensor strip described as a DNG's raw image of this size, so its header can be read (else it only says
+    /// 6000 × 4000 and that it is a CFA).
+    sensor: Option<(u32, u32)>,
 }
 
 /// A TIFF-family raw no header field points into: IFD0 is the JPEG-compressed preview strip (the
@@ -331,10 +334,92 @@ fn tiff_with_preview_strips(strip: &[u8], smaller: &[&[u8]], tail: usize, what: 
     let mut raw = IfdBuilder::new();
     raw.set(t::COMPRESSION, Value::Short(vec![1]));
     raw.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::CFA]));
-    raw.set(t::IMAGE_WIDTH, Value::Long(vec![6000]));
-    raw.set(t::IMAGE_LENGTH, Value::Long(vec![4000]));
-    raw.set_image(ImageData::Strips { rows_per_strip: 4000, strips: vec![vec![0x33u8; tail]] });
+    let (sensor_w, sensor_h) = what.sensor.unwrap_or((6000, 4000));
+    if what.sensor.is_some() {
+        preview.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![1]));
+        raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+        raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+        raw.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![1]));
+        raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+        raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
+    }
+    raw.set(t::IMAGE_WIDTH, Value::Long(vec![sensor_w]));
+    raw.set(t::IMAGE_LENGTH, Value::Long(vec![sensor_h]));
+    raw.set_image(ImageData::Strips { rows_per_strip: sensor_h, strips: vec![vec![0x33u8; tail]] });
     TiffWriter::default().write(&[preview, raw]).expect("the fixture writes")
+}
+
+/// `jpeg` with the size in its frame header overwritten: the damage `cargo xtask corrupt-sweep` does.
+fn jpeg_declaring(jpeg: &[u8], w: u16, h: u16) -> Vec<u8> {
+    let mut out = jpeg.to_vec();
+    let sof = out.windows(4).position(|b| b[0] == 0xFF && matches!(b[1], 0xC0..=0xC2) && b[2..] == [0, 17]).expect("a frame header");
+    out[sof + 5..sof + 7].copy_from_slice(&h.to_be_bytes());
+    out[sof + 7..sof + 9].copy_from_slice(&w.to_be_bytes());
+    out
+}
+
+/// A preview whose frame height is damaged (65535) is not decoded, on any of the ways a preview is read: every pixel it
+/// declared was, 1.8 GB for a thumbnail of a 24 MP raw (found by the corrupt-file sweep in a RAF and an RW2). The same
+/// file undamaged shows its preview.
+#[test]
+fn a_preview_with_a_damaged_size_is_not_decoded() {
+    let (w, h) = (1000u32, 128u32);
+    let mut seed = 1u32;
+    let mut noise = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 24) as u8
+    };
+    let rgb: Vec<u8> = (0..w * h * 3).map(|_| noise()).collect();
+    let jpeg = encode_jpeg(&EncodeImage::new(w, h, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap();
+    let damaged = jpeg_declaring(&jpeg, w as u16, u16::MAX);
+    // (without the check it does decode: the scan holds enough data for the decoder's own limit, and the size is under its cap)
+    assert!(damaged.len() as u64 > u64::from(w) * 65535 / 2048);
+    let dir = crate::tests_xmp::temp_dir("preview-damaged-size");
+    let dng = |jpeg: &[u8]| tiff_with_preview_strip(jpeg, 400_000, Fixture { dng: true, sensor: Some((6000, 4000)), ..Default::default() });
+    assert!(lightcraft_raw::probe_info(&dng(&damaged)).is_ok_and(|i| (i.width, i.height) == (6000, 4000)));
+    for (name, whole, broken) in [
+        // the raw's size is known (24 MP), and only the shape is (a RAF's header, no sensor data to read)
+        ("size.dng", dng(&jpeg), dng(&damaged)),
+        ("size.raf", raf_with_embedded_jpeg(&jpeg, 400_000), raf_with_embedded_jpeg(&damaged, 400_000)),
+    ] {
+        let path = dir.join(name).to_string_lossy().into_owned();
+        for (file, shown) in [(&whole, true), (&broken, false)] {
+            std::fs::write(&path, file).unwrap();
+            assert_eq!(embedded_preview_srgb(file, 256).is_some(), shown, "{name}, the whole file");
+            assert_eq!(load_embedded_preview(file, 256).is_some(), shown, "{name}, in floats");
+            assert_eq!(embedded_jpeg(&path, 256).is_some(), shown, "{name}, for a frontend's decoder");
+            assert_eq!(super::fs_preview_loader()(&path, 256).is_some(), shown, "{name}, from the file");
+            let (header, window, read) = preview_window(&path, 256).unwrap().expect("the header still locates it");
+            assert_eq!(quick_image_srgb(&header, &window, read.adobe_rgb, 256).is_some(), shown, "{name}, the quick path");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The sizes cameras and merges do write are not taken for damage: only the frame header is read here.
+#[test]
+fn a_big_preview_of_a_big_raw_is_not_damage() {
+    use super::preview::preview_fits_raw;
+    let rgb = [128u8; 16 * 16 * 3];
+    let jpeg = encode_jpeg(&EncodeImage::new(16, 16, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap();
+    let dng = |sensor| tiff_with_preview_strip(&jpeg, 400_000, Fixture { dng: true, sensor: Some(sensor), ..Default::default() });
+    let raf = raf_with_embedded_jpeg(&jpeg, 64);
+    let fits = |raw: &[u8], w, h| preview_fits_raw(raw, &jpeg_declaring(&jpeg, w, h));
+    for size in [(4800, 3200), (6000, 4000), (8192, 5464), (11808, 8754), (40000, 5000)] {
+        let info = lightcraft_raw::probe_info(&dng(size)).expect("the header says the raw's size");
+        assert_eq!((info.width, info.height), (size.0 as usize, size.1 as usize));
+    }
+    assert!(lightcraft_raw::probe_info(&raf).is_err(), "a header alone doesn't say the raw's size");
+
+    assert!(fits(&dng((4800, 3200)), 9504, 6336), "a 61 MP camera's small raw beside its full-size JPEG");
+    assert!(fits(&dng((11808, 8754)), 11648, 8736), "a 102 MP camera");
+    assert!(fits(&dng((40000, 5000)), 40000, 5000), "a merged panorama");
+    assert!(fits(&raf, 11648, 8736), "a 102 MP camera, read from its header alone");
+    assert!(fits(&raf, 11648, 4304), "and its 65:24 crop");
+
+    assert!(!fits(&dng((6000, 4000)), 11648, 8736), "four times its raw");
+    assert!(!fits(&dng((8192, 5464)), 8192, 65535), "a 45 MP camera's, damaged");
+    assert!(!fits(&raf, 11648, 65535), "a 102 MP camera's, damaged, read from its header alone");
 }
 
 /// A raw whose preview only its tags locate — a Canon CR3's JPEG track, a TIFF raw whose preview

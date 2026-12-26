@@ -2,6 +2,10 @@
 
 ## 2026-12-26
 
+### A raw with a damaged preview no longer uses gigabytes of memory
+- When the size stored in a raw's embedded camera preview was damaged, importing or showing the raw decoded a picture of that size:
+  about 2 GB of memory for a thumbnail. Such a preview is now skipped, and the photo is developed from the raw itself.
+
 ### Previews of 4:2:2 clips on a sync server
 - 10-bit 4:2:2 HEVC clips, which mirrorless cameras write in their log and HDR modes, are now read by LightCraft itself on every
   system. A sync server makes the previews of such clips in its library folders, so an album kept offline as smart previews no
