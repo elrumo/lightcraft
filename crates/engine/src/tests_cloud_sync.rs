@@ -3188,6 +3188,62 @@ fn hidden_photos_and_the_password_reach_the_other_devices_and_an_old_server_is_r
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A photo with an edit an older server can't keep waits here with a message, and goes whole once the server is updated.
+#[test]
+fn a_new_photo_an_older_server_cannot_keep_waits_for_its_update() {
+    let mut f = Fake::new();
+    let (mut a, root, _) = first_device("newer-add", &mut f);
+    f.format = Some(25);
+    write_png(&root.join("in/c.png"), 3);
+    a.execute("library.import", &json!({"paths": [root.join("in/c.png").to_string_lossy()]})).unwrap();
+    let id = a.catalog.photos().map(|p| p.id).max().unwrap();
+    a.selection = crate::Selection::single(id);
+    a.execute("develop.set", &json!({"control": "channelMixer.red.blue", "value": 50})).unwrap();
+    let st = sync(&mut a, &mut f);
+    assert_eq!(st["state"], "error", "{st}");
+    assert!(st["error"].as_str().unwrap_or_default().contains("Update LightCraft Server"), "{st}");
+    assert!(f.core.catalog().photo(id).is_none(), "nothing half sent");
+
+    f.format = None;
+    let st = sync(&mut a, &mut f);
+    assert_eq!(st["state"], "idle", "{st}");
+    let there = f.core.catalog().photo(id).unwrap();
+    assert_eq!(there.develop.channel_mixer, a.catalog.photo(id).unwrap().develop.channel_mixer);
+    assert!(!there.develop.channel_mixer.is_identity());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A device that read the library with an older build has lost the fields that build didn't know: updated, it reads the
+/// library again before it sends anything, so its next edit of the photo doesn't take them out for everyone.
+#[test]
+fn an_updated_device_reads_again_what_its_older_build_dropped() {
+    let mut f = Fake::new();
+    let (mut a, root, ids) = first_device("updated-build", &mut f);
+    a.selection = crate::Selection::single(ids[0]);
+    a.execute("develop.set", &json!({"control": "channelMixer.red.blue", "value": 50})).unwrap();
+    sync(&mut a, &mut f);
+    let mut b = open(&root.join("b"));
+    sign_in(&mut b);
+    sync(&mut b, &mut f);
+    // as the older build left it: without the mixer, and an edit made and not sent
+    let mut old = (*b.catalog.photo(ids[0]).unwrap().develop).clone();
+    old.channel_mixer = Default::default();
+    b.catalog.apply(Op::SetDevelop { id: ids[0], settings: std::sync::Arc::new(old), label: "Edit".into(), edited: None }).unwrap();
+    b.sync.as_mut().unwrap().config.read_as = 0;
+    b.selection = crate::Selection::single(ids[0]);
+    b.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+
+    let st = sync(&mut b, &mut f);
+    assert_eq!(st["state"], "idle", "{st}");
+    sync(&mut a, &mut f);
+    for (who, c) in [("a", &a.catalog), ("b", &b.catalog), ("the server", f.core.catalog())] {
+        let d = &c.photo(ids[0]).unwrap().develop;
+        assert_eq!((d.channel_mixer.red.blue, d.light.exposure), (50.0, 0.5), "{who}");
+    }
+    assert_eq!(b.sync.as_ref().unwrap().config.read_as, lightcraft_catalog::journal::SYNC_VERSION);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Marking a photo sensitive (or not) on one device marks it on the other, and a later mark replaces the earlier.
 #[test]
 fn sensitive_marks_reach_the_other_devices() {

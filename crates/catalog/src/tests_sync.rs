@@ -1353,15 +1353,64 @@ fn a_change_an_older_server_cannot_read_waits_for_its_update() {
         let inv = c.apply(op.clone()).unwrap();
         out.record(&op, &inv, &c);
     }
-    assert!(out.has_for(24) && out.has_for(28));
+    assert!(out.has_for(24, Some(&c)) && out.has_for(28, Some(&c)));
     let (ops, pushed) = out.take_push_for(10, &c, 24);
     assert_eq!(ops, vec![Op::SetRating { id, rating: 4 }]);
     out.acked(&pushed);
-    assert_eq!((out.len(), out.has_for(24), out.has_for(28)), (1, false, true));
+    assert_eq!((out.len(), out.has_for(24, Some(&c)), out.has_for(28, Some(&c))), (1, false, true));
     let (ops, pushed) = out.take_push_for(10, &c, 28);
     assert!(matches!(ops.as_slice(), [Op::SetDngOrigin { .. }]));
     out.acked(&pushed);
     assert!(out.is_empty());
+}
+
+/// A server of an older format drops a field it doesn't know without a word, or refuses the push for a value it doesn't
+/// know: a change with either waits, and the rest go.
+#[test]
+fn a_field_an_older_server_would_lose_waits_for_its_update() {
+    use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, LensSource, VignettePolynomial};
+    let mut c = Catalog::new();
+    let add = add_photo(&mut c);
+    c.apply(add).unwrap();
+    let (id, album) = (PhotoId(1), c.alloc_album_id());
+    let mut meta = c.photo(id).unwrap().meta.clone();
+    meta.edit_details(|d| d.film_camera = "Olympus OM-1".into());
+    let shading = EmbeddedVignette { k: VignettePolynomial::Attenuation { attenuation: [-0.3, 0.0, 0.0] }, center: Default::default(), radius: 1.0 };
+    let lens = |l: EmbeddedLens| Op::SetEmbeddedLens { id, lens: Some(Box::new(l)) };
+    let rank = crate::Analysis { rank: Some(1), ..Default::default() };
+    let missing = crate::Filter { missing: Some("title".into()), ..Default::default() };
+    let mut smart = Album::new(album, "No title");
+    smart.smart = Some(Box::new(missing));
+    let newer = [
+        develop(&c, id, |s| s.channel_mixer.red.blue = 50.0),
+        develop(&c, id, |s| s.film_negative.enabled = true),
+        develop(&c, id, |s| s.optics.ai_defringe = 20.0),
+        Op::SetMeta { id, meta: Box::new(meta) },
+        Op::SetAnalysis { id, analysis: Some(rank) },
+        lens(EmbeddedLens { vignette: Some(shading), ..Default::default() }),
+        lens(EmbeddedLens { source: LensSource::Chosen, ..Default::default() }),
+        Op::AddAlbum { album: smart },
+    ];
+    for op in newer {
+        let mut c = c.clone();
+        let mut out = Outbox::default();
+        for op in [op.clone(), Op::SetRating { id, rating: 4 }] {
+            let inv = c.apply(op.clone()).unwrap();
+            out.record(&op, &inv, &c);
+        }
+        let adds = matches!(op, Op::AddAlbum { .. });
+        // (what is queued after a new album may be about it, so that waits too)
+        let sent = if adds { vec![] } else { vec![Op::SetRating { id, rating: 4 }] };
+        assert_eq!((out.has_for(25, Some(&c)), out.held_up_at(25, &c)), (!adds, adds), "{op:?}");
+        assert_eq!(out.take_push_for(10, &c, 25).0, sent, "{op:?}");
+        assert_eq!(out.take_push_for(10, &c, 28).0.len(), 2, "{op:?}");
+    }
+    // what an older server keeps goes as before
+    let mut out = Outbox::default();
+    let op = develop(&c, id, |s| s.light.exposure = 1.0);
+    let inv = c.apply(op.clone()).unwrap();
+    out.record(&op, &inv, &c);
+    assert_eq!(out.take_push_for(10, &c, 25).0.len(), 1);
 }
 
 /// Which lens database last looked a photo up, and the profile its sidecar on this disk was read with, are this device's:

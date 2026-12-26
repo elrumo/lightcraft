@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use lightcraft_catalog::join::{self, Counts};
+use lightcraft_catalog::journal::SYNC_VERSION;
 use lightcraft_catalog::sync::{Outbox, PATH_PREFIX, Pushed, Subject, carry_local, original_path, proto};
 use lightcraft_catalog::{AlbumId, Catalog, Op, Photo, PhotoId, Source, Store};
 use serde::{Deserialize, Serialize};
@@ -138,6 +139,9 @@ const MINI_BYTES_GUESS: u64 = 60_000;
 /// JavaScript (`space << 32 | n` < 2^53).
 pub const MAX_SPACE: u32 = (1 << 21) - 1;
 
+/// [`SyncConfig::read_as`] of a build from before it was noted: the last sync format of those.
+const READ_AS_BEFORE_NOTED: u32 = 25;
+
 /// This library's sync settings (`sync.json`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -162,6 +166,10 @@ pub struct SyncConfig {
     /// `cursor` was in it. A log found shorter at the next open lost changes the cursor counts as here, and the
     /// server's library is read again (`Session::sync_opened`). 0: not known (an older build wrote the file).
     pub logged: u64,
+    /// The sync format of the build that has read this library from the server ([`SYNC_VERSION`]). A build that didn't
+    /// know a field dropped it, so after an update of the app the library is read again if the server's format is newer
+    /// than this. 0: a build from before this was noted (format 25 or older).
+    pub read_as: u32,
     /// Kept on this device even offline: smart previews (and originals with
     /// [`SyncConfig::store_originals`]).
     pub offline_albums: Vec<AlbumId>,
@@ -699,6 +707,9 @@ pub(crate) fn check_server_keeps_hidden(s: &Session) -> crate::Result<()> {
 /// Why hiding an album, or leaving one out of All Photos, waits for the sync server.
 const SERVER_TOO_OLD_FOR_ALBUM_VEILS: &str = "Update LightCraft Server before hiding albums or leaving them out of All Photos: this server can't keep the setting, so their photos would show on your other devices";
 
+/// Why a new photo or album waits for the sync server, and every change after it.
+const SERVER_TOO_OLD_FOR_AN_ADD: &str = "Update LightCraft Server: a photo or album added on this device has edits or details this server can't keep, so it waits here, and so do the changes made after it";
+
 /// Refuse to hide an album or leave one out of All Photos while signed in to a server that can't keep that (an
 /// older catalog format).
 pub(crate) fn check_server_keeps_album_veils(s: &Session) -> crate::Result<()> {
@@ -716,12 +727,12 @@ impl SyncState {
 
     /// The catalog format the server keeps (this build's own until it has answered a pull).
     fn keeps_format(&self) -> u32 {
-        self.server_format.unwrap_or(lightcraft_catalog::journal::SYNC_VERSION)
+        self.server_format.unwrap_or(SYNC_VERSION)
     }
 
-    /// A change waits that the server can read: those a newer format brought stay queued until the server is updated.
-    fn has_changes_to_send(&self) -> bool {
-        self.outbox.has_for(self.keeps_format())
+    /// A change waits that the server can keep: those a newer format brought stay queued until the server is updated.
+    fn has_changes_to_send(&self, catalog: Option<&Catalog>) -> bool {
+        self.outbox.has_for(self.keeps_format(), catalog)
     }
 
     /// The server answered a pull and keeps a catalog format older than the Hidden album's.
@@ -1180,7 +1191,8 @@ impl SyncState {
             "paused"
         } else if self.error.is_some() {
             "error"
-        } else if self.control.is_some() || self.reading().is_some() || self.has_changes_to_send() || transfers != (0, 0) || self.login.is_some() {
+        } else if self.control.is_some() || self.reading().is_some() || self.has_changes_to_send(None) || transfers != (0, 0) || self.login.is_some()
+        {
             "syncing"
         } else {
             "idle"
@@ -1953,12 +1965,15 @@ impl Session {
                 } else if !st.outbox.is_empty() && st.server_too_old_for_album_veils() && st.outbox.carries_album_veils() {
                     // (an older server can't read the op, or drops the album's setting)
                     st.fail(SERVER_TOO_OLD_FOR_ALBUM_VEILS.into());
-                } else if st.has_changes_to_send() {
+                } else if st.has_changes_to_send(Some(&self.catalog)) {
                     let (ops, pushed) = st.outbox.take_push_for(PUSH_LIMIT, &self.catalog, st.keeps_format());
-                    let body = serde_json::to_string(&proto::Push { base: st.config.cursor, ops }).unwrap_or_default();
+                    let body = serde_json::to_string(&proto::Push { base: st.config.cursor, ops, format: SYNC_VERSION }).unwrap_or_default();
                     let t = st.http("POST", "/api/ops", Body::Json(body), None);
                     st.control = Some((t.id(), Control::Push(pushed)));
                     tasks.push(t);
+                } else if st.outbox.held_up_at(st.keeps_format(), &self.catalog) {
+                    // (sent as it is, the server would drop part of it, or refuse it and everything sent with it)
+                    st.fail(SERVER_TOO_OLD_FOR_AN_ADD.into());
                 } else if !st.config.library.is_empty() && st.presets_remote > st.config.presets_version {
                     let t = st.http("GET", "/api/presets", Body::Empty, None);
                     st.control = Some((t.id(), Control::GetPresets));
@@ -2614,6 +2629,11 @@ impl Session {
                     Ok(ops) => {
                         let (more, any) = (ops.ops.len() >= PULL_LIMIT, !ops.ops.is_empty());
                         st.server_format = Some(ops.format);
+                        if st.config.read_as < SYNC_VERSION && ops.format > st.config.read_as.max(READ_AS_BEFORE_NOTED) {
+                            st.needs_snapshot = true;
+                        } else {
+                            st.config.read_as = SYNC_VERSION;
+                        }
                         st.server_hash = Some(ops.hash);
                         st.watch.wait = ops.wait;
                         st.presets_remote = ops.presets;
@@ -2834,6 +2854,7 @@ impl Session {
             self.replace_catalog(c);
         }
         st.config.cursor = f.seq;
+        st.config.read_as = SYNC_VERSION;
         st.needs_snapshot = false;
         st.planned = None;
         st.succeeded();
@@ -2899,6 +2920,7 @@ impl Session {
     /// pending changes are kept on top.
     fn adopt_snapshot(&mut self, st: &mut SyncState, snap: proto::Snapshot) -> std::result::Result<(), String> {
         st.needs_snapshot = false;
+        st.config.read_as = SYNC_VERSION;
         // (joining, every photo here is queued or chosen about anyway)
         let requeue = std::mem::take(&mut st.config.requeue);
         // joining: this library's ids name other photos than the server's

@@ -673,12 +673,21 @@ fn hold(st: &State, l: &Mutex<UserLib>, since: u64, wait: Duration) {
     bell.wait(seen, Instant::now() + wait);
 }
 
+/// Why a push of an older build is not taken (the device shows it).
+const OLD_APP: &str =
+    "update the app on this device: its changes would remove edits a newer version made. They wait here and are sent after the update";
+
 fn push(st: &State, req: &mut Request, l: &Mutex<UserLib>, who: &Session) -> Resp {
     let p: proto::Push = match read_json(req) {
         Ok(p) => p,
         Err(r) => return r,
     };
     let mut l = l.lock().unwrap_or_else(PoisonError::into_inner);
+    // (one that is behind pulls first: what it sends then is made on what the server has)
+    if p.base == l.core.head() && l.core.loses_newer(p.format, &p.ops) {
+        log::info!("{} device {}: an older app would undo what a newer one set", who.user, who.device);
+        return error(426, OLD_APP);
+    }
     match l.core.push(p.base, &p.ops) {
         Ok(head) => {
             l.bell.ring();

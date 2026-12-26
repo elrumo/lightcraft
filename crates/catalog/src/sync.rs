@@ -25,6 +25,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::Value;
 
+use lightcraft_develop::{DevelopSettings, EmbeddedLens, LensSource, VignettePolynomial};
+
 use crate::journal::Journal;
 use crate::store::Store;
 use crate::{Catalog, CatalogError, Op, Photo, PhotoId, Result, Source};
@@ -349,12 +351,71 @@ impl Slot {
         }
     }
 
-    /// Whether a server that keeps catalog format `format` can read the change: it refuses a whole push for one op it
-    /// doesn't know, and these came with format 28.
-    fn readable_at(&self, format: u32) -> bool {
-        let new = |op: &Op| matches!(op, Op::SetSourceWb { .. } | Op::SetDngOrigin { .. } | Op::SetAlbumPhotoOrder { .. });
-        format >= 28 || !matches!(self, Slot::Change(e) if new(&e.latest))
+    /// Whether a server that keeps catalog format `format` can read the change and keep all of it ([`needs_v28`]).
+    fn readable_at(&self, format: u32, catalog: Option<&Catalog>) -> bool {
+        format >= 28
+            || !match self {
+                Slot::Added(a) => catalog.and_then(|c| c.photo(a.id)).is_some_and(|p| photo_needs_v28(p)),
+                Slot::Change(e) => needs_v28(&e.latest),
+            }
     }
+
+    /// Whether changes queued after this one can be about what it adds, which the server refuses while it hasn't it.
+    fn adds(&self) -> bool {
+        matches!(self, Slot::Added(_)) || matches!(self, Slot::Change(e) if matches!(e.latest, Op::AddPhoto { .. } | Op::AddAlbum { .. }))
+    }
+}
+
+/// Whether a server of a catalog format before 28 can't keep `op` as it is: it refuses a whole push for one op or value
+/// it doesn't know, and drops a field it doesn't know without a word, after which the change counts as sent here. Not
+/// counted: `Photo.proraw_local_tone`, which only says what Reset gives, and every ProRAW photo would wait for it; and
+/// rules in a smart album's rule set, which are kept as they were written.
+fn needs_v28(op: &Op) -> bool {
+    match op {
+        Op::SetSourceWb { .. } | Op::SetDngOrigin { .. } | Op::SetAlbumPhotoOrder { .. } => true,
+        Op::AddPhoto { photo } => photo_needs_v28(photo),
+        Op::SetDevelop { settings, .. } => settings_need_v28(settings),
+        Op::SetVersions { versions, .. } => versions.iter().any(|v| settings_need_v28(&v.settings)),
+        Op::SetMeta { meta, .. } => meta_needs_v28(meta),
+        Op::SetAnalysis { analysis, .. } => analysis.as_ref().is_some_and(|a| a.rank.is_some()),
+        Op::SetEmbeddedLens { lens, .. } => lens.as_deref().is_some_and(lens_needs_v28),
+        Op::AddAlbum { album } => !album.photo_order.is_empty() || album.smart.as_deref().is_some_and(filter_needs_v28),
+        Op::SetAlbumRules { rules, .. } => filter_needs_v28(rules),
+        _ => false,
+    }
+}
+
+fn photo_needs_v28(p: &Photo) -> bool {
+    p.source_relative_wb.is_some()
+        || p.dng_origin.is_some()
+        || meta_needs_v28(&p.meta)
+        || p.analysis.as_ref().is_some_and(|a| a.rank.is_some())
+        || p.embedded_lens.as_deref().is_some_and(lens_needs_v28)
+        // (its history stays here, [`portable`])
+        || std::iter::once(&p.develop).chain(p.versions.iter().map(|v| &v.settings)).chain(p.import_look.iter()).any(|s| settings_need_v28(s))
+}
+
+fn settings_need_v28(s: &DevelopSettings) -> bool {
+    let new = |s: &DevelopSettings| {
+        !s.film_negative.is_default()
+            || !s.channel_mixer.is_identity()
+            || s.enhance.denoise_model.is_some()
+            || s.optics.ai_defringe != 0.0
+            || s.optics.ai_defringe_on.is_some()
+    };
+    new(s) || s.exposure_layers.iter().filter_map(|l| l.edits.as_deref()).any(new)
+}
+
+fn meta_needs_v28(m: &crate::Meta) -> bool {
+    !(m.film_camera().is_empty() && m.film_lens().is_empty())
+}
+
+fn lens_needs_v28(l: &EmbeddedLens) -> bool {
+    l.source == LensSource::Chosen || l.vignette.is_some_and(|v| matches!(v.k, VignettePolynomial::Attenuation { .. }))
+}
+
+fn filter_needs_v28(f: &crate::Filter) -> bool {
+    f.unlabeled || f.virtual_copy.is_some() || f.missing.is_some() || f.film_camera.is_some() || f.film_lens.is_some()
 }
 
 impl Serialize for Slot {
@@ -959,9 +1020,16 @@ impl Outbox {
         Some(merged)
     }
 
-    /// Whether a change waits that a server of catalog format `format` can read ([`Outbox::take_push_for`]).
-    pub fn has_for(&self, format: u32) -> bool {
-        if format >= 28 { !self.is_empty() } else { self.iter().any(|s| s.readable_at(format)) }
+    /// Whether a change waits that [`Outbox::take_push_for`] would send to a server of catalog format `format`
+    /// (without the catalog, a photo waiting to be added counts as one it can keep).
+    pub fn has_for(&self, format: u32, catalog: Option<&Catalog>) -> bool {
+        self.iter().find(|s| s.adds() || s.readable_at(format, catalog)).is_some_and(|s| s.readable_at(format, catalog))
+    }
+
+    /// Whether a photo or an album waits that a server of catalog format `format` can't keep, and with it every change
+    /// queued after it ([`Outbox::take_push_for`]).
+    pub fn held_up_at(&self, format: u32, catalog: &Catalog) -> bool {
+        format < 28 && self.iter().any(|s| s.adds() && !s.readable_at(format, Some(catalog)))
     }
 
     /// The ops to push, in order, and what they were (for [`Outbox::acked`]). A photo waiting to
@@ -970,14 +1038,20 @@ impl Outbox {
         self.take_push_for(limit, catalog, crate::journal::SYNC_VERSION)
     }
 
-    /// [`Outbox::take_push`] for a server that keeps catalog format `format`: a change it can't read waits here until
-    /// the server is updated, and the others go.
+    /// [`Outbox::take_push`] for a server that keeps catalog format `format`: a change it can't keep waits here until
+    /// the server is updated, and the others go; after a photo or an album it can't keep, none does (they may be about it).
     pub fn take_push_for(&mut self, limit: usize, catalog: &Catalog, format: u32) -> (Vec<Op>, Pushed) {
         let (mut ops, mut pushed, mut gone) = (Vec::new(), Vec::new(), Vec::new());
         for (i, cell) in self.slots.iter_mut().enumerate() {
-            let Some(s) = cell.as_mut().filter(|s| s.readable_at(format)) else { continue };
+            let Some(s) = cell.as_mut() else { continue };
             if ops.len() >= limit {
                 break;
+            }
+            if !s.readable_at(format, Some(catalog)) {
+                if s.adds() {
+                    break;
+                }
+                continue;
             }
             match s {
                 Slot::Added(a) => match catalog.photo(a.id) {
@@ -1235,6 +1309,23 @@ impl ServerCore {
     pub fn alloc_photo_id(&mut self, space: u32) -> PhotoId {
         self.catalog.set_id_space(space);
         self.catalog.alloc_photo_id()
+    }
+
+    /// Whether `ops`, from a device whose build knows catalog format `format`, would take out what only a newer build
+    /// knows ([`needs_v28`]): such a device drops the fields it doesn't know when it reads a value, so its own change of
+    /// that value comes without them.
+    pub fn loses_newer(&self, format: u32, ops: &[Op]) -> bool {
+        let photo = |id: &PhotoId, has: fn(&Photo) -> bool| self.catalog.photo(*id).is_some_and(|p| has(p));
+        format < 28
+            && ops.iter().any(|op| match op {
+                Op::SetDevelop { id, .. } => photo(id, |p| settings_need_v28(&p.develop)),
+                Op::SetVersions { id, .. } => photo(id, |p| p.versions.iter().any(|v| settings_need_v28(&v.settings))),
+                Op::SetMeta { id, .. } => photo(id, |p| meta_needs_v28(&p.meta)),
+                Op::SetAnalysis { id, .. } => photo(id, |p| p.analysis.as_ref().is_some_and(|a| a.rank.is_some())),
+                Op::SetEmbeddedLens { id, .. } => photo(id, |p| p.embedded_lens.as_deref().is_some_and(lens_needs_v28)),
+                Op::SetAlbumRules { id, .. } => self.catalog.album(*id).and_then(|a| a.smart.as_deref()).is_some_and(filter_needs_v28),
+                _ => false,
+            })
     }
 
     /// Append a device's ops, made on top of op `base`: all of them or none.
@@ -1540,11 +1631,15 @@ pub mod proto {
     pub const HASH_XXH3: u32 = 2;
 
     /// `POST /api/ops`: ops made on top of op `base`. `200` [`Head`]; `409` [`Head`] (behind:
-    /// pull first); `422` [`Refused`] (nothing was applied).
+    /// pull first); `422` [`Refused`] (nothing was applied); `426`: the device's build is older than what the ops would
+    /// change ([`super::ServerCore::loses_newer`]; nothing was applied, and the device keeps them until it is updated).
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub struct Push {
         pub base: u64,
         pub ops: Vec<Op>,
+        /// The catalog format the device's build knows ([`crate::journal::SYNC_VERSION`]; 0: a build from before the field).
+        #[serde(default)]
+        pub format: u32,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

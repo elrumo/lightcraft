@@ -133,7 +133,8 @@
 //!   build would misread or silently drop. New fields must deserialize from older data
 //!   (`#[serde(default)]`), so newer builds keep reading every older format.
 //! - **Raise [`SYNC_VERSION`] with it** when the change is an op or a field (what devices and the server send each
-//!   other), not when it is only how a file is written (v13).
+//!   other), not when it is only how a file is written (v13). Then name it in `sync.rs` as `needs_v28` names v28's:
+//!   that list holds a new field back from an older server, and an older device's edit from taking it out.
 //! - **Opening an older format upgrades it**: right after loading, [`Journal::open`] writes a
 //!   snapshot in this build's format (also for a new library), before anything is appended — so a
 //!   library is never a mix, and older builds refuse it from then on instead of reading part of it.
@@ -208,6 +209,8 @@ const ALBUM_ORDER_FORMAT_VERSION: u32 = 28;
 const DNG_ORIGIN_FORMAT_VERSION: u32 = 28;
 /// Upstream's own numbers for the formats that record the denoiser chosen per photo, below this fork's 28: from
 /// [`UPSTREAM_DENOISER_FORMAT`] on, and those above [`FORK_LAST_FORMAT`] (this fork's last before 28) are upstream's alone.
+/// (If main writes a format 29 before this merge is in it, this becomes 30, and a 29 is this fork's: `records_denoisers`
+/// must then ask the content of a 29 as well.)
 const UPSTREAM_DENOISER_FORMAT: u32 = 15;
 const FORK_LAST_FORMAT: u32 = 26;
 /// The catalog format this build writes (and the newest it reads). See the module docs →

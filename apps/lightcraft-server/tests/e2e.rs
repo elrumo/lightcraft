@@ -323,6 +323,35 @@ fn two_libraries_sync_through_the_server() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A device whose build is older than an edit drops the fields it doesn't know when it reads the photo, so its own edit of
+/// it would take them out for everyone: that push is refused whole and kept there, and what loses nothing is taken.
+#[test]
+fn an_older_app_cannot_undo_what_a_newer_one_set() {
+    use lightcraft_engine::catalog::{Catalog, Op, Photo};
+    let root = temp("old-app");
+    let server = start(&root);
+    let url = format!("http://{}", server.addr());
+    let token = sign_in_raw(&url);
+    let mut c = Catalog::new();
+    c.set_id_space(1);
+    let mut photo = Photo::new(c.alloc_photo_id(), Source::Demo { scene: 1 }, "p.jpg", "JPEG", 60, 40, "2026-01-01T00:00:00");
+    let (id, plain) = (photo.id, photo.develop.clone());
+    let mut mixed = (*plain).clone();
+    mixed.channel_mixer.red.blue = 50.0;
+    photo.develop = std::sync::Arc::new(mixed);
+    let push = |body: Value| call("POST", &format!("{url}/api/ops"), &token, Some(body.to_string().as_bytes()), &[]);
+    let new = lightcraft_engine::catalog::journal::SYNC_VERSION;
+    assert_eq!(push(json!({"base": 0, "format": new, "ops": [Op::AddPhoto { photo: Box::new(photo) }]})).0, 200);
+
+    let edit = Op::SetDevelop { id, settings: plain, label: "Edit".into(), edited: None };
+    let (s, body, _) = push(json!({"base": 1, "ops": [edit.clone()]}));
+    assert_eq!(s, 426);
+    assert!(json_of(&body)["error"].as_str().unwrap().starts_with("update the app"), "{}", json_of(&body));
+    assert_eq!(push(json!({"base": 1, "ops": [Op::SetRating { id, rating: 4 }]})).0, 200, "a rating loses nothing");
+    assert_eq!(push(json!({"base": 2, "format": new, "ops": [edit]})).0, 200, "a current app may clear the mixer");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The library and pulled changes come gzipped to a device that takes gzip (a tenth of the
 /// bytes); a device that doesn't gets them as they are.
 #[test]
