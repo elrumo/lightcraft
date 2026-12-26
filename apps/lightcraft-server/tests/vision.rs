@@ -1727,7 +1727,8 @@ fn rebuild_all_covers_uploaded_photos_and_goes_on_after_a_restart() {
     for _ in 0..600 {
         s.vision_poll();
         sync(&mut s);
-        if keys_of(&claim(&ann, json!({"previews": "previews"}), 10).1).is_empty() && !kept.exists() {
+        // (no claim here: it would take the photos from the device)
+        if !kept.exists() {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1736,6 +1737,7 @@ fn rebuild_all_covers_uploaded_photos_and_goes_on_after_a_restart() {
     assert_eq!(minis.len(), 5);
     assert!(minis.iter().all(|p| std::fs::metadata(p).unwrap().modified().unwrap() > before), "all new");
     assert!(!kept.exists(), "the rebuild is over");
+    assert!(keys_of(&claim(&ann, json!({"previews": "previews"}), 10).1).is_empty(), "none is left");
     drop(s);
     drop(server);
     let _ = (nas, std::fs::remove_dir_all(&root));
