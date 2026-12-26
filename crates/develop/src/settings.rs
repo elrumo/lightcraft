@@ -2893,6 +2893,9 @@ impl DevelopSettings {
             if let Some(p) = &d.fill {
                 f(&p.data, p.grid);
             }
+            if let Some(p) = &d.detail {
+                f(&p.data, p.grid);
+            }
         }
     }
 
@@ -2904,6 +2907,9 @@ impl DevelopSettings {
                 f(&mut m.data, &mut m.grid);
             }
             if let Some(p) = &mut d.fill {
+                f(&mut p.data, &mut p.grid);
+            }
+            if let Some(p) = &mut d.detail {
                 f(&mut p.data, &mut p.grid);
             }
         }

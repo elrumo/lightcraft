@@ -359,3 +359,76 @@ fn areas_turn_with_the_photo_and_stay_with_it() {
     let other = s.develop_of(ids[1]).unwrap();
     assert_eq!((other.light.exposure, other.deblur.len()), (0.7, 0));
 }
+
+/// The whole photo, restored on a worker as [`add`] does an area.
+fn add_whole(s: &mut Session, network: Network) {
+    let id = s.active().unwrap();
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.deblur.push(Deblur { whole: true, ..Default::default() });
+    let job = s.deblur_job_with(id, &d, d.deblur.len() - 1, DeblurKind::Shake, network).unwrap();
+    s.add_deblur(id, d, job).unwrap();
+}
+
+/// A network that makes a checkerboard of the photo's detail: every second pixel brighter, the others darker.
+fn checked() -> Network {
+    Arc::new(|t, _| Ok(Some(t.iter().enumerate().map(|(i, v)| if (i % 512 / 4 + i / 512 / 4) % 2 == 0 { v * 1.1 } else { v * 0.9 }).collect())))
+}
+
+#[test]
+fn the_whole_photo_is_one_undo_step_whatever_its_size_and_every_render_shows_it() {
+    // (wider than an area may be)
+    let (mut s, dir) = session("whole", 1500, 700);
+    let id = s.active().unwrap();
+    let picture = |s: &mut Session, edge: usize| {
+        let d = (*s.develop_of(id).unwrap()).clone();
+        s.preview_job(id, edge, edge, false, &d).unwrap().run().rendered.unwrap().image
+    };
+    let apart = |a: &lightcraft_raster::Rgba8, b: &lightcraft_raster::Rgba8| {
+        a.data.iter().zip(&b.data).map(|(a, b)| f64::from(a[1].abs_diff(b[1]))).sum::<f64>() / a.data.len() as f64
+    };
+    let (plain, plain_small) = (picture(&mut s, 1500), picture(&mut s, 750));
+    let steps = s.undo.len();
+    let held = Arc::new(Held::default());
+    add_whole(&mut s, held.network());
+    assert_eq!((rows(&s), s.active_deblur, areas(&s)[0].is_made()), (1, Some(0), false));
+    assert_eq!(picture(&mut s, 750).data, plain_small.data, "nothing is drawn before it is done");
+    let e = s.execute("deblur.add", &json!({"whole": true})).unwrap_err().to_string();
+    assert!(e.contains("the whole photo has Deblur already"), "{e}");
+    cancel_newest(&mut s);
+    assert!(s.poll_deblur().is_empty() && areas(&s).is_empty() && s.undo.len() == steps, "a cancel takes it back");
+
+    add_whole(&mut s, checked());
+    assert!(poll_all(&mut s).is_empty());
+    assert_eq!((s.undo.len(), areas(&s)[0].kind, areas(&s)[0].is_made()), (steps + 1, DeblurKind::Shake, true));
+    let full = picture(&mut s, 1500);
+    assert!(apart(&full, &plain) > 4.0 && apart(&picture(&mut s, 750), &plain_small) > 1.0, "{}", apart(&full, &plain));
+
+    // its opacity is a slider, and Remove reads the photo as it is shown while a new run reads it as it was
+    s.execute("deblur.update", &json!({"opacity": 50})).unwrap();
+    let half = apart(&picture(&mut s, 1500), &plain) / apart(&full, &plain);
+    assert!((0.3..0.7).contains(&half), "{half}");
+    let d = (*s.develop_of(id).unwrap()).clone();
+    let shown = s.plain_source_now(id, &d, crate::media::SourceLevel::Full).unwrap().0;
+    let original = s.plain_original_now(id, &d).unwrap().0;
+    assert!(shown.view().get(8, 8) != original.view().get(8, 8));
+    let first = areas(&s)[0].detail.clone();
+    again(&mut s, 0, DeblurKind::Shake, checked());
+    assert!(poll_all(&mut s).is_empty());
+    assert_eq!(areas(&s)[0].detail, first, "the same from the same original");
+    assert_eq!(areas(&s)[0].opacity, 50.0);
+
+    // turned, it lies on the photo as before
+    s.execute("deblur.update", &json!({"opacity": 100})).unwrap();
+    s.execute("photo.rotateRight", &json!({})).unwrap();
+    let turned = picture(&mut s, 1500);
+    assert_eq!((turned.width, turned.height, &areas(&s)[0].detail), (700, 1500, &first));
+    let same = (0..1500).step_by(7).all(|x| {
+        let (a, b) = (full.data[300 * 1500 + x], turned.data[x * 700 + 399]);
+        a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1)
+    });
+    assert!(same, "each pixel where the turn puts it");
+    s.execute("deblur.delete", &json!({})).unwrap();
+    s.execute("photo.rotateLeft", &json!({})).unwrap();
+    assert_eq!(picture(&mut s, 1500).data, plain.data);
+    let _ = std::fs::remove_dir_all(dir);
+}

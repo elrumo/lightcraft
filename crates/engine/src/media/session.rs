@@ -1084,8 +1084,8 @@ impl crate::Session {
     }
 
     /// What a generative model is given of photo `id` for settings `s` (AI Remove, Generative Expand): the photo in its
-    /// plain light, the decode with the Denoise `s` asks for (its pixels are the photo the user sees, and can't be put on
-    /// pixels the photo never had) but without the Camera Matching look, which a render puts on the stored fill as on
+    /// plain light, the decode with the Denoise and the whole-photo Deblur `s` asks for (its pixels are the photo the user
+    /// sees, and can't be put on pixels the photo never had) but without the Camera Matching look, which a render puts on the stored fill as on
     /// the photo ([`lightcraft_develop::SpotFill::plain`]); and the facts to render it against, as a render has them.
     /// A full-size original comes in half floats (the tools read only the part around their stroke or canvas from it).
     pub fn plain_source_now(
@@ -1099,19 +1099,19 @@ impl crate::Session {
         if let Some(info) = &r.info {
             self.learn_as_shot_wb(id, info);
         }
-        let input = (r.image_for(s.denoise_amount()), r.info_or(source_info(&p)));
+        let input = (r.deblurred(r.image_for(s.denoise_amount()), s), r.info_or(source_info(&p)));
         self.media.insert_source(id, level, r);
         Ok(input)
     }
 
-    /// [`Session::plain_source_now`] of the original itself at its own size (Deblur): `None` where it can't be read, also when
-    /// a smart preview would stand in for it.
+    /// [`Session::plain_source_now`] of the original itself at its own size (Deblur), as it was before any Deblur: `None`
+    /// where it can't be read, also when a smart preview would stand in for it.
     pub(crate) fn plain_original_now(&mut self, id: PhotoId, s: &DevelopSettings) -> Option<(lightcraft_raster::SourcePixels, SourceInfo)> {
         let p = self.catalog.photo(id)?.clone();
         let r = self.media.source_ref(&p, SourceLevel::Full).load_source().ok().filter(|r| !r.from_proxy && !r.reduced)?;
         // (kept, so the call finds it decoded)
         self.media.insert_source(id, SourceLevel::Full, r);
-        self.plain_source_now(id, s, SourceLevel::Full).ok()
+        self.plain_source_now(id, &DevelopSettings { deblur: Vec::new(), ..s.clone() }, SourceLevel::Full).ok()
     }
 
     /// Whether photo `id`'s original can be read whole on this device, for a tool that would read it for a few of its

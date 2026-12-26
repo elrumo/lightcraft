@@ -225,6 +225,13 @@ pub fn decode_jpeg_srgb8_fit(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Opt
         .unwrap_or_else(|_| Err(Error::Malformed(Format::Jpeg, "decoder panicked".into())))
 }
 
+/// The samples of a grey 8-bit JPEG of `width × height` pixels as they are stored, for data kept in one (no colour
+/// management). A file of another size or kind is an error before any pixel is decoded.
+pub fn decode_jpeg_grey(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let read = || jpeg::decode_grey(bytes, width, height);
+    std::panic::catch_unwind(read).unwrap_or_else(|_| Err(Error::Malformed(Format::Jpeg, "decoder panicked".into())))
+}
+
 /// What a file's headers say about its image: enough to catalogue it without decoding pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -433,6 +440,30 @@ mod checked_arithmetic_tests {
         assert_eq!(checked_sample_buf_len(1, 1, 1), Some(1));
         // 300 Mpx RGBA is within the default pixel limit, so it must not be refused by sample count.
         assert_eq!(checked_sample_buf_len(20_000, 15_000, 4), Some(1_200_000_000));
+    }
+}
+
+#[cfg(test)]
+mod grey_tests {
+    use super::*;
+
+    fn jpeg(w: u32, h: u32, channels: u8) -> Vec<u8> {
+        let codes: Vec<u8> = (0..w * h).flat_map(|i| std::iter::repeat_n(((i % w) * 3 + (i / w) * 2) as u8, usize::from(channels))).collect();
+        let image = EncodeImage::new(w, h, channels, Samples::U8(&codes));
+        encode_jpeg(&image, 95, ChromaSubsampling::S444, &EncodeMeta::default()).unwrap()
+    }
+
+    /// A grey JPEG's samples come out as they are stored, only at the size it is said to have, and nothing else is read.
+    #[test]
+    fn a_grey_jpegs_samples_come_out_as_stored() {
+        let (w, h) = (45, 30);
+        let grey = jpeg(w, h, 1);
+        let out = decode_jpeg_grey(&grey, w, h).unwrap();
+        assert_eq!(out.len(), 45 * 30);
+        assert!(out.iter().enumerate().all(|(i, v)| v.abs_diff(((i as u32 % w) * 3 + (i as u32 / w) * 2) as u8) <= 3));
+        assert!(decode_jpeg_grey(&grey, h, w).is_err() && decode_jpeg_grey(&grey, w, h + 1).is_err());
+        assert!(decode_jpeg_grey(&jpeg(w, h, 3), w, h).is_err(), "a colour one");
+        assert!(decode_jpeg_grey(&[], w, h).is_err() && decode_jpeg_grey(&grey[..grey.len() / 3], w, h).is_err());
     }
 }
 

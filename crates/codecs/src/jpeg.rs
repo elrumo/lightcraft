@@ -162,6 +162,20 @@ pub(crate) fn mpf_images(m: &Markers) -> Vec<craft_metadata::mpf::MpfImage> {
     m.mpf.as_ref().map_or_else(Vec::new, |(base, data)| craft_metadata::mpf::images_from_index(data, *base))
 }
 
+/// [`crate::decode_jpeg_grey`] without its panic guard.
+pub(crate) fn decode_grey(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let m = parse_markers(bytes).ok_or_else(|| Error::Malformed(F, "missing SOI".into()))?;
+    if (m.width as u64, m.height as u64, m.components, m.precision) != (u64::from(width), u64::from(height), 1, 8) {
+        return Err(Error::Malformed(F, "not the grey picture that was expected".into()));
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    let raw = decode_via_craft_codecs(bytes, &DecodeOptions { max_pixels: pixels, ..Default::default() })?;
+    match (raw.model, raw.buf) {
+        (Model::Gray, Buf::U8(v)) if v.len() as u64 == pixels => Ok(v),
+        _ => Err(Error::Malformed(F, "unexpected sample format".into())),
+    }
+}
+
 /// Decode to the file's 8-bit samples as stored (no colour management): 1 channel for greyscale
 /// files, else 3 (RGB). For data images such as gain maps, whose values are codes, not colours.
 pub(crate) fn decode_codes8(bytes: &[u8]) -> Result<(usize, usize, usize, Vec<u8>)> {

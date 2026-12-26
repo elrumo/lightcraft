@@ -226,6 +226,9 @@ pub struct DecodedSource {
     pub denoised: Option<Arc<Twin>>,
     /// The picture last developed in the camera's own look, and the one it was made from ([`Self::develop_input`]).
     pub camera_matched: Arc<std::sync::Mutex<Option<(SourcePixels, SourcePixels)>>>,
+    /// The picture last restored by the settings' whole-photo Deblur, the one it was made from and what it was made with
+    /// ([`Self::deblurred`]).
+    pub restored: Arc<std::sync::Mutex<Option<(SourcePixels, u64, SourcePixels)>>>,
     /// The picture an HDR render starts from, made from the file's gain map or by SDR to HDR, the one it was made from
     /// and the SDR to HDR amount it was made for (its bits; 0 for a gain map) ([`Self::hdr_input`]).
     pub hdr_made: Arc<std::sync::Mutex<Option<(SourcePixels, u32, SourcePixels)>>>,
@@ -252,6 +255,7 @@ impl DecodedSource {
             local_tone: None,
             denoised: None,
             camera_matched: Default::default(),
+            restored: Default::default(),
             hdr_made: Default::default(),
             camera_profile: None,
             outliers: false,
@@ -278,13 +282,13 @@ impl DecodedSource {
         DecodedSource { camera_tone, camera_match, local_tone, from_proxy: true, ..DecodedSource::new(image, None) }
     }
 
-    /// The picture and facts to develop `s` from: [`Self::image_for`] its Denoise amount and [`Self::info_or`]
-    /// `header`, in the camera's own look when `s` has the Camera Matching profile and the source carries that look
+    /// The picture and facts to develop `s` from: [`Self::image_for`] its Denoise amount with its whole-photo Deblur
+    /// ([`Self::deblurred`]) and [`Self::info_or`] `header`, in the camera's own look when `s` has the Camera Matching profile and the source carries that look
     /// ([`lightcraft_pipeline::CameraMatch`]; any other source renders as with `lc.color`). That picture is made once
     /// and kept while the profile stays, so the stages after it are reused as sliders move; a thumbnail-size one is
     /// not kept (rendered once, and its cache entry's cost was counted when it was stored).
     pub fn develop_input(&self, s: &DevelopSettings, header: SourceInfo) -> (SourcePixels, SourceInfo) {
-        let image = self.image_for(s.denoise_amount());
+        let image = self.deblurred(self.image_for(s.denoise_amount()), s);
         let mut info = self.info_or(header);
         // (never held while the picture is made: the UI thread reads the cost through it)
         let kept = || self.camera_matched.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -338,6 +342,29 @@ impl DecodedSource {
         made
     }
 
+    /// `image`, this source's picture, with what the whole-photo Deblur of `s` changed in it
+    /// ([`lightcraft_pipeline::deblur::whole`]). Made once and kept while `image`, the changes and the opacity stay, so the
+    /// stages after it are reused as sliders move.
+    pub fn deblurred(&self, image: SourcePixels, s: &DevelopSettings) -> SourcePixels {
+        // (never held while the picture is made, as the camera's look)
+        let kept = || self.restored.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((detail, opacity)) = lightcraft_develop::deblur::whole_of(&s.deblur) else {
+            *kept() = None;
+            return image;
+        };
+        let key = detail.digest() ^ u64::from(opacity.to_bits()).rotate_left(32) ^ u64::from(detail.range.to_bits());
+        let hit = kept().as_ref().filter(|(from, k, _)| from.ptr_eq(&image) && *k == key).map(|(_, _, made)| made.clone());
+        if let Some(made) = hit {
+            return made;
+        }
+        let Some(gain) = lightcraft_pipeline::deblur::whole::WholeGain::new(detail, opacity, image.width(), image.height()) else {
+            return image;
+        };
+        let made = per_pixel(&image, |strip, y0| gain.apply(strip, y0));
+        *kept() = Some((image, key, made.clone()));
+        made
+    }
+
     /// The picture to develop for a Denoise `amount` (0 to 1, see [`DevelopSettings::denoise_amount`]): the plain one,
     /// the denoised one, or a mix of the two. A mix is made once per amount and kept, so the stages after it are
     /// reused until the amount changes.
@@ -371,9 +398,18 @@ impl DecodedSource {
         let local_tone = self.info.as_ref().and_then(|i| i.local_tone.as_ref()).or(self.local_tone.as_ref());
         let mattes = mattes + local_tone.map_or(0, |t| t.map.gains.len() * 4);
         let matched = self.camera_matched.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map_or(0, |(_, m)| m.bytes());
+        let restored = self.restored.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map_or(0, |(_, _, m)| m.bytes());
         let hdr = self.hdr_made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map_or(0, |(_, _, m)| m.bytes());
         let gain = self.info.as_ref().and_then(|i| i.hdr_gain.as_ref()).map_or(0, |g| g.gain.data.len());
-        self.image.bytes() + 64 + std::mem::size_of::<SourceInfo>() + mattes + self.denoised.as_ref().map_or(0, |t| t.bytes()) + matched + hdr + gain
+        self.image.bytes()
+            + 64
+            + std::mem::size_of::<SourceInfo>()
+            + mattes
+            + self.denoised.as_ref().map_or(0, |t| t.bytes())
+            + matched
+            + restored
+            + hdr
+            + gain
     }
 
     /// What to render these pixels against: the decoder's facts, else `header` (the catalog's)
@@ -520,6 +556,7 @@ impl SourceRef {
                     image: image.into(),
                     denoised: None,
                     camera_matched: Default::default(),
+                    restored: Default::default(),
                     hdr_made: Default::default(),
                     ..(**from).clone()
                 });
