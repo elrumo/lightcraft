@@ -1,6 +1,6 @@
 [package]
 name = "lightcraft-video"
-description = "Video clips for LightCraft: probe and poster-frame decode of MP4 / MOV (FilmCraft's pure-Rust demuxer and H.264 / HEVC decoders, panic-guarded)"
+description = "Video clips for LightCraft: probe and poster-frame decode of MP4 / MOV (FilmCraft's pure-Rust demuxer and H.264 decoder, craft-video's HEVC decoder, panic-guarded)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,14 +12,14 @@ filmcraft-isobmff = { workspace = true }
 web-time = { workspace = true }
 # Patent-encumbered codecs are features so a distributor can drop them (docs/video.md).
 filmcraft-h264 = { workspace = true, optional = true }
-filmcraft-hevc = { workspace = true, optional = true }
+craft-video = { workspace = true, features = ["hevc-decode"], optional = true }
 # The H.264 encoder: `Mp4Encoder` (video export) and `lightcraft_video::testdata`'s synthetic clips.
 filmcraft-h264enc = { workspace = true, optional = true }
 
 [features]
 default = ["h264", "hevc", "encode"]
 h264 = ["dep:filmcraft-h264"]
-hevc = ["dep:filmcraft-hevc"]
+hevc = ["dep:craft-video"]
 encode = ["dep:filmcraft-h264enc"]
 testdata = ["encode"]
 

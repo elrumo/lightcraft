@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Previews of 4:2:2 clips on a sync server
+- 10-bit 4:2:2 HEVC clips, which mirrorless cameras write in their log and HDR modes, are now read by LightCraft itself on every
+  system. A sync server makes the previews of such clips in its library folders, so an album kept offline as smart previews no
+  longer ends with "the server can't make this preview" for them. Clips it had given up on are tried again when it starts.
+
 ### Film grain without a repeating pattern
 - Film grain (rendering process 8 and later) no longer repeats across a photo, which showed as a pattern on even areas such as a sky, and
   two photos with the same settings no longer have the same grain. Strength, size and character are as before; photos that already have film

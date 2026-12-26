@@ -12,12 +12,13 @@ previews a sync server builds. There is no player, trim, edit or export yet (see
 | | Supported | Not yet |
 |---|---|---|
 | Containers | MP4, M4V, MOV (also QuickTime files that start with `moov`) | MKV, WebM, AVI, MPEG-TS |
-| Video | H.264 (Baseline, Main, High: 8-bit 4:2:0, progressive), HEVC (Main, Main 10: 4:2:0). With a frontend that brings the system's decoder, whatever that reads too: [A frontend's decoder](#a-frontends-decoder) | without one: AV1, VP9, ProRes, 4:2:2 / 4:4:4, 10-bit H.264, interlaced; these clips are catalogued with their length and size but have no picture (`video.info` names the format in `format` and says why in `unsupported`) |
+| Video | H.264 (Baseline, Main, High: 8-bit 4:2:0, progressive), HEVC (Main, Main 10, Main 4:2:2 10: 4:2:0 and 4:2:2, up to 10-bit). With a frontend that brings the system's decoder, whatever that reads too: [A frontend's decoder](#a-frontends-decoder) | without one: AV1, VP9, ProRes, 4:4:4, 4:2:2 or 10-bit H.264, interlaced; these clips are catalogued with their length and size but have no picture (`video.info` names the format in `format` and says why in `unsupported`) |
 | Colour | BT.601 / 709 / 2020 matrices, limited and full range, sRGB-like SDR curves; PQ and HLG get a plain SDR mapping with a soft shoulder; a clip written again (export, lighter copy) rolls its highlights off up to 1000 nits, so a bright sky keeps its detail | exact HDR tone mapping, the `clap` clean aperture |
 | Audio | none | decode, playback, export |
 
-Everything is decoded by [FilmCraft](https://github.com/storytold/filmcraft)'s clean-room pure-Rust demuxer and decoders
-(Apache-2.0) behind the `lightcraft-video` crate (L1). Only that crate may depend on `filmcraft-*` (`cargo xtask layers`
+Clips are read by [FilmCraft](https://github.com/storytold/filmcraft)'s clean-room pure-Rust demuxer and H.264 decoder
+(Apache-2.0) and [craft-libs](https://github.com/storytold/craft-libs)' HEVC decoder (`craft-video`, MIT or Apache-2.0: FilmCraft's
+own, moved there and since taught 4:2:2) behind the `lightcraft-video` crate (L1). Only that crate may depend on `filmcraft-*` (`cargo xtask layers`
 enforces it, and refuses `filmcraft-codecs` and `symphonia` (MPL-2.0)). The H.264 and HEVC decoders are cargo features
 (`h264`, `hevc`, both on) so a distributor can leave out the patent-encumbered codecs.
 
@@ -179,7 +180,7 @@ its clip, the **motion**, is kept with it (`crates/engine/src/live_photo.rs`):
 
 ## A frontend's decoder
 
-Cameras write clips the core's decoders don't read (a Canon's 4:2:2 10-bit HEVC, ProRes, an AVCHD-style interlaced H.264),
+Cameras write clips the core's decoders don't read (4:2:2 10-bit H.264, ProRes, an AVCHD-style interlaced H.264),
 and the system under a native frontend often does. Such a frontend installs a decoder
 (`files::set_host_clip_decoder`, `lightcraft_video::set_host_decoder`): given a file, a time and the longest edge wanted, it
 answers the picture shown then, upright, in linear Rec. 2020.
@@ -189,13 +190,14 @@ answers the picture shown then, upright, in linear Rec. 2020.
   the loupe's poster, smart and mini previews, `video.frame`, `video.export`) works on the answer with no branch of its own.
 - **No list of codecs.** What a system decodes depends on the device, so the core doesn't guess: `unsupported` keeps meaning
   "the core's own decoders can't read this", and a frontend asks its system about the file at hand.
-- **A clip nothing decodes** is refused with the core's reason, which names the format as people write it ("10-bit 4:2:2 HEVC
+- **A clip nothing decodes** is refused with the core's reason, which names the format as people write it ("10-bit 4:2:2 H.264
   video is not supported yet"; a codec it doesn't know by its four letters in quotes). A picture of the wrong size or with
   values that are not numbers counts as none.
 - **One picture at a time.** `video.export` asks for each picture by its time, which seeks for every one: right, but slow. A
   native frontend writes such a clip with its own reader and writer and leaves the core's export as the fallback.
 - **Not on a sync server**, which has no such system: its previews of these clips are the ones a device uploads, and its
-  lighter copies list them as failed with the format named.
+  lighter copies list them as failed with the format named. A clip in a library folder of the server is on no device, so one the
+  core can't read has no preview anywhere, and an album kept offline lists it under what needs attention.
 
 What AVFoundation read of 3-second test clips made with ffmpeg (640 x 360, macOS 27.3 on Apple silicon, 2026-12-22; an iPhone
 or an older system can differ):
@@ -210,10 +212,11 @@ or an older system can differ):
 | AV1, VP9 | no | no | yes |
 | DNxHR | no | no | no |
 
-**Why the core doesn't read 4:2:2 itself.** FilmCraft's HEVC decoder at the pinned revision is written for 4:2:0: the chroma
-block sizes and positions in its slice decoding, inter prediction, deblocking / SAO and picture buffers assume half-height
-chroma, and it refuses the range-extension tools the 4:2:2 profiles use. That is a change through the whole decoder, to be
-made in FilmCraft rather than here.
+**4:2:2 HEVC is the core's own** since 2026-12-26: craft-libs' decoder reads Main 4:2:2 10 (bit-exact against ffmpeg on its libx265
+fixtures and a Fujifilm clip, `crates/video/src/hevc/decode/README.md` there). It refuses the range-extension coding tools (RDPCM,
+cross-component prediction, extended precision…), 4:4:4 and monochrome; a clip that uses them goes to the frontend's decoder like
+any other the core fails on. The H.264 decoder is still FilmCraft's at the pinned revision: 8-bit 4:2:0. craft-libs' later one reads
+High 10 and High 4:2:2 too (craft-libs#7041), after the revision this workspace pins.
 
 ## Lighter copies
 
@@ -260,7 +263,7 @@ downloads at a fraction of the size. The original is never touched. Admins turn 
   *Hardware video*: about 5 pictures a second at 1080p with every core; on one background thread a 6 s 720p clip took
   about 165 s on an M1 Max, a bit over one picture a second), which is why it is opt-in. Checked on a scratch server
   with ffmpeg-made clips: a 720p H.264 clip with AAC sound came back as a 1.9 MB copy of 3.6 MB (2.49 Mbit/s for the
-  2.5 asked, 6.000 s, BT.709 tags, sound kept, and ffmpeg decodes it cleanly), a 4:2:2 clip is listed as failed with its
+  2.5 asked, 6.000 s, BT.709 tags, sound kept, and ffmpeg decodes it cleanly), a 4:2:2 H.264 clip is listed as failed with its
   reason, and an 87 KB clip whose copy would have been 352 KB is marked already efficient.
 - **Not built yet:** the helper (claim routes, a Mac encoding with VideoToolbox when idle), replacing uploaded originals
   with their copies, devices choosing the copy to play or download ("Prefer lighter videos"), serving the copy for a
@@ -299,7 +302,6 @@ local checkout of `../filmcraft`:
 [patch."https://github.com/storytold/filmcraft"]
 filmcraft-isobmff = { path = "../filmcraft/crates/isobmff" }
 filmcraft-h264 = { path = "../filmcraft/crates/h264" }
-filmcraft-hevc = { path = "../filmcraft/crates/hevc" }
 filmcraft-h264enc = { path = "../filmcraft/crates/h264enc" }
 ```
 
@@ -516,12 +518,15 @@ Real clips are opt-in: `LIGHTCRAFT_VIDEO_CLIPS=<folder of .mp4 / .mov / .m4v> ca
 probes each, makes its poster, reads its middle and its first second in order (`skip!` without the variable). On
 2026-10-22 it passed on clips made with ffmpeg: x264 1280 x 720 with AAC sound, a clip with a 90 degree display matrix (read
 as 720 x 1280), and VideoToolbox's HEVC at 960 x 540 (8-bit) and 1920 x 1080 (Main 10). iPhone clips (Dolby Vision HLG, Live
-Photo movies) have not been tried.
+Photo movies) have not been tried. On 2026-12-26 it passed on libx265's 4:2:2: 10-bit 3840 x 2160 long-GOP (BT.709 and PQ), 10-bit
+1920 x 1080 all-intra and 8-bit 1920 x 1080. A picture of each BT.709 one is within 76 dB PSNR or better of ffmpeg's in 8-bit
+sRGB, as a 4:2:0 one's is (82 dB). A camera's own 4:2:2 file has not been tried here.
 
 ## Revision history
 
 | Date | Change |
 |---|---|
+| 2026-12-26 | 4:2:2 HEVC, 8- and 10-bit (what mirrorless cameras write in their log and HDR modes), is decoded by the core itself, with craft-libs' HEVC decoder in place of FilmCraft's: a sync server makes the previews of such clips in its library folders. |
 | 2026-12-25 | An HDR clip's highlights roll off up to 1000 nits when it is written as SDR (export, lighter copy), where everything above about twice SDR white was plain white. |
 | 2026-12-24 | `video.export` takes `fps` (this file's frame rate, the clip's setting left as it is) and `sound: false`. |
 | 2026-12-22 | A frontend's decoder (`files::set_host_clip_decoder`): clips only the system reads (4:2:2 HEVC, ProRes, 10-bit and interlaced H.264) get pictures, previews and the export; `video.info` names the format (`format`), and so does every refusal. |

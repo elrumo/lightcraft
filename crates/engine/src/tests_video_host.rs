@@ -1,4 +1,4 @@
-//! Clips this engine's decoders can't read (HB-1004: a camera's 4:2:2 10-bit HEVC), shown and exported with the pictures of a
+//! Clips this engine's decoders can't read (HB-1004: a camera's 4:2:2 10-bit H.264, ProRes), shown and exported with the pictures of a
 //! frontend's decoder, and refused with a reason that names the format without one.
 
 use std::path::Path;
