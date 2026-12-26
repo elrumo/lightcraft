@@ -72,6 +72,17 @@ fn a_dng_with_a_record_is_the_raw_it_was_made_of() {
     assert!(as_written.format == RawFormat::Dng && crate::color::has_matrix(&as_written.color) && as_written.opcodes.list3.len() == 1);
 }
 
+/// A Panasonic's two whites are for 3200 K studio tungsten and D55, not A and D65: read as those, its DNG was 2400 K cooler than the
+/// raw, and Convert to DNG refused the file.
+#[test]
+fn a_record_keeps_the_lights_its_whites_are_for() {
+    let mut raw = camera_raw();
+    let lights = [lightcraft_color::Xy::new(0.4234, 0.3990), lightcraft_color::Xy::new(0.3324, 0.3474)];
+    raw.color.kelvin_presets = KelvinPresets::from_neutral_lights(lights, [[1.4, 1.0, 2.6], [2.2, 1.0, 1.6]]);
+    assert_ne!(raw.color.kelvin_presets, KelvinPresets::from_neutral_pair([1.4, 1.0, 2.6], [2.2, 1.0, 1.6]));
+    assert_eq!(decode(&dng(&raw, record(&raw).pack())).unwrap().color, raw.color);
+}
+
 #[test]
 fn a_rewrite_keeps_the_record_and_the_tags() {
     let raw = camera_raw();

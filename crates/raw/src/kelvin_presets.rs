@@ -483,12 +483,12 @@ impl KelvinPresets {
         })
     }
 
-    /// Presets read back from a file, made again of what they say: `None` unless they make a curve.
+    /// Presets read back from a file, made again of what they say (a pair for the lights it names): `None` unless they make a curve.
     pub(crate) fn checked(self) -> Option<KelvinPresets> {
-        match self.pair {
-            Some([a, d65]) => Self::from_neutral_pair(a, d65),
-            None => Self::new(self.points),
-        }
+        let Some(pair) = self.pair else { return Self::new(self.points) };
+        let lights = self.lights.map_or([A_XY, D65_XY], |l| l.map(|[x, y]| Xy::new(x, y)));
+        let real = lights.iter().all(|l| l.x > 0.0 && l.y > 0.0 && l.x + l.y <= 1.0);
+        real.then(|| Self::from_neutral_lights(lights, pair)).flatten()
     }
 
     /// A curve from presets in any order, as a camera lists them by name (Canon's Daylight, Shade, Cloudy, …):
