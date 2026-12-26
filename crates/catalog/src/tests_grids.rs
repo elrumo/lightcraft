@@ -133,8 +133,14 @@ fn snapshot_deduplicates_a_deblur_picture() {
         fill: lightcraft_develop::DeblurFill::from_linear(8, 8, [0.1, 0.1, 0.3, 0.4], &px),
         ..Default::default()
     };
+    // (and what changed in the whole photo)
+    let whole = lightcraft_develop::Deblur {
+        whole: true,
+        detail: lightcraft_develop::DeblurDetail::from_jpeg((60, 40), 1, 1.0, vec![[8, 8]], b"a picture of the changes"),
+        ..Default::default()
+    };
     for i in 0..5u32 {
-        let mut s = DevelopSettings { deblur: vec![area.clone()], ..Default::default() };
+        let mut s = DevelopSettings { deblur: vec![area.clone(), whole.clone()], ..Default::default() };
         s.light.exposure = f64::from(i) * 0.1;
         let settings = Arc::new(s);
         c.apply(Op::SetDevelop { id, settings: settings.clone(), label: "Exposure".into(), edited: None }).unwrap();
@@ -146,13 +152,13 @@ fn snapshot_deduplicates_a_deblur_picture() {
     drop(j);
     let snap = m.get(SNAPSHOT).unwrap();
     let body = std::str::from_utf8(&snap).unwrap();
-    for blob in [&area.fill.as_ref().unwrap().data, &area.shape.as_ref().unwrap().data] {
+    for blob in [&area.fill.as_ref().unwrap().data, &area.shape.as_ref().unwrap().data, &whole.detail.as_ref().unwrap().data] {
         assert_eq!(body.match_indices(&**blob).count(), 1);
     }
     let (_, loaded, report) = open(&m);
     assert_eq!(report.repaired.len(), 0);
     let p = loaded.photo(id).unwrap();
-    assert!(p.history.len() == 5 && p.history.iter().all(|h| h.settings.deblur == [area.clone()]));
+    assert!(p.history.len() == 5 && p.history.iter().all(|h| h.settings.deblur == [area.clone(), whole.clone()]));
 }
 
 /// A catalog written before the shared table (grids inline everywhere, format v9) loads as it

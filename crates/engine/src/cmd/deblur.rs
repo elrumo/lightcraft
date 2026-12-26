@@ -28,8 +28,14 @@ fn area_index(s: &Session, p: &Value, c: &str) -> Result<usize> {
     if i < areas(s) { Ok(i) } else { Err(bad(c, "no such area")) }
 }
 
-/// The area `points`, `bitmap` or `mask` names.
+/// The area `whole`, `points`, `bitmap` or `mask` names.
 fn area_param(s: &mut Session, id: PhotoId, p: &Value, c: &str) -> Result<Deblur> {
+    if bool_or(p, "whole", false) {
+        if s.develop_of(id).is_some_and(|d| d.deblur.iter().any(|a| a.whole)) {
+            return Err(bad(c, "the whole photo has Deblur already (`deblur.run` does it again)"));
+        }
+        return Ok(Deblur { whole: true, ..Default::default() });
+    }
     if let Some(m) = p.get("mask").filter(|m| !m.is_null()) {
         let m = m.as_u64().and_then(|m| u32::try_from(m).ok()).ok_or_else(|| bad(c, "`mask` must be a mask's id"))?;
         // (a frontend translates this error: keep the words)
@@ -41,7 +47,7 @@ fn area_param(s: &mut Session, id: PhotoId, p: &Value, c: &str) -> Result<Deblur
     let point = |q: &Value| Some(Point::new(q.get(0)?.as_f64()?, q.get(1)?.as_f64()?));
     let points: Vec<Point> = p.get("points").and_then(Value::as_array).map(|a| a.iter().filter_map(point).collect()).unwrap_or_default();
     if points.is_empty() {
-        return Err(bad(c, "missing points (or a bitmap, or a mask)"));
+        return Err(bad(c, "missing points (or a bitmap, a mask, or whole: true)"));
     }
     Ok(Deblur { points, ..Default::default() })
 }
@@ -129,7 +135,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Deblur Area",
             [],
             None,
-            "{kind?: focus (missed focus, default) | shake (camera shake), points: [[x,y],…] | bitmap: {width, height, data} (a selection, as spot.add's) | mask: id (what that mask selects now), size?: brush radius as a fraction of the long edge (0.05; with a bitmap or a mask only the feather's width comes from it), feather?: 0..100 (50), opacity?: 0..100 (100), wait?: bool (default true: the area is restored before the command answers; false: on a worker, with a row in the activity stack whose cancel takes the area back)}: restores slight blur in an area of the active photo from its original, with a model the app runs (`deblur.status`), and selects it; one undo step. Refused when the area is over `deblur.status`' `maxSide`, the original can't be read or the model isn't here. Returns {index} (and started: true and row: its id in the activity stack with wait: false)",
+            "{kind?: focus (missed focus, default) | shake (camera shake), points: [[x,y],…] | bitmap: {width, height, data} (a selection, as spot.add's) | mask: id (what that mask selects now) | whole: true (the whole photo, whatever its size: size and feather say nothing; a photo has one), size?: brush radius as a fraction of the long edge (0.05; with a bitmap or a mask only the feather's width comes from it), feather?: 0..100 (50), opacity?: 0..100 (100), wait?: bool (default true: the area is restored before the command answers; false: on a worker, with a row in the activity stack whose cancel takes the area back)}: restores slight blur in an area of the active photo, or in all of it, from its original, with a model the app runs (`deblur.status`), and selects it; one undo step. Refused when the area is over `deblur.status`' `maxSide`, the original can't be read or the model isn't here. Returns {index} (and started: true and row: its id in the activity stack with wait: false)",
             has_active,
             add
         ),
