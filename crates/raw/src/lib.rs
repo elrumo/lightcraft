@@ -62,6 +62,7 @@ pub mod testdata {
 }
 
 pub use cr3roll::cr3_pictures;
+pub use craft_raw::preview::jpeg_frame;
 pub use craft_raw::{
     BlackLevel, Cfa, MAX_SAMPLES, PREVIEW_PREFIX, PreviewColorSpace, PreviewRange, RawData, RawError, RawFormat, Rect, Result, SemanticMask,
     bounded_preview, embedded_preview, embedded_preview_color_space, embedded_preview_covering, embedded_preview_dynamic_range_optimized,

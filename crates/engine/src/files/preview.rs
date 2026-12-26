@@ -9,6 +9,28 @@ pub(super) fn preview_orientation(raw_bytes: &[u8], jpeg_orientation: u16) -> Or
     lightcraft_meta::extract(raw_bytes).orientation.unwrap_or(Orientation::Normal)
 }
 
+/// The most pixels an embedded preview is decoded at without asking whether its raw is that big: more than the largest
+/// full-frame sensor (61 MP), so a small raw of a big sensor may keep the sensor's full-size JPEG.
+const PREVIEW_PIXELS_UNASKED: u64 = 64_000_000;
+
+/// Whether the size the preview `jpeg` declares is one the raw file `raw` (or its first bytes) can have. A preview is a
+/// rendering of its raw, never many times its size, and a decode holds every pixel declared, whatever the size asked
+/// for: a 1920 px preview with a damaged height (65535) took 1.8 GB to make a thumbnail of. Past
+/// [`PREVIEW_PIXELS_UNASKED`] a preview may have twice its raw's pixels; where the raw's size can't be read from `raw`
+/// (its first bytes only, or a kind this build doesn't read), only a strip longer than four times its width is refused.
+/// Not a JPEG (a JPEG XL or TIFF preview): `true`, its own decoder checks it.
+pub(super) fn preview_fits_raw(raw: &[u8], jpeg: &[u8]) -> bool {
+    let Some((w, h, _)) = lightcraft_raw::jpeg_frame(jpeg) else { return true };
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels <= PREVIEW_PIXELS_UNASKED {
+        return true;
+    }
+    match lightcraft_raw::probe_info(raw) {
+        Ok(info) => pixels <= (info.width as u64).saturating_mul(info.height as u64).saturating_mul(2),
+        Err(_) => u64::from(w.max(h)) <= u64::from(w.min(h)) * 4,
+    }
+}
+
 /// What stands in for a raw file we can't decode: its largest embedded JPEG (with `covering`, the smallest one that is
 /// at least that big, [`lightcraft_raw::embedded_preview_covering`]), else, for a TIFF-based raw, the file's own first
 /// image when the TIFF reader can show it (a reduced RGB copy: the only preview some containers carry). Returns image
@@ -18,7 +40,7 @@ fn stand_in_image(bytes: &[u8], covering: Option<usize>) -> Option<std::borrow::
         Some(edge) => lightcraft_raw::embedded_preview_covering(bytes, u32::try_from(edge).unwrap_or(u32::MAX)),
         None => lightcraft_raw::embedded_preview(bytes),
     };
-    if let Some(jpeg) = jpeg {
+    if let Some(jpeg) = jpeg.filter(|jpeg| preview_fits_raw(bytes, jpeg)) {
         return Some(std::borrow::Cow::Owned(jpeg));
     }
     let undecodable = lightcraft_raw::probe(bytes).is_some_and(|f| !lightcraft_raw::is_supported(f));
@@ -195,11 +217,14 @@ pub struct EmbeddedJpeg {
 
 /// The camera JPEG [`fs_preview_loader`]'s quick path decodes for `max_edge` (the smallest that covers it, else the
 /// largest), read without the rest of the file. `None` where that path reads the whole file (a container it cannot
-/// plan, such as NEF, ORF or PEF), for a preview that is not a complete JPEG (a JPEG XL or RGB preview), and for a file
-/// it cannot read.
+/// plan, such as NEF, ORF or PEF), for a preview that is not a complete JPEG (a JPEG XL or RGB preview) or declares a
+/// size its raw's preview can't have, and for a file it cannot read.
 pub fn embedded_jpeg(path: &str, max_edge: usize) -> Option<EmbeddedJpeg> {
     let (header, bytes, read) = preview_window(path, max_edge).ok()??;
     let own = lightcraft_codecs::read_header(&bytes).ok().filter(|h| h.format == lightcraft_codecs::Format::Jpeg)?;
+    if !preview_fits_raw(&header, &bytes) {
+        return None;
+    }
     let orientation = preview_orientation(&header, own.orientation);
     let adobe_rgb = read.adobe_rgb && lightcraft_codecs::jpeg_takes_container_space(&bytes);
     Some(EmbeddedJpeg { bytes, orientation, adobe_rgb })

@@ -1,6 +1,6 @@
 use super::colour::stream_bin_factor;
 use super::load::{load_vec, load_vec_compact, load_vec_pair, load_vec_reduced};
-use super::preview::{fit_box, fs_preview_loader, preview_orientation};
+use super::preview::{fit_box, fs_preview_loader, preview_fits_raw, preview_orientation};
 use super::probe::{head_of, probe_bytes_in, split_time};
 #[cfg(not(target_arch = "wasm32"))]
 use super::probe::{load_video, probe_video_path};
@@ -128,8 +128,12 @@ pub(super) fn raf_preview_extent(prefix: &[u8]) -> Option<u64> {
 /// The display-ready preview of a raw whose embedded JPEG was already located: the counterpart of
 /// [`embedded_preview_srgb`] for [`preview_window`], which does not re-read the container.
 /// `adobe_rgb`: the container declares the preview Adobe RGB ([`PreviewRead::adobe_rgb`]), applied
-/// as [`decode_raw_preview`] applies it. `None` when the bytes are not a decodable image.
+/// as [`decode_raw_preview`] applies it. `None` when the bytes are not a decodable image, or declare a size the raw's
+/// preview can't have ([`preview_fits_raw`]: the whole-file path then judges it by the whole file).
 pub(super) fn quick_image_srgb(header: &[u8], window: &[u8], adobe_rgb: bool, max_edge: usize) -> Option<lightcraft_raster::Rgba8> {
+    if !preview_fits_raw(header, window) {
+        return None;
+    }
     // a plain sRGB camera JPEG (nearly all of them) straight to 8-bit (PERF-CULL-3: 45 MP preview
     // of an EOS R5 C fitted to 2560 px, 194 → ~110 ms); anything else takes the general decode
     let edge = u32::try_from(max_edge).unwrap_or(u32::MAX);
