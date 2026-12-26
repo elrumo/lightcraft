@@ -4842,6 +4842,27 @@ fn look_loader(
     })
 }
 
+/// Counts the originals [`look_loader`] reads from here on.
+struct Reads<'a> {
+    calls: &'a std::sync::atomic::AtomicUsize,
+    lenses: u64,
+}
+
+impl<'a> Reads<'a> {
+    fn from_here(calls: &'a std::sync::atomic::AtomicUsize) -> Self {
+        calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        Reads { calls, lenses: crate::lens_profiles::generation() }
+    }
+
+    /// `n` originals were read. The lens database is the whole process's, and a build during which it changes reads its
+    /// file again: when a test running beside this one changed it, more reads than `n` are right.
+    fn are(&self, n: usize, why: &str) {
+        let read = self.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let alone = crate::lens_profiles::generation() == self.lenses;
+        assert!(read == n || (!alone && read > n), "{why}: {read} read, not {n}");
+    }
+}
+
 /// The follow-up to the camera tone curve change (#499): a smart preview keeps the look the fit
 /// gave it, so one written by an older fit is rebuilt when its original is online, kept while the
 /// original is offline, and not rebuilt again once current. Only raws that take the per-file
@@ -4951,12 +4972,13 @@ fn assert_current_smart_look_is_not_rebuilt(case: &mut SmartLookCase) {
 
     // current header: kept as it is, the original is not even read
     let before = std::fs::read(&case.file).unwrap();
-    case.calls.store(0, std::sync::atomic::Ordering::SeqCst);
+    let calls = case.calls.clone();
+    let reads = Reads::from_here(&calls);
     case.session.media.file_loader = Some(look_loader(case.plain_loader.clone(), case.new, case.calls.clone()));
     let r = case.session.execute("library.smartPreviews", &json!({})).unwrap();
     assert_eq!((r["built"].as_u64(), r["refreshed"].as_u64()), (Some(2), Some(0)), "{r}");
     assert_eq!(std::fs::read(&case.file).unwrap(), before, "a current proxy is not rebuilt");
-    assert_eq!(case.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    reads.are(0, "a current proxy's original");
 }
 
 fn keep_offline_previews(case: &mut SmartLookCase) -> (Vec<u8>, Vec<u8>) {
@@ -4989,11 +5011,13 @@ fn refresh_online_previews(case: &mut SmartLookCase, old_bytes: &[u8], png_bytes
     // the original comes back: the scan has run at this version, so the next opening leaves it;
     // Build Smart Previews rebuilds it with the current look
     std::fs::rename(case.src.with_extension("offline"), &case.src).unwrap();
-    case.calls.store(0, std::sync::atomic::Ordering::SeqCst);
+    let calls = case.calls.clone();
+    let reads = Reads::from_here(&calls);
     assert!(crate::cmd::previews::refresh_stale_smart_previews(&mut case.session).is_none(), "checked once per version");
     assert_eq!(std::fs::read(&case.file).unwrap(), old_bytes);
     let r = case.session.execute("library.smartPreviews", &json!({})).unwrap();
-    assert_eq!((r["refreshed"].as_u64(), case.calls.load(std::sync::atomic::Ordering::SeqCst)), (Some(1), 1), "{r}");
+    assert_eq!(r["refreshed"].as_u64(), Some(1), "{r}");
+    reads.are(1, "the raw's original, once");
     assert_eq!(smart_header(&case.file)["look_version"], json!(crate::camera_preview::LOOK_VERSION));
     assert_eq!(crate::smart::decode(&std::fs::read(&case.file).unwrap()).unwrap().1, Some(case.new), "rebuilt with the current look");
     assert!(!crate::smart::is_stale(&case.file));
@@ -5004,9 +5028,10 @@ fn refresh_online_previews(case: &mut SmartLookCase, old_bytes: &[u8], png_bytes
     std::fs::write(case.dir.join("look-version"), b"0\n").unwrap();
     assert!(!crate::smart::look_checked(&case.dir));
     case.session.media.forget(case.id);
-    case.calls.store(0, std::sync::atomic::Ordering::SeqCst);
+    let calls = case.calls.clone();
+    let reads = Reads::from_here(&calls);
     crate::cmd::previews::refresh_stale_smart_previews(&mut case.session).unwrap().join().unwrap();
-    assert_eq!(case.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "only the raw's original is read");
+    reads.are(1, "only the raw's original is read");
     assert!(!crate::smart::is_stale(&case.file));
     assert_eq!(std::fs::read(&case.png_file).unwrap(), png_bytes);
     assert!(crate::smart::look_checked(&case.dir));
@@ -5014,7 +5039,8 @@ fn refresh_online_previews(case: &mut SmartLookCase, old_bytes: &[u8], png_bytes
     let rebuilt = std::fs::read(&case.file).unwrap();
     assert!(crate::cmd::previews::refresh_stale_smart_previews(&mut case.session).is_none());
     let r = case.session.execute("library.smartPreviews", &json!({})).unwrap();
-    assert_eq!((r["refreshed"].as_u64(), case.calls.load(std::sync::atomic::Ordering::SeqCst)), (Some(0), 1), "{r}");
+    assert_eq!(r["refreshed"].as_u64(), Some(0), "{r}");
+    reads.are(1, "no original read since");
     assert_eq!(std::fs::read(&case.file).unwrap(), rebuilt);
 
     // Build Smart Previews refreshes a stale one the same way
@@ -5130,7 +5156,7 @@ fn a_stale_refresh_never_rebuilds_a_proxy_from_itself() {
 /// look (a DNG has its own colour matrices); a PNG's proxy never does; the opening scan runs once per version.
 #[test]
 fn smart_previews_of_raws_from_an_older_decode_are_refreshed() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     let mut fixture = SmartFixture::new("smartsource");
     let s = &mut fixture.s;
     let dir = &fixture.dir;
@@ -5158,10 +5184,10 @@ fn smart_previews_of_raws_from_an_older_decode_are_refreshed() {
     for id in [arw, dng, png] {
         s.media.forget(id);
     }
-    calls.store(0, Ordering::SeqCst);
+    let reads = Reads::from_here(&calls);
     let r = s.execute("library.smartPreviews", &json!({})).unwrap();
     assert_eq!((r["built"].as_u64(), r["refreshed"].as_u64()), (Some(3), Some(2)), "{r}");
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "only the raws' originals are read");
+    reads.are(2, "only the raws' originals are read");
     assert!(!crate::smart::source_stale(arw_file) && !crate::smart::source_stale(dng_file));
     assert!(std::fs::read(png_file).unwrap() == png_bytes, "a PNG's proxy is never rebuilt for the raw decode");
 
@@ -5177,9 +5203,9 @@ fn smart_previews_of_raws_from_an_older_decode_are_refreshed() {
     for id in [arw, dng, png] {
         s.media.forget(id);
     }
-    calls.store(0, Ordering::SeqCst);
+    let reads = Reads::from_here(&calls);
     crate::cmd::previews::refresh_stale_smart_previews(s).unwrap().join().unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "the two raws");
+    reads.are(2, "the two raws");
     assert!(!crate::smart::source_stale(arw_file) && !crate::smart::source_stale(dng_file));
     assert!(std::fs::read(png_file).unwrap() == png_bytes);
     assert!(crate::smart::source_checked(dir) && crate::smart::look_checked(dir));
