@@ -103,7 +103,9 @@ pub(crate) fn info_of(mp4: &Mp4File) -> Result<VideoInfo> {
     let (codec, bit_depth, own) = match t.codec() {
         Some(CodecConfig::Avc(c)) => ("h264", avc_depth(c), cfg!(feature = "h264") && matches!(c.profile, 66 | 77 | 88 | 100)),
         Some(CodecConfig::Hevc(c)) => {
-            ("hevc", c.bit_depth_luma.max(8), cfg!(feature = "hevc") && c.chroma_format_idc == 1 && c.bit_depth_luma.max(c.bit_depth_chroma) <= 10)
+            // (4:2:0 and 4:2:2: what cameras write)
+            let own = matches!(c.chroma_format_idc, 1 | 2) && c.bit_depth_luma.max(c.bit_depth_chroma) <= 10;
+            ("hevc", c.bit_depth_luma.max(8), cfg!(feature = "hevc") && own)
         }
         Some(CodecConfig::Av1(_)) => ("av1", 8, false),
         Some(CodecConfig::Vp9(_)) => ("vp9", 8, false),

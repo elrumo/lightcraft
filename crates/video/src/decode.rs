@@ -312,7 +312,7 @@ enum Decoder {
     #[cfg(feature = "h264")]
     H264(Box<filmcraft_h264::Decoder>),
     #[cfg(feature = "hevc")]
-    Hevc(Box<filmcraft_hevc::Decoder>),
+    Hevc(Box<craft_video::hevc::decode::Decoder>),
 }
 
 impl Decoder {
@@ -326,7 +326,7 @@ impl Decoder {
             }
             #[cfg(feature = "hevc")]
             CodecConfig::Hevc(c) => {
-                let mut d = filmcraft_hevc::Decoder::with_threads(1);
+                let mut d = craft_video::hevc::decode::Decoder::with_threads(1);
                 d.configure_hvcc(&c.to_bytes()).map_err(|e| Error::Malformed(e.to_string()))?;
                 Ok(Decoder::Hevc(Box::new(d)))
             }
@@ -377,10 +377,11 @@ fn from_h264(p: filmcraft_h264::Picture) -> Frame {
 }
 
 #[cfg(feature = "hevc")]
-fn from_hevc(p: filmcraft_hevc::Picture) -> Frame {
-    let plane = |p: filmcraft_hevc::Plane| match p {
-        filmcraft_hevc::Plane::U8(v) => yuv::Plane::U8(v),
-        filmcraft_hevc::Plane::U16(v) => yuv::Plane::U16(v),
+fn from_hevc(p: craft_video::hevc::decode::Picture) -> Frame {
+    use craft_video::hevc::decode::Plane;
+    let plane = |p: Plane| match p {
+        Plane::U8(v) => yuv::Plane::U8(v),
+        Plane::U16(v) => yuv::Plane::U16(v),
     };
     Frame {
         width: p.width as usize,

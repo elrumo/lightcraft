@@ -1,4 +1,4 @@
-//! Decoded 4:2:0 pictures → linear Rec.2020 (the develop working space).
+//! Decoded 4:2:0 and 4:2:2 pictures → linear Rec.2020 (the develop working space).
 //!
 //! The conversion follows the picture's own colour description (ITU-T H.273 code points from the stream's VUI or the
 //! container's `colr` box): the matrix and range that turn Y'CbCr into R'G'B', the transfer curve that linearises it,
@@ -73,7 +73,7 @@ impl Color {
     }
 }
 
-/// A decoded picture: planar 4:2:0, cropped, `pts` as the caller gave it.
+/// A decoded picture: planar 4:2:0 or 4:2:2 (chroma as tall as the luma), cropped, `pts` as the caller gave it.
 pub(crate) struct Frame {
     pub width: usize,
     pub height: usize,
@@ -273,6 +273,8 @@ fn to_working_by(f: &Frame, factor: usize, rotation: u8, shoulder: Shoulder) -> 
         (16.0 * scale, 219.0 * scale, 128.0 * scale, 224.0 * scale)
     };
     let curve = curve_table(f.color.transfer, shoulder);
+    // (4:2:2 has a chroma row for every row of luma, 4:2:0 one for every two)
+    let rows_per_chroma = if f.chroma_height >= f.height { 1 } else { 2 };
     let mut out = Rgb32f::new(ow, oh);
     par_rows(&mut out.data, ow, |oy, row| {
         for (ox, px) in row.iter_mut().enumerate() {
@@ -285,7 +287,7 @@ fn to_working_by(f: &Frame, factor: usize, rotation: u8, shoulder: Shoulder) -> 
             }
             let n = ((y1 - y0) * (x1 - x0)) as u64;
             let luma = if n == 0 { 0.0 } else { sum as f32 / n as f32 };
-            let (cx, cy) = (((x0 + x1) / 2) / 2, ((y0 + y1) / 2) / 2);
+            let (cx, cy) = (((x0 + x1) / 2) / 2, ((y0 + y1) / 2) / rows_per_chroma);
             let ci = cy * f.uv_stride + cx;
             let (cb, cr) = (f.u.at(ci) as f32, f.v.at(ci) as f32);
             let yn = ((luma - y_off) / y_rng).clamp(-0.07, 1.09);

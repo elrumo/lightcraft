@@ -1,9 +1,10 @@
-//! Synthetic clips for tests (feature `testdata`): H.264 from FilmCraft's own encoder, muxed as MP4 by its muxer.
+//! Synthetic clips for tests (feature `testdata`): H.264 from FilmCraft's own encoder (and one HEVC stream kept as it is,
+//! [`clip_422`]), muxed as MP4 by its muxer.
 
 use std::io::Cursor;
 
 use filmcraft_h264enc::{Encoder, EncoderConfig, PacketFormat, Profile, RateControl, YuvFrame};
-use filmcraft_isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+use filmcraft_isobmff::{AvcConfig, Brand, HevcConfig, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 
 pub const W: usize = 128;
 pub const H: usize = 96;
@@ -57,6 +58,36 @@ pub fn undecodable(mut data: Vec<u8>) -> Vec<u8> {
         *profile = 122;
     }
     data
+}
+
+/// The size of [`clip_422`]'s pictures.
+pub const W_422: usize = 64;
+pub const H_422: usize = 48;
+
+/// What a mirrorless camera's log and HDR modes write: a 4:2:2 10-bit HEVC clip (Main 4:2:2 10), 64 × 48, four pictures, 10 a
+/// second, only the first a key frame. The top half is red and the bottom half blue, from 0.4 to 0.85 of full signal (BT.709,
+/// limited range), so a picture given the wrong rows of chroma is told from a right one. The stream is libx265's of a pattern
+/// made for this test, in hex: the encoders this workspace has write 4:2:0 only.
+pub fn clip_422() -> Vec<u8> {
+    const HVCC: &str = "0104080000009d08000000001ef000fcfefafa00000f03a00001001740010c01ffff0408000003009d0800000300001e928090a1000100294201010408000003009d0800000300001eb02083136592aaf2b9a80808082000000300200000030141a2000100064401c171a312";
+    const SAMPLES: [&str; 4] = [
+        "000000392801af0476595a661662ff93fdfffbc7f65e3c4b1541ca4429d0321ee4c0ea018d81823c143ff9db44692e3aeb1b81b3a05aeb0dfbc2e3cb70",
+        "000000360201d0097e10c61db2c6702146c3fffe25c6ffd90f61e259017cb34e20f6dbe609f415d0bf9bf2eb0bf5f51a5f895b2410f046d7c7d3",
+        "0000003b0201d011ffd443061d32d270090fef69ac87ff8cafe6ace9d5cfe96988cf5aea28f81684def4158c66d7996660a49a8bf58114cf08f132876e282f",
+        "0000003e0201d0189ffdc4301874cb1a402146c3fffdb00fffa7b161edf0c05f2cd388f6dbe609f415d0bf97f2ea3bf5f51a602ef1db3880f1f1e3824dd49c927c64",
+    ];
+    let bytes = |hex: &str| -> Vec<u8> {
+        (0..hex.len()).step_by(2).filter_map(|i| hex.get(i..i + 2)).filter_map(|h| u8::from_str_radix(h, 16).ok()).collect()
+    };
+    let Ok(hvcc) = HevcConfig::parse(&bytes(HVCC)) else { return Vec::new() };
+    let Ok(mut w) = Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)) else { return Vec::new() };
+    let Ok(t) = w.add_track(TrackConfig::new(SampleEntry::hevc(hvcc, W_422 as u16, H_422 as u16), 10 * STEP as u32)) else { return Vec::new() };
+    for (i, s) in SAMPLES.iter().enumerate() {
+        if w.write_sample(t, WriteSample { data: &bytes(s), duration: STEP as u32, composition_offset: 0, is_sync: i == 0 }).is_err() {
+            return Vec::new();
+        }
+    }
+    w.finish().map(Cursor::into_inner).unwrap_or_default()
 }
 
 fn build(frames: usize, keyint: u32, bframes: u8, picture: impl Fn(usize) -> (Vec<u8>, Vec<u8>, Vec<u8>), sound: bool) -> Vec<u8> {
