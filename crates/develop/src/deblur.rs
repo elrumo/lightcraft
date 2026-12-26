@@ -1,18 +1,25 @@
-//! Deblur's setting: areas of the photo a model restored detail in, each with the pixels it answered, so rendering never
-//! needs the model (`docs/deblur.md`).
+//! Deblur's setting: areas of the photo a model restored detail in, each with the pixels it answered, and the whole photo
+//! with what the model changed in it, so rendering never needs the model (`docs/deblur.md`).
 
 use std::sync::Arc;
 
 use lightcraft_geom::{Orientation, Point};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::segmask::{SegMask, fill_codes, interned, linear_of, pack_codes, unpack_codes};
+use crate::segmask::{SegMask, base64_decode, base64_encode, fill_codes, interned, linear_of, pack_codes, unpack_codes};
 
 /// Most Deblur areas a photo keeps (the rest of a longer list is not read).
 pub const MAX_DEBLUR: usize = 32;
 /// Largest side of a [`DeblurFill`], in pixels of the original: it is stored one to one, unlike a
 /// [`crate::SpotFill`], and an area over it is refused.
 pub const MAX_DEBLUR_SIDE: usize = 2048;
+
+/// Most pixels of a photo a [`DeblurDetail`] is read for, and its longest side.
+pub const MAX_DETAIL_PIXELS: u64 = 1 << 28;
+pub const MAX_DETAIL_SIDE: u32 = 65_000;
+/// Most places of a [`DeblurDetail`]'s `marks`, and the side of the piece of the photo kept for each.
+pub const MAX_MARKS: usize = 9;
+pub const MARK_SIDE: usize = 64;
 
 /// What blurred the area, which picks the model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -65,11 +72,28 @@ pub struct Deblur {
     /// The restored pixels; without them the area draws nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fill: Option<DeblurFill>,
+    /// The whole photo in place of an area: `points`, `size`, `feather`, `shape` and `fill` say nothing, `detail` is what it
+    /// draws.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub whole: bool,
+    /// What the model changed in the whole photo; without it the entry draws nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<DeblurDetail>,
 }
 
 impl Default for Deblur {
     fn default() -> Self {
-        Self { kind: DeblurKind::Focus, points: Vec::new(), size: 0.05, feather: 50.0, opacity: 100.0, shape: None, fill: None }
+        Self {
+            kind: DeblurKind::Focus,
+            points: Vec::new(),
+            size: 0.05,
+            feather: 50.0,
+            opacity: 100.0,
+            shape: None,
+            fill: None,
+            whole: false,
+            detail: None,
+        }
     }
 }
 
@@ -86,7 +110,22 @@ impl Deblur {
         self.opacity = held(self.opacity, 100.0, d.opacity);
         let side = |v: u32| (1..=MAX_DEBLUR_SIDE).contains(&(v as usize));
         self.fill.take_if(|f| !side(f.w) || !side(f.h) || f.bounds().is_none());
+        self.detail.take_if(|d| !d.is_readable());
     }
+
+    /// Whether its result is here.
+    pub fn is_made(&self) -> bool {
+        if self.whole { self.detail.is_some() } else { self.fill.is_some() }
+    }
+}
+
+/// What the settings' whole-photo Deblur draws: what the model changed and how much of it (0..=1). `None` when there is none,
+/// its opacity is 0 or it can't be read. A photo has one; of several only the first with a result counts.
+pub fn whole_of(list: &[Deblur]) -> Option<(&DeblurDetail, f32)> {
+    let d = list.iter().take(MAX_DEBLUR).find(|d| d.whole && d.detail.is_some())?;
+    let opacity = (d.opacity / 100.0).clamp(0.0, 1.0) as f32;
+    let detail = d.detail.as_ref().filter(|d| d.is_readable())?;
+    (opacity > 0.0).then_some((detail, opacity))
 }
 
 /// `#[serde(deserialize_with)]` for the list: its first [`MAX_DEBLUR`] areas.
@@ -152,12 +191,9 @@ impl DeblurFill {
         (r.iter().all(|v| v.is_finite()) && r[2] > r[0] && r[3] > r[1]).then_some(r)
     }
 
-    /// A stable 64-bit digest of the data, eight bytes at a time (cache keys: the text is megabytes).
+    /// A stable 64-bit digest of the data (cache keys: the text is megabytes).
     pub fn digest(&self) -> u64 {
-        let (words, rest) = self.data.as_bytes().as_chunks::<8>();
-        let step = |h: u64, v: u64| (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
-        let h = words.iter().fold(0xcbf2_9ce4_8422_2325 ^ self.data.len() as u64, |h, w| step(h, u64::from_le_bytes(*w)));
-        rest.iter().fold(h, |h, b| step(h, u64::from(*b)))
+        digest(&self.data)
     }
 
     /// The same pixels on the photo turned by `o` (their codes, moved: nothing is lost). `None` when damaged.
@@ -176,6 +212,118 @@ impl DeblurFill {
         }
         let b = o.map_norm_rect(lightcraft_geom::Rect::new(r[0], r[1], r[2], r[3]));
         Some(DeblurFill { w: tw as u32, h: th as u32, rect: [b.x0, b.y0, b.x1, b.y1], scale: self.scale, data: pack_codes(tw, &out), grid: None })
+    }
+}
+
+/// A stable 64-bit digest of `data`, eight bytes at a time.
+fn digest(data: &str) -> u64 {
+    let (words, rest) = data.as_bytes().as_chunks::<8>();
+    let step = |h: u64, v: u64| (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+    let h = words.iter().fold(0xcbf2_9ce4_8422_2325 ^ data.len() as u64, |h, w| step(h, u64::from_le_bytes(*w)));
+    rest.iter().fold(h, |h, b| step(h, u64::from(*b)))
+}
+
+/// What a model changed in the whole photo: how many stops brighter or darker it made each pixel of the original. Restored
+/// pixels would be tens of megabytes; this is a grey JPEG of a megabyte or so.
+///
+/// It lies on the original as its file has it (the EXIF orientation applied, before the turns, crop and lens correction of the
+/// settings), so nothing about it changes when the photo is turned.
+///
+/// The JPEG holds the changes in its first [`Self::map_size`] rows and columns: code 128 is no change, 255 is `range` stops
+/// brighter, 1 as many darker. From row [`Self::marks_row`] on it holds, side by side, a [`MARK_SIDE`] square of the original's own
+/// light at each of `marks`: a renderer that decodes the raw otherwise finds them in its own picture and so where the
+/// changes belong.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct DeblurDetail {
+    /// The original's size.
+    pub w: u32,
+    pub h: u32,
+    /// The original's pixels to one of the picture's, along each side.
+    #[serde(default = "one")]
+    pub step: u32,
+    pub range: f32,
+    /// Where the squares were, their top left pixel in the original.
+    #[serde(default, deserialize_with = "de_marks")]
+    pub marks: Vec<[u32; 2]>,
+    /// The JPEG in base64 (shared: every undo step of the photo holds the whole settings).
+    #[serde(default)]
+    pub data: Arc<str>,
+    /// Index into a snapshot's shared table in place of `data`, as [`SegMask::grid`].
+    #[serde(default)]
+    pub grid: Option<u32>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn de_marks<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[u32; 2]>, D::Error> {
+    crate::segmask::de_capped::<D, [u32; 2], MAX_MARKS>(d)
+}
+
+impl Serialize for DeblurDetail {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(6))?;
+        map.serialize_entry("w", &self.w)?;
+        map.serialize_entry("h", &self.h)?;
+        map.serialize_entry("step", &self.step)?;
+        map.serialize_entry("range", &self.range)?;
+        map.serialize_entry("marks", &self.marks)?;
+        // (as a [`DeblurFill`]'s)
+        match interned(&self.data) {
+            Some(id) => map.serialize_entry("grid", &id)?,
+            None => map.serialize_entry("data", &*self.data)?,
+        }
+        map.end()
+    }
+}
+
+impl DeblurDetail {
+    /// From the encoded picture.
+    pub fn from_jpeg(size: (u32, u32), step: u32, range: f32, marks: Vec<[u32; 2]>, jpeg: &[u8]) -> Option<DeblurDetail> {
+        let d = DeblurDetail { w: size.0, h: size.1, step, range, marks, data: base64_encode(jpeg).into(), grid: None };
+        d.is_readable().then_some(d)
+    }
+
+    /// Whether the numbers are ones a picture can have (its data is not looked at).
+    pub fn is_readable(&self) -> bool {
+        let side = |v: u32| (1..=MAX_DETAIL_SIDE).contains(&v);
+        side(self.w)
+            && side(self.h)
+            && u64::from(self.w) * u64::from(self.h) <= MAX_DETAIL_PIXELS
+            && (1..=8).contains(&self.step)
+            && self.range.is_finite()
+            && self.range > 0.0
+            && self.range <= 8.0
+            && self.marks.len() <= MAX_MARKS
+    }
+
+    /// The encoded picture; `None` when the text is damaged.
+    pub fn jpeg(&self) -> Option<Vec<u8>> {
+        base64_decode(&self.data)
+    }
+
+    /// The size of the changes in the picture.
+    pub fn map_size(&self) -> (usize, usize) {
+        let step = self.step.max(1);
+        (self.w.div_ceil(step) as usize, self.h.div_ceil(step) as usize)
+    }
+
+    /// The picture's row where the squares start (past the changes, at the next of the JPEG's 8 pixel blocks).
+    pub fn marks_row(&self) -> usize {
+        self.map_size().1.next_multiple_of(8)
+    }
+
+    /// The size of the whole picture.
+    pub fn picture_size(&self) -> (usize, usize) {
+        let (w, h) = self.map_size();
+        if self.marks.is_empty() { (w, h) } else { (w.max(self.marks.len() * MARK_SIDE), self.marks_row() + MARK_SIDE) }
+    }
+
+    /// A stable 64-bit digest of the data (cache keys: the text is megabytes).
+    pub fn digest(&self) -> u64 {
+        digest(&self.data)
     }
 }
 
@@ -275,6 +423,59 @@ mod tests {
         for amount in [1.0, 0.7] {
             assert_eq!(crate::apply_partial(&s, &json!({"deblur": [], "light": {"exposure": 1.0}}), amount).deblur, s.deblur);
         }
+    }
+
+    fn whole() -> Deblur {
+        let detail = DeblurDetail::from_jpeg((600, 401), 1, 2.0, vec![[8, 16], [300, 200]], &[1, 2, 3, 4, 5]).unwrap();
+        Deblur { kind: DeblurKind::Shake, whole: true, detail: Some(detail), ..Default::default() }
+    }
+
+    #[test]
+    fn the_whole_photo_comes_back_as_it_was_written() {
+        let s = DevelopSettings { deblur: vec![whole(), area()], ..Default::default() };
+        let v = s.to_json();
+        assert_eq!(v["deblur"][0]["whole"], json!(true));
+        assert!(v["deblur"][1].get("whole").is_none() && v["deblur"][1].get("detail").is_none(), "an area's JSON stays as it was");
+        assert!(v["deblur"][0]["detail"].get("grid").is_none());
+        assert_eq!(DevelopSettings::from_json(&v).unwrap(), s);
+        assert_eq!(DevelopSettings::from_untrusted_json(&v).unwrap().deblur, s.deblur);
+        let d = s.deblur[0].detail.as_ref().unwrap();
+        assert_eq!((d.jpeg().unwrap(), d.map_size(), d.marks_row(), d.picture_size()), (vec![1, 2, 3, 4, 5], (600, 401), 408, (600, 472)));
+        assert_eq!(DeblurDetail { step: 2, marks: Vec::new(), ..d.clone() }.picture_size(), (300, 201));
+        // the hash follows the picture
+        let mut other = s.clone();
+        other.deblur[0].detail = DeblurDetail::from_jpeg((600, 401), 1, 2.0, d.marks.clone(), &[1, 2, 3, 4, 6]);
+        assert_ne!(other.hash64(), s.hash64());
+    }
+
+    #[test]
+    fn what_the_whole_photo_draws_is_the_first_result_and_never_nonsense() {
+        let empty = Deblur { whole: true, ..Default::default() };
+        assert!(whole_of(&[area(), empty.clone()]).is_none(), "an area, and one still being made");
+        assert!(!empty.is_made() && whole().is_made() && area().is_made());
+        let half = Deblur { opacity: 50.0, ..whole() };
+        assert_eq!(whole_of(&[empty, half, whole()]).unwrap().1, 0.5);
+        for d in [Deblur { opacity: 0.0, ..whole() }, Deblur { opacity: f64::NAN, ..whole() }] {
+            assert!(whole_of(&[d]).is_none());
+        }
+        let good = whole().detail.unwrap();
+        for bad in [
+            DeblurDetail { w: 0, ..good.clone() },
+            DeblurDetail { h: u32::MAX, ..good.clone() },
+            DeblurDetail { w: 60_000, h: 60_000, ..good.clone() },
+            DeblurDetail { step: 0, ..good.clone() },
+            DeblurDetail { range: f32::NAN, ..good.clone() },
+            DeblurDetail { range: 1e30, ..good },
+        ] {
+            let mut d = Deblur { detail: Some(bad), ..whole() };
+            assert!(whole_of(std::slice::from_ref(&d)).is_none());
+            d.sane();
+            assert!(d.detail.is_none() && d.whole);
+        }
+        let marks: Vec<_> = (0..50).map(|i| [i, i]).collect();
+        let v = json!({"deblur": [{"whole": true, "detail": {"w": 9, "h": 9, "range": 1.0, "marks": marks}}]});
+        let s = DevelopSettings::from_json(&v).unwrap();
+        assert_eq!((s.deblur[0].detail.as_ref().unwrap().marks.len(), s.deblur[0].detail.as_ref().unwrap().step), (MAX_MARKS, 1));
     }
 
     #[test]

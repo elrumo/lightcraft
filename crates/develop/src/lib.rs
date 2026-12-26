@@ -17,7 +17,7 @@ pub mod segmask;
 pub mod settings;
 
 pub use controls::{CONTROLS, ControlSpec, Section, Track};
-pub use deblur::{Deblur, DeblurFill, DeblurKind, MAX_DEBLUR, MAX_DEBLUR_SIDE};
+pub use deblur::{Deblur, DeblurDetail, DeblurFill, DeblurKind, MAX_DEBLUR, MAX_DEBLUR_SIDE};
 pub use depth_follow::DepthFollow;
 pub use presets::{AiWork, Preset, SettingsGroup, ai_work, apply_partial, extract_groups};
 pub use segmask::{ChromaMap, DepthMap, ExpandFill, MATERIAL_PLANES, MaterialMap, NormalMap, SegMask, SpotFill, with_grid_interner};
@@ -170,7 +170,14 @@ impl DevelopSettings {
             serde_json::to_string(self)
         } else {
             let mut d = self.clone();
-            d.deblur.iter_mut().filter_map(|e| e.fill.as_mut()).for_each(|f| f.data = format!("{:016x}", f.digest()).into());
+            for e in &mut d.deblur {
+                if let Some(f) = &mut e.fill {
+                    f.data = format!("{:016x}", f.digest()).into();
+                }
+                if let Some(f) = &mut e.detail {
+                    f.data = format!("{:016x}", f.digest()).into();
+                }
+            }
             serde_json::to_string(&d)
         };
         let s = s.unwrap_or_default();

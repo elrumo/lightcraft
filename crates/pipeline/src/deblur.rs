@@ -9,6 +9,8 @@
 //! Drawing one ([`apply`]): the stored pixels get the Camera Matching look, are laid over the output, and get the very steps
 //! the photo got before the retouching stage, so every later edit of the photo applies to them too. No detail is
 //! synthesized and no edge is matched: the fill is the photo.
+//!
+//! The whole photo is another matter ([`whole`]): its pixels would be too many to store.
 
 use lightcraft_develop::{Deblur, DeblurFill, DevelopSettings, MAX_DEBLUR, MAX_DEBLUR_SIDE, SpotMode};
 use lightcraft_geom::{Affine, Point};
@@ -19,6 +21,8 @@ use lightcraft_raster::{PixelView, Rgb32f, par_rows};
 use crate::masks::SegGrid;
 use crate::spots::{dist_to_path, distance_to_inside, edge_radii, radius_px, smooth};
 use crate::{Plan, SourceInfo, colorize};
+
+pub mod whole;
 
 /// Side of the square the networks take.
 pub const TILE: usize = 512;
@@ -98,7 +102,7 @@ impl DeblurInput {
     pub fn restore(&self, run: &mut dyn FnMut(Vec<f32>, usize, usize) -> Result<Option<Vec<f32>>, String>) -> Result<Option<DeblurFill>, String> {
         let (w, h) = (self.image.width, self.image.height);
         let (xs, ys) = (starts(w), starts(h));
-        let ramp: Vec<f32> = (0..TILE).map(|i| smooth(0.0, OVERLAP as f32, i.min(TILE - 1 - i) as f32 + 0.5)).collect();
+        let ramp = tile_ramp();
         // (colours and the weight they were added with)
         let mut sum = vec![[0f32; 4]; w * h];
         let count = xs.len() * ys.len();
@@ -165,6 +169,11 @@ fn with_context(x0: usize, x1: usize, n: usize) -> (usize, usize) {
 fn starts(n: usize) -> Vec<usize> {
     let last = n.saturating_sub(TILE);
     (0..last).step_by(TILE - OVERLAP).chain([last]).collect()
+}
+
+/// How much each of a tile's rows and columns counts where tiles overlap.
+fn tile_ramp() -> Vec<f32> {
+    (0..TILE).map(|i| smooth(0.0, OVERLAP as f32, i.min(TILE - 1 - i) as f32 + 0.5)).collect()
 }
 
 /// Pixel `i` of a side of `n`, mirrored at its end.
@@ -296,7 +305,8 @@ fn span(pts: impl Iterator<Item = (f64, f64)>, grow: f64) -> Option<[f64; 4]> {
 pub(crate) fn key(s: &DevelopSettings) -> u64 {
     let of = |d: &Deblur| {
         let fill = d.fill.as_ref().map(|f| (f.digest(), f.w, f.h, f.rect.map(f64::to_bits), f.scale.to_bits()));
-        (format!("{:?}", Deblur { fill: None, ..d.clone() }), fill)
+        // (the whole photo's is on the source picture already)
+        (format!("{:?}", Deblur { fill: None, detail: None, ..d.clone() }), fill, d.detail.as_ref().map(|d| d.digest()))
     };
     let lift = if s.deblur.is_empty() { 0.0 } else { s.hdr.expand_amount() };
     crate::hash_of((s.deblur.iter().map(of).collect::<Vec<_>>(), lift.to_bits()))
