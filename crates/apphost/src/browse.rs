@@ -53,7 +53,7 @@ impl Browse {
             path: dir_s,
             subfolders,
             stage: Stage::Scan(scan),
-            undo0: session.undo.len(),
+            undo0: session.undo_depth(),
             listed: Vec::new(),
             forgotten: 0,
             tally: Tally::default(),
@@ -127,7 +127,7 @@ impl Browse {
 
     /// The new records as one undo step (as `library.browse` makes them), the changed sidecars, the browse noted.
     fn finish(&mut self, session: &mut Session) -> Result<Value, String> {
-        let steps = session.undo.len().saturating_sub(self.undo0);
+        let steps = session.undo_depth().saturating_sub(self.undo0);
         if steps > 0 {
             session.merge_undo(steps, &self.tally.label());
         }

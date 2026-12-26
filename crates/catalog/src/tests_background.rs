@@ -360,3 +360,59 @@ fn a_landed_background_snapshot_holds_the_catalog_it_copied() {
     j.wait().unwrap();
     assert!(!j.holds(&live), "changed after the copy");
 }
+
+/// Compacting rewrites the whole snapshot: a big one waits for a log worth it, so a long run of small changes (a face
+/// scan) doesn't rewrite the catalog every `max_records` changes. A small one is written as often as before.
+#[test]
+fn a_big_snapshot_is_rewritten_only_for_a_share_of_its_size() {
+    let photos = |j: &mut Journal, live: &mut Catalog| {
+        for _ in 0..300 {
+            let id = live.alloc_photo_id();
+            let op = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: format!("/p/{}.jpg", id.0) }, "p.jpg", "JPEG", 4, 3, "t")) };
+            live.apply(op.clone()).unwrap();
+            j.append(&[op]).unwrap();
+        }
+        j.snapshot(live).unwrap();
+    };
+    let g = Gated::new();
+    g.set_gate(true);
+    let (mut j, mut live, _) = Journal::open(Box::new(g.clone())).unwrap();
+    photos(&mut j, &mut live);
+    let size = g.files.get(SNAPSHOT).unwrap().len() as u64;
+    let policy = SnapshotPolicy { max_records: 10, max_bytes: 1_000 };
+    assert!(size / 8 > policy.max_bytes, "big for this policy: {size}");
+    j.policy = policy;
+    // written now and again as the log fills up, the way a session does
+    let (mut logged, mut rewritten, mut k) = (0, 0, 0);
+    while logged < 4 * size {
+        let before = j.log_bytes();
+        edit(&mut j, &mut live, k);
+        k += 1;
+        logged += j.log_bytes() - before;
+        if j.wants_snapshot() {
+            assert!(j.log_bytes() >= size / 8, "{} of {size}", j.log_bytes());
+            j.snapshot(&live).unwrap();
+            rewritten += j.stats().last_snapshot.bytes;
+        }
+    }
+    assert!(rewritten > 0, "it is still compacted");
+    assert!(rewritten <= 12 * logged, "{rewritten} B rewritten for {logged} B logged");
+    // opened again, the snapshot's size is known from the file
+    while j.log_records() < 20 {
+        edit(&mut j, &mut live, k);
+        k += 1;
+    }
+    drop(j);
+    let (mut j, mut live, _) = Journal::open(Box::new(g.clone())).unwrap();
+    j.policy = policy;
+    assert!(j.log_records() >= 20 && !j.wants_snapshot(), "{} records, {} B", j.log_records(), j.log_bytes());
+    // up to `max_bytes`, the number of records decides alone
+    j.policy = SnapshotPolicy { max_records: 10, max_bytes: size * 2 };
+    assert!(j.wants_snapshot());
+    j.snapshot(&live).unwrap();
+    assert!(!j.wants_snapshot());
+    for k in 0..10 {
+        edit(&mut j, &mut live, k);
+    }
+    assert!(j.wants_snapshot());
+}

@@ -1552,7 +1552,7 @@ impl Engine {
         if paths.is_empty() {
             return Some(Event::err(id, ErrorBody::new("badParams", "`import.start`: no photos chosen")));
         }
-        let undo0 = self.session.undo.len();
+        let undo0 = self.session.undo_depth();
         let mut params = p.clone();
         if let Some(o) = params.as_object_mut() {
             o.remove("paths");
@@ -1603,7 +1603,7 @@ impl Engine {
             return;
         }
         let Some(imp) = self.import.take() else { return };
-        let steps = self.session.undo.len().saturating_sub(imp.undo0);
+        let steps = self.session.undo_depth().saturating_sub(imp.undo0);
         self.session.merge_undo(steps, &imp.tally.label());
         if let Some(first) = imp.tally.first {
             let _ = self.session.execute("library.select", &json!({"ids": [first]}));

@@ -42,6 +42,9 @@
 //!   `<= N` are skipped as stale;
 //! - after the log rewrite: the new snapshot + exactly the records `> N`.
 //!
+//! When: at [`SnapshotPolicy`]'s limits, and for a library whose snapshot is bigger than its `max_bytes` only once the
+//! log holds a share of the snapshot's size, so what is written per change doesn't grow with the library.
+//!
 //! At most one snapshot is in flight; a synchronous [`Journal::snapshot`] and dropping the journal
 //! first wait for it, so an older snapshot can never replace a newer one.
 //!
@@ -134,7 +137,8 @@ const PULL_WINDOW: usize = 4 << 20;
 /// A log line longer than this is not read (a record is a few KiB at most).
 const PULL_WINDOW_MAX: usize = 256 << 20;
 
-/// When [`Journal::wants_snapshot`] says it's time to compact the log.
+/// When [`Journal::wants_snapshot`] says it's time to compact the log: at either limit, once the log is also worth
+/// rewriting the snapshot for ([`SNAPSHOT_SHARE`]).
 #[derive(Clone, Copy, Debug)]
 pub struct SnapshotPolicy {
     pub max_records: u64,
@@ -146,6 +150,13 @@ impl Default for SnapshotPolicy {
         SnapshotPolicy { max_records: 2000, max_bytes: 16 << 20 }
     }
 }
+
+/// A snapshot bigger than [`SnapshotPolicy::max_bytes`] is only written again once the log holds this share of its size
+/// (one part in so many). Compacting rewrites the whole snapshot, so with a fixed number of records the bytes written per
+/// change grew with the library: a face scan rewrote a catalog of hundreds of MB every 2,000 photos.
+const SNAPSHOT_SHARE: u64 = 8;
+/// The log is never left to grow past this for the sake of a big snapshot: opening a library replays it.
+const MAX_LOG_BYTES: u64 = 32 << 20;
 
 /// What happened while loading.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -240,6 +251,8 @@ pub struct Journal {
     snapshot_seq: u64,
     log_records: u64,
     log_bytes: u64,
+    /// The size of `catalog.snap` (0: not known, or none yet).
+    snapshot_bytes: u64,
     pub policy: SnapshotPolicy,
     stats: PersistStats,
     /// The background snapshot in flight.
@@ -609,6 +622,11 @@ impl Journal {
         // a big snapshot is read in pieces by the threads that parse them; anything unusual about it, and it is read whole
         let pieces = Self::read_in_pieces(store.as_ref());
         let snap = if pieces.is_some() { None } else { store.read(SNAPSHOT).map_err(io)? };
+        let snapshot_bytes = match &snap {
+            Some(bytes) => bytes.len() as u64,
+            None if pieces.is_some() => store.ranged_reader(SNAPSHOT).map_or(0, |(size, _)| size),
+            None => 0,
+        };
         let log = store.read(LOG).map_err(io)?;
         report.created = snap.is_none() && pieces.is_none() && log.is_none();
         let loaded = match (pieces, snap) {
@@ -641,6 +659,7 @@ impl Journal {
             snapshot_seq,
             log_records: 0,
             log_bytes: 0,
+            snapshot_bytes,
             policy: SnapshotPolicy::default(),
             stats: PersistStats::default(),
             pending: None,
@@ -1017,6 +1036,7 @@ impl Journal {
 
     fn record_snapshot(&mut self, t: SnapshotTiming) {
         self.snapshot_due = false;
+        self.snapshot_bytes = t.bytes;
         self.stats.snapshots += 1;
         self.stats.last_snapshot = t;
         self.stats.max_snapshot_ms = self.stats.max_snapshot_ms.max(t.total_ms);
@@ -1058,14 +1078,19 @@ impl Journal {
         PersistStats { snapshot_running: self.pending.is_some(), ..self.stats }
     }
 
+    /// The log is long enough for the snapshot to be worth rewriting: any log for one of up to
+    /// [`SnapshotPolicy::max_bytes`], a share of its size for a bigger one ([`SNAPSHOT_SHARE`]).
+    fn worth_rewriting(&self) -> bool {
+        self.snapshot_bytes <= self.policy.max_bytes || self.log_bytes >= (self.snapshot_bytes / SNAPSHOT_SHARE).min(MAX_LOG_BYTES)
+    }
+
     /// The log is long enough to be worth compacting.
     pub fn wants_snapshot(&self) -> bool {
         self.pending.is_none()
             && self.log_records >= self.retry_at_records
             && (self.snapshot_due
                 || self.unwritten().is_some()
-                || self.log_records >= self.policy.max_records
-                || self.log_bytes >= self.policy.max_bytes)
+                || (self.worth_rewriting() && (self.log_records >= self.policy.max_records || self.log_bytes >= self.policy.max_bytes)))
     }
 
     pub fn seq(&self) -> u64 {

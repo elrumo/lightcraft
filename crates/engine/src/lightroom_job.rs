@@ -382,7 +382,7 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
         s.skip_auto_write = true;
     }
 
-    let undo0 = s.undo.len();
+    let undo0 = s.undo_depth();
     prepared.normal.revalidate_add(s);
     let options = ImportOptions { mode: ImportMode::Add, on_deleted: crate::import::OnDeleted::Skip, ..ImportOptions::default() };
     let now = prepared.now.clone();

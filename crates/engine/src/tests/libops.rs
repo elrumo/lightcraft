@@ -1,6 +1,7 @@
 //! Library management commands: date groups, keyword rename/delete/merge, batch rename, capture
 //! time, label names, import review.
 
+use lightcraft_catalog::Op;
 use serde_json::json;
 
 use crate::Session;
@@ -167,6 +168,48 @@ fn undo_stack_lists_and_undoes_to_a_depth() {
     let d = s.develop_of(s.active().unwrap()).unwrap();
     assert_eq!(d.light.exposure, 0.0);
     assert!(s.execute("edit.undoTo", &json!({})).is_err());
+}
+
+/// The history keeps its last 1000 steps, but its depth goes on: a tool opened after that many still cancels, and steps
+/// made together still become one.
+#[test]
+fn undo_depth_goes_on_past_the_steps_the_history_keeps() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let rate = |s: &mut Session, k: usize| s.commit("Rate", Op::SetRating { id, rating: (k % 6) as u8 }).unwrap();
+    for k in 0..crate::MAX_UNDO + 20 {
+        rate(&mut s, k);
+    }
+    assert_eq!(s.undo.len(), crate::MAX_UNDO);
+    let base = s.execute("edit.stack", &json!({})).unwrap()["depth"].as_u64().unwrap();
+    assert_eq!(base as usize, s.undo_depth());
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.contrast", "value": 20})).unwrap();
+    assert_eq!(s.execute("edit.stack", &json!({})).unwrap()["depth"].as_u64(), Some(base + 2));
+    assert_eq!(s.execute("edit.undoTo", &json!({"depth": base})).unwrap()["undone"], 2);
+    let d = s.develop_of(id).unwrap();
+    assert_eq!((d.light.exposure, d.light.contrast), (0.0, 0.0));
+    // steps made since a depth: merged into one, or forgotten without the ones before them
+    for k in 0..5 {
+        rate(&mut s, k);
+    }
+    s.merge_undo(s.undo_depth() - base as usize, "Rate Five");
+    assert_eq!((s.undo_depth() as u64, s.undo.last().unwrap().label.as_str()), (base + 1, "Rate Five"));
+    let deep = s.undo_depth();
+    rate(&mut s, 1);
+    s.forget_undo_past(deep);
+    assert_eq!((s.undo_depth(), s.undo.last().unwrap().label.as_str()), (deep, "Rate Five"));
+    // more steps than are kept (a big import): what is left of them is one step, and not one of them alone
+    let deep = s.undo_depth();
+    for k in 0..crate::MAX_UNDO + 5 {
+        rate(&mut s, k);
+    }
+    s.merge_undo(s.undo_depth() - deep, "Import");
+    assert_eq!((s.undo.len(), s.undo.last().unwrap().label.as_str()), (1, "Import"));
+    assert!(s.undo_depth() > deep);
+    // back past what is kept: everything there is, then it stops
+    assert_eq!(s.execute("edit.undoTo", &json!({"depth": 0})).unwrap()["undone"].as_u64(), Some(s.redo.len() as u64));
+    assert!(s.undo.is_empty() && s.undo_depth() > 0);
 }
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
