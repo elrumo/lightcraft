@@ -1,6 +1,7 @@
 //! **Deblur**: slight blur taken out of an area by a restoration network the frontend runs ([`lightcraft_vision::host`]):
 //! Restormer for missed focus, MLWNet for camera shake. Neither makes anything up: they sharpen what is there. The answer is
-//! stored with the area ([`lightcraft_develop::DeblurFill`]), so renders and exports never run them. The pixels are
+//! stored with the area ([`lightcraft_develop::DeblurFill`]), or for the whole photo as what it changed
+//! ([`lightcraft_develop::DeblurDetail`]), so renders and exports never run them. The pixels are
 //! [`lightcraft_pipeline::deblur`]'s; this is the work around them, as [`crate::erase`] is AI Remove's.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,8 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::segmask::CroppedSelection;
-use lightcraft_develop::{Deblur, DeblurFill, DeblurKind, DevelopSettings, SegMask};
+use lightcraft_develop::{Deblur, DeblurDetail, DeblurFill, DeblurKind, DevelopSettings, SegMask};
 use lightcraft_geom::Point;
+use lightcraft_pipeline::deblur::whole::WholeInput;
 use lightcraft_pipeline::deblur::{DeblurInput, TILE, area_side};
 use lightcraft_pipeline::{MaskView, Overlay};
 use lightcraft_vision::host::{Input, Request, Units, run_watched};
@@ -38,15 +40,16 @@ struct AreaKey {
     points: Vec<Point>,
     size: f64,
     shape: Option<SegMask>,
+    whole: bool,
 }
 
 impl AreaKey {
     fn of(d: &Deblur) -> AreaKey {
-        AreaKey { points: d.points.clone(), size: d.size, shape: d.shape.clone() }
+        AreaKey { points: d.points.clone(), size: d.size, shape: d.shape.clone(), whole: d.whole }
     }
 
     fn is(&self, d: &Deblur) -> bool {
-        d.points == self.points && d.size == self.size && d.shape == self.shape
+        d.points == self.points && d.size == self.size && d.shape == self.shape && d.whole == self.whole
     }
 }
 
@@ -67,8 +70,31 @@ impl Stroke for AreaKey {
     }
 
     fn waits(&self, d: &Deblur) -> bool {
-        d.fill.is_none() && self.is(d)
+        !d.is_made() && self.is(d)
     }
+}
+
+/// What a network made of an area, or of the whole photo.
+enum Made {
+    Area(DeblurFill),
+    Whole(DeblurDetail),
+}
+
+impl Made {
+    /// Put it in `d`, restored for `kind`.
+    fn store(self, d: &mut Deblur, kind: DeblurKind) {
+        d.kind = kind;
+        match self {
+            Made::Area(fill) => d.fill = Some(fill),
+            Made::Whole(detail) => d.detail = Some(detail),
+        }
+    }
+}
+
+/// The pixels a network is given for either.
+enum Pixels {
+    Area(Box<DeblurInput>),
+    Whole(WholeInput),
 }
 
 /// An area on its worker thread.
@@ -80,7 +106,7 @@ struct DeblurTask {
     new: bool,
     /// The undo step that added it, while it is the last thing done: what the picture joins.
     step: Option<(u64, usize)>,
-    rx: Receiver<Result<Option<DeblurFill>, String>>,
+    rx: Receiver<Result<Option<Made>, String>>,
     cancel: Arc<AtomicBool>,
     row: TaskGuard,
 }
@@ -90,7 +116,7 @@ pub(crate) struct DeblurJob {
     photo: PhotoId,
     key: AreaKey,
     kind: DeblurKind,
-    input: DeblurInput,
+    input: Pixels,
     network: Network,
     /// See [`DeblurTask`].
     new: bool,
@@ -98,16 +124,20 @@ pub(crate) struct DeblurJob {
 
 impl DeblurJob {
     /// The area's picture, `None` when `cancelled` said to stop; `progress` hears the fraction done.
-    fn run(&self, cancelled: &dyn Fn() -> bool, progress: &dyn Fn(f32)) -> Result<Option<DeblurFill>, String> {
-        let fill = self.input.restore(&mut |tile, k, count| {
+    fn run(&self, cancelled: &dyn Fn() -> bool, progress: &dyn Fn(f32)) -> Result<Option<Made>, String> {
+        let mut tiles = |tile, k: usize, count: usize| {
             if cancelled() {
                 return Ok(None);
             }
             let answer = (self.network)(tile, cancelled)?;
             progress((k + 1) as f32 / count.max(1) as f32);
             Ok(answer)
-        });
-        fill.map_err(|e| {
+        };
+        let made = match &self.input {
+            Pixels::Area(input) => input.restore(&mut tiles).map(|m| m.map(Made::Area)),
+            Pixels::Whole(input) => input.restore(&mut tiles).map(|m| m.map(Made::Whole)),
+        };
+        made.map_err(|e| {
             log::warn!("deblur: {e}");
             FAILED.to_string()
         })
@@ -194,7 +224,7 @@ impl Session {
         // (on a phone, one too large for its memory is not read: a smaller copy would lose what this restores)
         let original = if self.original_fits(id) { self.plain_original_now(id, d) } else { None };
         let (src, info) = original.ok_or(NO_ORIGINAL)?;
-        let input = DeblurInput::new(&src, &info, d, area)?;
+        let input = if area.whole { Pixels::Whole(WholeInput::new(&src)?) } else { Pixels::Area(Box::new(DeblurInput::new(&src, &info, d, area)?)) };
         Ok(DeblurJob { photo: id, key: AreaKey::of(area), kind, input, network, new: false })
     }
 
@@ -202,9 +232,8 @@ impl Session {
     pub(crate) fn deblur_now(&mut self, job: &DeblurJob, d: &mut DevelopSettings, index: usize) -> Result<(), String> {
         let turn = self.eraser.turn.clone();
         let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let fill = job.run(&|| false, &|_| {})?.ok_or(FAILED)?;
-        let area = d.deblur.get_mut(index).ok_or("no such area")?;
-        (area.kind, area.fill) = (job.kind, Some(fill));
+        let made = job.run(&|| false, &|_| {})?.ok_or(FAILED)?;
+        made.store(d.deblur.get_mut(index).ok_or("no such area")?, job.kind);
         Ok(())
     }
 
@@ -272,7 +301,7 @@ impl Session {
                 match r {
                     _ if t.cancel.load(Ordering::Relaxed) => gone.push((t, None)),
                     Err(TryRecvError::Empty) => tasks.push(t),
-                    Ok(Ok(Some(fill))) => done.push((t, fill)),
+                    Ok(Ok(Some(made))) => done.push((t, made)),
                     Ok(Ok(None)) => gone.push((t, None)),
                     Ok(Err(e)) => gone.push((t, Some(e))),
                     Err(TryRecvError::Disconnected) => gone.push((t, Some(FAILED.into()))),
@@ -289,20 +318,20 @@ impl Session {
                 errors.push(e.to_string());
             }
         }
-        for (t, fill) in done {
-            if let Err(e) = self.finish_deblur(&t, fill) {
+        for (t, made) in done {
+            if let Err(e) = self.finish_deblur(&t, made) {
                 errors.push(e.to_string());
             }
         }
         errors
     }
 
-    /// Put `fill` in the area `t` was for, if it is still there.
-    fn finish_deblur(&mut self, t: &DeblurTask, fill: DeblurFill) -> crate::Result<()> {
+    /// Put `made` in the area `t` was for, if it is still there.
+    fn finish_deblur(&mut self, t: &DeblurTask, made: Made) -> crate::Result<()> {
         let Some(mut d) = self.develop_of(t.photo).map(|d| (*d).clone()) else { return Ok(()) };
         let at = d.deblur.iter().position(|a| if t.new { t.key.waits(a) } else { t.key.is(a) });
         let Some(area) = at.and_then(|i| d.deblur.get_mut(i)) else { return Ok(()) };
-        (area.kind, area.fill) = (t.kind, Some(fill));
+        made.store(area, t.kind);
         let joins = t.step == Some((self.commits, self.undo.len()));
         let steps = self.undo.len();
         self.set_develop(t.photo, d, STEP)?;
