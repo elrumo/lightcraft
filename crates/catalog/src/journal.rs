@@ -79,6 +79,7 @@
 //! | 24 | stand-ins in the catalog (this fork, card #573): the file a photo developed through a stand-in DNG was developed from | `Op::SetStandIn`, `Photo.stand_in_for` (it was the engine's `stand-ins.json`; an older build would drop it and show the photo in the library's Derived folder). Device-local, never synced: `SYNC_VERSION` stays 23 |
 //! | 25 | converted on import (this fork, card #1035): the original a photo's file was made from | `Photo.converted_from` (an older build would drop it and import the original again beside its converted photo) |
 //! | 26 | converted in the library (this fork, card #1055): Convert to DNG says what the new file was made of | `Op::Relink.converted_from`, this device's like the op (an older build would drop it and draw the photo by the DNG's tags, a little off) |
+//! | 27, 28 | taken, not written by this line: the merge of upstream's formats 14 to 27 (branch `upstream-merge-2026-12-02`) writes 28, and upstream itself wrote 27 | None here. **The next format of this line is 29**; the merge then becomes 30, since a build of 29 without it would drop its fields |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -109,6 +110,7 @@ const FORMAT: &str = "lightcraft-catalog";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
 pub const VERSION: u32 = 26;
+const _: () = assert!(VERSION < 27 || VERSION > 28, "formats 27 and 28 are the upstream merge's: the next one here is 29 (see the format table)");
 
 /// The newest catalog format a sync peer must understand: what a server says it keeps (`format` of
 /// [`crate::sync::proto::Ops`]), which a device compares with its own before it sends changes. It moves with [`VERSION`]
