@@ -454,6 +454,9 @@ fn work_a_vanished_device_holds_waits_for_it_and_can_be_taken_back() {
     assert!(is(&w, "waiting", Some("device")), "{w}");
     assert_eq!((&w["users"][0]["moved"], &w["users"][0]["away"]), (&json!(true), &json!(true)), "{w}");
     assert!(w["actions"].as_array().unwrap().contains(&json!("here")), "{w}");
+    // (the user's other devices are told as well: HB-1024)
+    let told = lab.call("GET", "/api/activity", None).1;
+    assert_eq!((&told["previews"]["done"], &told["previews"]["total"]), (&json!(0), &json!(6)), "{told}");
 
     lab.admin("POST", "work/previews/here", json!({"user": "ann"}));
     let w = until_work(&lab, "previews", "this server's own previews", |w| w["done"] == 6);
