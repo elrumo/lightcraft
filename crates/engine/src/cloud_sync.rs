@@ -1265,9 +1265,10 @@ impl SyncState {
         Some((r.catalog.len(), r.total.unwrap_or(0)))
     }
 
-    /// Nothing failed: changes wait for an update of the server or of this app, and [`SyncState::error`] says so.
+    /// Nothing failed: changes wait for an update of the server or of this app, and [`SyncState::error`] says so. Not
+    /// while [`SyncState::state`] is something else, such as paused.
     pub fn waiting(&self) -> bool {
-        self.error.is_none() && self.waits
+        self.error.is_none() && self.waits && self.state() == "error"
     }
 
     /// The last error, if the last request failed; else why changes wait here, if some do.
@@ -2717,9 +2718,6 @@ impl Session {
                         } else {
                             self.apply_pulled(st, ops.ops);
                         }
-                        if !more && self.interaction.is_none() {
-                            self.send_dropped(st);
-                        }
                         let now = Instant::now();
                         if any {
                             st.lively = now;
@@ -2957,6 +2955,8 @@ impl Session {
 
     /// Apply other devices' ops (merged with this device's pending changes).
     fn apply_pulled(&mut self, st: &mut SyncState, ops: Vec<(u64, Op)>) {
+        // (first: another device's edit comes without what the server dropped, and is merged with what is queued)
+        self.send_dropped(st);
         let mut removed = false;
         let mut applied = false;
         let shown = self.active();
@@ -2995,8 +2995,8 @@ impl Session {
         }
     }
 
-    /// Once, up to date with the server for the first time in a build that holds back what an older server can't keep:
-    /// queue again what such a server dropped of the edits older builds sent. One updated since has its library read
+    /// Once, with the server's first answer to a build that holds back what an older server can't keep: queue again what
+    /// such a server dropped of the edits older builds sent. One updated since has its library read
     /// again, to tell what it dropped from what another device changed ([`Session::adopt_snapshot`]).
     fn send_dropped(&self, st: &mut SyncState) {
         if st.config.dropped_sent || st.needs_snapshot {

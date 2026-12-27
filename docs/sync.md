@@ -839,8 +839,10 @@ it doesn't know, or refuses the push. A device signed in to one holds back each 
 others. A new photo or album that waits holds back what is about it too (its edits, the albums and stack it goes in), and
 nothing else. The sync status says that some changes wait for the server's update (`state: "error"` with `waiting: true`,
 and the sentence in `error`). Everything goes once it is updated. What builds from before this (HB-1084) sent and such a
-server dropped is still on the device: it is looked for once (`droppedSent` in `sync.json`) and sent again, but never over
-what another device changed since.
+server dropped is still on the device: it is looked for once (`droppedSent` in `sync.json`) and sent again. While the server
+is still the older one, it is put together with what other devices changed in the same photo since; once it is updated,
+nobody can tell what it dropped from what another device took out, so a photo changed there since stays as it is there.
+So open the updated app once on every device before updating the server.
 
 **A change the server refuses for another reason** doesn't stop the rest either. A server that can't read a push answers
 `400` for all of it, without saying which change it was (`413`: too large; `426`: below). The device sends half as many

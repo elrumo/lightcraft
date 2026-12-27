@@ -40,8 +40,18 @@ fn realistic_grain_waits_for_an_older_server_and_the_rest_goes() {
     let state = a.sync_state().unwrap();
     assert_eq!((state.outbox.len(), state.outbox.refused()), (1, 0), "held back, not sent and refused");
     assert_eq!((&st["state"], &st["waiting"]), (&json!("error"), &json!(true)), "{st}");
-    let why = st["error"].as_str().unwrap();
+    let why = st["error"].as_str().unwrap().to_string();
     assert!(why.contains("once the server is updated") && !why.contains("variant"), "{why}");
+    // paused or signing out, it says that first (and signing out, why it can't finish)
+    let st = a.execute("sync.pause", &json!({"on": true})).unwrap();
+    assert_eq!((&st["state"], &st["waiting"]), (&json!("paused"), &json!(false)), "{st}");
+    a.execute("sync.pause", &json!({"on": false})).unwrap();
+    a.execute("sync.signOut", &json!({"confirm": true})).unwrap();
+    let st = sync(&mut a, &mut f);
+    assert_eq!((&st["state"], &st["waiting"], &st["error"]), (&json!("signingOut"), &json!(false), &json!(why)), "{st}");
+    a.execute("sync.cancelSignOut", &json!({})).unwrap();
+    let st = sync(&mut a, &mut f);
+    assert_eq!((&st["state"], &st["waiting"]), (&json!("error"), &json!(true)), "{st}");
 
     (f.format, f.refuses) = (None, None);
     let st = sync(&mut a, &mut f);
@@ -209,6 +219,11 @@ fn what_an_older_server_dropped_is_sent_again() {
         (config.read_as, config.dropped_sent) = (0, false);
         if !server_first {
             f.format = Some(23);
+            // another device edited the photo meanwhile, as the server gave it: without the border
+            let mut there = (*f.core.catalog().photo(ids[1]).unwrap().develop).clone();
+            there.light.contrast = 40.0;
+            let op = Op::SetDevelop { id: ids[1], settings: std::sync::Arc::new(there), label: "Edit".into(), edited: None };
+            f.core.push(f.core.head(), &[op]).unwrap();
             let st = sync(&mut a, &mut f);
             assert_eq!((&st["waiting"], &st["pending"]), (&json!(true), &json!(2)), "{st}");
             assert!(f.core.catalog().photos().all(|p| p.develop.border.is_default()));
@@ -220,6 +235,7 @@ fn what_an_older_server_dropped_is_sent_again() {
             let get = |id: PhotoId| c.photo(id).unwrap().develop.clone();
             assert_eq!((get(ids[0]).border.style.as_str(), get(ids[0]).light.exposure), ("mat", 0.5), "{who}, server first: {server_first}");
             assert_eq!((get(ids[1]).border.style.as_str(), get(ids[1]).profile.fade), ("mat", 30.0), "{who}, server first: {server_first}");
+            assert_eq!(get(ids[1]).light.contrast, if server_first { 0.0 } else { 40.0 }, "{who}: the other device's edit");
         }
         assert!(a.sync_state().unwrap().config.dropped_sent);
         let _ = std::fs::remove_dir_all(&root);
