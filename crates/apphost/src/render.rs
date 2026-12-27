@@ -1424,14 +1424,10 @@ impl<V> Scheduler<V> {
         if let Some(&(k, p)) = self.pending.get(&slot) {
             return k != key || (p != priority && self.is_queued(slot));
         }
-        if (slot == Slot::CurveHistogram && self.curve_histogram.as_ref().is_some_and(|h| h.1 == key))
+        !((slot == Slot::CurveHistogram && self.curve_histogram.as_ref().is_some_and(|h| h.1 == key))
             || (slot == Slot::Scopes && self.scope_frame.as_ref().is_some_and(|f| f.key == key))
             || self.textures.get(&slot).is_some_and(|t| t.key == key)
-            || self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev)
-        {
-            return false;
-        }
-        true
+            || self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev))
     }
     /// Stop rendering for `slot` and forget what it shows: its queued job is dropped, a running
     /// one's result is ignored, and its stage cache freed (a view the frontend closed).
