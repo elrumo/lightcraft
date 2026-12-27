@@ -45,9 +45,9 @@ use heic_rs::context::Context;
 #[cfg(feature = "decode")]
 use heic_rs::hevc::Frame;
 #[cfg(feature = "decode")]
-use heic_rs::props::ItemProps;
-#[cfg(feature = "decode")]
 use heic_rs::props::colr::Range;
+#[cfg(feature = "decode")]
+use heic_rs::props::{ItemProps, Transform};
 
 /// What a HEIF file declares, read from the container alone (no pixel is decoded).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -660,9 +660,9 @@ pub struct DepthImage {
 }
 
 #[cfg(feature = "decode")]
-/// The primary image's depth auxiliary image (`auxC` of type depth), rotated and mirrored like the
-/// primary image when `options.apply_transforms` (its crop, in the primary's pixels, isn't
-/// applied: the depth spans the whole coded picture). `None` when the file has none.
+/// The primary image's depth auxiliary image (`auxC` of type depth), rotated and mirrored to lie as
+/// the displayed primary image does when `options.apply_transforms` (the primary's crop, in its
+/// pixels, isn't applied: the depth spans the whole coded picture). `None` when the file has none.
 pub fn depth(bytes: &[u8], options: &Options) -> Result<Option<DepthImage>, Error> {
     guarded(|| {
         let ctx = Context::open(bytes).map_err(err)?;
@@ -677,10 +677,37 @@ pub fn depth(bytes: &[u8], options: &Options) -> Result<Option<DepthImage>, Erro
 }
 
 #[cfg(feature = "decode")]
-/// The luma samples of auxiliary image `id` (one sample per pixel), cropped to its declared size
-/// and turned like the primary image.
-fn aux_samples(ctx: &Context<'_>, id: u32, p: &ItemProps<'_>, options: &Options) -> Result<DepthImage, Error> {
+/// The turns and mirrors (never the crop) that make an auxiliary map of `size`, whose item is `p`, lie as the
+/// displayed primary image does.
+///
+/// An item's own `irot` and `imir` say how it is turned, and they needn't be the primary image's: the depth of a selfie
+/// from an iPhone whose front sensor stands upright (iPhone 17) came out a quarter turn too far when turned as its
+/// picture is, as a map stored upright beside a picture stored lying down does (told from the drawn depth: no such file
+/// is in the corpus). A map whose item has neither (Samsung's gain maps) is stored as the picture is. Either way the map
+/// covers the picture, so turns that leave it lying across the picture are passed over for the next that don't.
+fn aux_turns(ctx: &Context<'_>, p: &ItemProps<'_>, size: (u32, u32)) -> Result<Vec<Transform>, Error> {
+    let turns = |p: &ItemProps<'_>| -> Result<Vec<Transform>, Error> {
+        if p.transforms.len() > MAX_TRANSFORMS {
+            return Err(Error::Limit(format!(
+                "the image carries {} transform properties, over the {MAX_TRANSFORMS}-property cap",
+                p.transforms.len()
+            )));
+        }
+        Ok(p.transforms.iter().copied().filter(|t| !matches!(t, Transform::Crop(_))).collect())
+    };
     let primary = ctx.meta.primary;
+    let pp = ctx.props(primary).map_err(err)?;
+    let (own, picture) = (turns(p)?, turns(&pp)?);
+    let shown = orient::turned(ctx.coded_size(primary, &pp).map_err(err)?, &picture);
+    let fits = |t: &Vec<Transform>| !orient::lies_across(orient::turned(size, t), shown);
+    let stated = if own.is_empty() { &picture } else { &own };
+    Ok([stated, &picture, &Vec::new()].into_iter().find(|t| fits(t)).unwrap_or(stated).clone())
+}
+
+#[cfg(feature = "decode")]
+/// The luma samples of auxiliary image `id` (one sample per pixel), cropped to its declared size
+/// and turned to lie as the primary image does ([`aux_turns`]).
+fn aux_samples(ctx: &Context<'_>, id: u32, p: &ItemProps<'_>, options: &Options) -> Result<DepthImage, Error> {
     let limit = options.max_pixels;
     check_item_parameter_sets(p)?;
     let (cw, ch) = ctx.coded_size(id, p).map_err(err)?;
@@ -704,15 +731,7 @@ fn aux_samples(ctx: &Context<'_>, id: u32, p: &ItemProps<'_>, options: &Options)
     // the coded picture may carry the encoder's padding past the declared size, like the primary's
     img = orient::to_declared(img, cw as usize, ch as usize)?;
     if options.apply_transforms {
-        let pp = ctx.props(primary).map_err(err)?;
-        if pp.transforms.len() > MAX_TRANSFORMS {
-            return Err(Error::Limit(format!(
-                "the image carries {} transform properties, over the {MAX_TRANSFORMS}-property cap",
-                pp.transforms.len()
-            )));
-        }
-        let turns: Vec<_> = pp.transforms.iter().copied().filter(|t| !matches!(t, heic_rs::props::Transform::Crop(_))).collect();
-        img = orient::apply(img, &turns)?;
+        img = orient::apply(img, &aux_turns(ctx, p, (cw, ch))?)?;
     }
     let xmp = ctx.xmp_item(id).and_then(|x| ctx.item_data(x).ok()).and_then(|d| String::from_utf8(d.into_owned()).ok());
     Ok(DepthImage {
@@ -728,7 +747,7 @@ fn aux_samples(ctx: &Context<'_>, id: u32, p: &ItemProps<'_>, options: &Options)
 /// The primary image's HDR gain map: an image of samples, and how the file describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GainMapImage {
-    /// The map's samples (luma), turned like the primary image.
+    /// The map's samples (luma), turned to lie as the displayed primary image does.
     pub map: DepthImage,
     /// ISO 21496-1 metadata (without the namespace marker) of an ISO tone-map (`tmap`) item; `None`
     /// for Apple's gain map, which the maker note describes.
@@ -782,6 +801,9 @@ fn metadata(ctx: &Context<'_>) -> (Option<Vec<u8>>, Option<String>) {
     (exif, xmp.map(|x| x.trim_end_matches('\0').to_string()))
 }
 
+#[cfg(test)]
+#[cfg(feature = "decode")]
+mod tests_depth;
 #[cfg(test)]
 #[cfg(feature = "decode")]
 mod tests_gain;

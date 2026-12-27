@@ -121,6 +121,19 @@ pub fn odd_crop(mut w: usize, mut h: usize, transforms: &[Transform]) -> Result<
     Ok(false)
 }
 
+/// `size` after the quarter turns among `transforms` (their crops are left out).
+pub fn turned((w, h): (u32, u32), transforms: &[Transform]) -> (u32, u32) {
+    let quarters = transforms.iter().filter(|t| matches!(t, Transform::Rotate(Rotation::Ccw90 | Rotation::Ccw270))).count();
+    if quarters % 2 == 1 { (h, w) } else { (w, h) }
+}
+
+/// Whether one of `a` and `b` lies down and the other stands up. A square, or nearly one (to 5 %), does neither.
+pub fn lies_across(a: (u32, u32), b: (u32, u32)) -> bool {
+    let wide = |(w, h): (u32, u32)| u64::from(w) * 20 > u64::from(h) * 21;
+    let tall = |(w, h): (u32, u32)| wide((h, w));
+    (wide(a) && tall(b)) || (tall(a) && wide(b))
+}
+
 pub fn apply(mut img: Pixels, transforms: &[Transform]) -> Result<Pixels, Error> {
     for t in transforms {
         let (w, h) = (img.width, img.height);
@@ -213,5 +226,18 @@ mod tests {
         let t = [Transform::Crop(clap(300, 200, 0, 0)), Transform::Rotate(Rotation::Ccw90), Transform::Crop(clap(197, 300, 0, 0))];
         assert!(odd_crop(512, 512, &t).unwrap());
         assert!(!odd_crop(512, 512, &[Transform::Rotate(Rotation::Ccw90)]).unwrap());
+    }
+
+    #[test]
+    fn a_quarter_turn_lays_a_size_across_and_a_square_never_is() {
+        let quarter = Transform::Rotate(Rotation::Ccw270);
+        assert_eq!(turned((4, 3), &[quarter]), (3, 4));
+        assert_eq!(turned((4, 3), &[quarter, Transform::Mirror(Mirror::TopBottom), quarter]), (4, 3));
+        assert_eq!(turned((4, 3), &[Transform::Rotate(Rotation::Ccw180)]), (4, 3));
+        assert!(lies_across((4032, 3024), (576, 768)) && lies_across((576, 768), (4032, 3024)));
+        assert!(!lies_across((4032, 3024), (768, 576)) && !lies_across((4032, 2268), (768, 576)));
+        for square in [(768, 768), (768, 740), (740, 768), (0, 0)] {
+            assert!(!lies_across(square, (4032, 3024)) && !lies_across((3024, 4032), square), "{square:?}");
+        }
     }
 }
