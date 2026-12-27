@@ -19,8 +19,8 @@ const EXPORT_MAX_SIDE: usize = 16_384;
 const EXPORT_MAX_PIXELS: usize = 100_000_000;
 
 /// `depthMap.export`: photo `id`'s depth (nearness, white near) written to `path` as a 16-bit PNG or a 32-bit float TIFF,
-/// framed as an export of the photo is (its crop unless `crop` is false) at `long` pixels along its long side (the
-/// original's own when 0). `invert`: white far. → {path, width, height, format, white, depth}
+/// framed as an export of the photo is (its crop unless `crop` is false) at `long` pixels along its long side (its own
+/// at full size when 0). `invert`: white far. → {path, width, height, format, white, depth}
 fn export_depth(s: &mut Session, id: PhotoId, p: &Value) -> Result<Value> {
     const C: &str = "depthMap.export";
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(C, "missing `path` (the file to write)"))?.to_string();
@@ -34,9 +34,14 @@ fn export_depth(s: &mut Session, id: PhotoId, p: &Value) -> Result<Value> {
     let d = s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?;
     let src = s.source_now(id, SourceLevel::Preview).map_err(|e| bad(C, e))?;
     let info = s.source_info(id);
-    let own = info.native_long.unwrap_or(0).max(src.width.max(src.height)).max(1);
-    let long = if asked == 0 { own } else { usize::try_from(asked).unwrap_or(EXPORT_MAX_SIDE) }.clamp(1, EXPORT_MAX_SIDE);
-    let plane = lightcraft_pipeline::relight::depth_out(&src, &info, &d, long, long, crop)
+    // (at its own size a crop has the pixels of the photo's full-size export, so the two stack)
+    let (w, h) = match (asked, s.catalog.photo(id)) {
+        (0, Some(photo)) if crop => crate::export::output_size(photo, &crate::export::ExportOptions::default()),
+        (0, _) => [info.native_long.unwrap_or(0).max(src.width.max(src.height)); 2].into(),
+        _ => [usize::try_from(asked).unwrap_or(EXPORT_MAX_SIDE); 2].into(),
+    };
+    let (w, h) = (w.clamp(1, EXPORT_MAX_SIDE), h.clamp(1, EXPORT_MAX_SIDE));
+    let plane = lightcraft_pipeline::relight::depth_out(&src, &info, &d, w, h, crop)
         .ok_or_else(|| bad(C, "This photo has no depth yet: apply Depth Map, Relight or Lens Blur first, which estimate it"))?;
     let (w, h) = (plane.width, plane.height);
     if w == 0 || h == 0 || w.saturating_mul(h) > EXPORT_MAX_PIXELS {
@@ -444,7 +449,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Depth Map",
             [],
             None,
-            "{path, id?: photo (the active one), format?: png (16-bit, the default) | tiff (32-bit float), invert?: bool (white far; white is near by default), long?: pixels along the long side (the original's own), crop?: bool (default true: framed as an export of the photo)} — writes the photo's depth as data for other programs: relative inverse depth (nearness, 0 farthest to 1 nearest), smoothed as Depth Map draws it, one value per pixel of the framed photo. The photo must have depth (its own, or the estimate Lens Blur, Relight or Depth Map stored) → {path, width, height, format, white: near|far, depth: photo|estimated}",
+            "{path, id?: photo (the active one), format?: png (16-bit, the default) | tiff (32-bit float), invert?: bool (white far; white is near by default), long?: pixels along the long side (the framed photo's own), crop?: bool (default true: framed as an export of the photo)} — writes the photo's depth as data for other programs: relative inverse depth (nearness, 0 farthest to 1 nearest), smoothed as Depth Map draws it, one value per pixel of the framed photo. The photo must have depth (its own, or the estimate Lens Blur, Relight or Depth Map stored) → {path, width, height, format, white: near|far, depth: photo|estimated}",
             always,
             |s, p| {
                 let id = p
