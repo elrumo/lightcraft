@@ -1,5 +1,5 @@
-//! Auto tone (a Lightroom-like recipe, see [`auto_tone`]) and auto white balance (grey-world
-//! statistics on a proxy).
+//! Auto white balance (grey-world statistics on a proxy), the automatic B&W mix and Auto Fix. Auto itself, which measures
+//! what the photo needs, is [`crate::auto_look`].
 
 use lightcraft_color::cct::xy_to_temp_tint;
 use lightcraft_color::{REC2020, Xy, bradford, luminance_2020};
@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::SourceInfo;
 use crate::local::effective_wb;
 
+/// The Light and Color values Auto sets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct AutoTone {
     pub exposure: f64,
@@ -22,23 +23,19 @@ pub struct AutoTone {
     pub saturation: f64,
 }
 
-/// Exposure in EV that Auto adds per EV of the scene's log-average luminance (the slope is negative:
-/// darker scenes get more). The slope is Lightroom's: regressing the Exposure its Auto chose on 24
-/// raw photos against our own [`scene_log_mean`] of each gives -0.41 EV/EV (r = -0.92).
-const EXPOSURE_SLOPE: f64 = -0.41;
-/// Exposure for a scene whose log-average luminance is middle grey: fitted, with [`CONTRAST`] and
-/// [`VIBRANCE`], so our renders match Lightroom's Auto results on those photos (see [`auto_tone`]).
-const EXPOSURE_AT_GREY: f64 = -0.58;
-/// Highlights and Shadows are Lightroom's own: the average its Auto chose on the 24 photos (our
-/// sliders aim at the same as its). Freeing them as well matched no better on held-out photos and
-/// left them poorly determined.
-const HIGHLIGHTS: f64 = -66.0;
-const SHADOWS: f64 = 52.0;
-/// Contrast and Vibrance are fitted: our slider scales differ from Lightroom's, and our base tone is
-/// flatter, so Contrast is far above its +6. Whites, Blacks and Saturation stay at 0 (Whites and
-/// Blacks made no difference to the match; Lightroom leaves Saturation at about 0).
-const CONTRAST: f64 = 68.0;
-const VIBRANCE: f64 = 30.0;
+impl AutoTone {
+    /// Write the values into `d`.
+    pub fn apply(&self, d: &mut DevelopSettings) {
+        d.light.exposure = self.exposure;
+        d.light.contrast = self.contrast;
+        d.light.highlights = self.highlights;
+        d.light.shadows = self.shadows;
+        d.light.whites = self.whites;
+        d.light.blacks = self.blacks;
+        d.color.vibrance = self.vibrance;
+        d.color.saturation = self.saturation;
+    }
+}
 
 /// The valid pixels of a 512 px proxy of `src`, in a row. Auto samples the source before white balance, just as a small
 /// render does: matrix products clamp negative channels, so transforming first changes the average in a box. Pixels
@@ -77,47 +74,6 @@ fn scene_colours(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32
     let matrix = crate::colorops::scene_colour_matrix(s);
     img.map_in_place(|p| crate::colorops::calibrate(p.map(|v| v * gain), matrix.as_ref(), 0.0, 1.0));
     img
-}
-
-/// The scene's log-average luminance under the current white balance, channel mixer and calibration, in EV relative to
-/// middle grey (the mean of log2(Y / 0.18) over a 512 px proxy, scene-linear, before any tone curve). `None` when no
-/// pixel is valid.
-pub fn scene_log_mean(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<f64> {
-    let kept = scene_colours(src, info, &s.effective(), 1.0);
-    let (mut sum, mut n) = (0f64, 0usize);
-    for c in &kept.data {
-        let ev = (luminance_2020(*c).max(1e-6) / 0.18).log2();
-        if ev.is_finite() {
-            sum += ev as f64;
-            n += 1;
-        }
-    }
-    (n > 0).then_some(sum / n as f64)
-}
-
-/// Auto settings for `src` under the current white balance (ignores current tone values), aiming at
-/// what Lightroom's Auto does: the Exposure a scene needs follows its log-average luminance
-/// ([`scene_log_mean`], scene-linear, so the rule doesn't depend on the base tone curve), and the
-/// other sliders are one fixed recipe. Calibrated black-box against Lightroom's observed behaviour
-/// (the values its Auto chose and its exported results) on 24 Sony raw photos, of which 16 have a
-/// starting look that Sony's in-camera DRO doesn't brighten. Held out one photo at a time, those 16
-/// come out at a median dE76 of 6.4 from Lightroom's Auto results (8.3 unedited; 18.8 with the
-/// previous percentile rule, which ended about 16 L* too bright); all 24 at 7.7 (7.9 unedited).
-/// Rendered sources (JPEGs) are already toned, so their log-average reads brighter and Auto changes
-/// their exposure less. A source without a single valid pixel gets Exposure 0 (and the rest of the
-/// recipe).
-pub fn auto_tone(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> AutoTone {
-    let exposure = scene_log_mean(src, info, s).map_or(0.0, |m| (EXPOSURE_AT_GREY + EXPOSURE_SLOPE * m).clamp(-2.0, 3.0));
-    AutoTone {
-        exposure: (exposure * 100.0).round() / 100.0,
-        contrast: CONTRAST,
-        highlights: HIGHLIGHTS,
-        shadows: SHADOWS,
-        whites: 0.0,
-        blacks: 0.0,
-        vibrance: VIBRANCE,
-        saturation: 0.0,
-    }
 }
 
 /// An automatic black & white mix (slider values, red … magenta) for `src` under `s`'s white
@@ -180,15 +136,19 @@ pub fn auto_wb(src: &Rgb32f, info: &SourceInfo) -> (f64, f64) {
     if wsum <= 0.0 {
         return (info.as_shot_temp, info.as_shot_tint);
     }
-    let avg = acc.map(|v| v / wsum);
-    // the white that makes `avg` neutral, through the same model the white balance renders with
-    // (`local::wb_matrix_for`): the camera's own colour model, else a Bradford adaptation
+    neutral_wb(acc.map(|v| v / wsum), info)
+}
+
+/// The (temp, tint) that make `colour`, a scene colour of a source developed for its as-shot white, neutral, through the
+/// same model the white balance renders with (`local::wb_matrix_for`): the camera's own colour model, else a Bradford
+/// adaptation.
+pub(crate) fn neutral_wb(colour: [f64; 3], info: &SourceInfo) -> (f64, f64) {
     let camera = info.camera_color.as_deref().filter(|_| info.raw && !info.relative_wb);
-    let seen = match camera.and_then(|cc| lightcraft_raw::color::neutral_white(&cc.tags, cc.developed_for, avg)) {
+    let seen = match camera.and_then(|cc| lightcraft_raw::color::neutral_white(&cc.tags, cc.developed_for, colour)) {
         Some(white) => white,
         None => {
             let shot = lightcraft_color::cct::temp_tint_to_xy(info.as_shot_temp, info.as_shot_tint);
-            Xy::from_xyz(bradford(REC2020.white, shot).apply(REC2020.to_xyz().apply(avg)))
+            Xy::from_xyz(bradford(REC2020.white, shot).apply(REC2020.to_xyz().apply(colour)))
         }
     };
     let (t, tint) = xy_to_temp_tint(seen);
@@ -206,10 +166,11 @@ pub fn current_wb(info: &SourceInfo, s: &DevelopSettings) -> (f64, f64) {
 const CAST_MIRED: f64 = 8.0;
 const CAST_TINT: f64 = 4.0;
 
-/// Auto Fix: light and colour in one step. The colour cast is neutralised with [`auto_wb`] when it
-/// is clear enough (see [`CAST_MIRED`]), then the tone of Auto Settings ([`auto_tone`]) is worked
-/// out under that white balance. Applying it again changes nothing: the white balance it chose is
-/// within the threshold of itself, and the tone depends only on the pixels and the white balance.
+/// Auto Fix: Auto ([`crate::auto_look::measured`]) that also neutralises a colour cast Auto would leave because it may be
+/// wanted: whenever [`auto_wb`] differs enough from the photo's white balance (see [`CAST_MIRED`]). The tone
+/// ([`crate::auto_look::measured_tone`]) is worked out under that white balance. Applying it again changes nothing: the
+/// white balance it chose is within the threshold of itself, and the tone depends only on the pixels and the white
+/// balance.
 pub fn auto_fix(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> DevelopSettings {
     let mut d = s.clone();
     // a negative is measured as the positive it converts to, as Auto Settings does
@@ -224,65 +185,13 @@ pub fn auto_fix(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Develop
         d.wb.temp = temp.clamp(2000.0, 50000.0);
         d.wb.tint = tint.clamp(-150.0, 150.0);
     }
-    let a = auto_tone(src, info, &d);
-    d.light.exposure = a.exposure;
-    d.light.contrast = a.contrast;
-    d.light.highlights = a.highlights;
-    d.light.shadows = a.shadows;
-    d.light.whites = a.whites;
-    d.light.blacks = a.blacks;
-    d.color.vibrance = a.vibrance;
-    d.color.saturation = a.saturation;
+    crate::auto_look::measured_tone(src, info, &d, &[]).apply(&mut d);
     d
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn exposure_follows_the_log_average_luminance() {
-        let flat = |y: f32| Rgb32f::filled(64, 64, [y; 3]);
-        let auto = |img: &Rgb32f| auto_tone(img, &SourceInfo::default(), &DevelopSettings::default());
-        let log_mean = |img: &Rgb32f| scene_log_mean(img, &SourceInfo::default(), &DevelopSettings::default()).unwrap();
-        // a scene at middle grey gets the exposure at grey; each EV darker adds 0.41 EV
-        assert!(log_mean(&flat(0.18)).abs() < 1e-3);
-        assert_eq!(auto(&flat(0.18)).exposure, -0.58);
-        assert!((auto(&flat(0.18 / 8.0)).exposure - (-0.58 + 3.0 * 0.41)).abs() < 1e-9);
-        // darker scenes get more, brighter ones less, within -2..3 EV
-        let ramp = |lo: f32, step: f32| Rgb32f::from_fn(64, 64, |x, _| [lo + x as f32 * step; 3]);
-        let (dark, bright) = (auto(&ramp(0.01, 0.0003)), auto(&ramp(0.8, 0.01)));
-        assert!(dark.exposure > 0.5 && bright.exposure < -1.0, "{dark:?} {bright:?}");
-        assert_eq!(auto(&flat(1e-9)).exposure, 3.0);
-        assert_eq!(auto(&flat(1e6)).exposure, -2.0);
-        // the rest is one recipe
-        assert_eq!(
-            (dark.contrast, dark.highlights, dark.shadows, dark.whites, dark.blacks, dark.vibrance, dark.saturation),
-            (68.0, -66.0, 52.0, 0.0, 0.0, 30.0, 0.0)
-        );
-        assert_eq!((dark.contrast, dark.shadows), (bright.contrast, bright.shadows));
-    }
-
-    #[test]
-    fn pixels_that_are_not_finite_are_left_out() {
-        let auto = |img: &Rgb32f| auto_tone(img, &SourceInfo::default(), &DevelopSettings::default());
-        // half middle grey, half NaN (or infinite): the grey half alone decides, as if the rest weren't there
-        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let half = Rgb32f::from_fn(64, 64, |x, _| if x < 32 { [0.18; 3] } else { [bad; 3] });
-            assert_eq!(auto(&half).exposure, -0.58, "{bad}");
-            // also through the resampling of a source larger than the proxy (proxy pixels on the border mix both halves)
-            let big = Rgb32f::from_fn(1030, 700, |x, _| if x < 515 { [0.045; 3] } else { [bad; 3] });
-            assert!((auto(&big).exposure - (-0.58 + 2.0 * 0.41)).abs() < 1e-9, "{bad}");
-            // a few broken pixels scattered over a grey image change nothing
-            let speckled = Rgb32f::from_fn(1030, 700, |x, y| if (x * 7 + y * 13) % 97 == 0 { [bad; 3] } else { [0.18; 3] });
-            assert_eq!(auto(&speckled).exposure, -0.58, "{bad}");
-        }
-        // with no valid pixel at all (or none at all) there is nothing to measure: Exposure 0, the recipe as usual
-        for img in [Rgb32f::filled(8, 8, [f32::NAN; 3]), Rgb32f::filled(600, 600, [f32::INFINITY; 3]), Rgb32f::new(0, 0)] {
-            let a = auto(&img);
-            assert_eq!((a.exposure, a.contrast, a.vibrance), (0.0, 68.0, 30.0));
-        }
-    }
 
     #[test]
     fn neutral_image_keeps_as_shot_wb() {
@@ -358,10 +267,15 @@ mod tint_tests {
 #[cfg(test)]
 mod scene_tests {
     use super::*;
+    use crate::auto_look::measured_tone;
     use lightcraft_develop::{MixRow, WbMode};
 
     fn raw() -> SourceInfo {
         SourceInfo { raw: true, as_shot_temp: 5200.0, ..Default::default() }
+    }
+
+    fn tone(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> AutoTone {
+        measured_tone(src, info, s, &[])
     }
 
     #[test]
@@ -372,14 +286,13 @@ mod scene_tests {
         s.channel_mixer.green = MixRow { red: 100.0, ..Default::default() };
         for (w, h) in [(0, 0), (0, 5), (5, 0)] {
             let src = Rgb32f::new(w, h);
-            assert_eq!(scene_log_mean(&src, &info, &s), None);
-            assert_eq!(auto_tone(&src, &info, &s).exposure, 0.0);
+            assert_eq!(tone(&src, &info, &s), AutoTone::default());
             assert_eq!(auto_bw_mix(&src, &info, &s), auto_bw_mix(&src, &info, &plain));
         }
     }
 
     #[test]
-    fn auto_tone_measures_the_mixed_scene() {
+    fn auto_measures_the_mixed_scene() {
         let info = raw();
         let src = Rgb32f::from_fn(32, 16, |_, _| [0.4, 0.01, 0.02]);
         let mixed = Rgb32f::from_fn(32, 16, |_, _| [0.4, 0.4, 0.02]);
@@ -387,12 +300,11 @@ mod scene_tests {
         let mut s = plain.clone();
         s.channel_mixer.green = MixRow { red: 100.0, ..Default::default() };
         s.light.exposure = 2.0;
-        let expected = auto_tone(&mixed, &info, &plain);
-        assert!(expected.exposure < auto_tone(&src, &info, &plain).exposure);
-        assert_eq!(auto_tone(&src, &info, &s), expected);
-        assert_eq!(scene_log_mean(&src, &info, &s), scene_log_mean(&mixed, &info, &plain));
+        let expected = tone(&mixed, &info, &plain);
+        assert!(expected.exposure < tone(&src, &info, &plain).exposure);
+        assert_eq!(tone(&src, &info, &s), expected);
         s.set_section_enabled("channelMixer", false);
-        assert_eq!(auto_tone(&src, &info, &s), auto_tone(&src, &info, &plain));
+        assert_eq!(tone(&src, &info, &s), tone(&src, &info, &plain));
     }
 
     #[test]
@@ -426,23 +338,24 @@ mod scene_tests {
             *p = crate::colorops::calibrate(*p, Some(&m), 0.0, 1.0);
         }
         let plain = DevelopSettings::default();
-        assert_eq!(scene_log_mean(&src, &info, &s), scene_log_mean(&reference, &info, &plain));
+        assert_eq!(tone(&src, &info, &s), tone(&reference, &info, &plain));
         assert_eq!(auto_bw_mix(&src, &info, &s), auto_bw_mix(&reference, &info, &plain));
     }
 
     #[test]
-    fn mixed_scene_excludes_invalid_pixels_before_downsampling() {
+    fn auto_leaves_invalid_pixels_out_before_downsampling() {
         let info = raw();
         let mut s = DevelopSettings::default();
         s.channel_mixer.green.red = -100.0;
-        let clean = Rgb32f::from_fn(1024, 4, |_, _| [0.4, 0.1, 0.02]);
+        let clean = Rgb32f::from_fn(1024, 4, |_, _| [0.05, 0.02, 0.01]);
         let mut damaged = clean.clone();
         for p in damaged.data.iter_mut().step_by(2) {
             p[0] = f32::NAN;
         }
-        assert_eq!(scene_log_mean(&damaged, &info, &s), scene_log_mean(&clean, &info, &s));
+        assert!(tone(&clean, &info, &s).exposure > 0.0);
+        assert_eq!(tone(&damaged, &info, &s), tone(&clean, &info, &s));
         damaged.data.fill([f32::NAN; 3]);
-        assert_eq!(scene_log_mean(&damaged, &info, &s), None);
+        assert_eq!(tone(&damaged, &info, &s), AutoTone::default());
     }
 
     #[test]
@@ -455,8 +368,7 @@ mod scene_tests {
         let mut reference = src.clone();
         crate::local::white_balance(&mut reference, &info, &s);
         let plain = DevelopSettings::default();
-        assert_eq!(scene_log_mean(&src, &info, &s), scene_log_mean(&reference, &info, &plain));
-        assert_eq!(auto_tone(&src, &info, &s), auto_tone(&reference, &info, &plain));
+        assert_eq!(tone(&src, &info, &s), tone(&reference, &info, &plain));
         assert_eq!(auto_bw_mix(&src, &info, &s), auto_bw_mix(&reference, &info, &plain));
     }
 
@@ -489,9 +401,9 @@ mod scene_tests {
     fn auto_samples_before_clamping_mixed_channels() {
         let mut s = DevelopSettings::default();
         s.channel_mixer.green.red = -100.0;
-        let src = Rgb32f::from_fn(1024, 4, |x, _| if x % 2 == 0 { [0.5, 0.1, 0.0] } else { [0.0, 0.4, 0.0] });
-        let reference = Rgb32f::filled(512, 2, [0.25, 0.0, 0.0]);
-        assert_eq!(scene_log_mean(&src, &raw(), &s), scene_log_mean(&reference, &raw(), &DevelopSettings::default()));
+        let src = Rgb32f::from_fn(512, 4, |x, _| if x % 2 == 0 { [0.5, 0.1, 0.0] } else { [0.0, 0.4, 0.0] });
+        let reference = Rgb32f::filled(256, 2, [0.25, 0.0, 0.0]);
+        assert_eq!(tone(&src, &raw(), &s), tone(&reference, &raw(), &DevelopSettings::default()));
     }
 
     #[test]
@@ -517,8 +429,7 @@ mod scene_tests {
         s.calibration.green_hue = 40.0;
         s.set_section_enabled("channelMixer", false);
         s.set_section_enabled("calibration", false);
-        assert_eq!(scene_log_mean(&src, &info, &s).map(f64::to_bits), scene_log_mean(&src, &info, &plain).map(f64::to_bits));
-        assert_eq!(auto_tone(&src, &info, &s), auto_tone(&src, &info, &plain));
+        assert_eq!(tone(&src, &info, &s), tone(&src, &info, &plain));
         assert_eq!(auto_bw_mix(&src, &info, &s).map(f64::to_bits), auto_bw_mix(&src, &info, &plain).map(f64::to_bits));
     }
 }
