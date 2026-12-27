@@ -143,12 +143,22 @@ fn plan(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ids = p.get("ids").and_then(Value::as_array).ok_or_else(|| bad(ID, "missing `ids` (an array of photo ids)"))?;
     let mut sizes = serde_json::Map::new();
+    let (mut hdr_photos, mut plain) = (Vec::new(), false);
     for id in ids.iter().filter_map(Value::as_u64) {
         if let Some(photo) = s.catalog.photo(lightcraft_catalog::PhotoId(id)) {
             let (width, height) = output_size(photo, &opts);
-            sizes.insert(id.to_string(), json!({"width": width, "height": height}));
+            let first = sizes.insert(id.to_string(), json!({"width": width, "height": height})).is_none();
+            if !(opts.hdr_output() && photo.develop.hdr.enabled) {
+                plain = true;
+            } else if first {
+                hdr_photos.push(id);
+            }
         }
     }
+    // HDR output is for the photos edited in HDR; the export writes the others as if it were off (`prepare_guarded`). So the space, the depth and
+    // whether the files are HDR are said of those others when there are any, and a frontend draws them as it does without the option
+    let hdr = opts.hdr_output() && !plain;
+    opts.hdr = hdr;
     let depth = match opts.effective_depth() {
         OutputDepth::U8 => 8,
         OutputDepth::U16 => 16,
@@ -157,7 +167,8 @@ fn plan(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({
         "format": opts.format,
         "rendered": opts.format.is_rendered(),
-        "hdr": opts.hdr_output(),
+        "hdr": hdr,
+        "hdrPhotos": hdr_photos,
         "onServer": opts.on_server,
         "space": opts.effective_space(),
         "depth": depth,
@@ -276,7 +287,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Plan an Export",
             [],
             None,
-            "{…app.export params, ids} — what app.export would write, without rendering: → {format, rendered (pixels are drawn: not Original or DNG), hdr (HDR output), onServer, space (srgb|displayP3|adobeRgb|proPhoto|rec2020: the colour space the files are written in), depth (8|16|32: bits a channel), sizes: {photo id: {width, height}}}. For a frontend that draws the pictures itself (app.export hostPixels)",
+            "{…app.export params, ids} — what app.export would write, without rendering: → {format, rendered (pixels are drawn: not Original or DNG), hdr (every photo is written in HDR), hdrPhotos (the ids of those that are: HDR output is for photos edited in HDR, the others are written as without it, and space and depth are theirs), onServer, space (srgb|displayP3|adobeRgb|proPhoto|rec2020: the colour space the files are written in), depth (8|16|32: bits a channel), sizes: {photo id: {width, height}}}. For a frontend that draws the pictures itself (app.export hostPixels)",
             always,
             plan
         ),

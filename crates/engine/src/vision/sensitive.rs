@@ -102,14 +102,11 @@ impl Vision {
 
     /// Whether the classifier's file is in place (or the frontend's conversion of it).
     pub fn sensitive_installed(&self) -> bool {
-        if self.injected_classifier.is_some() || self.sensitive_host().is_some() {
-            return true;
-        }
         #[cfg(feature = "vision")]
-        if let Some(dir) = self.sensitive_dir() {
-            return lightcraft_vision::nsfw::is_model_dir(&dir);
-        }
-        false
+        let on_disk = || self.sensitive_dir().is_some_and(|dir| lightcraft_vision::nsfw::is_model_dir(&dir));
+        #[cfg(not(feature = "vision"))]
+        let on_disk = || false;
+        self.injected_classifier.is_some() || self.sensitive_host().is_some() || on_disk()
     }
 
     /// Whether the CPU model's file is in place.
