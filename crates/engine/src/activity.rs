@@ -13,15 +13,19 @@
 //! when the jobs ahead of it are over ([`crate::Session::start_waiting`]), planning its work then, not when it was
 //! asked. Nothing waits across another library: the files may have changed meanwhile.
 //!
+//! What was still running or waiting when the app closed goes on at the next launch ([`crate::unfinished`]): a job that
+//! can be asked again carries its [`Request`] ([`TaskGuard::set_request`]), and the device's own work its whole count
+//! ([`Activity::goals`]).
+//!
 //! Work the device does by itself (finding people, indexing photos, the server's photos) also carries a [`TaskInfo::work`]
 //! key: the person can pause or stop it for good, not only this run (`activity.pause`, `activity.stop`,
 //! `activity.resume`; [`crate::work`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The longest label or detail kept, in characters (a file name can be anything).
@@ -39,6 +43,11 @@ pub enum Lane {
 }
 
 impl Lane {
+    /// `kind` as the tasks of a lane carry it, when it is one of theirs.
+    pub(crate) fn kind_named(kind: &str) -> Option<&'static str> {
+        ["previews", "smartPreviews"].into_iter().find(|k| *k == kind)
+    }
+
     /// The lane of tasks of `kind` ([`TaskInfo::kind`]).
     pub fn of(kind: &str) -> Option<Lane> {
         match kind {
@@ -50,7 +59,7 @@ impl Lane {
 
 /// What a job was asked: the command and its parameters, with everything that depends on the moment (the
 /// selection, the photos in view) written out, so that running it later does the same work.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub command: String,
     pub params: Value,
@@ -111,6 +120,10 @@ struct Inner {
     reserved: Mutex<Option<(&'static str, u64)>>,
     next: AtomicU64,
     turns: Mutex<Turns>,
+    /// [`Activity::goals`] of the work that isn't running now.
+    goals: Mutex<BTreeMap<String, u64>>,
+    /// Counts the libraries opened: a row started with the last one says nothing about this one's work.
+    epoch: AtomicU64,
 }
 
 /// Who may run now in each pool of tasks limited to a few at once ([`Activity::try_turn`],
@@ -276,6 +289,13 @@ struct Entry {
     failed: Mutex<Vec<u64>>,
     /// [`TaskInfo::work`] ([`TaskGuard::set_work`]).
     work: OnceLock<&'static str>,
+    /// The most photos the work was found to have since it last finished: what its bar counts to, though each run
+    /// only knows of those still missing ([`Activity::goals`]).
+    goal: AtomicU64,
+    /// [`TaskGuard::set_request`].
+    request: OnceLock<Request>,
+    /// [`Inner::epoch`] when the row was made.
+    epoch: u64,
     cancel: Option<Arc<AtomicBool>>,
     cancellable: AtomicBool,
     queued: AtomicBool,
@@ -330,7 +350,25 @@ impl Entry {
         let done = if total > 0 { done.min(total) } else { done };
         self.total.store(total, Ordering::Relaxed);
         self.done.store(done, Ordering::Relaxed);
+        self.goal.fetch_max(total, Ordering::Relaxed);
         lock(&self.meter).sample(done, web_time::Instant::now());
+    }
+
+    /// `(done, total)` as the row shows them: work of the device's own counts on from its earlier runs, whose photos this
+    /// run doesn't count.
+    fn shown(&self) -> (u64, u64) {
+        let (done, total) = (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed));
+        if total == 0 || self.goal_key().is_none() {
+            return (done, total);
+        }
+        let whole = self.goal.load(Ordering::Relaxed).max(total);
+        (whole.saturating_sub(total.saturating_sub(done)), whole)
+    }
+
+    /// The key of the work whose goal is kept: each run of it takes only the photos still missing. (The background
+    /// previews are planned whole each time, and what is done for a server is the server's to count.)
+    fn goal_key(&self) -> Option<&'static str> {
+        self.work.get().copied().filter(|w| [crate::work::PEOPLE, crate::work::INDEX, crate::work::FOCUS].contains(w))
     }
 
     fn set_queued(&self, yes: bool) {
@@ -344,7 +382,7 @@ impl Entry {
     }
 
     fn info(&self) -> TaskInfo {
-        let (done, total) = (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed));
+        let (done, total) = self.shown();
         let queued = self.queued.load(Ordering::Relaxed);
         let rate = if queued {
             0.0
@@ -428,6 +466,9 @@ impl Activity {
             photo: AtomicU64::new(0),
             failed: Mutex::new(Vec::new()),
             work: OnceLock::new(),
+            goal: AtomicU64::new(0),
+            request: OnceLock::new(),
+            epoch: self.inner.epoch.load(Ordering::Relaxed),
             cancellable: AtomicBool::new(cancel.is_some()),
             cancel,
             queued: AtomicBool::new(false),
@@ -622,9 +663,60 @@ impl Activity {
         *lock(&self.inner.reserved) = None;
     }
 
+    /// How many photos each kind of the device's own work has in all, by its key: kept from its start until it has
+    /// finished, over the runs in between (paused, or the app closed), so that its bar goes on from where it was.
+    pub(crate) fn goals(&self) -> BTreeMap<String, u64> {
+        let mut goals = lock(&self.inner.goals).clone();
+        let epoch = self.inner.epoch.load(Ordering::Relaxed);
+        for e in lock(&self.inner.tasks).iter().filter(|e| e.epoch == epoch) {
+            let goal = e.goal.load(Ordering::Relaxed);
+            if let Some(work) = e.goal_key()
+                && goal > 0
+            {
+                goals.insert(work.into(), goal);
+            }
+        }
+        goals
+    }
+
+    /// The goals of the work the last launch left unfinished.
+    pub(crate) fn set_goals(&self, goals: BTreeMap<String, u64>) {
+        *lock(&self.inner.goals) = goals;
+    }
+
+    /// The device's own work `key` has nothing left to do: its next run counts from nothing. (Its row is gone.)
+    pub(crate) fn work_done(&self, key: &str) {
+        lock(&self.inner.goals).remove(key);
+    }
+
+    /// The tasks that would have to be asked again if the app closed now, by id: those running that say how, and those
+    /// waiting in line. One being cancelled isn't one of them.
+    pub(crate) fn repeatable(&self) -> Vec<u64> {
+        let epoch = self.inner.epoch.load(Ordering::Relaxed);
+        let running = |e: &Arc<Entry>| (e.epoch == epoch && !e.is_cancelled() && e.request.get().is_some()).then_some(e.id);
+        let mut ids: Vec<u64> = lock(&self.inner.tasks).iter().filter_map(running).collect();
+        ids.extend(lock(&self.inner.waiting).iter().map(|w| w.id));
+        ids
+    }
+
+    /// The kind, label and request of each of the tasks `ids` ([`Activity::repeatable`]) still here, in their order.
+    pub(crate) fn requests(&self, ids: &[u64]) -> Vec<(&'static str, String, Request)> {
+        // (never both locks at once: the line is locked before the tasks elsewhere)
+        let tasks = lock(&self.inner.tasks).clone();
+        let waiting = lock(&self.inner.waiting);
+        ids.iter()
+            .filter_map(|id| {
+                let running = tasks.iter().find(|e| e.id == *id).and_then(|e| Some((e.kind, lock(&e.label).clone(), e.request.get()?.clone())));
+                running.or_else(|| waiting.iter().find(|w| w.id == *id).map(|w| (w.kind, w.label.clone(), w.request.clone())))
+            })
+            .collect()
+    }
+
     /// Another library was opened: what waited in line was about the old one's photos and folders, so the line
-    /// empties. Returns how many tasks waited.
+    /// empties, and so do the goals. Returns how many tasks waited.
     pub fn library_changed(&self) -> usize {
+        self.inner.epoch.fetch_add(1, Ordering::Relaxed);
+        lock(&self.inner.goals).clear();
         std::mem::take(&mut *lock(&self.inner.waiting)).len()
     }
 }
@@ -684,6 +776,15 @@ impl TaskGuard {
     /// row is made.
     pub fn set_work(&self, key: &'static str) {
         let _ = self.entry.work.set(key);
+        if let Some(goal) = lock(&self.activity.inner.goals).get(key) {
+            self.entry.goal.fetch_max(*goal, Ordering::Relaxed);
+        }
+    }
+
+    /// What to ask to do this job again: it is, at the next launch, when the app closes before the job is over
+    /// ([`crate::unfinished`]). For a job that skips what it has done already. Set once.
+    pub fn set_request(&self, request: Request) {
+        let _ = self.entry.request.set(request);
     }
 
     /// How fast `done` grows, in units a second, as the task measures it (work that comes in slow batches: the
@@ -724,6 +825,18 @@ impl Drop for TaskGuard {
     fn drop(&mut self) {
         let id = self.entry.id;
         lock(&self.activity.inner.tasks).retain(|e| e.id != id);
+        let e = &self.entry;
+        if let Some(work) = e.goal_key()
+            && e.epoch == self.activity.inner.epoch.load(Ordering::Relaxed)
+        {
+            let (done, total) = e.shown();
+            let mut goals = lock(&self.activity.inner.goals);
+            if done < total {
+                goals.insert(work.into(), total);
+            } else {
+                goals.remove(work);
+            }
+        }
         self.activity.wake();
     }
 }

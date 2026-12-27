@@ -2193,7 +2193,13 @@ impl Session {
                     (None, _) => "SigLIP 2",
                 });
             }
-            (None, Some(_)) => self.vision.index_task = None,
+            (None, Some(_)) => {
+                self.vision.index_task = None;
+                // (a run that was stopped leaves photos for the next, which counts on from it)
+                if self.vision.job.as_ref().is_some_and(|j| !j.cancel.load(Ordering::Relaxed)) {
+                    self.activity.work_done(crate::work::INDEX);
+                }
+            }
             _ => {}
         }
         if let Some(job) = self.vision.job.clone()

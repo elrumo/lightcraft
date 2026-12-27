@@ -181,7 +181,7 @@ fn start_now(
     };
     let total = items.len();
     let limit_from = opts.limit_kb.map(|_| opts.quality);
-    let prepared = Prepared { items, opts, to, after };
+    let prepared = Prepared { items, opts, to, after, placed_log: None };
     let batch = if let Some(run) = app.services.export_runner.as_mut() {
         let (batch, pending) = Batch::deferred(&app.session, "Exporting", total);
         run(prepared, pending)?;

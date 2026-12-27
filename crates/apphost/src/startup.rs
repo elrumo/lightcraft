@@ -41,6 +41,7 @@ fn open_dir(dir: &Path, seed_demo: bool) -> Result<Session, String> {
     match s.open_library(dir, seed_demo) {
         Ok(r) => {
             let replayed = r.replayed;
+            s.resume_unfinished();
             log::info!("library {}: {} photos, {replayed} log records replayed", dir.display(), s.catalog.len());
             Ok(s)
         }

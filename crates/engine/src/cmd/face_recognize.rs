@@ -757,6 +757,7 @@ mod imp {
         if pending == 0 {
             s.faces.task = None;
             s.faces.peak = 0;
+            s.activity.work_done(crate::work::PEOPLE);
             return 0;
         }
         s.faces.peak = s.faces.peak.max(pending);

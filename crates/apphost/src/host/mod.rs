@@ -1962,6 +1962,7 @@ impl Engine {
             log::error!("saving the library: {e}");
         }
         self.session.save_view();
+        self.session.settle_unfinished();
     }
 
     /// Bring back what an external editor saved to the files Edit In handed it, and say so.

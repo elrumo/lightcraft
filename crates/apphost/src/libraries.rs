@@ -157,6 +157,7 @@ pub fn switch(session: &mut Session, path: &Path) -> Result<Switched, EngineErro
     // the library being left goes in the recent list too (also when it was opened at launch)
     let previous = session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
     session.switch_library(&dir).map_err(|e| at(&dir, e))?;
+    session.resume_unfinished();
     Ok(Switched { dir, previous })
 }
 

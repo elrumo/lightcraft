@@ -977,7 +977,7 @@ pub(crate) fn start_planned(s: &mut Session, plan: BuildPlan, launch: Launch) ->
         return Err(bad("library.buildPreviews", REFUSED));
     }
     // (the plan's row and its flag carry on as the build's: the build counts from here)
-    launch_build(s, plan.jobs, launch, gives_way, Some((plan.task, plan.cancel)))
+    launch_build(s, plan.jobs, launch, gives_way, Some((plan.task, plan.cancel)), None)
 }
 
 /// The background preparation gives way to a build that was asked for; nothing replaces a build
@@ -1044,17 +1044,22 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
         return queued;
     }
     let jobs: Vec<PhotoJobs> = ids.iter().map(|id| (id.0, jobs_for(s, *id, edge))).filter(|j| !j.1.is_empty()).collect();
-    launch_build(s, jobs, launch, gives_way, None)
+    // (the background preparation starts again by itself)
+    let again = (!background).then(|| request_for(C, p, &ids));
+    launch_build(s, jobs, launch, gives_way, None, again)
 }
 
 /// Run the build of `jobs` as `launch` says, on a worker (or here with `wait`). `adopted`: the row and cancel flag of
 /// the plan these jobs were planned by, which the build carries on (no second row, and the ✕ it has had stays good).
+/// `again`: what asks for the build again if the app closes before it is over.
+/// ponytail: asked again, a `force` build renders every photo again; keep which are done if a frontend offers it.
 fn launch_build(
     s: &mut Session,
     jobs: Vec<PhotoJobs>,
     launch: Launch,
     gives_way: Option<Arc<PreviewBuild>>,
     adopted: Option<(TaskGuard, Arc<AtomicBool>)>,
+    again: Option<Request>,
 ) -> Result<Value> {
     let (edge, background, force, row, wait, from) = (launch.edge, launch.background, launch.force, launch.row, launch.wait, launch.from);
     let order = jobs.iter().map(|j| j.0).collect();
@@ -1105,6 +1110,9 @@ fn launch_build(
         }
         None => row.then(|| task_for(&s.activity, &state)),
     };
+    if let (Some(task), Some(again)) = (&task, again) {
+        task.set_request(again);
+    }
     let run = Running { task, state: state.clone() };
     // the background preparation leaves most of the machine to the photo on screen and the user
     let lanes = if background { crate::prep::background_lanes() } else { lanes(jobs.len(), edge.is_none()) };
@@ -1640,6 +1648,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
     if queue && let Some(queued) = wait_in_line(s, C, p, what, busy, &request_for(C, p, &ids)) {
         return queued;
     }
+    let again = background.then(|| request_for(C, p, &ids));
     let mut jobs: Vec<SmartJob> = Vec::new();
     let selected: std::collections::HashSet<_> = ids.iter().copied().collect();
     for id in ids {
@@ -1667,6 +1676,9 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         let state = Arc::new(PreviewBuild { total: jobs.len(), what, discard_retention: retention.clone(), ..Default::default() });
         // (this build always has its row)
         let run = Running { task: Some(task_for(&s.activity, &state)), state: state.clone() };
+        if let (Some(task), Some(again)) = (&run.task, again) {
+            task.set_request(again);
+        }
         let work = move || {
             if let Err(e) = smart_run(&dir, custom, retention.as_deref(), jobs, run.task.as_ref().map(|task| (&*run.state, task))) {
                 log::warn!("{C}: {e}");

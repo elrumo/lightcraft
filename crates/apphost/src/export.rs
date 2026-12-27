@@ -1,6 +1,8 @@
 //! `app.export` without a window: Export Now with the desktop app's parameters, for frontends that
 //! have no export dialog of their own yet (the MCP server's headless backend, native frontends).
 
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -15,7 +17,7 @@ use lightcraft_engine::export::{
 use serde_json::{Value, json};
 
 /// The parameters `app.export` takes (as `engine.commands` lists them).
-pub const PARAMS: &str = "{path?: output file (.jpg/.png/.tif/.webp/.avif/.jxl/.psd/.dng) | dir?, ids?, preset?, format?: jpeg|png|tiff|webp|avif|jxl|heic|psd|dng|original (heic is written by the Mac and iPhone apps only), longEdge?|shortEdge?|width?|height?|megapixels?|percent? (default longEdge 3000; longEdge 0 = full size), fit?: dimensions|widthHeight (with width + height: dimensions fits either orientation, widthHeight limits the width to `width` and the height to `height`), dontEnlarge?, ppi?, quality?: 1..100, jxlLossless?, jxlEffort?: fast|normal, jxlProgressive?, limitKb?, colorSpace?: srgb|displayP3|adobeRgb|proPhoto|rec2020, bitDepth?: 8|10|16|32, hdr? (HDR output for HDR edits: gain map JPEG, PQ AVIF / PNG / JPEG XL, float TIFF), sharpen?: none|screen|matte|glossy, sharpenAmount?: low|standard|high, metadata?: all|allExceptCamera|copyright|none, removeLocation?, sidecar?: bool (format original: false leaves out the XMP sidecar with the edits; default true), filmCameraAsExif?: bool (with metadata all: the film camera and lens as Model and LensModel, the replaced device in lc:scanCamera and lc:scanLens; only for rendered formats: not for original or dng, which copy the source file's own Exif, and not for avif, which has no XMP: its Model and LensModel stay the scanner's; rendereddng is rendered), rights?: {creator?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?} (written into the exported files in place of the photos' values; the library is not changed; an empty text leaves the field out; format original leaves the copied file's embedded metadata as it is and writes the override only to the XMP sidecar), naming?, startNumber?, destinationMode?: specificFolder|sameAsOriginal (sameAsOriginal = each photo into its original's folder; `dir` unused), subfolder?, conflict?: unique|overwrite|skip, tiffCompression?: none|lzw|zip (default zip; lzw is usually larger and slower than zip, at 16 bit often larger than none: only for software that needs LZW), pngCompression?: none|fast|default|best (default fast; best makes smaller PNG files with identical pixels and takes longer), dngCompression?: lossless|deflate|uncompressed, addToPhotos?: bool (macOS: then add the files written to Apple Photos; outcome in `applePhotos`), photosAlbum?: top-level album name (made when missing), onServer?: render on the sync server, hostPixels?: {\"<photo id>\": {file: path of width × height pixels of opaque RGBA8 (4 bytes each) or RGBA16 (8 bytes, native byte order) | memory: the key the frontend hands those pixels over by while the export runs (lightcraft_engine::export::host_pictures; the photo's export waits for them, so each file is written as soon as its picture is drawn), width, height, depth?: 8|16 (8), space?: any colorSpace value (srgb)}} (pictures a frontend's own renderer drew for some of the photos; the export encodes and places them as it does its own render, and renders any photo whose picture does not fit it: another size, another colour space or bit depth than the file is written in, HDR, an unreadable file, a picture the frontend says it does not draw after all; a photo given here or in hostFiles is not refused for the memory this device's own render of it would take, unless the export has to render it after all), hostFiles?: {\"<photo id>\": {file: path of the finished file in the export's format, width, height}} (files a frontend with an encoder of its own wrote for some of the photos, the pictures and everything done to them included: the export names and places them, and does nothing to their bytes. A photo with none is the export's own; for heic that is an error), watermark?: literal text | {text?, photoTags?: bool (default false, expands {caption} {title} {copyright} {creator} {date} {filename} {file} per photo even when metadata is omitted), vertical? (upright columns, right to left), size? (text height, 0.005..0.5 of the short edge; default 0.035), opacity? (0..1; 0.7), anchor?: topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight, insetX? (margin from the left/right edge, 0..0.4 of the short edge; 0.025), insetY? (from the top/bottom edge; 0.025), inset? (sets both), rotation?: 0|90|180|270 (degrees clockwise; 0), color? [r,g,b] sRGB, shadow?, image? (graphic drawn instead of the text), imageWidth? (0.01..1 of the photo's width; 0.2)}, border?: {width? (each side, 0..0.25 of the short edge; 0.05), color? [r,g,b] sRGB (white)} (a frame around the photo, drawn after the watermark: the file is larger than the export's size by it)} — an unknown parameter, an out-of-range watermark size or a value of the wrong kind is an error, not a default";
+pub const PARAMS: &str = "{path?: output file (.jpg/.png/.tif/.webp/.avif/.jxl/.psd/.dng) | dir?, ids?, preset?, format?: jpeg|png|tiff|webp|avif|jxl|heic|psd|dng|original (heic is written by the Mac and iPhone apps only), longEdge?|shortEdge?|width?|height?|megapixels?|percent? (default longEdge 3000; longEdge 0 = full size), fit?: dimensions|widthHeight (with width + height: dimensions fits either orientation, widthHeight limits the width to `width` and the height to `height`), dontEnlarge?, ppi?, quality?: 1..100, jxlLossless?, jxlEffort?: fast|normal, jxlProgressive?, limitKb?, colorSpace?: srgb|displayP3|adobeRgb|proPhoto|rec2020, bitDepth?: 8|10|16|32, hdr? (HDR output for HDR edits: gain map JPEG, PQ AVIF / PNG / JPEG XL, float TIFF), sharpen?: none|screen|matte|glossy, sharpenAmount?: low|standard|high, metadata?: all|allExceptCamera|copyright|none, removeLocation?, sidecar?: bool (format original: false leaves out the XMP sidecar with the edits; default true), filmCameraAsExif?: bool (with metadata all: the film camera and lens as Model and LensModel, the replaced device in lc:scanCamera and lc:scanLens; only for rendered formats: not for original or dng, which copy the source file's own Exif, and not for avif, which has no XMP: its Model and LensModel stay the scanner's; rendereddng is rendered), rights?: {creator?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?} (written into the exported files in place of the photos' values; the library is not changed; an empty text leaves the field out; format original leaves the copied file's embedded metadata as it is and writes the override only to the XMP sidecar), naming?, startNumber?, destinationMode?: specificFolder|sameAsOriginal (sameAsOriginal = each photo into its original's folder; `dir` unused), subfolder?, conflict?: unique|overwrite|skip, tiffCompression?: none|lzw|zip (default zip; lzw is usually larger and slower than zip, at 16 bit often larger than none: only for software that needs LZW), pngCompression?: none|fast|default|best (default fast; best makes smaller PNG files with identical pixels and takes longer), dngCompression?: lossless|deflate|uncompressed, addToPhotos?: bool (macOS: then add the files written to Apple Photos; outcome in `applePhotos`), photosAlbum?: top-level album name (made when missing), onServer?: render on the sync server, hostPixels?: {\"<photo id>\": {file: path of width × height pixels of opaque RGBA8 (4 bytes each) or RGBA16 (8 bytes, native byte order) | memory: the key the frontend hands those pixels over by while the export runs (lightcraft_engine::export::host_pictures; the photo's export waits for them, so each file is written as soon as its picture is drawn), width, height, depth?: 8|16 (8), space?: any colorSpace value (srgb)}} (pictures a frontend's own renderer drew for some of the photos; the export encodes and places them as it does its own render, and renders any photo whose picture does not fit it: another size, another colour space or bit depth than the file is written in, HDR, an unreadable file, a picture the frontend says it does not draw after all; a photo given here or in hostFiles is not refused for the memory this device's own render of it would take, unless the export has to render it after all), hostFiles?: {\"<photo id>\": {file: path of the finished file in the export's format, width, height}} (files a frontend with an encoder of its own wrote for some of the photos, the pictures and everything done to them included: the export names and places them, and does nothing to their bytes. A photo with none is the export's own; for heic that is an error), watermark?: literal text | {text?, photoTags?: bool (default false, expands {caption} {title} {copyright} {creator} {date} {filename} {file} per photo even when metadata is omitted), vertical? (upright columns, right to left), size? (text height, 0.005..0.5 of the short edge; default 0.035), opacity? (0..1; 0.7), anchor?: topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight, insetX? (margin from the left/right edge, 0..0.4 of the short edge; 0.025), insetY? (from the top/bottom edge; 0.025), inset? (sets both), rotation?: 0|90|180|270 (degrees clockwise; 0), color? [r,g,b] sRGB, shadow?, image? (graphic drawn instead of the text), imageWidth? (0.01..1 of the photo's width; 0.2)}, border?: {width? (each side, 0..0.25 of the short edge; 0.05), color? [r,g,b] sRGB (white)} (a frame around the photo, drawn after the watermark: the file is larger than the export's size by it), placedLog?: a file each photo's result is added to, a line of JSON each, as soon as its file is written (so a frontend can go on with an export the app was closed in)} — an unknown parameter, an out-of-range watermark size or a value of the wrong kind is an error, not a default";
 
 /// `app.export` as an entry of `engine.commands`.
 pub fn command_info(session: &Session) -> Value {
@@ -29,6 +31,37 @@ pub struct Prepared {
     pub opts: ExportOptions,
     pub to: Destination,
     pub after: AfterExport,
+    /// `placedLog`: the file each photo's result is added to as soon as its file is written ([`PlacedLog`]).
+    pub placed_log: Option<PathBuf>,
+}
+
+/// The results of a batch, a line of JSON each (`{photo, path, sidecars?}` or `{photo, error}`), added to a file as the
+/// photos are placed: what a frontend needs to go on with an export the app was closed in, with the photos that are not in
+/// it. A photo Stop ended is not one of them. A log that can't be written ends there: the export goes on without.
+struct PlacedLog {
+    file: Option<std::fs::File>,
+    written: usize,
+}
+
+impl PlacedLog {
+    fn open(path: Option<&Path>) -> PlacedLog {
+        let file = path.and_then(|p| {
+            std::fs::OpenOptions::new().create(true).append(true).open(p).inspect_err(|e| log::warn!("export: {}: {e}", p.display())).ok()
+        });
+        PlacedLog { file, written: 0 }
+    }
+
+    /// Add what `placed`, the batch's results so far, has more than last time.
+    fn add(&mut self, placed: &[Value]) {
+        let new = placed.get(self.written..).unwrap_or_default();
+        self.written = placed.len();
+        let Some(file) = self.file.as_mut() else { return };
+        let lines: String = new.iter().filter(|f| !stopped(f)).map(|f| format!("{f}\n")).collect();
+        if let Err(e) = file.write_all(lines.as_bytes()) {
+            log::warn!("export: the log of the photos placed: {e}");
+            self.file = None;
+        }
+    }
 }
 
 /// Remember an export's options for Export with Previous (and to prefill the dialog): not the
@@ -42,6 +75,7 @@ pub fn remember(session: &mut Session, p: &Value, dir: Option<&str>) {
         o.remove("sendTo");
         o.remove("hostPixels");
         o.remove("hostFiles");
+        o.remove("placedLog");
         match dir {
             Some(d) => {
                 o.insert("dir".into(), serde_json::json!(d));
@@ -64,6 +98,8 @@ pub fn prepare(session: &mut Session, p: &Value) -> Result<Prepared, String> {
     let host = p.as_object_mut().and_then(|o| o.remove("hostPixels"));
     // files a frontend wrote (see [`HostFile`]): not an export option either
     let host_files = p.as_object_mut().and_then(|o| o.remove("hostFiles"));
+    // (nor is where its results are noted)
+    let placed_log = p.as_object_mut().and_then(|o| o.remove("placedLog")).and_then(|v| v.as_str().map(PathBuf::from));
     let p = &p;
     // PNG for a `path` that names no format; `bitDepth` is checked against the format written
     let mut opts = ExportOptions::from_params_or(p, ExportFormat::Png).map_err(|e| e.to_string())?;
@@ -96,7 +132,7 @@ pub fn prepare(session: &mut Session, p: &Value) -> Result<Prepared, String> {
             *item = prepare_export(session, item.photo, &opts, i + 1)?;
         }
     }
-    Ok(Prepared { items, opts, to: Destination { dir: dir.to_string(), exact: exact.map(str::to_string) }, after })
+    Ok(Prepared { items, opts, to: Destination { dir: dir.to_string(), exact: exact.map(str::to_string) }, after, placed_log })
 }
 
 /// The photos an export with the parameters `p` writes: `ids`, else the selection when more than one photo is selected
@@ -177,7 +213,7 @@ fn apply_host_files(items: &mut [PreparedExport], files: &Value) -> Result<(), S
 /// this thread ([`prepare`]). `progress(done, total, next name)` returning false stops before the
 /// next photo (the answer is then the error `cancelled`). Without a size, the long edge is 3000 px.
 pub fn export_now(session: &mut Session, p: &Value, progress: &mut dyn FnMut(usize, usize, &str) -> bool) -> Result<Value, String> {
-    let Prepared { items, opts, to, after } = prepare(session, p)?;
+    let Prepared { items, opts, to, after, placed_log } = prepare(session, p)?;
     let write = &mut lightcraft_engine::export::write_file;
     let ids: Vec<PhotoId> = items.iter().map(|i| i.photo).collect();
     let warning = subfolder_album_warning_for(session, &opts, &to, &ids);
@@ -189,6 +225,7 @@ pub fn export_now(session: &mut Session, p: &Value, progress: &mut dyn FnMut(usi
         cancelled = !progress(done, total, name);
         !cancelled
     })?;
+    PlacedLog::open(placed_log.as_deref()).add(&files);
     if !cancelled {
         cancelled = !progress(total, total, "");
     }
@@ -254,10 +291,14 @@ pub struct Pending {
     tx: Sender<Outcome>,
 }
 
+/// A photo Stop ended while it was made: it has no file, and did not fail either.
+fn stopped(result: &Value) -> bool {
+    result["error"].as_str().is_some_and(|e| e.ends_with(lightcraft_engine::export::CANCELLED))
+}
+
 /// The photos of a batch's results that failed: not one Stop ended while it was made, which is the stop.
 fn failed_photos(placed: &[Value]) -> Vec<u64> {
-    let stopped = |e: &str| e.ends_with(lightcraft_engine::export::CANCELLED);
-    placed.iter().filter(|f| f["error"].as_str().is_some_and(|e| !stopped(e))).filter_map(|f| f["photo"].as_u64()).collect()
+    placed.iter().filter(|f| f["error"].is_string() && !stopped(f)).filter_map(|f| f["photo"].as_u64()).collect()
 }
 
 impl Pending {
@@ -310,23 +351,26 @@ impl Batch {
     /// Export `prepared` in the background through `write`, then do its `after` (Add to Apple
     /// Photos: `adding` is what the row says meanwhile, in the frontend's language).
     pub fn start(session: &Session, prepared: Prepared, write: SharedWrite, adding: String) -> Result<Batch, String> {
-        let Prepared { mut items, opts, to, after } = prepared;
+        let Prepared { mut items, opts, to, after, placed_log } = prepared;
         Self::spawn(session, "Exporting", items.len(), move |p, c, row| {
             items.iter_mut().for_each(|i| i.set_cancel(c.clone()));
             let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
+            let mut log = PlacedLog::open(placed_log.as_deref());
             let r = run_batch_seen(items, &opts, &to, &mut w, Disk::native(), false, &mut |done, name, placed| {
                 // (the photos that failed so far, on the row, so a frontend marks them as they fail, card #660; before the
                 // count moves on, which the row takes from here, so a failed photo is never shown done for a moment)
                 row.set_failed(failed_photos(placed));
+                log.add(placed);
                 if let Ok(mut g) = p.lock() {
                     *g = (done, name.to_string());
                 }
                 !c.load(Ordering::Relaxed)
             });
             r.map(|mut files| {
+                log.add(&files);
                 // a photo Stop ended while it was made has no file and says so: that is the stop, not a failure of the photo
                 if c.load(Ordering::Relaxed) {
-                    files.retain(|f| !f["error"].as_str().is_some_and(|e| e.ends_with(lightcraft_engine::export::CANCELLED)));
+                    files.retain(|f| !stopped(f));
                 }
                 if !after.is_none() {
                     // Photos can't be stopped once asked: no ✕ from here, before the last look at
@@ -366,9 +410,52 @@ impl Batch {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
+
+    // each photo's result is in the log as soon as its file is written, and a photo Stop ended is not: what is left after
+    // the app was closed is the photos that are not there
+    #[test]
+    fn the_photos_placed_are_logged_as_they_are_placed() {
+        let dir = std::env::temp_dir().join(format!("lc-apphost-placed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("placed.jsonl");
+        let mut s = Session::with_demo();
+        let ids: Vec<u64> = s.visible_cloned().iter().take(3).map(|id| id.0).collect();
+        let p = json!({"dir": dir.to_string_lossy(), "ids": ids, "longEdge": 64, "format": "png", "placedLog": log.to_string_lossy()});
+        let lines =
+            || -> Vec<Value> { std::fs::read_to_string(&log).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect() };
+        // the second file's write looks at the log: the first photo is in it already
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (seen2, log2) = (seen.clone(), log.clone());
+        let write: SharedWrite = Arc::new(move |path: &str, bytes: &[u8]| {
+            seen2.lock().unwrap().push(std::fs::read_to_string(&log2).unwrap_or_default().lines().count());
+            lightcraft_engine::export::write_file(path, bytes)
+        });
+        let prepared = prepare(&mut s, &p).unwrap();
+        assert!(s.last_export.as_ref().is_none_or(|l| l.get("placedLog").is_none()));
+        let batch = Batch::start(&s, prepared, write, "Adding…".into()).unwrap();
+        let t0 = std::time::Instant::now();
+        let (files, ..) = loop {
+            if let Some(o) = batch.poll() {
+                break o.unwrap();
+            }
+            assert!(t0.elapsed().as_secs() < 60, "the batch never ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(lines(), files, "every result, in order");
+        assert_eq!(lines().iter().filter_map(|l| l["photo"].as_u64()).collect::<Vec<_>>(), ids);
+        assert_eq!(*seen.lock().unwrap(), [0, 1, 2], "written as the export goes, not at its end");
+        // a batch that goes on adds to it; a photo that was stopped is left for the next time
+        let mut again = PlacedLog::open(Some(&log));
+        again.add(&[
+            json!({"photo": 7, "error": format!("a.png: {}", lightcraft_engine::export::CANCELLED)}),
+            json!({"photo": 8, "error": "no room"}),
+        ]);
+        assert_eq!(lines().len(), 4);
+        assert_eq!(lines()[3]["photo"], 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // In the background: an activity row while it runs, the files when it's done; ✕ stops it
     #[test]

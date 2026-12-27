@@ -91,6 +91,7 @@ mod smart_interpretation;
 mod spots;
 mod sync;
 mod task_queue;
+mod unfinished;
 mod tracklog;
 mod trash;
 mod vectorscope;

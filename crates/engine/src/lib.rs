@@ -147,6 +147,7 @@ pub mod tracks;
 pub mod trash;
 pub mod trash_job;
 pub mod trips;
+mod unfinished;
 pub mod upright_transfer;
 pub mod usage;
 pub mod video_export;
@@ -813,6 +814,8 @@ pub struct Session {
     depth: u32,
     /// [`Session::start_waiting`] is starting tasks (the commands it runs don't start more themselves).
     starting_waiting: bool,
+    /// What of the work under way is on disk, to go on with at the next launch.
+    unfinished: unfinished::Saved,
     /// Selected mask (Masking panel), by mask id.
     pub active_mask: Option<u32>,
     /// AI masks (SAM 3): the model and the last photo prepared for it.
@@ -1139,6 +1142,7 @@ impl Session {
             trash: std::sync::Arc::new(trash::SystemBin),
             depth: 0,
             starting_waiting: false,
+            unfinished: unfinished::Saved::default(),
             active_mask: None,
             segmenter: segment::Segmenter::default(),
             enhancer: enhance::Enhancer::default(),
@@ -1347,6 +1351,7 @@ impl Session {
             }
         }
         self.starting_waiting = false;
+        self.save_unfinished();
     }
 
     /// Run `f` as command `id` with what [`Session::execute`] does around every command: the

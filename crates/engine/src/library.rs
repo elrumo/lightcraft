@@ -223,7 +223,7 @@ pub struct Library {
     pub on_disk: bool,
     journal: Journal,
     /// presets.json, view.json, prefs.json.
-    files: Box<dyn Store>,
+    pub(crate) files: Box<dyn Store>,
     /// What happened when the catalog was loaded.
     pub report: LoadReport,
     /// Last persistence error (shown by the UI; ops stay pending and are retried).
@@ -1297,6 +1297,7 @@ impl Session {
         // nor does a folder's metadata job (dropped here, after the steps that can fail: a library that stays open keeps its job)
         self.folder_metadata = None;
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
+        self.unfinished = Default::default();
         let dropped = self.activity.library_changed();
         if dropped > 0 {
             log::info!("library: {dropped} task(s) waiting in line were dropped with the old library");
@@ -2069,6 +2070,8 @@ impl Session {
     /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
     /// prefs.json still can't be written.
     pub fn close_library(&mut self) -> Result<()> {
+        // (first: what follows ends the work under way)
+        self.close_unfinished();
         self.closing_snapshot()?;
         if self.library.is_some() {
             self.finish_prep_handoff();

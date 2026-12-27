@@ -116,6 +116,25 @@ A new kind of work: a key in `work.rs` (`OWN`), `set_work` on its row, `work_hel
 photos, `work_end_run` to end the run in hand, and `work_asked_for(key)` where the person asks for it. A job that is over
 once it ends (an import, an export, a download) needs none of it.
 
+## Going on after the app closed
+
+What was under way when the app closed goes on at its next launch (`crates/engine/src/unfinished.rs`, `unfinished.json` in
+the library's folder):
+
+- **A job that can be asked again** says how: `guard.set_request(Request { command, params })`, with the photos written out.
+  While it runs, and while it waits in line, its request is in the file; the next launch puts it back in line under its
+  lane. Its command must skip what is done already (Build Previews does), or the person sees it start over. Only jobs with
+  a lane can (for now the preview builds). A job that is cancelled or ends is taken out.
+- **Work the device takes up by itself** (`set_work`) needs nothing: it starts again and keeps what it found. The file only
+  keeps how many photos it had in all, so the bar goes on from where it was (`Entry::shown`); a worker whose count
+  differs from what the bar should say calls `activity.work_done(key)` when nothing is left.
+- **A frontend's own jobs** (an import's review, an export) are the frontend's to keep. An export's `placedLog` parameter
+  names a file each photo's result is added to as soon as its file is written: what is not in it is still to export.
+
+The file is written when what is under way changes, so a crash loses nothing either. A job that brings the app down is
+given up after `MAX_CRASHES` launches in a row that ended without the app being left or quit (`settle_unfinished`). An app
+opts in with `Session::resume_unfinished` once its library is open; the command line and MCP don't, and leave the file alone.
+
 ## Examples in the code
 
 | Job | Where | Shows how to |
