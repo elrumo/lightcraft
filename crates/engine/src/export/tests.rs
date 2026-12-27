@@ -2309,6 +2309,38 @@ fn export_plan_names_the_space_depth_and_sizes() {
     assert!(s.execute("export.plan", &json!({"ids": [999_999_999u64]})).unwrap()["sizes"].as_object().unwrap().is_empty());
 }
 
+// HDR output is for the photos edited in HDR: `export.plan` said HDR of every photo while the option was on, so a frontend with a renderer of its own left
+// photos the export writes as plain files to this one, and they came out looking other than on its screen
+#[test]
+fn export_plan_says_hdr_only_of_photos_edited_in_hdr() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|id| id.0).collect();
+    let plan =
+        |s: &mut crate::Session, ids: &[u64], format: &str| s.execute("export.plan", &json!({"ids": ids, "format": format, "hdr": true})).unwrap();
+    // neither is: the files are what they are without the option
+    for (format, space, depth) in [("jpeg", "srgb", 8), ("png", "srgb", 8), ("avif", "srgb", 8), ("jxl", "srgb", 8)] {
+        let a = plan(&mut s, &ids, format);
+        assert_eq!((a["hdr"].as_bool(), a["space"].as_str(), a["depth"].as_u64()), (Some(false), Some(space), Some(depth)), "{format}");
+        assert_eq!(a["hdrPhotos"], json!([]), "{format}");
+    }
+    // one is: the space and depth are the other's, and the plan names the one that is
+    s.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 2})).unwrap();
+    let mixed = plan(&mut s, &[ids[0], ids[1], ids[0]], "png");
+    assert_eq!((mixed["hdr"].as_bool(), mixed["space"].as_str(), mixed["depth"].as_u64()), (Some(false), Some("srgb"), Some(8)));
+    assert_eq!(mixed["hdrPhotos"], json!([ids[0]]));
+    assert_eq!(mixed["sizes"].as_object().unwrap().len(), 2);
+    // it alone: HDR, in the HDR file's space and depth (a photo named twice counts once)
+    for (format, space, depth) in [("jpeg", "srgb", 8), ("png", "rec2020", 32)] {
+        let b = plan(&mut s, &[ids[0], ids[0]], format);
+        assert_eq!((b["hdr"].as_bool(), b["space"].as_str(), b["depth"].as_u64()), (Some(true), Some(space), Some(depth)), "{format}");
+        assert_eq!(b["hdrPhotos"], json!([ids[0]]), "{format}");
+    }
+    // without the option nothing is HDR
+    let off = s.execute("export.plan", &json!({"ids": ids, "format": "jpeg"})).unwrap();
+    assert!(off["hdr"] == false && off["hdrPhotos"] == json!([]));
+}
+
 /// A border grows the picture by the same width on every side, in its colour, with the photo untouched in the middle and
 /// the watermark on the photo, not on the border.
 #[test]

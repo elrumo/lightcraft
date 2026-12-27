@@ -709,14 +709,11 @@ impl Vision {
 
     /// Whether the model's files are in place.
     pub fn installed(&self) -> bool {
-        if self.injected.is_some() {
-            return true;
-        }
         #[cfg(feature = "vision")]
-        if let Some(dir) = &self.dir {
-            return lightcraft_vision::siglip::is_model_dir(dir);
-        }
-        false
+        let on_disk = || self.dir.as_ref().is_some_and(|dir| lightcraft_vision::siglip::is_model_dir(dir));
+        #[cfg(not(feature = "vision"))]
+        let on_disk = || false;
+        self.injected.is_some() || on_disk()
     }
 
     /// Whether the model is in memory (it is unloaded after a while without use).
@@ -1008,14 +1005,11 @@ impl Vision {
 
     /// Whether the face models' files are in place.
     pub fn faces_installed(&self) -> bool {
-        if self.injected_finder.is_some() {
-            return true;
-        }
         #[cfg(feature = "vision")]
-        if let Some(dir) = self.faces_dir() {
-            return lightcraft_vision::faces::model::is_model_dir(&dir);
-        }
-        false
+        let on_disk = || self.faces_dir().is_some_and(|dir| lightcraft_vision::faces::model::is_model_dir(&dir));
+        #[cfg(not(feature = "vision"))]
+        let on_disk = || false;
+        self.injected_finder.is_some() || on_disk()
     }
 
     /// Finding people is wanted (the user's choice) and this device can do it.
