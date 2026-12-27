@@ -112,7 +112,8 @@ enum Made {
 }
 
 async fn run(prepared: Prepared, pending: Pending, store: String, ctx: egui::Context) {
-    let Prepared { items, opts, to, after } = prepared;
+    // (no `placed_log`: the page has no files on disk, and a batch it was closed in is not gone on with)
+    let Prepared { items, opts, to, after, placed_log: _ } = prepared;
     let total = items.len();
     count(|s| s.batches += 1);
     let mut worker: Option<ExportWorker> = None;
