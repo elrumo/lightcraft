@@ -2040,6 +2040,67 @@ fn a_panic_in_progress_does_not_hang_the_lanes() {
     assert!(matches!(r, Ok(Err(_))), "the batch returns an error instead of hanging: {r:?}");
 }
 
+/// The photos `ids` with a picture promised in memory for each, the keys the pictures go under (after `prefix`) and their sizes.
+fn promised(
+    s: &mut crate::Session,
+    ids: &[lightcraft_catalog::PhotoId],
+    o: &ExportOptions,
+    prefix: &str,
+) -> (Vec<PreparedExport>, Vec<String>, Vec<(usize, usize)>) {
+    let keys: Vec<String> = (0..ids.len()).map(|i| format!("{prefix}{i}")).collect();
+    let mut items = prepare_batch(s, ids, o).unwrap();
+    let mut sizes = Vec::new();
+    for (item, (id, key)) in items.iter_mut().zip(ids.iter().zip(&keys)) {
+        let (width, height) = output_size(s.catalog.photo(*id).unwrap(), o);
+        sizes.push((width, height));
+        assert!(item.with_host_pixels(HostPixels { source: PixelSource::Memory(key.clone()), width, height, depth: 8, space: o.effective_space() }));
+    }
+    (items, keys, sizes)
+}
+
+// HB-1083: a frontend with little memory draws one picture at a time, in any order, and the next only once the last was taken. One
+// lane that waited for the first photo's picture while the second's lay there kept both waiting for each other ("Exporting 1 of 31")
+#[test]
+fn a_frontend_that_draws_one_picture_at_a_time_in_any_order_never_holds_up_the_batch() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(4).collect();
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 40}));
+    let plain = lanes_batch(&mut s, &ids, &o, 1, true, usize::MAX).1;
+    for lanes in [1, 2] {
+        let prefix = format!("any-order-test-{}-{lanes}/", std::process::id());
+        let (items, keys, sizes) = promised(&mut s, &ids, &o, &prefix);
+        let host = std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            [1, 3, 0, 2].into_iter().all(|k| {
+                let (w, h) = sizes[k];
+                host_pictures::put(&keys[k], host_pictures::HostPicture::Pixels(vec![[k as u8, 60, 90, 255]; w * h]));
+                while host_pictures::has(&keys[k]) && t0.elapsed() < std::time::Duration::from_secs(30) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                !host_pictures::has(&keys[k])
+            })
+        });
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut write = |p: &str, b: &[u8]| {
+            written.push((p.to_string(), b.to_vec()));
+            Ok(())
+        };
+        // (stuck, it would end only after the wait for a picture gives up, minutes later: the host says so after 30 s)
+        let files =
+            run_batch_with(items, &mut Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), true), &mut |_, _, _| true, lanes).unwrap();
+        assert!(host.join().unwrap(), "{lanes} lanes: each picture was taken while the next waited to be drawn");
+        assert_eq!(files.len(), 4);
+        let paths = |w: &[(String, Vec<u8>)]| w.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&written), paths(&plain), "written in order");
+        for (k, (_, bytes)) in written.iter().enumerate() {
+            let picture = lightcraft_codecs::decode(bytes, Default::default()).unwrap().to_srgb8();
+            assert_eq!(picture.get(0, 0), [k as u8, 60, 90, 255], "each file holds its own photo's picture");
+        }
+        host_pictures::forget(&prefix);
+    }
+}
+
 // Card #514: a lane does not sit on a picture still being drawn while later photos are ready. A photo the frontend hands back
 // (render it yourself) and a later picture that has come are started at once, before the first pictures come; the files are
 // still written in order, and the handed-back photo is the export's own render
@@ -2050,16 +2111,8 @@ fn a_ready_picture_does_not_wait_for_an_earlier_one() {
     let o = ExportOptions::from_json(&json!({"format": "png", "width": 40}));
     let plain = lanes_batch(&mut s, &ids, &o, 1, true, usize::MAX).1;
     let prefix = format!("ready-test-{}/", std::process::id());
-    let keys: Vec<String> = (0..ids.len()).map(|i| format!("{prefix}{i}")).collect();
-    let mut items = prepare_batch(&mut s, &ids, &o).unwrap();
-    let mut sizes = Vec::new();
-    for (item, (id, key)) in items.iter_mut().zip(ids.iter().zip(&keys)) {
-        let (width, height) = output_size(s.catalog.photo(*id).unwrap(), &o);
-        sizes.push((width, height));
-        assert!(item.with_host_pixels(HostPixels { source: PixelSource::Memory(key.clone()), width, height, depth: 8, space: o.effective_space() }));
-    }
+    let (items, keys, sizes) = promised(&mut s, &ids, &o, &prefix);
     let picture = |(w, h): (usize, usize)| host_pictures::HostPicture::Pixels(vec![[30, 60, 90, 255]; w * h]);
-    // (these two have come before the export starts: with none there yet, its lanes rightly sit down to wait for the first two)
     host_pictures::put(&keys[2], picture(sizes[2]));
     host_pictures::put(&keys[3], host_pictures::HostPicture::Render);
     let host = {
@@ -2734,7 +2787,17 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
         location_removed: None,
         limit_quality: None,
     };
-    for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
+    // (HB-1083: a batch asked for in parts: the file is one an earlier part wrote, so this photo gets a number whatever the policy)
+    let (ours, number) = (["out/a.jpg".to_string()], Some("out/a-2.jpg"));
+    let cases = [
+        (Conflict::Overwrite, &[][..], Some("out/a.jpg")),
+        (Conflict::Skip, &[][..], None),
+        (Conflict::Unique, &[][..], number),
+        (Conflict::Overwrite, &ours[..], number),
+        (Conflict::Skip, &ours[..], number),
+        (Conflict::Unique, &ours[..], number),
+    ];
+    for (conflict, earlier, want) in cases {
         let o = ExportOptions { conflict, ..Default::default() };
         let to = Destination { dir: "out".into(), exact: None };
         let mut written = Vec::new();
@@ -2743,10 +2806,10 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
             Ok(())
         };
         let exists = |p: &str| p == "out/a.jpg";
-        let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&exists), false);
+        let mut placer = Placer::new(&o, &to, &mut write, Disk { earlier, ..Disk::with_exists(&exists) }, false);
         placer.place(lightcraft_catalog::PhotoId(1), "a.jpg".into(), None, None, &guard, Ok(exported())).unwrap();
         drop(placer);
-        assert_eq!(written.first().map(String::as_str), want, "{conflict:?}");
+        assert_eq!(written.first().map(String::as_str), want, "{conflict:?}, an earlier part wrote {earlier:?}");
     }
 }
 
@@ -2769,7 +2832,7 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
     };
     let exists = |p: &str| disk.borrow().iter().any(|(q, _)| same(q, p));
     let same_file = |a: &str, b: &str| same(a, b) && exists(a);
-    let mut placer = Placer::new(&o, &to, &mut write, Disk { exists: &exists, same_file: &same_file }, false);
+    let mut placer = Placer::new(&o, &to, &mut write, Disk { exists: &exists, same_file: &same_file, earlier: &[] }, false);
     for (i, (name, bytes)) in batch.iter().enumerate() {
         let e = Exported {
             file_name: name.to_string(),

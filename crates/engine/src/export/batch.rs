@@ -1,6 +1,6 @@
 use super::ExportOptions;
 use super::place::{Disk, Placer};
-use super::prepare::{Destination, Exported, PreparedExport};
+use super::prepare::{Destination, Exported, HOST_WAIT, PreparedExport};
 
 /// Run prepared exports in order: pick each one's path, and hand the bytes (and sidecars) to
 /// `write`. `disk` tells whether a path is taken, and whether two paths are one file. The conflict
@@ -65,7 +65,10 @@ pub(super) fn run_batch_with(
     lanes: usize,
 ) -> Result<Vec<serde_json::Value>, String> {
     placer.single = items.len() == 1;
-    if lanes <= 1 || items.len() <= 1 {
+    // (one lane is enough for the queue when a frontend draws some of the pictures: it hands them over in any order, and may draw no
+    // more until the one it handed over is taken. A browser has no threads, so nothing comes while it waits)
+    let any_order = !cfg!(target_arch = "wasm32") && items.iter().any(PreparedExport::host_promised);
+    if items.len() <= 1 || (lanes <= 1 && !any_order) {
         for (i, item) in items.into_iter().enumerate() {
             if !progress(i, &item.file_name, &placer.out) {
                 break;
@@ -137,11 +140,15 @@ fn run_gated(item: PreparedExport) -> Result<Exported, String> {
 /// [`Queue::ahead`] past the last placed. That bounds the finished files waiting in memory for
 /// their turn too (their working memory is given back to the gate as soon as they are encoded).
 ///
-/// A lane with nothing else to do also starts a later photo whose frontend's picture has come
-/// ([`PreparedExport::host_ready`]): encoding it frees the picture (a JPEG is a tenth of its
-/// pixels), and a photo the frontend handed back is rendered beside the pictures still drawn, not
-/// when its turn comes, which held back every file after it (card #514). The files it makes wait for
-/// their turn in [`Lane::waiting`], at most [`Queue::room`] bytes of them.
+/// A lane also starts a later photo whose frontend's picture has come ([`PreparedExport::host_ready`]):
+/// encoding it frees the picture (a JPEG is a tenth of its pixels), and a photo the frontend handed
+/// back is rendered beside the pictures still drawn, not when its turn comes, which held back every
+/// file after it (card #514). The files it makes wait for their turn in [`Lane::waiting`], at most
+/// [`Queue::room`] bytes of them.
+///
+/// No lane waits for one picture while another is there to take: a frontend with little memory draws
+/// the next picture only once the last one was taken, so a lane that held out for the first photo's
+/// picture while the second's lay there kept both sides waiting for each other (HB-1083).
 struct Queue {
     lane: std::sync::Mutex<Lane>,
     cv: std::sync::Condvar,
@@ -151,7 +158,7 @@ struct Queue {
 
 /// How often a lane with nothing to do looks again for a frontend's picture that has come (one that
 /// comes does not wake the queue).
-const READY_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+const READY_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 struct Lane {
     items: Vec<Option<PreparedExport>>,
@@ -178,32 +185,13 @@ impl Lane {
         }
     }
 
-    fn take_next(&mut self) -> Option<(usize, PreparedExport)> {
+    /// The first photo not started that need not wait for a frontend's picture: one within `ahead` of the last placed, or
+    /// any later one whose picture has come, while the files waiting for their turn hold less than `room` bytes.
+    fn take(&mut self, ahead: usize, room: usize) -> Option<(usize, PreparedExport)> {
         self.skip_started();
-        let i = self.next;
-        let item = self.items.get_mut(i)?.take()?;
-        self.next += 1;
-        Some((i, item))
-    }
-
-    /// The next photo, when it is within `ahead` of the last placed and, `ready`, not waiting for a
-    /// frontend's picture.
-    fn take_in_turn(&mut self, ahead: usize, ready: bool) -> Option<(usize, PreparedExport)> {
-        self.skip_started();
-        let pending = self.items.get(self.next).and_then(Option::as_ref).is_some_and(PreparedExport::host_pending);
-        if self.next >= self.placed.saturating_add(ahead) || (ready && pending) {
-            return None;
-        }
-        self.take_next()
-    }
-
-    /// The first photo past `next` whose frontend's picture has come, while the files waiting for
-    /// their turn hold less than `room` bytes.
-    fn take_ready(&mut self, room: usize) -> Option<(usize, PreparedExport)> {
-        if self.waiting >= room {
-            return None;
-        }
-        let i = (self.next..self.items.len()).find(|i| self.items.get(*i).and_then(Option::as_ref).is_some_and(PreparedExport::host_ready))?;
+        let (turn, early) = (self.placed.saturating_add(ahead), self.waiting < room);
+        let i = (self.next..self.items.len())
+            .find(|i| self.items.get(*i).and_then(Option::as_ref).is_some_and(|p| !p.host_pending() && (*i < turn || (early && p.host_ready()))))?;
         Some((i, self.items.get_mut(i)?.take()?))
     }
 
@@ -222,6 +210,11 @@ impl Queue {
         self.cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// [`Self::wait`] for [`READY_POLL`] at most.
+    fn wait_a_moment<'a>(&self, g: std::sync::MutexGuard<'a, Lane>) -> std::sync::MutexGuard<'a, Lane> {
+        self.cv.wait_timeout(g, READY_POLL).unwrap_or_else(std::sync::PoisonError::into_inner).0
+    }
+
     fn finish(&self, i: usize, r: Result<Exported, String>) {
         let mut l = self.lock();
         l.waiting = l.waiting.saturating_add(held_bytes(&r));
@@ -230,9 +223,7 @@ impl Queue {
         self.cv.notify_all();
     }
 
-    /// A lane thread: run photos until none is left or the batch stops. The next photo first, unless
-    /// it waits for its frontend's picture; then a later one whose picture has come; then the next
-    /// one, waiting for its picture.
+    /// A lane thread: run photos until none is left or the batch stops ([`Lane::take`] says which).
     fn work(&self) {
         loop {
             let mut l = self.lock();
@@ -241,28 +232,21 @@ impl Queue {
                 if l.stop || l.next >= l.items.len() {
                     return;
                 }
-                if let Some(t) = l.take_in_turn(self.ahead, true) {
+                if let Some(t) = l.take(self.ahead, self.room) {
                     break t;
                 }
-                if let Some(t) = l.take_ready(self.room) {
-                    break t;
-                }
-                if let Some(t) = l.take_in_turn(self.ahead, false) {
-                    break t;
-                }
-                l = if l.awaits_host() {
-                    self.cv.wait_timeout(l, READY_POLL).unwrap_or_else(std::sync::PoisonError::into_inner).0
-                } else {
-                    self.wait(l)
-                };
+                l = if l.awaits_host() { self.wait_a_moment(l) } else { self.wait(l) };
             };
             drop(l);
             self.finish(i, run_gated(item));
         }
     }
 
-    /// Photo `i`'s result, waiting for it; run here when no lane has started it yet.
+    /// Photo `i`'s result, waiting for it. Run here when no lane has started it yet; while its frontend's picture has not
+    /// come, the later photos whose pictures have are run here too. A picture that does not come within [`HOST_WAIT`] of the
+    /// last thing done here is given up: the export renders the photo itself.
     fn result(&self, i: usize) -> Result<Exported, String> {
+        let mut since = web_time::Instant::now();
         let mut l = self.lock();
         loop {
             if let Some(r) = l.done.remove(&i) {
@@ -272,18 +256,23 @@ impl Queue {
                 self.cv.notify_all();
                 return r;
             }
-            // (a photo a lane started out of turn is that lane's to finish)
-            l.skip_started();
-            if l.next == i {
-                let Some((_, item)) = l.take_next() else {
-                    return Err("export: photo missing from the batch".into());
-                };
-                drop(l);
-                self.finish(i, run_gated(item));
-                l = self.lock();
+            // (a photo a lane has started is that lane's to finish)
+            let Some(mine) = l.items.get(i).ok_or("export: photo missing from the batch")? else {
+                l = self.wait(l);
                 continue;
+            };
+            if since.elapsed() >= HOST_WAIT {
+                mine.give_up_host();
             }
-            l = self.wait(l);
+            l = match l.take(self.ahead, self.room) {
+                Some((k, item)) => {
+                    drop(l);
+                    self.finish(k, run_gated(item));
+                    since = web_time::Instant::now();
+                    self.lock()
+                }
+                None => self.wait_a_moment(l),
+            };
         }
     }
 

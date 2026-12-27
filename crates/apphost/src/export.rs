@@ -64,6 +64,16 @@ impl PlacedLog {
     }
 }
 
+/// The files the export wrote before, by the log it goes on with ([`PlacedLog`]): a frontend asks for an export in parts
+/// when some of its photos aren't here yet, and a later part must not write over (or skip for) a file of an earlier one.
+fn earlier_files(log: Option<&Path>) -> Vec<String> {
+    let log = log.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    log.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|r| r.get("path").and_then(Value::as_str).map(str::to_string))
+        .collect()
+}
+
 /// Remember an export's options for Export with Previous (and to prefill the dialog): not the
 /// photos or a file name, and the folder only when the user chose it (`dir`), not a staging one.
 pub fn remember(session: &mut Session, p: &Value, dir: Option<&str>) {
@@ -221,7 +231,8 @@ pub fn export_now(session: &mut Session, p: &Value, progress: &mut dyn FnMut(usi
     // a photo that fails in a batch is reported with its file, and the others still export
     let stop_on_error = total == 1;
     let mut cancelled = false;
-    let files = run_batch(items, &opts, &to, write, Disk::native(), stop_on_error, &mut |done, name| {
+    let earlier = earlier_files(placed_log.as_deref());
+    let files = run_batch(items, &opts, &to, write, Disk { earlier: &earlier, ..Disk::native() }, stop_on_error, &mut |done, name| {
         cancelled = !progress(done, total, name);
         !cancelled
     })?;
@@ -355,8 +366,9 @@ impl Batch {
         Self::spawn(session, "Exporting", items.len(), move |p, c, row| {
             items.iter_mut().for_each(|i| i.set_cancel(c.clone()));
             let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
+            let earlier = earlier_files(placed_log.as_deref());
             let mut log = PlacedLog::open(placed_log.as_deref());
-            let r = run_batch_seen(items, &opts, &to, &mut w, Disk::native(), false, &mut |done, name, placed| {
+            let r = run_batch_seen(items, &opts, &to, &mut w, Disk { earlier: &earlier, ..Disk::native() }, false, &mut |done, name, placed| {
                 // (the photos that failed so far, on the row, so a frontend marks them as they fail, card #660; before the
                 // count moves on, which the row takes from here, so a failed photo is never shown done for a moment)
                 row.set_failed(failed_photos(placed));
@@ -454,6 +466,39 @@ mod tests {
         ]);
         assert_eq!(lines().len(), 4);
         assert_eq!(lines()[3]["photo"], 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // an export in parts, one log for all of them: a photo of a later part whose file would be called as one of an earlier
+    // part gets a number, although files of that name are to be overwritten
+    #[test]
+    fn a_later_part_of_an_export_keeps_the_files_of_an_earlier_one() {
+        let dir = std::env::temp_dir().join(format!("lc-apphost-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("placed.jsonl");
+        std::fs::write(dir.join("same.png"), "an older export's").unwrap();
+        let mut s = Session::with_demo();
+        let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|id| id.0).collect();
+        let mut names = Vec::new();
+        for id in ids {
+            let p = json!({"dir": dir.to_string_lossy(), "ids": [id], "longEdge": 64, "format": "png", "naming": "same", "conflict": "overwrite",
+                "placedLog": log.to_string_lossy()});
+            let prepared = prepare(&mut s, &p).unwrap();
+            let batch = Batch::start(&s, prepared, Arc::new(lightcraft_engine::export::write_file), "Adding…".into()).unwrap();
+            let t0 = std::time::Instant::now();
+            let (files, ..) = loop {
+                if let Some(o) = batch.poll() {
+                    break o.unwrap();
+                }
+                assert!(t0.elapsed().as_secs() < 60, "the batch never ended");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            names.push(Path::new(files[0]["path"].as_str().unwrap()).file_name().unwrap().to_string_lossy().into_owned());
+        }
+        assert_eq!(names[0], "same.png", "written over the older export's file");
+        assert_ne!(names[1], names[0]);
+        assert!(dir.join(&names[1]).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

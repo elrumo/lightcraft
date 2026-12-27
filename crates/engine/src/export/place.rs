@@ -38,6 +38,9 @@ pub struct Disk<'a> {
     /// `sunset.jpg` is the `Sunset.jpg` written before; on one that doesn't tell Unicode forms
     /// apart (APFS, HFS+), a decomposed `Café.jpg` is the composed one.
     pub same_file: &'a dyn Fn(&str, &str) -> bool,
+    /// The files an earlier part of the same export wrote (a frontend asks for a batch in parts as its photos can be had, or goes
+    /// on with one after a restart): the batch's own, as if it had written them here.
+    pub earlier: &'a [String],
 }
 
 impl Disk<'static> {
@@ -54,7 +57,7 @@ impl Disk<'static> {
             let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
             same_file_identity(a, b).unwrap_or_else(|| same_file(a, b))
         }
-        Disk { exists: &exists, same_file: &same_file }
+        Disk { exists: &exists, same_file: &same_file, earlier: &[] }
     }
 }
 
@@ -64,7 +67,7 @@ impl<'a> Disk<'a> {
         fn never(_: &str, _: &str) -> bool {
             false
         }
-        Disk { exists, same_file: &never }
+        Disk { exists, same_file: &never, earlier: &[] }
     }
 }
 
@@ -227,7 +230,15 @@ impl<'a> Placer<'a> {
         stop_on_error: bool,
     ) -> Placer<'a> {
         let (taken, taken_folded) = Default::default();
-        Placer { o, to, single: false, taken, taken_folded, out: Vec::new(), write, disk, stop_on_error }
+        let mut placer = Placer { o, to, single: false, taken, taken_folded, out: Vec::new(), write, disk, stop_on_error };
+        disk.earlier.iter().for_each(|f| placer.take(f));
+        placer
+    }
+
+    /// `file` is the batch's from now on: a later photo of the same name gets a number, whatever the conflict policy.
+    fn take(&mut self, file: &str) {
+        self.taken_folded.entry(fold_key(file)).or_default().push(file.to_string());
+        self.taken.insert(file.to_string());
     }
 
     /// The folder photo `name` (its original in `source_dir`) is written to: the batch's folder or
@@ -302,7 +313,7 @@ impl<'a> Placer<'a> {
                 };
                 match free {
                     Ok(p) if o.conflict == Conflict::Skip && on_disk(&p) => {
-                        self.out.push(json!({"skipped": p}));
+                        self.out.push(json!({"photo": photo.0, "skipped": p}));
                         return Ok(());
                     }
                     free => free,
@@ -327,10 +338,7 @@ impl<'a> Placer<'a> {
         });
         match written {
             Ok((path, files, sidecars)) => {
-                for f in &files {
-                    self.taken_folded.entry(fold_key(f)).or_default().push(f.clone());
-                }
-                self.taken.extend(files);
+                files.iter().for_each(|f| self.take(f));
                 // (which photo it is of: a frontend pairs the file with what goes along with it, a Live Photo's motion)
                 let mut entry =
                     json!({"photo": photo.0, "path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars});

@@ -110,7 +110,7 @@ const HOST_PIXELS_MAX: usize = 1 << 28;
 
 /// How long a photo's export waits for a picture promised in memory before it renders the photo itself: a host drawing a few
 /// pictures at a time hands each over within seconds, so this is only for one that never answers.
-const HOST_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+pub(super) const HOST_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// A picture a host drew for a photo: `width × height` pixels of RGBA8 (`depth` 8) or RGBA16 in native byte
 /// order (`depth` 16), opaque, upright, cropped, encoded in `space` (what a render of the photo at the export's size is). `app.export`'s
@@ -791,6 +791,18 @@ impl PreparedExport {
         }
     }
 
+    /// A frontend promised this photo's picture in memory.
+    pub(super) fn host_promised(&self) -> bool {
+        self.host_key().is_some()
+    }
+
+    /// The promised picture is not coming (unless it just did): the export renders the photo itself.
+    pub(super) fn give_up_host(&self) {
+        if let Some(key) = self.host_key().filter(|k| !super::host_pictures::has(k)) {
+            super::host_pictures::put(key, super::HostPicture::Render);
+        }
+    }
+
     /// The frontend has said what became of the picture it promised this photo in memory: running it does not wait.
     pub(super) fn host_ready(&self) -> bool {
         self.host_key().is_some_and(super::host_pictures::has)
@@ -806,9 +818,10 @@ impl PreparedExport {
         }
     }
 
-    /// Running this photo would wait for the picture a frontend promised it in memory.
+    /// Running this photo would wait for the picture a frontend promised it in memory (a stopped export waits for nothing).
     pub(super) fn host_pending(&self) -> bool {
-        self.host_key().is_some_and(|k| !super::host_pictures::has(k))
+        let Work::Render(w) = &self.work else { return false };
+        self.host_key().is_some_and(|k| !super::host_pictures::has(k)) && !stopped(w.cancel.as_deref())
     }
 
     /// What [`BatchPlacer::place`] needs of this photo.
