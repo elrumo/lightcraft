@@ -482,6 +482,8 @@ fn tiff_with_preview_strips(strip: &[u8], smaller: &[&[u8]], tail: usize, what: 
     if what.sensor.is_some() {
         preview.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![1]));
         raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+        // (Deflate: a strip this much too short for its size makes the header unreadable in the other codings)
+        raw.set(t::COMPRESSION, Value::Short(vec![8]));
         raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
         raw.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![1]));
         raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
