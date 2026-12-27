@@ -658,7 +658,10 @@ impl Session {
     fn segment_queue(&mut self, id: PhotoId, kind: worker::Kind, tag: Tag, region: Option<[f64; 4]>) -> Result<(), String> {
         let reply = self.segmenter.results.0.clone();
         let job = self.segment_job(id, kind, tag, reply, region)?;
-        self.segmenter.worker.submit(job)
+        self.segmenter.worker.submit(job)?;
+        #[cfg(test)]
+        self.segmenter.worker.let_it_answer();
+        Ok(())
     }
 
     /// Start preparing photo `id` for AI masks (load the model, encode the image), so the first
@@ -943,14 +946,16 @@ impl Session {
             // (before draining: a worker that is idle now has sent everything)
             let idle = self.segmenter.worker.pending() == 0;
             let done: Vec<worker::Outcome> = self.segmenter.results.1.try_iter().collect();
+            // clicks whose request was lost (the worker restarted) aren't pending forever: the worker
+            // is idle and has no reply left for them. Not in a poll with results to apply: one of them
+            // can queue clicks (the fallback of a Subject), and the worker may have answered those
+            // before this poll ends, which looks the same as never having got them
+            // (a paste waiting on its own reply is not one of these clicks' replies)
+            if idle && done.is_empty() {
+                self.segmenter.pending.clear();
+            }
             for o in done {
                 self.apply_outcome(o, &mut polled);
-            }
-            // clicks whose request was lost (the worker restarted) aren't pending forever (but not
-            // clicks a result just queued, the fallback of a Subject: the worker is busy again)
-            // (a paste waiting on its own reply is not one of these clicks' replies)
-            if idle && self.segmenter.worker.pending() == 0 {
-                self.segmenter.pending.clear();
             }
             self.poll_mask_paste(&mut polled);
         }
@@ -1346,6 +1351,35 @@ mod tests {
         assert!(messages.len() >= 2, "{messages:?}");
         assert!(s.segmenter.subjects.is_empty() && s.segmenter.pending_clicks().is_none());
         reset_forgets_a_waiting_subject(&mut s, id);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The clicks a Subject falls back to can be answered before the poll that queued them ends (a
+    /// loaded machine, a model that fails at once): they stay pending, and the next poll applies
+    /// their reply instead of dropping it as an older one's and leaving the component waiting.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn clicks_answered_before_the_poll_that_queued_them_ends_are_not_lost() {
+        let dir = looks_installed("answered");
+        let mut s = Session::with_demo();
+        s.segmenter.background = true;
+        s.segmenter.dir = Some(dir.clone());
+        s.segmenter.worker.answers_first = true;
+        let id = s.active().unwrap();
+        s.execute("mask.add", &serde_json::json!({"kind": "background"})).unwrap();
+        let mask = s.develop_of(id).unwrap().masks[0].id;
+        // (a newer request, which finds no person or animal: the worker's own failing result is stale)
+        let point = Point::new(0.5, 0.5);
+        s.segmenter.subjects.insert((id, mask, 0), SubjectFill { request: 999, invert: Some(true), at: None });
+        let tag = Tag::Subject { photo: id, mask, comp: 0, point, request: 999 };
+        s.segmenter.results.0.send(worker::Outcome { tag, source_key: 0, result: Ok(None), superseded: false, notice: None }).unwrap();
+        assert_eq!(s.segment_poll().messages, Vec::<String>::new());
+        assert_eq!(s.segmenter.worker.pending(), 0, "the worker answered the clicks already");
+        assert!(s.segmenter.pending_clicks_at(id, mask, 0).is_some(), "their reply is not applied yet");
+        // the reply (the model can't run) removes the waiting component and tells the user
+        assert_eq!(s.segment_poll().messages.len(), 1);
+        assert!(s.develop_of(id).unwrap().masks.is_empty(), "no half-made mask stays");
+        assert!(s.segmenter.subjects.is_empty() && s.segmenter.pending_clicks().is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
