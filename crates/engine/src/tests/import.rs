@@ -5172,7 +5172,7 @@ fn smart_previews_of_raws_from_an_older_decode_are_refreshed() {
     s.media.file_loader = Some(look_loader(plain, test_tone(1.5), calls.clone()));
     for f in [arw_file, dng_file, png_file] {
         assert_eq!(smart_header(f)["source_version"], json!(crate::smart::SOURCE_VERSION), "the writer stamps the decode version");
-        assert!(!crate::smart::source_stale(f));
+        assert!(!crate::smart::source_stale(f, false));
     }
 
     // proxies from before the field: the raws' are rebuilt from their originals, the PNG's is left as it is
@@ -5180,7 +5180,7 @@ fn smart_previews_of_raws_from_an_older_decode_are_refreshed() {
         edit_smart_header(f, |h| {
             h.as_object_mut().unwrap().remove("source_version");
         });
-        assert!(crate::smart::source_stale(f), "no field = version 0");
+        assert!(crate::smart::source_stale(f, false), "no field = version 0");
         assert!(!crate::smart::is_stale(f), "the look is current");
     }
     let png_bytes = std::fs::read(png_file).unwrap();
@@ -5191,7 +5191,7 @@ fn smart_previews_of_raws_from_an_older_decode_are_refreshed() {
     let r = s.execute("library.smartPreviews", &json!({})).unwrap();
     assert_eq!((r["built"].as_u64(), r["refreshed"].as_u64()), (Some(3), Some(2)), "{r}");
     reads.are(2, "only the raws' originals are read");
-    assert!(!crate::smart::source_stale(arw_file) && !crate::smart::source_stale(dng_file));
+    assert!(!crate::smart::source_stale(arw_file, false) && !crate::smart::source_stale(dng_file, false));
     assert!(std::fs::read(png_file).unwrap() == png_bytes, "a PNG's proxy is never rebuilt for the raw decode");
 
     // the opening scan: a folder not checked at this decode version looks at the raws once, whatever their look
@@ -5209,10 +5209,26 @@ fn smart_previews_of_raws_from_an_older_decode_are_refreshed() {
     let reads = Reads::from_here(&calls);
     crate::cmd::previews::refresh_stale_smart_previews(s).unwrap().join().unwrap();
     reads.are(2, "the two raws");
-    assert!(!crate::smart::source_stale(arw_file) && !crate::smart::source_stale(dng_file));
+    assert!(!crate::smart::source_stale(arw_file, false) && !crate::smart::source_stale(dng_file, false));
     assert!(std::fs::read(png_file).unwrap() == png_bytes);
     assert!(crate::smart::source_checked(dir) && crate::smart::look_checked(dir));
     assert!(crate::cmd::previews::refresh_stale_smart_previews(s).is_none(), "once per version");
+
+    // version 2 is a DNG made of a camera's raw alone (HB-1090)
+    let p = s.catalog.photo(dng).unwrap();
+    let made = lightcraft_catalog::ConvertedFrom { name: "a.nef".into(), format: "NEF".into(), ..Default::default() };
+    let (file_name, source, format) = (p.file_name.clone(), p.source.clone(), Some(p.format.clone()));
+    s.catalog.apply(lightcraft_catalog::Op::Relink { id: dng, file_name, source, format, kind: None, converted_from: Some(Box::new(made)) }).unwrap();
+    for f in [arw_file, dng_file] {
+        edit_smart_header(f, |h| h["source_version"] = json!(1));
+    }
+    std::fs::write(dir.join("source-version"), b"1 1\n").unwrap();
+    for id in [arw, dng, png] {
+        s.media.forget(id);
+    }
+    crate::cmd::previews::refresh_stale_smart_previews(s).unwrap().join().unwrap();
+    assert_eq!(smart_header(dng_file)["source_version"], 2);
+    assert_eq!(smart_header(arw_file)["source_version"], 1, "every other raw's proxy stays");
 }
 
 /// Opening refresh used `origin_ref`, which hard-codes `outliers: false`. A raw with Remove Hot
@@ -5255,7 +5271,7 @@ fn refresh_of_a_raw_with_remove_hot_pixels_on_keeps_the_correction() {
     let seen = log.lock().unwrap().clone();
     assert!(!seen.is_empty(), "the original was read");
     assert!(seen.iter().all(|&o| o), "refresh decoded with Remove Hot Pixels on: {seen:?}");
-    assert!(!crate::smart::source_stale(&file));
+    assert!(!crate::smart::source_stale(&file, false));
 }
 
 /// Build Smart Previews used to take a cached proxy source (no camera profile) as a profile match
