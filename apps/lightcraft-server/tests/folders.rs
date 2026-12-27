@@ -748,6 +748,19 @@ fn a_preview_a_device_asks_for_is_built_at_once() {
     let files = |kind: &str| blobs.join(kind).join(&hash[..2]).join(&hash);
     let said = |body: &[u8]| serde_json::from_slice::<serde_json::Value>(body).ok().and_then(|v| v["previews"].as_str().map(str::to_string));
 
+    // (the server's look at each photo's colours is over: a preview it can't read then is one it builds again)
+    let analysed = || {
+        let r = agent.get(format!("{url}/api/search/status")).header("Authorization", format!("Bearer {token}")).call();
+        serde_json::from_slice::<serde_json::Value>(&r.unwrap().body_mut().read_to_vec().unwrap()).unwrap()["colors"]["analysed"].as_u64()
+    };
+    for _ in 0..1200 {
+        server.index_for_search();
+        if analysed() == Some(3) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(analysed(), Some(3), "the colours of every photo are read");
     // the previews are gone (cleaned away, or never built): asking for one is what builds them
     for kind in ["smart", "mini"] {
         std::fs::remove_file(files(kind)).unwrap();
