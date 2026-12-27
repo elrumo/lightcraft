@@ -2,8 +2,8 @@ use super::layers::cmd_layers;
 use super::raw_samples::RAW_SAMPLES;
 use super::wasm::{cmd_ios, cmd_ios_for, cmd_wasm, cmd_wasm_for};
 use super::{
-    Command, PathBuf, USAGE, assets, cargo, ci_affected, ci_lock, ci_prebuilt, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test,
-    use_ci_caps,
+    Command, Path, PathBuf, USAGE, assets, cargo, ci_affected, ci_lock, ci_prebuilt, ci_quick, ci_report, metadata, parity, root, roots, run, shard,
+    test, use_ci_caps,
 };
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it
@@ -119,29 +119,21 @@ const TRANSLATION_GAPS_TEST: &str = "i18n::tests::translation_gaps_report";
 
 /// Print the translation gaps report into the log: [`TRANSLATION_GAPS_TEST`] of lightcraft-ui-egui,
 /// run from the test binary the test step built (found with `--no-run` and the step's own
-/// arguments, so nothing rebuilds). A report that can't run is a note, never a failed step.
-fn translation_gaps() {
+/// arguments, so nothing rebuilds). It starts as `cargo test` would start it ([`test::run_binary`]):
+/// it reads the source from its package's folder. A report that can't run is a note, never a failed step.
+fn translation_gaps(root: &Path) {
     eprintln!("\n=== ci: translation gaps ===");
-    let mut c = cargo();
-    c.args(["test", "--no-run", "--message-format=json"]).args(with_test_targets(&["--workspace"]));
-    let binary = c.output().map_err(|e| format!("cargo test --no-run: {e}")).and_then(|out| {
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|m| {
-                m["reason"] == "compiler-artifact"
-                    && m["target"]["name"] == "lightcraft_ui_egui"
-                    && m["profile"]["test"] == true
-                    && m["target"]["kind"].as_array().is_some_and(|kinds| kinds.iter().any(|kind| kind == "lib"))
-            })
-            .and_then(|m| m["executable"].as_str().map(PathBuf::from))
-            .ok_or_else(|| format!("no lightcraft-ui-egui test binary in the build (cargo exited with {})", out.status))
-    });
-    let ran = binary.and_then(|binary| {
-        let mut c = Command::new(&binary);
-        c.args(["--exact", TRANSLATION_GAPS_TEST, "--nocapture", "--quiet"]);
-        run(c, &format!("{} --exact {TRANSLATION_GAPS_TEST} --nocapture --quiet", binary.display()))
-    });
+    let ran = (|| {
+        let packages = test::packages(&metadata()?, &["lightcraft-ui-egui".to_owned()].into())?;
+        let mut c = cargo();
+        c.args(["test", "--no-run", "--message-format=json"]).args(with_test_targets(&["--workspace"]));
+        let out = c.output().map_err(|e| format!("cargo test --no-run: {e}"))?;
+        let binary = test::binaries(&String::from_utf8_lossy(&out.stdout), &packages)
+            .into_iter()
+            .find(|b| b.key == "lightcraft-ui-egui/lib/lightcraft_ui_egui")
+            .ok_or_else(|| format!("no lightcraft-ui-egui test binary in the build (cargo exited with {})", out.status))?;
+        test::run_binary(root, &binary, &["--exact", TRANSLATION_GAPS_TEST, "--nocapture", "--quiet"], None)
+    })();
     if let Err(e) = ran {
         eprintln!("note: the translation gaps report did not run: {e}");
     }
@@ -474,7 +466,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         if *name == "test" && workspace_extras {
             // right after the workspace tests, before parity and wasm build other feature sets
             probe();
-            translation_gaps();
+            translation_gaps(&root);
         }
         if let Err(e) = r {
             failure = Some((*name, e));
