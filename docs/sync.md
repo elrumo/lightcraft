@@ -632,6 +632,16 @@ web app keeps giving new files the old hash (its browser storage is keyed by it)
   checked about once a minute and when a download lands. No limit is the default. Every photo you open adds its original, so set one on a device with little room. A clip
   is the exception: paging onto one brings only its previews, and its original comes once the frontend asks for it
   (`sync.downloadOriginals`, when the clip stays on screen or plays), so paging past clips downloads none of them.
+- **A size limit for smart previews** (Settings ▸ Sync ▸ Smart previews limit, or `sync.smartBudget {mb}`; `sync.status` →
+  `smartBudgetMb`): the smart previews of photos **not** made available offline take at most 5 GB (about 5,000 photos)
+  until it is changed; `null` is no limit. Beyond it the ones used longest ago are deleted down to nine tenths of the
+  limit. A photo that loses its smart preview keeps (or gets) its small one for the grid, and its smart preview
+  downloads again when it is opened. What is available offline neither goes nor counts, and what is open, beside the open
+  photo or selected stays. A preview goes only when it comes back by itself: that of a photo of the server's, or of one
+  whose original is in the library's folder and on the server. Previews of files kept elsewhere (a drive that may be
+  unplugged, the photo library) and those Build Smart Previews made are left alone. The folder is measured in the
+  background, after opening the library, when the limit or what is kept offline changes, and once as much has come as
+  there was room for.
 - **Make Available Offline:** right-click an album (✓ marks it in the sidebar), or **Photo ▸ Make Available Offline**
   for selected photos: their smart previews stay on the device, so they open and edit without a network.
   `photo.makeAvailableOffline {ids, on: false}` on a photo that an offline album holds leaves just that photo out of the

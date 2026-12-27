@@ -221,14 +221,22 @@ fn store_originals(s: &mut Session, p: &Value) -> Result<Value> {
     status(s, p)
 }
 
+/// The `mb` of a size limit: megabytes, or `None` for no limit.
+fn budget_mb(c: &str, p: &Value) -> Result<Option<u64>> {
+    match p.get("mb") {
+        Some(Value::Null) => Ok(None),
+        Some(v) => Ok(Some(v.as_u64().filter(|n| *n > 0).ok_or_else(|| bad(c, "`mb` is a number of megabytes (1 or more), or null for no limit"))?)),
+        None => Err(bad(c, "missing `mb` (megabytes, or null for no limit)")),
+    }
+}
+
 fn originals_budget(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "sync.originalsBudget";
-    let mb = match p.get("mb") {
-        Some(Value::Null) => None,
-        Some(v) => Some(v.as_u64().filter(|n| *n > 0).ok_or_else(|| bad(C, "`mb` is a number of megabytes (1 or more), or null for no limit"))?),
-        None => return Err(bad(C, "missing `mb` (megabytes, or null for no limit)")),
-    };
-    s.sync_originals_budget(mb)?;
+    s.sync_originals_budget(budget_mb("sync.originalsBudget", p)?)?;
+    status(s, p)
+}
+
+fn smart_budget(s: &mut Session, p: &Value) -> Result<Value> {
+    s.sync_smart_budget(budget_mb("sync.smartBudget", p)?)?;
     status(s, p)
 }
 
@@ -511,6 +519,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{mb: number | null}: keep the originals downloaded from the server under this many megabytes by deleting the ones used longest ago (never one the server doesn't have, one that is open, selected or available offline; not with Store Originals Locally); null: no limit",
             synced,
             originals_budget
+        ),
+        cmd!(
+            "sync.smartBudget",
+            "Limit Smart Previews",
+            [],
+            None,
+            "{mb: number | null}: keep the smart previews of photos not available offline under this many megabytes (5000 until it is set) by deleting the ones used longest ago; a photo's smart preview downloads again when it is opened (never one that is open, selected or available offline, nor that of a file kept outside the library); null: no limit",
+            synced,
+            smart_budget
         ),
         cmd!(
             "sync.allPreviews",
