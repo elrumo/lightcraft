@@ -53,6 +53,8 @@ impl Workspace {
             .current_dir(&self.0)
             .env("CARGO_MANIFEST_DIR", self.0.join("xtask"))
             .env("CARGO", self.0.join("cargo"))
+            // xtask leaves out packages git doesn't track: these lie under `target/`, which the checkout around them ignores
+            .env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"))
             .env("LIGHTCRAFT_CI_LOCK", "off")
             .env_remove("LIGHTCRAFT_NEXTEST");
         command
