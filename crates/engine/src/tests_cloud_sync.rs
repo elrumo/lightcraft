@@ -79,6 +79,10 @@ struct Fake {
     no_wait: bool,
     /// A server from before HB-532: it checks originals only against the old content hash, and says nothing of it.
     old_hash: bool,
+    /// A push with this text in it is refused whole with this status (a value the server doesn't know).
+    refuses: Option<(u16, &'static str)>,
+    /// Pulls answer with the second text in place of the first (a value of a build newer than this one).
+    unknown_value: Option<(&'static str, &'static str)>,
 }
 
 mod content_hash;
@@ -87,6 +91,7 @@ mod keep_in_place;
 mod old_builds;
 mod presence;
 mod queue_file;
+mod refused;
 mod release;
 mod shader_effects;
 mod sign_out;
@@ -131,6 +136,8 @@ impl Fake {
             presence_status: None,
             no_wait: false,
             old_hash: false,
+            refuses: None,
+            unknown_value: None,
         }
     }
 
@@ -203,7 +210,7 @@ impl Fake {
                 match self.core.since(arg("since").unwrap(), arg("limit").unwrap() as usize).unwrap() {
                     lightcraft_catalog::sync::Pull::Ops(ops) => {
                         let docs = self.docs.iter().map(|(n, d)| (n.clone(), d.version)).collect();
-                        ok(serde_json::to_value(proto::Ops {
+                        let mut answer = ok(serde_json::to_value(proto::Ops {
                             head: self.core.head(),
                             ops,
                             presets: self.presets.version,
@@ -212,10 +219,18 @@ impl Fake {
                             wait: if self.no_wait { 0 } else { 25 },
                             hash: if self.old_hash { 0 } else { lightcraft_catalog::sync::proto::HASH_XXH3 },
                         })
-                        .unwrap())
+                        .unwrap());
+                        if let Some((known, unknown)) = self.unknown_value {
+                            answer.body = answer.body.replace(known, unknown);
+                        }
+                        answer
                     }
                     lightcraft_catalog::sync::Pull::Gone => status(410, json!({"error": "gone"})),
                 }
+            }
+            ("POST", "/api/ops") if self.refuses.is_some_and(|(_, text)| json_body().contains(text)) => {
+                let (code, text) = self.refuses.unwrap();
+                status(code, json!({"error": format!("not the JSON this route takes: unknown variant {text}")}))
             }
             ("POST", "/api/ops") => {
                 let push: proto::Push = serde_json::from_str(&json_body()).unwrap();
@@ -3200,8 +3215,8 @@ fn a_new_photo_an_older_server_cannot_keep_waits_for_its_update() {
     a.selection = crate::Selection::single(id);
     a.execute("develop.set", &json!({"control": "channelMixer.red.blue", "value": 50})).unwrap();
     let st = sync(&mut a, &mut f);
-    assert_eq!(st["state"], "error", "{st}");
-    assert!(st["error"].as_str().unwrap_or_default().contains("Update LightCraft Server"), "{st}");
+    assert_eq!((&st["state"], &st["waiting"]), (&json!("error"), &json!(true)), "{st}");
+    assert!(st["error"].as_str().unwrap_or_default().contains("once the server is updated"), "{st}");
     assert!(f.core.catalog().photo(id).is_none(), "nothing half sent");
 
     f.format = None;

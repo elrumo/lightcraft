@@ -134,7 +134,8 @@
 //!   (`#[serde(default)]`), so newer builds keep reading every older format.
 //! - **Raise [`SYNC_VERSION`] with it** when the change is an op or a field (what devices and the server send each
 //!   other), not when it is only how a file is written (v13). Then name it in `sync.rs` as `needs_v28` names v28's:
-//!   that list holds a new field back from an older server, and an older device's edit from taking it out.
+//!   that list holds a new field back from an older server, and an older device's edit from taking it out. A new value of
+//!   an enum counts too: an older server refuses the whole push for it (HB-1084).
 //! - **Opening an older format upgrades it**: right after loading, [`Journal::open`] writes a
 //!   snapshot in this build's format (also for a new library), before anything is appended — so a
 //!   library is never a mix, and older builds refuse it from then on instead of reading part of it.

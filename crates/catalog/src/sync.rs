@@ -25,11 +25,11 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::Value;
 
-use lightcraft_develop::{DevelopSettings, EmbeddedLens, LensSource, VignettePolynomial};
+use lightcraft_develop::{DevelopSettings, EmbeddedLens, GrainStyle, LensSource, MaskShape, VignettePolynomial};
 
 use crate::journal::Journal;
 use crate::store::Store;
-use crate::{Catalog, CatalogError, Op, Photo, PhotoId, Result, Source};
+use crate::{Catalog, CatalogError, Op, Photo, PhotoId, Result, Source, Version};
 
 /// Prefix of the catalog paths of photos stored by content: `web/<content hash>/<file name>`
 /// (the web build's browser storage, and synced photos whose file isn't on this disk).
@@ -360,22 +360,64 @@ impl Slot {
             }
     }
 
-    /// Whether changes queued after this one can be about what it adds, which the server refuses while it hasn't it.
-    fn adds(&self) -> bool {
-        matches!(self, Slot::Added(_)) || matches!(self, Slot::Change(e) if matches!(e.latest, Op::AddPhoto { .. } | Op::AddAlbum { .. }))
+    /// The record changes queued after this one need it for: the one it adds, or the album or stack it puts photos in.
+    fn brings(&self) -> Option<Subject> {
+        match self {
+            Slot::Added(a) => Some(Subject::Photo(a.id)),
+            Slot::Change(e) => {
+                let brings = matches!(
+                    e.latest,
+                    Op::AddPhoto { .. } | Op::AddAlbum { .. } | Op::AddStack { .. } | Op::SetAlbumPhotos { .. } | Op::SetStack { .. }
+                );
+                brings.then(|| parse_key(&e.key).0)
+            }
+        }
+    }
+
+    /// Whether the change is about one of `records`: it changes it, or puts it somewhere.
+    fn is_about(&self, records: &HashSet<Subject>) -> bool {
+        let Slot::Change(e) = self else { return false };
+        let photo = |id: &PhotoId| records.contains(&Subject::Photo(*id));
+        let folder = |id: &Option<crate::AlbumId>| id.is_some_and(|id| records.contains(&Subject::Album(id)));
+        records.contains(&parse_key(&e.key).0)
+            || match &e.latest {
+                Op::AddAlbum { album: a } => folder(&a.parent) || a.photos.iter().chain(&a.photo_order).chain(&a.cover).any(photo),
+                Op::MoveAlbum { parent, .. } => folder(parent),
+                Op::SetAlbumPhotos { photos, .. } | Op::SetAlbumPhotoOrder { order: photos, .. } | Op::SetStack { photos, .. } => {
+                    photos.iter().any(photo)
+                }
+                Op::SetAlbumCover { cover: Some(id), .. } => photo(id),
+                Op::AddStack { stack } => stack.photos.iter().any(photo),
+                _ => false,
+            }
+    }
+
+    /// Whether the change stays here for now: a server of catalog format `format` can't keep it, the server refused it as it
+    /// is (`refused`, [`Outbox::refuse`]), or it is about what an earlier change brings that stays here (`held`: asked of the
+    /// changes in order, each that stays adds what it brings).
+    fn waits(&self, format: u32, catalog: Option<&Catalog>, refused: &BTreeMap<Key, u64>, held: &mut HashSet<Subject>) -> bool {
+        let waits = !self.readable_at(format, catalog)
+            || (!refused.is_empty() && refused.get(&self.key()) == Some(&self.rev()))
+            || (!held.is_empty() && self.is_about(held));
+        if waits {
+            held.extend(self.brings());
+        }
+        waits
     }
 }
 
 /// Whether a server of a catalog format before 28 can't keep `op` as it is: it refuses a whole push for one op or value
-/// it doesn't know, and drops a field it doesn't know without a word, after which the change counts as sent here. Not
+/// it doesn't know, and drops a field it doesn't know without a word, after which the change counts as sent here. A new
+/// setting, field, enum value or op an op can carry is named here with a format of its own (or [`Outbox::refuse`] finds a
+/// refused one the slow way, and nothing finds a dropped one). Not
 /// counted: `Photo.proraw_local_tone`, which only says what Reset gives, and every ProRAW photo would wait for it; and
 /// rules in a smart album's rule set, which are kept as they were written.
 fn needs_v28(op: &Op) -> bool {
     match op {
         Op::SetSourceWb { .. } | Op::SetDngOrigin { .. } | Op::SetAlbumPhotoOrder { .. } => true,
         Op::AddPhoto { photo } => photo_needs_v28(photo),
-        Op::SetDevelop { settings, .. } => settings_need_v28(settings),
-        Op::SetVersions { versions, .. } => versions.iter().any(|v| settings_need_v28(&v.settings)),
+        Op::SetDevelop { settings, .. } => settings_wait_for_v28(settings),
+        Op::SetVersions { versions, .. } => versions.iter().any(|v| settings_wait_for_v28(&v.settings)),
         Op::SetMeta { meta, .. } => meta_needs_v28(meta),
         Op::SetAnalysis { analysis, .. } => analysis.as_ref().is_some_and(|a| a.rank.is_some()),
         Op::SetEmbeddedLens { lens, .. } => lens.as_deref().is_some_and(lens_needs_v28),
@@ -388,22 +430,103 @@ fn needs_v28(op: &Op) -> bool {
 fn photo_needs_v28(p: &Photo) -> bool {
     p.source_relative_wb.is_some()
         || p.dng_origin.is_some()
+        || p.converted_from.is_some()
         || meta_needs_v28(&p.meta)
         || p.analysis.as_ref().is_some_and(|a| a.rank.is_some())
         || p.embedded_lens.as_deref().is_some_and(lens_needs_v28)
         // (its history stays here, [`portable`])
-        || std::iter::once(&p.develop).chain(p.versions.iter().map(|v| &v.settings)).chain(p.import_look.iter()).any(|s| settings_need_v28(s))
+        || std::iter::once(&p.develop).chain(p.versions.iter().map(|v| &v.settings)).chain(p.import_look.iter()).any(|s| settings_wait_for_v28(s))
 }
 
+/// Whether `is` of the settings or of a layer's own.
+fn any_settings(s: &DevelopSettings, is: fn(&DevelopSettings) -> bool) -> bool {
+    is(s) || s.exposure_layers.iter().filter_map(|l| l.edits.as_deref()).any(is)
+}
+
+/// Settings of format 28, which a device of an older format doesn't know either ([`ServerCore::loses_newer`]).
 fn settings_need_v28(s: &DevelopSettings) -> bool {
-    let new = |s: &DevelopSettings| {
+    any_settings(s, |s| {
         !s.film_negative.is_default()
             || !s.channel_mixer.is_identity()
             || s.enhance.denoise_model.is_some()
             || s.optics.ai_defringe != 0.0
             || s.optics.ai_defringe_on.is_some()
-    };
-    new(s) || s.exposure_layers.iter().filter_map(|l| l.edits.as_deref()).any(new)
+    })
+}
+
+/// Whether a server of a format before 28 can't keep the settings: those of format 28, and those that came without a
+/// format of their own ([`dropped_before_v28`], and the Realistic grain, for which it refuses the push).
+fn settings_wait_for_v28(s: &DevelopSettings) -> bool {
+    settings_need_v28(s) || any_settings(s, |s| s.grain.style == GrainStyle::Realistic || dropped_before_v28(s))
+}
+
+/// Settings that came without a format of their own while it was 23 to 25: the server's builds of 23 drop them, and a
+/// device that says 25 may know them ([`ServerCore::loses_newer`] can't tell). [`drop_before_v28`] takes them out.
+fn dropped_before_v28(s: &DevelopSettings) -> bool {
+    let part =
+        |c: &lightcraft_develop::MaskComponent| c.depth.is_some() || matches!(c.shape, MaskShape::Radial { roundness, .. } if roundness != 100.0);
+    !s.border.is_default() || !s.deblur.is_empty() || s.profile.fade != 0.0 || s.masks.iter().flat_map(|m| &m.components).any(part)
+}
+
+/// Whether a photo or version of the library has edits a server from before format 28 drops ([`Outbox::send_dropped`]).
+pub fn may_have_dropped(c: &Catalog) -> bool {
+    let has = |s: &DevelopSettings| any_settings(s, dropped_before_v28);
+    c.photos().filter(|p| !p.local).any(|p| has(&p.develop) || p.versions.iter().any(|v| has(&v.settings)))
+}
+
+/// Take [`dropped_before_v28`] out of the settings and of their layers' own, as a server of before 28 did.
+fn drop_before_v28(s: &mut DevelopSettings) {
+    s.border = Default::default();
+    s.deblur.clear();
+    s.profile.fade = 0.0;
+    for c in s.masks.iter_mut().flat_map(|m| &mut m.components) {
+        c.depth = None;
+        if let MaskShape::Radial { roundness, .. } = &mut c.shape {
+            *roundness = 100.0;
+        }
+    }
+    // (their own layers are never drawn, nor looked at in `any_settings`)
+    for edits in s.exposure_layers.iter_mut().filter_map(|l| l.edits.as_deref_mut()) {
+        let layers = std::mem::take(&mut edits.exposure_layers);
+        drop_before_v28(edits);
+        edits.exposure_layers = layers;
+    }
+}
+
+/// What a server from before format 28 kept of `ours` (some of [`dropped_before_v28`]): `there`, what it has, if that is
+/// `ours` without them, whatever process and denoiser either names (a device notes its own when it opens an older library).
+/// Without `there`, `ours` without them.
+/// `None`: it has something else.
+fn kept_of(ours: &DevelopSettings, there: Option<&DevelopSettings>) -> Option<DevelopSettings> {
+    let mut kept = ours.clone();
+    drop_before_v28(&mut kept);
+    if let Some(t) = there {
+        kept.process = t.process;
+        kept.enhance.denoise_model = t.enhance.denoise_model.clone();
+    }
+    there.is_none_or(|t| kept == *t).then_some(kept)
+}
+
+/// [`kept_of`] the settings an op sets, `there` the photo as the server has it. `None` too for an op with none of them.
+fn op_kept_of(op: &Op, there: Option<&Photo>) -> Option<Op> {
+    match op {
+        Op::SetDevelop { id, settings, label, edited } if any_settings(settings, dropped_before_v28) => {
+            let settings = Arc::new(kept_of(settings, there.map(|t| &*t.develop))?);
+            Some(Op::SetDevelop { id: *id, settings, label: label.clone(), edited: there.map_or(edited, |t| &t.edited).clone() })
+        }
+        Op::SetVersions { id, versions } if versions.iter().any(|v| any_settings(&v.settings, dropped_before_v28)) => {
+            if there.is_some_and(|t| t.versions.len() != versions.len()) {
+                return None;
+            }
+            let kept = |(i, v): (usize, &Version)| {
+                let t = there.and_then(|t| t.versions.get(i));
+                let kept = Version { settings: Arc::new(kept_of(&v.settings, t.map(|t| &*t.settings))?), ..v.clone() };
+                t.is_none_or(|t| kept == *t).then_some(kept)
+            };
+            Some(Op::SetVersions { id: *id, versions: versions.iter().enumerate().map(kept).collect::<Option<_>>()? })
+        }
+        _ => None,
+    }
 }
 
 fn meta_needs_v28(m: &crate::Meta) -> bool {
@@ -480,6 +603,9 @@ pub struct Outbox {
     rev: u64,
     /// What the queue's file lacks ([`Outbox::read_file`]): not part of the queue.
     unsaved: Unsaved,
+    /// The changes the server refused as they are, at their revision ([`Outbox::refuse`]): not part of the queue either,
+    /// so they are tried again when the library opens.
+    refused: BTreeMap<Key, u64>,
 }
 
 /// What a queue's file lacks of the queue.
@@ -1023,13 +1149,63 @@ impl Outbox {
     /// Whether a change waits that [`Outbox::take_push_for`] would send to a server of catalog format `format`
     /// (without the catalog, a photo waiting to be added counts as one it can keep).
     pub fn has_for(&self, format: u32, catalog: Option<&Catalog>) -> bool {
-        self.iter().find(|s| s.adds() || s.readable_at(format, catalog)).is_some_and(|s| s.readable_at(format, catalog))
+        let mut held = HashSet::new();
+        self.iter().any(|s| !s.waits(format, catalog, &self.refused, &mut held))
     }
 
-    /// Whether a photo or an album waits that a server of catalog format `format` can't keep, and with it every change
-    /// queued after it ([`Outbox::take_push_for`]).
-    pub fn held_up_at(&self, format: u32, catalog: &Catalog) -> bool {
-        format < 28 && self.iter().any(|s| s.adds() && !s.readable_at(format, Some(catalog)))
+    /// The server refused a push for these changes as they are: they wait here while the others go
+    /// ([`Outbox::take_push_for`]), until they change again or [`Outbox::try_refused`]. Never dropped.
+    pub fn refuse(&mut self, pushed: &Pushed) {
+        self.refused.extend(pushed.0.iter().cloned());
+    }
+
+    /// How many changes wait because the server refused them ([`Outbox::refuse`]).
+    pub fn refused(&self) -> usize {
+        self.refused.iter().filter(|(key, rev)| self.slot(key).is_some_and(|s| s.rev() == **rev)).count()
+    }
+
+    /// Send the refused changes again with the next push: the server may have been updated.
+    pub fn try_refused(&mut self) {
+        self.refused.clear();
+    }
+
+    /// Queue again what a server from before format 28 dropped of this library's edits without a word, while builds that
+    /// didn't hold them back sent them ([`dropped_before_v28`]). `server`: the library just read from it, for the photos it
+    /// has whose settings (or versions) are this device's without them; without it, every photo with some, for a server
+    /// still of such a format (they wait here until it is updated). In a change already waiting, what it replaced becomes
+    /// what the server kept, or its merge would take the server's lack of them for another device's edit. Returns how many.
+    pub fn send_dropped(&mut self, here: &Catalog, server: Option<&Catalog>) -> usize {
+        let mut n = 0;
+        for p in here.photos().filter(|p| !p.local) {
+            let there = server.map(|s| s.photo(p.id));
+            // (a photo the server lacks, or that waits to be added, goes whole)
+            if matches!(there, Some(None)) || self.slot(&Key::Added(p.id)).is_some() {
+                continue;
+            }
+            let there = there.flatten().map(|p| &**p);
+            for now in [
+                Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Edit".into(), edited: p.edited.clone() },
+                Op::SetVersions { id: p.id, versions: p.versions.clone() },
+            ] {
+                n += usize::from(self.send_dropped_of(now, there));
+            }
+        }
+        n
+    }
+
+    /// [`Outbox::send_dropped`] of one value, `now` as it is here.
+    fn send_dropped_of(&mut self, now: Op, there: Option<&Photo>) -> bool {
+        let key = Key::of(&key_of(&now).unwrap_or_default());
+        if let Some(&i) = self.at.get(&key) {
+            let Some(Slot::Change(e)) = self.slots.get_mut(i).and_then(Option::as_mut) else { return false };
+            let Some(kept) = op_kept_of(&e.base, there) else { return false };
+            e.base = kept;
+            self.unsaved.touch(i);
+            return true;
+        }
+        let Some(kept) = op_kept_of(&now, there) else { return false };
+        self.upsert(now, kept);
+        true
     }
 
     /// The ops to push, in order, and what they were (for [`Outbox::acked`]). A photo waiting to
@@ -1039,18 +1215,16 @@ impl Outbox {
     }
 
     /// [`Outbox::take_push`] for a server that keeps catalog format `format`: a change it can't keep waits here until
-    /// the server is updated, and the others go; after a photo or an album it can't keep, none does (they may be about it).
+    /// the server is updated, and so does one it refused ([`Outbox::refuse`]) and what is about a photo, album or stack
+    /// that waits. The others go.
     pub fn take_push_for(&mut self, limit: usize, catalog: &Catalog, format: u32) -> (Vec<Op>, Pushed) {
-        let (mut ops, mut pushed, mut gone) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut ops, mut pushed, mut gone, mut held) = (Vec::new(), Vec::new(), Vec::new(), HashSet::new());
         for (i, cell) in self.slots.iter_mut().enumerate() {
             let Some(s) = cell.as_mut() else { continue };
             if ops.len() >= limit {
                 break;
             }
-            if !s.readable_at(format, Some(catalog)) {
-                if s.adds() {
-                    break;
-                }
+            if s.waits(format, Some(catalog), &self.refused, &mut held) {
                 continue;
             }
             match s {
@@ -1208,6 +1382,10 @@ fn carry_photo(old: &Arc<Photo>, p: &mut Arc<Photo>) {
     q.stand_in_for = old.stand_in_for.clone();
     q.lens_checked = old.lens_checked.clone();
     q.sidecar_read_profile = old.sidecar_read_profile.clone();
+    // (no op of its own: a server from before format 25 dropped it, and Convert to DNG notes it on this device alone)
+    if q.converted_from.is_none() {
+        q.converted_from = old.converted_from.clone();
+    }
     // (`==` takes `0.0` for `-0.0`: such a photo keeps this device's zero, which renders the same)
     if **p == **old {
         *p = old.clone();

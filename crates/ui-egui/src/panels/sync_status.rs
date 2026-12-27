@@ -64,6 +64,8 @@ struct View {
     state: &'static str,
     host: String,
     error: Option<String>,
+    /// Nothing failed: changes wait for an update, and `error` says which.
+    waiting: bool,
     photos: usize,
     /// While the server's library is read in pages: (photos read, photos it has).
     reading: Option<(usize, usize)>,
@@ -86,6 +88,7 @@ impl View {
             state: st.map_or("off", |st| st.state()),
             host,
             error: st.and_then(|st| st.error()).map(str::to_string),
+            waiting: st.is_some_and(|st| st.waiting()),
             photos: app.session.catalog.photos().filter(|p| p.in_library()).count(),
             reading: st.and_then(|st| st.reading()),
             transfers: app.session.sync_transfers(),
@@ -544,6 +547,9 @@ fn status(t: &Tokens, v: &View) -> Status {
             note: Some((tr("Changes wait on this device until you resume."), t.text_dim)),
             ..plain(Icon::Pause, t.text_dim, tr("Syncing is paused"), host)
         },
+        "error" if v.waiting => {
+            Status { problem: true, note: v.error.clone().map(|e| (e, t.text)), ..plain(Icon::Cloud, t.caution, tr("Some changes wait"), host) }
+        }
         "error" => Status {
             problem: true,
             note: Some((

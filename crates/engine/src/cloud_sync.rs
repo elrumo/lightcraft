@@ -110,6 +110,9 @@ const PRIMARY_RETRY: Duration = Duration::from_secs(300);
 const BLOB_RETRY: Duration = Duration::from_secs(60);
 /// Ops per push / pull.
 const PUSH_LIMIT: usize = 500;
+/// With more changes than this refused ([`SyncState::push_refused`]) the server refuses more than a few values it doesn't
+/// know: the ones left are tried at the pace of a failure.
+const REFUSED_MANY: usize = 200;
 const PULL_LIMIT: usize = 2000;
 /// Photos per page when reading the server's library (the server also keeps a page to ~8 MiB).
 const SNAPSHOT_PAGE: usize = 2000;
@@ -224,6 +227,9 @@ pub struct SyncConfig {
     /// every other `sync.json` stays as it was.)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub requeue: bool,
+    /// What a server from before format 28 dropped of the edits older builds sent was looked for once
+    /// ([`Session::send_dropped`]): this build holds such edits back until the server can keep them.
+    pub dropped_sent: bool,
 }
 
 /// A device joining a server's library with no photos of its own takes the server's: each page
@@ -519,6 +525,13 @@ pub struct SyncState {
     /// After a failure: not before then.
     retry_at: Option<Instant>,
     backoff: Duration,
+    /// Changes the next push takes at most: [`PUSH_LIMIT`], fewer while a change the server refuses is looked for
+    /// ([`SyncState::push_refused`]).
+    push_limit: usize,
+    /// Why the server refused the last change it did.
+    refusal: &'static str,
+    /// Every change still queued waits for an update of the server or of this app ([`SyncState::waits_for`]).
+    waits: bool,
     /// The server gets no answer at `config.server` and `config.fallback_server` is used instead (not saved: each
     /// launch starts at the first address), and when the address last changed.
     on_fallback: bool,
@@ -707,8 +720,17 @@ pub(crate) fn check_server_keeps_hidden(s: &Session) -> crate::Result<()> {
 /// Why hiding an album, or leaving one out of All Photos, waits for the sync server.
 const SERVER_TOO_OLD_FOR_ALBUM_VEILS: &str = "Update LightCraft Server before hiding albums or leaving them out of All Photos: this server can't keep the setting, so their photos would show on your other devices";
 
-/// Why a new photo or album waits for the sync server, and every change after it.
-const SERVER_TOO_OLD_FOR_AN_ADD: &str = "Update LightCraft Server: a photo or album added on this device has edits or details this server can't keep, so it waits here, and so do the changes made after it";
+/// Why changes wait while the rest syncs: the server can't keep what is in them (it is of an older format, or refused them).
+const WAITS_FOR_SERVER: &str =
+    "Some of your changes use something this server is too old for. They are safe on this device and go once the server is updated. The rest syncs.";
+/// The same for changes the server refuses from this build (`426`): they would take out what a newer one set.
+const WAITS_FOR_APP: &str = "Some of your changes are to photos edited in a newer version of the app. They are safe on this device and go once this app is updated. The rest syncs.";
+/// The same for a change too large for the server, or for what stands in front of it (`413`).
+const TOO_LARGE: &str = "Some of your changes are too large for this server. They are safe on this device. The rest syncs.";
+/// Why nothing syncs: the library has a value only a newer build knows. Leaving out what it can't read would let this
+/// device's next edit of the photo undo it for everyone.
+const APP_TOO_OLD: &str =
+    "Your library has changes from a newer version of the app. Update this app to sync again. Until then your own changes are safe on this device.";
 
 /// Refuse to hide an album or leave one out of All Photos while signed in to a server that can't keep that (an
 /// older catalog format).
@@ -759,6 +781,9 @@ impl SyncState {
             lively: Instant::now(),
             retry_at: None,
             backoff: Duration::from_secs(1),
+            push_limit: PUSH_LIMIT,
+            refusal: WAITS_FOR_SERVER,
+            waits: false,
             on_fallback: false,
             switched_at: None,
             held: Vec::new(),
@@ -967,6 +992,31 @@ impl SyncState {
         self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
     }
 
+    /// The server refused a whole push for something in it, not saying what: a value it doesn't know (`400`, for all of it),
+    /// too much of it (`413`), or an edit that would take out what a newer build set (`426`). Half as many changes go next,
+    /// until the one it refuses is alone: that one waits here, and the others go.
+    fn push_refused(&mut self, pushed: &Pushed, d: &Done) {
+        log::warn!("sync: a push of {} change(s) was refused: {}", pushed.len(), why(d));
+        self.push_limit = (pushed.len() / 2).max(1);
+        if pushed.len() > 1 {
+            return;
+        }
+        self.outbox.refuse(pushed);
+        self.refusal = match d.status {
+            413 => TOO_LARGE,
+            426 => WAITS_FOR_APP,
+            _ => WAITS_FOR_SERVER,
+        };
+        if self.outbox.refused() > REFUSED_MANY {
+            self.fail(self.refusal.into());
+        }
+    }
+
+    /// Why the changes still queued wait here, while the rest syncs (`None`: none does).
+    fn waits_for(&self) -> Option<&'static str> {
+        self.waits.then(|| if self.outbox.refused() > 0 { self.refusal } else { WAITS_FOR_SERVER })
+    }
+
     fn succeeded(&mut self) {
         self.error = None;
         self.retry_at = None;
@@ -995,6 +1045,7 @@ impl SyncState {
         self.conflict = None;
         self.reading = None;
         self.transfer_error = None;
+        self.waits = false;
         self.error = Some(why.to_string());
     }
 
@@ -1153,7 +1204,8 @@ impl SyncState {
             "uploadsDone": self.up_done,
             "downloadsDone": self.down_done,
             "conflict": self.conflict.as_ref().map(|c| &c.info),
-            "error": self.error,
+            "error": self.error(),
+            "waiting": self.waiting(),
             "offlineAlbums": self.config.offline_albums,
             // (the offline albums that keep their photos' originals here too, not only the smart previews: a native frontend's
             // album menu ticks the choice the album has)
@@ -1173,8 +1225,8 @@ impl SyncState {
         })
     }
 
-    /// The state for the topbar's cloud icon: `signedOut`, `signingOut`, `conflict`, `paused`, `error`, `syncing` or
-    /// `idle`.
+    /// The state for the topbar's cloud icon: `signedOut`, `signingOut`, `conflict`, `paused`, `error` (the last request
+    /// failed, or changes wait for an update while the rest is synced), `syncing` or `idle`.
     pub fn state(&self) -> &'static str {
         self.state_with(self.transfers())
     }
@@ -1191,9 +1243,14 @@ impl SyncState {
             "paused"
         } else if self.error.is_some() {
             "error"
-        } else if self.control.is_some() || self.reading().is_some() || self.has_changes_to_send(None) || transfers != (0, 0) || self.login.is_some()
+        } else if self.reading().is_some()
+            || transfers != (0, 0)
+            || self.login.is_some()
+            || !self.waits && (self.control.is_some() || self.has_changes_to_send(None))
         {
             "syncing"
+        } else if self.waits {
+            "error"
         } else {
             "idle"
         }
@@ -1208,9 +1265,14 @@ impl SyncState {
         Some((r.catalog.len(), r.total.unwrap_or(0)))
     }
 
-    /// The last error, if the last request failed.
+    /// Nothing failed: changes wait for an update of the server or of this app, and [`SyncState::error`] says so.
+    pub fn waiting(&self) -> bool {
+        self.error.is_none() && self.waits
+    }
+
+    /// The last error, if the last request failed; else why changes wait here, if some do.
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.error.as_deref().or(self.waits_for())
     }
 
     /// The choice waiting after signing in to a server that has a library already (see
@@ -1484,6 +1546,15 @@ fn decode<T: serde::de::DeserializeOwned>(d: &Done) -> std::result::Result<T, St
     serde_json::from_str(&d.body).map_err(|e| format!("unexpected answer from the server ({e})"))
 }
 
+/// Why an answer to a pull that can't be read (`e`) isn't, for the user: one that is JSON has a value of a newer build.
+fn unread(d: &Done, e: String) -> String {
+    if serde_json::from_str::<serde::de::IgnoredAny>(&d.body).is_err() {
+        return e;
+    }
+    log::warn!("sync: {e}");
+    APP_TOO_OLD.into()
+}
+
 /// Does the answer to a preview's download say the server is making that preview (`previews: "queued"`)? A
 /// server from before it did answers a plain `404`.
 fn server_is_building(d: &Done) -> bool {
@@ -1728,6 +1799,8 @@ impl Session {
             st.pull_at = None;
             st.lively = Instant::now();
             st.retry_at = None;
+            // (the server may have been updated since it refused them)
+            st.outbox.try_refused();
             if !st.blob_retry.is_empty() || st.replan_at.is_some() {
                 st.blob_retry.clear();
                 st.building.clear();
@@ -1935,6 +2008,8 @@ impl Session {
         // a slider drag holds a preview value in the catalog: nothing changes it meanwhile; the choice at
         // sign-in comes first (this library isn't the server's yet: nothing may be pulled or pushed)
         if st.control.is_none() && !waiting && self.interaction.is_none() && st.conflict.is_none() {
+            let sendable = st.has_changes_to_send(Some(&self.catalog));
+            st.waits = !sendable && !st.outbox.is_empty();
             if let Some(login) = st.login.take() {
                 let body = Body::Json(serde_json::to_string(&login).unwrap_or_default());
                 let t = st.http("POST", "/api/login", body, None);
@@ -1965,15 +2040,12 @@ impl Session {
                 } else if !st.outbox.is_empty() && st.server_too_old_for_album_veils() && st.outbox.carries_album_veils() {
                     // (an older server can't read the op, or drops the album's setting)
                     st.fail(SERVER_TOO_OLD_FOR_ALBUM_VEILS.into());
-                } else if st.has_changes_to_send(Some(&self.catalog)) {
-                    let (ops, pushed) = st.outbox.take_push_for(PUSH_LIMIT, &self.catalog, st.keeps_format());
+                } else if sendable {
+                    let (ops, pushed) = st.outbox.take_push_for(st.push_limit, &self.catalog, st.keeps_format());
                     let body = serde_json::to_string(&proto::Push { base: st.config.cursor, ops, format: SYNC_VERSION }).unwrap_or_default();
                     let t = st.http("POST", "/api/ops", Body::Json(body), None);
                     st.control = Some((t.id(), Control::Push(pushed)));
                     tasks.push(t);
-                } else if st.outbox.held_up_at(st.keeps_format(), &self.catalog) {
-                    // (sent as it is, the server would drop part of it, or refuse it and everything sent with it)
-                    st.fail(SERVER_TOO_OLD_FOR_AN_ADD.into());
                 } else if !st.config.library.is_empty() && st.presets_remote > st.config.presets_version {
                     let t = st.http("GET", "/api/presets", Body::Empty, None);
                     st.control = Some((t.id(), Control::GetPresets));
@@ -2612,7 +2684,7 @@ impl Session {
                 match (d.ok(), proto::Snapshot::from_json(&d.body).map_err(|e| format!("unexpected answer from the server ({e})"))) {
                     (true, Ok(page)) if self.interaction.is_some() => st.held_snapshot = Some(page),
                     (true, Ok(page)) => self.page_done(st, page),
-                    (true, Err(e)) => st.fail(e),
+                    (true, Err(e)) => st.fail(unread(d, e)),
                     // the copy being read is gone: from the start
                     (false, _) if d.status == 410 => {
                         st.reading = None;
@@ -2628,7 +2700,9 @@ impl Session {
                 _ if d.ok() => match decode::<proto::Ops>(d) {
                     Ok(ops) => {
                         let (more, any) = (ops.ops.len() >= PULL_LIMIT, !ops.ops.is_empty());
-                        st.server_format = Some(ops.format);
+                        if st.server_format.replace(ops.format) != Some(ops.format) {
+                            st.outbox.try_refused();
+                        }
                         if st.config.read_as < SYNC_VERSION && ops.format > st.config.read_as.max(READ_AS_BEFORE_NOTED) {
                             st.needs_snapshot = true;
                         } else {
@@ -2643,6 +2717,9 @@ impl Session {
                         } else {
                             self.apply_pulled(st, ops.ops);
                         }
+                        if !more && self.interaction.is_none() {
+                            self.send_dropped(st);
+                        }
                         let now = Instant::now();
                         if any {
                             st.lively = now;
@@ -2653,7 +2730,7 @@ impl Session {
                         st.needs_snapshot |= !more && st.config.requeue;
                         st.succeeded();
                     }
-                    Err(e) => st.fail(e),
+                    Err(e) => st.fail(unread(d, e)),
                 },
                 _ => st.fail(why(d)),
             },
@@ -2667,9 +2744,11 @@ impl Session {
                     }
                     st.needs_snapshot = true;
                 }
+                400 | 413 | 426 => st.push_refused(&pushed, d),
                 _ if d.ok() => match decode::<proto::Head>(d) {
                     Ok(h) => {
                         st.outbox.acked(&pushed);
+                        st.push_limit = (st.push_limit * 2).min(PUSH_LIMIT);
                         st.config.cursor = h.head;
                         // (someone is working here: the other devices' answers are asked for at the fast rhythm again, from now)
                         let now = Instant::now();
@@ -2855,6 +2934,7 @@ impl Session {
         }
         st.config.cursor = f.seq;
         st.config.read_as = SYNC_VERSION;
+        st.config.dropped_sent = true;
         st.needs_snapshot = false;
         st.planned = None;
         st.succeeded();
@@ -2915,12 +2995,31 @@ impl Session {
         }
     }
 
+    /// Once, up to date with the server for the first time in a build that holds back what an older server can't keep:
+    /// queue again what such a server dropped of the edits older builds sent. One updated since has its library read
+    /// again, to tell what it dropped from what another device changed ([`Session::adopt_snapshot`]).
+    fn send_dropped(&self, st: &mut SyncState) {
+        if st.config.dropped_sent || st.needs_snapshot {
+            return;
+        }
+        if lightcraft_catalog::sync::may_have_dropped(&self.catalog) {
+            if st.keeps_format() >= 28 {
+                st.needs_snapshot = true;
+                return;
+            }
+            let n = st.outbox.send_dropped(&self.catalog, None);
+            log::info!("sync: {n} edit(s) this server dropped wait here until it is updated");
+        }
+        st.config.dropped_sent = true;
+    }
+
     /// The server's library (`snap`) becomes this one: at sign-in, or to repair a copy that
     /// went wrong. This device's own state (Local records, where its files are, History) and its
     /// pending changes are kept on top.
     fn adopt_snapshot(&mut self, st: &mut SyncState, snap: proto::Snapshot) -> std::result::Result<(), String> {
         st.needs_snapshot = false;
         st.config.read_as = SYNC_VERSION;
+        let dropped_sent = std::mem::replace(&mut st.config.dropped_sent, true);
         // (joining, every photo here is queued or chosen about anyway)
         let requeue = std::mem::take(&mut st.config.requeue);
         // joining: this library's ids name other photos than the server's
@@ -2971,6 +3070,10 @@ impl Session {
         if requeue && !joining {
             let n = st.outbox.requeue_missing(&self.catalog, &c);
             log::info!("sync: the queue that couldn't be read is rebuilt: {n} photo(s) the server lacks queued again");
+        }
+        if !dropped_sent && !joining {
+            let n = st.outbox.send_dropped(&self.catalog, Some(&c));
+            log::info!("sync: {n} edit(s) an older server dropped queued again");
         }
         let dropped = st.outbox.rebase(&self.catalog, &mut c);
         if dropped > 0 {

@@ -217,6 +217,7 @@ fn cloud_state(app: &LightcraftApp) -> (String, bool, bool) {
             (text, st.error().is_some(), true)
         }
         "paused" => (format!("Syncing with {server} is paused"), false, false),
+        "error" if st.waiting() => (st.error().unwrap_or("").to_string(), true, false),
         "error" => (format!("Can't sync with {server}: {}\nLightCraft keeps trying.", st.error().unwrap_or("")), true, false),
         "syncing" if st.reading().is_some() => {
             let (read, total) = st.reading().unwrap_or_default();

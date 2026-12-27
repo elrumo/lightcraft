@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### One edit an older sync server can't store no longer stops syncing
+- An edit with something new in it, such as the Realistic grain, made an older sync server refuse everything that was waiting to be
+  sent. Such an edit now waits on the device until the server is updated, and everything else syncs. The sync status says so in plain words.
+- The same goes for any other change a server refuses: it waits alone and is tried again, and is never lost.
+- Borders, Deblur, a look's Fade, the Roundness of radial masks and masks that follow depth were dropped by such a server without a word.
+  They wait too now, and those dropped before are sent again.
+
 ### A raw with a damaged preview no longer uses gigabytes of memory
 - When the size stored in a raw's embedded camera preview was damaged, importing or showing the raw decoded a picture of that size:
   about 2 GB of memory for a thumbnail. Such a preview is now skipped, and the photo is developed from the raw itself.

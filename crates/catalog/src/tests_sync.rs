@@ -1368,11 +1368,18 @@ fn a_change_an_older_server_cannot_read_waits_for_its_update() {
 /// know: a change with either waits, and the rest go.
 #[test]
 fn a_field_an_older_server_would_lose_waits_for_its_update() {
-    use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, LensSource, VignettePolynomial};
+    use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, ExposureLayer, GrainStyle, LensSource, VignettePolynomial};
     let mut c = Catalog::new();
     let add = add_photo(&mut c);
     c.apply(add).unwrap();
     let (id, album) = (PhotoId(1), c.alloc_album_id());
+    let Op::AddPhoto { photo: mut converted } = add_photo(&mut c) else { panic!() };
+    converted.converted_from = Some(Box::new(ConvertedFrom { hash: "ab".into(), size: 9, ..Default::default() }));
+    let faded = |fade: f64| {
+        let mut s = DevelopSettings::default();
+        s.profile.fade = fade;
+        s
+    };
     let mut meta = c.photo(id).unwrap().meta.clone();
     meta.edit_details(|d| d.film_camera = "Olympus OM-1".into());
     let shading = EmbeddedVignette { k: VignettePolynomial::Attenuation { attenuation: [-0.3, 0.0, 0.0] }, center: Default::default(), radius: 1.0 };
@@ -1390,6 +1397,16 @@ fn a_field_an_older_server_would_lose_waits_for_its_update() {
         lens(EmbeddedLens { vignette: Some(shading), ..Default::default() }),
         lens(EmbeddedLens { source: LensSource::Chosen, ..Default::default() }),
         Op::AddAlbum { album: smart },
+        // (settings that came without a format of their own)
+        develop(&c, id, |s| s.grain.style = GrainStyle::Realistic),
+        develop(&c, id, |s| s.border.style = "mat".into()),
+        develop(&c, id, |s| s.deblur.push(Default::default())),
+        develop(&c, id, |s| s.profile.fade = 30.0),
+        develop(&c, id, |s| s.masks.push(radial(50.0, None))),
+        develop(&c, id, |s| s.masks.push(radial(100.0, Some(Default::default())))),
+        develop(&c, id, |s| s.exposure_layers.push(ExposureLayer { edits: Some(Box::new(faded(30.0))), ..ExposureLayer::new(2) })),
+        Op::SetVersions { id, versions: vec![version(faded(30.0))] },
+        Op::AddPhoto { photo: converted },
     ];
     for op in newer {
         let mut c = c.clone();
@@ -1398,11 +1415,8 @@ fn a_field_an_older_server_would_lose_waits_for_its_update() {
             let inv = c.apply(op.clone()).unwrap();
             out.record(&op, &inv, &c);
         }
-        let adds = matches!(op, Op::AddAlbum { .. });
-        // (what is queued after a new album may be about it, so that waits too)
-        let sent = if adds { vec![] } else { vec![Op::SetRating { id, rating: 4 }] };
-        assert_eq!((out.has_for(25, Some(&c)), out.held_up_at(25, &c)), (!adds, adds), "{op:?}");
-        assert_eq!(out.take_push_for(10, &c, 25).0, sent, "{op:?}");
+        assert!(out.has_for(25, Some(&c)), "{op:?}");
+        assert_eq!(out.take_push_for(10, &c, 25).0, vec![Op::SetRating { id, rating: 4 }], "{op:?}");
         assert_eq!(out.take_push_for(10, &c, 28).0.len(), 2, "{op:?}");
     }
     // what an older server keeps goes as before
@@ -1411,6 +1425,186 @@ fn a_field_an_older_server_would_lose_waits_for_its_update() {
     let inv = c.apply(op.clone()).unwrap();
     out.record(&op, &inv, &c);
     assert_eq!(out.take_push_for(10, &c, 25).0.len(), 1);
+}
+
+/// A mask of one ellipse, with its Roundness and how it follows the photo's depth.
+fn radial(roundness: f64, depth: Option<lightcraft_develop::DepthFollow>) -> lightcraft_develop::Mask {
+    use lightcraft_develop::{Mask, MaskComponent, MaskShape};
+    let shape = MaskShape::Radial { center: Default::default(), rx: 0.2, ry: 0.1, angle: 0.0, feather: 50.0, invert: false, roundness };
+    Mask { components: vec![MaskComponent { name: None, op: Default::default(), invert: false, shape, depth }], ..Default::default() }
+}
+
+fn version(settings: DevelopSettings) -> Version {
+    Version { name: "Mine".into(), created: "2026-01-01T00:00:00".into(), settings: Arc::new(settings), auto: false }
+}
+
+/// The queue of `ops` made one after the other on `c`.
+fn queued(c: &mut Catalog, ops: impl IntoIterator<Item = Op>) -> Outbox {
+    let mut out = Outbox::default();
+    for op in ops {
+        let inv = c.apply(op.clone()).unwrap();
+        out.record(&op, &inv, c);
+    }
+    out
+}
+
+/// A photo that waits holds back what is about it (its edits, the album and stack it is in and what is about those), a
+/// folder that waits the albums put in it, and nothing else: one photo an older server can't keep must not stop the rest.
+#[test]
+fn a_photo_that_waits_holds_back_only_what_is_about_it() {
+    let mut c = Catalog::new();
+    for _ in 0..2 {
+        let add = add_photo(&mut c);
+        c.apply(add).unwrap();
+    }
+    let (old, other, new) = (PhotoId(1), PhotoId(2), PhotoId(3));
+    let (with, without) = (c.alloc_album_id(), c.alloc_album_id());
+    let (folder, inside) = (c.alloc_album_id(), c.alloc_album_id());
+    let stack = c.alloc_stack_id();
+    let add = add_photo(&mut c);
+    let mut out = queued(
+        &mut c,
+        [
+            add,
+            Op::SetRating { id: new, rating: 2 },
+            Op::AddAlbum { album: Album { folder: true, ..Album::new(folder, "Folder") } },
+            Op::AddAlbum { album: Album::new(with, "With") },
+            Op::SetAlbumPhotos { id: with, photos: vec![old, new] },
+            Op::AddAlbum { album: Album::new(without, "Without") },
+            Op::SetAlbumPhotos { id: without, photos: vec![old] },
+            Op::AddAlbum { album: Album { parent: Some(folder), ..Album::new(inside, "Inside") } },
+            Op::MoveAlbum { id: without, parent: Some(folder) },
+            Op::AddStack { stack: Stack { id: stack, photos: vec![other, new], collapsed: true } },
+            Op::SetRating { id: old, rating: 5 },
+        ],
+    );
+    let film = develop(&c, new, |s| s.film_negative.enabled = true);
+    let inv = c.apply(film.clone()).unwrap();
+    out.record(&film, &inv, &c);
+    // (the server refuses the folder: the first change that can go, as the photo before it waits)
+    let (ops, pushed) = out.take_push_for(1, &c, 25);
+    assert!(matches!(&ops[..], [Op::AddAlbum { album }] if album.id == folder), "{ops:?}");
+    out.refuse(&pushed);
+
+    let keys = |ops: &[Op]| ops.iter().filter_map(key_of).collect::<Vec<_>>();
+    let (ops, pushed) = out.take_push_for(100, &c, 25);
+    let sent = keys(&ops);
+    assert!(sent.contains(&key_of(&Op::SetRating { id: old, rating: 5 }).unwrap()), "{sent:?}");
+    assert!(sent.contains(&key_of(&Op::SetAlbumPhotos { id: without, photos: vec![] }).unwrap()), "{sent:?}");
+    assert!(ops.iter().all(|op| !serde_json::to_string(op).unwrap().contains(&format!(":[{},{}]", old.0, new.0))), "{ops:?}");
+    assert!(!ops.iter().any(|op| matches!(op, Op::AddPhoto { .. } | Op::AddStack { .. })), "{ops:?}");
+    for key in [format!("a{}.add", folder.0), format!("a{}.add", inside.0), format!("a{}.parent", without.0)] {
+        assert!(!sent.contains(&key), "{key} in {sent:?}");
+    }
+    // a server takes what was sent, and later the rest
+    let mut s = server();
+    let first: Vec<Op> = (1..3).map(|n| Op::AddPhoto { photo: Box::new((**c.photo(PhotoId(n)).unwrap()).clone()) }).collect();
+    s.push(0, &first).unwrap();
+    s.push(s.head(), &ops).unwrap();
+    out.acked(&pushed);
+    out.try_refused();
+    let (ops, pushed) = out.take_push_for(100, &c, 28);
+    s.push(s.head(), &ops).unwrap();
+    out.acked(&pushed);
+    assert!(out.is_empty());
+    assert_eq!(s.catalog().album(with).unwrap().photos, vec![old, new]);
+    for id in [inside, without] {
+        assert_eq!(s.catalog().album(id).unwrap().parent, Some(folder));
+    }
+    assert_eq!(s.catalog().photo(new).unwrap().develop, c.photo(new).unwrap().develop);
+}
+
+/// A change the server refused stays in the queue and out of the pushes, until it changes or is tried again.
+#[test]
+fn a_refused_change_waits_and_is_never_dropped() {
+    let mut c = Catalog::new();
+    let add = add_photo(&mut c);
+    c.apply(add).unwrap();
+    let id = PhotoId(1);
+    let mut out = queued(&mut c, [Op::SetRating { id, rating: 4 }, Op::SetFlag { id, flag: Flag::Pick }]);
+    let (ops, pushed) = out.take_push_for(1, &c, 28);
+    assert_eq!(ops, vec![Op::SetRating { id, rating: 4 }]);
+    out.refuse(&pushed);
+    assert_eq!((out.len(), out.refused()), (2, 1));
+    let (ops, pushed) = out.take_push_for(10, &c, 28);
+    assert_eq!(ops, vec![Op::SetFlag { id, flag: Flag::Pick }]);
+    out.acked(&pushed);
+    assert_eq!((out.len(), out.has_for(28, Some(&c))), (1, false));
+    // changed again, it is another change
+    let op = Op::SetRating { id, rating: 5 };
+    let inv = c.apply(op.clone()).unwrap();
+    out.record(&op, &inv, &c);
+    assert_eq!(out.refused(), 0);
+    let (ops, pushed) = out.take_push_for(10, &c, 28);
+    assert_eq!(ops, vec![op.clone()]);
+    out.refuse(&pushed);
+    assert!(!out.has_for(28, Some(&c)));
+    out.try_refused();
+    assert_eq!(out.take_push_for(10, &c, 28).0, vec![op]);
+}
+
+/// Edits an older server dropped without a word are queued again where it has the photo without them, and nowhere else;
+/// one still waiting has what the server kept as what it replaced, so another device's edit is merged with it.
+#[test]
+fn edits_an_older_server_dropped_are_queued_again() {
+    let mut c = Catalog::new();
+    for _ in 0..4 {
+        let add = add_photo(&mut c);
+        c.apply(add).unwrap();
+    }
+    let (sent, waiting, changed, plain) = (PhotoId(1), PhotoId(2), PhotoId(3), PhotoId(4));
+    let new = |s: &mut DevelopSettings| {
+        s.light.contrast = 10.0;
+        s.border.style = "mat".into();
+        s.deblur.push(Default::default());
+        s.profile.fade = 30.0;
+        s.masks.push(radial(50.0, Some(Default::default())));
+    };
+    // (what the server has: the same without them)
+    let kept = |s: &mut DevelopSettings| {
+        s.light.contrast = 10.0;
+        s.masks.push(radial(100.0, None));
+    };
+    let mut there = c.clone();
+    for id in [sent, waiting, changed] {
+        there.apply(develop(&c, id, kept)).unwrap();
+        c.apply(develop(&c, id, new)).unwrap();
+    }
+    let mut with = DevelopSettings::default();
+    with.profile.fade = 30.0;
+    c.apply(Op::SetVersions { id: sent, versions: vec![version(with)] }).unwrap();
+    there.apply(Op::SetVersions { id: sent, versions: vec![version(DevelopSettings::default())] }).unwrap();
+    for c in [&mut c, &mut there] {
+        c.apply(develop(c, plain, |s| s.light.contrast = -5.0)).unwrap();
+    }
+    // another device edited one since, and moved the exposure of the one with a change waiting here
+    there.apply(develop(&there, changed, |s| s.light.contrast = 40.0)).unwrap();
+    let mut out = queued(&mut c, []);
+    let op = develop(&c, waiting, |s| s.light.contrast = 20.0);
+    let inv = c.apply(op.clone()).unwrap();
+    out.record(&op, &inv, &c);
+
+    assert!(may_have_dropped(&c) && !may_have_dropped(&there));
+    let mut blind = out.clone();
+    assert_eq!(out.send_dropped(&c, Some(&there)), 3, "the edit and the version of one, the change waiting of the other");
+    assert_eq!(out.len(), 3);
+    assert_eq!((out.send_dropped(&c, Some(&there)), out.len()), (0, 3), "once");
+    there.apply(develop(&there, waiting, |s| s.light.exposure = 1.0)).unwrap();
+    out.rebase(&c, &mut there);
+    for id in [sent, waiting] {
+        let (d, ours) = (&there.photo(id).unwrap().develop, &c.photo(id).unwrap().develop);
+        assert_eq!((&d.border, &d.deblur, d.profile.fade, &d.masks), (&ours.border, &ours.deblur, 30.0, &ours.masks), "{id:?}");
+        assert_eq!(d.light.contrast, ours.light.contrast);
+    }
+    assert_eq!(there.photo(waiting).unwrap().develop.light.exposure, 1.0, "the other device's edit is kept");
+    assert_eq!(there.photo(sent).unwrap().versions, c.photo(sent).unwrap().versions);
+    assert_eq!(there.photo(changed).unwrap().develop.light.contrast, 40.0, "never over what another device changed");
+    assert!(there.photo(changed).unwrap().develop.border.is_default());
+
+    // while the server is still old, what it has isn't known: every such edit is queued and waits for its update
+    blind.send_dropped(&c, None);
+    assert_eq!(blind.len(), 4);
+    assert!(!blind.has_for(25, Some(&c)) && blind.has_for(28, Some(&c)));
 }
 
 /// Which lens database last looked a photo up, and the profile its sidecar on this disk was read with, are this device's:

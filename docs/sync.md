@@ -832,14 +832,30 @@ devices: a device signed in to one refuses Hide and holds back any hidden change
 server says its format with every pull (`format` in the answer to `GET /api/ops`; missing: older).
 
 **A server from before format 28** can't keep what that format added (a Channel Mixer or converted negative, the denoiser
-of an edit, a film camera and lens, a measured or hand-chosen lens profile, an album's Custom Order and a few more): it
-drops a field it doesn't know, or refuses the push. A device signed in to one holds back each change with something of
-that kind and sends the others. A new photo or album with something of that kind holds back what was changed after it too, and the
-sync status says to update the server. Everything goes once it is updated.
+of an edit, a film camera and lens, a measured or hand-chosen lens profile, an album's Custom Order and a few more), nor
+what came shortly before without a format of its own (the Realistic grain, a border, Deblur, a look's Fade, the Roundness
+of a radial mask, a mask part that follows the photo's depth, the original a photo was converted from): it drops a field
+it doesn't know, or refuses the push. A device signed in to one holds back each change with something of that kind and sends the
+others. A new photo or album that waits holds back what is about it too (its edits, the albums and stack it goes in), and
+nothing else. The sync status says that some changes wait for the server's update (`state: "error"` with `waiting: true`,
+and the sentence in `error`). Everything goes once it is updated. What builds from before this (HB-1084) sent and such a
+server dropped is still on the device: it is looked for once (`droppedSent` in `sync.json`) and sent again, but never over
+what another device changed since.
+
+**A change the server refuses for another reason** doesn't stop the rest either. A server that can't read a push answers
+`400` for all of it, without saying which change it was (`413`: too large; `426`: below). The device sends half as many
+until the refused one is alone, leaves that one in its queue and goes on with the others. It is tried again when it
+changes, when the app comes to the front or opens again, and when the server says another format. It is never dropped.
+Such a search costs about ten requests a change, so a new setting, field, value or op still has to be named in `needs_v28`'s way
+([`journal.rs`](../crates/catalog/src/journal.rs)): a field that a server drops is refused by nobody.
+
+**A library with a value this build doesn't know** (from a device with a newer one) can't be pulled: the sync status says
+to update the app, and nothing is sent or taken until then. Leaving the value out would let this device's next edit of
+that photo undo it for everyone.
 
 **Update the devices first, then the server**, when a version raises the sync format: updated devices lose nothing on the
 older server. A device left behind on a newer server can't take anything out either. It drops the new fields it pulls, so the
-server refuses its edits of what has them (`426`; they wait on the device, with everything queued with them), and at the
+server refuses its edits of what has them (`426`; they wait on the device, in builds from before HB-1084 with everything queued with them), and at the
 first new kind of change it stops syncing until it is updated. After its update it reads the library from the server once
 more, for what the older build dropped (`readAs` in `sync.json`). Sync through iCloud has no server to refuse anything:
 there, update every device before using the new edits.
