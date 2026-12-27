@@ -5,8 +5,9 @@
 //! codes span. Checked on files Apple's own ImageIO wrote (disparity and depth, HEIC and JPEG,
 //! rotated); no camera-written Portrait file is in the corpus yet.
 //!
-//! [`depth`] returns *disparity* (larger is nearer, any scale) as stored: not yet oriented by the
-//! file's EXIF orientation (a HEIC's container rotation is applied, as for its picture).
+//! [`depth`] returns *disparity* (larger is nearer, any scale). A HEIC's lies as its displayed picture does: the
+//! depth's own container rotation is applied, which needn't be the picture's (`craft_heif::depth`). A JPEG's is as
+//! stored, not yet oriented by the file's EXIF orientation.
 
 /// A depth map as relative disparity: `width × height`, row-major, larger values nearer.
 #[derive(Clone, Debug, PartialEq)]
