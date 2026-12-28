@@ -587,7 +587,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rebuild Previews",
             ["Photo"],
             None,
-            "{ids?, album?} → {queued}: build the smart and mini previews of these photos (default: the selection), or of every photo in `album` (a folder: in every album inside it), again on this device from their originals, and put them on the server in place of the ones it has. The original is this device's copy when it has one, else it is fetched and deleted after. Runs in the background (an activity row); `sync.status` → `rebuilding` lists the photos queued or being built",
+            "{ids?, album?} → {queued}: build the smart and mini previews of these photos (default: the selection), or of every photo in `album` (a folder: in every album inside it), again on this device from their originals, and put them on the server in place of the ones it has. The original is this device's copy when it has one, else it is fetched and deleted after. Runs in the background (an activity row); `sync.status` → `rebuilding` lists the photos queued or being built. activity.pause holds it, and asked for while it is held it goes on with the photos it had left too (`queued` counts them)",
             signed_in,
             rebuild_previews
         ),

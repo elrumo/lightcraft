@@ -1,5 +1,6 @@
 //! The work a device does by itself, for hours sometimes, and how the person holds it back: finding people, indexing
-//! the photos, preparing previews, reading focus points, and each kind of work it does for its sync server.
+//! the photos, preparing previews, bringing smart previews up to date, reading focus points, and each kind of work it does
+//! for its sync server.
 //!
 //! A row of the activity stack that belongs to such work says so ([`crate::activity::TaskInfo::work`]). It can then be
 //! - **paused** (`activity.pause`): it stops after the photo in hand and goes on once it is resumed;
@@ -13,6 +14,9 @@
 //!
 //! Work for the server (`helper:<part>`) is held by the helper's own state: a paused part stays this device's
 //! (`vision.setHelperPaused`), a stopped one is given back to the server (`vision.setHelper` without it).
+//!
+//! One job the person asks for is paused too, as it takes hours for many photos: Rebuild Previews ([`REBUILD_PREVIEWS`]).
+//! Only the job knows which photos those are, so the hold keeps the ones not begun. Stopped, it is over, like any job.
 
 use std::collections::BTreeMap;
 
@@ -28,15 +32,22 @@ pub const INDEX: &str = "index";
 pub const PREVIEWS: &str = "previews";
 /// Reading focus points (`focus.pump`).
 pub const FOCUS: &str = "focus";
+/// The smart previews that an older camera look or decoder made, built again once the library is open
+/// (`refresh_stale_smart_previews`).
+pub const SMART_PREVIEWS: &str = "smartPreviews";
+/// Rebuild Previews (`sync.rebuildPreviews`): photos the person chose, for the sync server.
+pub const REBUILD_PREVIEWS: &str = "rebuildPreviews";
 /// The work done for the sync server: `helper:` and the part (`search`, `text`, `faces`, `sensitive`, `previews`).
 pub const HELPER: &str = "helper:";
 
 /// This device's own work: its key, and its row's kind and label.
-const OWN: [(&str, &str, &str); 4] = [
+const OWN: [(&str, &str, &str); 6] = [
     (PEOPLE, "faces", "Finding people"),
     (INDEX, "index", "Indexing photos"),
     (PREVIEWS, "previews", "Preparing photos in the background"),
     (FOCUS, "focus", "Reading focus points"),
+    (SMART_PREVIEWS, "smartPreviews", "Building smart previews"),
+    (REBUILD_PREVIEWS, "sync", "Rebuilding previews"),
 ];
 
 /// How work that isn't running came to be held.
@@ -74,9 +85,12 @@ pub(crate) struct Held {
     pub stopped: bool,
     pub done: u64,
     pub total: u64,
+    /// The photos left to do, by id, of a job that nothing else says the photos of ([`REBUILD_PREVIEWS`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub photos: Vec<u64>,
 }
 
-/// The library's held work by key (`prefs.json` → `work_held`). For the server's work only how far it was: whether it is
+/// The library's held work by key (`prefs.json` → `workHeld`). For the server's work only how far it was: whether it is
 /// held is the helper's (see the module).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -99,6 +113,13 @@ impl Session {
         self.holds.0.contains_key(key)
     }
 
+    /// Whether the person stopped it: some frontends show only what is paused, so what is stopped starts again where it is
+    /// asked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn work_stopped(&self, key: &str) -> bool {
+        self.holds.0.get(key).is_some_and(|h| h.stopped)
+    }
+
     /// How far `key`'s row is now, else how far it was when it was held.
     fn work_progress(&self, key: &str) -> (u64, u64) {
         let row = self.activity.list().into_iter().find(|t| t.work == Some(key)).map(|t| (t.done, t.total));
@@ -108,8 +129,11 @@ impl Session {
     /// Pause (`stop`: stop) the work `key`: it ends after the photo in hand, keeps what it found, and doesn't start by
     /// itself again, not after a restart either, until [`Session::work_resume`].
     pub fn work_hold(&mut self, key: &str, stop: bool) -> Result<(), String> {
+        if key == REBUILD_PREVIEWS {
+            return self.hold_rebuild(stop);
+        }
         let (done, total) = self.work_progress(key);
-        let held = Held { stopped: stop, done, total };
+        let held = Held { stopped: stop, done, total, photos: Vec::new() };
         if let Some(part) = key.strip_prefix(HELPER) {
             if !self.vision_helper_parts().iter().any(|p| p == part) {
                 return Err(format!("this device doesn't do `{part}` for a server"));
@@ -139,8 +163,43 @@ impl Session {
             INDEX => self.vision_hold_index(),
             #[cfg(not(target_arch = "wasm32"))]
             PEOPLE => self.faces.task = None,
+            #[cfg(not(target_arch = "wasm32"))]
+            SMART_PREVIEWS => {
+                if let Some(run) = self.smart_refresh.take() {
+                    run.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// [`Session::work_hold`] for Rebuild Previews. Paused, the photos not begun are kept in the hold; stopped, they are
+    /// forgotten, as when any job is cancelled.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hold_rebuild(&mut self, stop: bool) -> Result<(), String> {
+        if stop {
+            self.sync_rebuild_cancel();
+            self.holds.0.remove(REBUILD_PREVIEWS);
+        } else if let Some(held) = self.sync_rebuild_hold() {
+            // (only the photos in hand left: it ends by itself in a moment, with nothing to go on with)
+            if !held.photos.is_empty() {
+                self.holds.0.insert(REBUILD_PREVIEWS.into(), held);
+            }
+        } else if !self.work_held(REBUILD_PREVIEWS) {
+            return Err("no previews are being rebuilt".into());
+        }
+        self.save_prefs().map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn hold_rebuild(&mut self, _: bool) -> Result<(), String> {
+        Err("previews are built again by the apps, not in a browser".into())
+    }
+
+    /// The photos a paused Rebuild Previews has left and how far it was, taken out of the hold to go on with.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_held_rebuild(&mut self) -> Option<Held> {
+        self.holds.0.remove(REBUILD_PREVIEWS)
     }
 
     /// Take up the work `key` again, paused or stopped (nothing to do when it is neither). For work the server got back
@@ -157,11 +216,19 @@ impl Session {
             return self.vision_helper_set_paused(&paused).map(|_| ());
         }
         let key = own(key)?.0;
+        #[cfg(not(target_arch = "wasm32"))]
+        if key == REBUILD_PREVIEWS && self.work_held(key) {
+            // (asked for again, with no photos but the hold's: it stays held when that can't be done, signed out)
+            return self.sync_rebuild_previews(&[]).map(|_| ()).map_err(|e| e.to_string());
+        }
         if !self.work_release(key) {
             return Ok(());
         }
-        if key == INDEX {
-            self.vision_resume_index();
+        match key {
+            INDEX => self.vision_resume_index(),
+            #[cfg(not(target_arch = "wasm32"))]
+            SMART_PREVIEWS => drop(crate::cmd::previews::refresh_stale_smart_previews(self)),
+            _ => {}
         }
         self.save_prefs().map_err(|e| e.to_string())
     }
@@ -184,6 +251,7 @@ impl Session {
             // (the bar goes on from where it was, not from nothing)
             PEOPLE => self.faces.resume(held.total),
             FOCUS => self.focus_scan.start_again(),
+            SMART_PREVIEWS => self.activity.work_goal(key, held.total),
             _ => {}
         }
         let _ = held;
@@ -197,6 +265,7 @@ impl Session {
             let on = match work {
                 PEOPLE => self.finds_people_here() != Some(false),
                 INDEX => self.vision_has_models() != Some(false),
+                REBUILD_PREVIEWS => self.sync.as_ref().is_some_and(|st| st.signed_in()),
                 _ => true,
             };
             if !on {
@@ -227,9 +296,9 @@ impl Session {
 
 /// This device's own work called `key`.
 fn own(key: &str) -> Result<(&'static str, &'static str, &'static str), String> {
-    OWN.into_iter()
-        .find(|o| o.0 == key)
-        .ok_or_else(|| format!("`{key}` is not work that can be paused (people, index, previews, focus, helper:<part>)"))
+    OWN.into_iter().find(|o| o.0 == key).ok_or_else(|| {
+        format!("`{key}` is not work that can be paused (people, index, previews, focus, smartPreviews, rebuildPreviews, helper:<part>)")
+    })
 }
 
 #[cfg(test)]

@@ -91,7 +91,8 @@ and contact sheets are refused while an export runs or waits.
 
 ✕ on an export ends that export. Work a device takes up by itself is different: it starts again whenever photos are
 missing something, for hours on a big library, so ending one run of it stops nothing. A row with a `work` key belongs to
-such work (`lightcraft_engine::work`), and the person can hold it back:
+such work (`lightcraft_engine::work`), and the person can hold it back. So can they Rebuild Previews, a job they asked for
+that takes hours for many photos:
 
 | Command | Does |
 |---|---|
@@ -101,14 +102,19 @@ such work (`lightcraft_engine::work`), and the person can hold it back:
 | `activity.list` | `held`: what is held, `[{work, kind, label, state, done, total}]` |
 
 - **`work`** is `people` (the recognition scan, `faces.pump`), `index` (`vision.index`), `previews` (`previews.prep`), `focus`
-  (`focus.pump`) or `helper:<part>` (what this device does for its server).
+  (`focus.pump`), `smartPreviews` (the smart previews' look refresh), `rebuildPreviews` (`sync.rebuildPreviews`) or
+  `helper:<part>` (what this device does for its server).
 - **`state`** is `paused`, `stopped`, or `server`: nobody held it, the sync server is the one to do it and doesn't answer
   (`docs/faces.md` → *On this device or on the server*).
 - **Held work has no row.** It isn't running, so nothing sweeps, nothing keeps a device awake and nothing counts it as busy;
   frontends draw `held` beside the rows. The host sends both in one event (`activity {tasks, held}`).
-- **It is kept with the library** (`prefs.json` → `work_held`), so it holds after a restart, and what was found stays.
+- **It is kept with the library** (`prefs.json` → `workHeld`), so it holds after a restart, and what was found stays.
 - **Asking for the work ends the hold:** switching it on in Settings (`faces.enable`, `faces.setPlace {place: device}`,
   previews in `previews.prep.set`) or running it (`vision.index`, `focus.pump` with photos).
+- **Rebuild Previews** is a job, not work that starts by itself. Nothing but the job knows its photos, so pausing puts those
+  not begun in the hold (`photos`), and they are kept with the library as every hold is. Resuming asks for them again, and so
+  does asking for other photos' previews meanwhile: it goes on with both. Stopped, it is over. (Closed while it *runs*, it is
+  forgotten.)
 - **For the server**, pausing keeps the part this device's (`vision.setHelperPaused`) and stopping gives it back to the server
   (`vision.setHelper` without it): stopped on this device, the server still has to do it.
 
@@ -141,7 +147,7 @@ opts in with `Session::resume_unfinished` once its library is open; the command 
 |---|---|---|
 | Export, contact sheet | `crates/ui-egui/src/export_task.rs` | adopt the job's flag; update the row each frame |
 | Build Previews | `crates/engine/src/cmd/previews.rs` | move the guard into the worker thread |
-| Smart previews' look refresh (opening a library) | `crates/engine/src/cmd/previews.rs` (`refresh_stale_smart_previews`) | a job no command starts: the row is made on its thread from a clone of `session.activity`, only once it has found work; `Cancel::Flag`; it waits for the photo on screen, runs at the lowest priority on a rayon pool of its own, and stopped, leaves the rest for the next opening |
+| Smart previews' look refresh (opening a library) | `crates/engine/src/cmd/previews.rs` (`refresh_stale_smart_previews`) | a job no command starts: the row is made on its thread from a clone of `session.activity`, only once it has found work; `Cancel::Flag`; it waits for the photo on screen, builds a few photos at once (`smart_lanes`), each lane at the lowest priority on a rayon pool of its own, and ended early, leaves the rest for when it is resumed or the next opening (`set_work`) |
 | Slideshow export | `crates/engine/src/cmd/slideshow.rs`, `crates/engine/src/slideshow_export.rs` | an engine command that owns its worker and row; progress from the worker through a `TaskHandle`; results read back by command |
 | Folder metadata save / read | `crates/engine/src/cmd/folder_metadata.rs` | a job that needs the session, so a per-frame pump (`folder.metadataPump`) does a few photos at a time and the row's flag stops it |
 | Model downloads | `crates/engine/src/face_download.rs` | report progress through a `TaskHandle` in shared state |

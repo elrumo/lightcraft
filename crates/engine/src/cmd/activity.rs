@@ -53,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pause Background Work",
             [],
             None,
-            "{id} | {work: people|index|previews|focus|helper:<part>} → {held} — pause the device's own work: finding people, indexing photos, preparing previews, reading focus points, or a kind of work it does for its server (helper:search|text|faces|sensitive|previews). It ends after the photo in hand, keeps everything it found and stays paused, after a restart too, until activity.resume. A task that isn't such work (no `work` in activity.list) is an error",
+            "{id} | {work: people|index|previews|focus|smartPreviews|rebuildPreviews|helper:<part>} → {held} — pause the device's own work: finding people, indexing photos, preparing previews, reading focus points, bringing smart previews up to date, or a kind of work it does for its server (helper:search|text|faces|sensitive|previews); or Rebuild Previews (sync.rebuildPreviews). It ends after the photos in hand, keeps everything it found and stays paused, after a restart too, until activity.resume. A task that isn't such work (no `work` in activity.list) is an error",
             always,
             |s, p| {
                 const C: &str = "activity.pause";
@@ -67,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stop Background Work",
             [],
             None,
-            "{id} | {work} → {held} — as activity.pause, but meant to last: the work is listed as stopped and nothing starts it but the person (activity.resume, or asking for it: vision.index, faces.enable). Work done for the server is given back to it (vision.setHelper without the part). With the id of any other task it is activity.cancel",
+            "{id} | {work} → {held} — as activity.pause, but meant to last: the work is listed as stopped and nothing starts it but the person (activity.resume, or asking for it: vision.index, faces.enable). Work done for the server is given back to it (vision.setHelper without the part), and Rebuild Previews is over, its photos forgotten. With the id of any other task it is activity.cancel",
             always,
             |s, p| {
                 const C: &str = "activity.stop";

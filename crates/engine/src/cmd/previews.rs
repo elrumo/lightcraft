@@ -68,6 +68,8 @@ pub struct PreviewBuild {
     pub repaired: AtomicUsize,
     /// What is built ("" = previews; "smart previews" — Build Smart Previews runs the same way).
     pub what: &'static str,
+    /// Smart previews built at once ([`smart_lanes`]; 0 reads as one: a discard, whose files are gone in a moment).
+    pub lanes: usize,
     /// Why the whole build failed (e.g. the smart previews folder isn't there).
     pub error: std::sync::Mutex<Option<String>>,
     /// Photos whose previews were there already (from an earlier build, the loupe or the photos
@@ -1279,10 +1281,50 @@ impl Ages {
     }
 }
 
-/// Held while one proxy is checked and (re)written, so Build Smart Previews and the opening look
-/// refresh ([`refresh_stale_smart_previews`]), on their own threads, never write the same file at once.
+/// Shared by every photo whose proxy is being checked and (re)written, on whatever thread. The opening look refresh
+/// ([`refresh_stale_smart_previews`]) takes it alone, to wait for the writers that began before it and to mark the folder
+/// with none at work. Two writers of one file are kept apart by [`SmartFiles`].
 #[cfg(not(target_arch = "wasm32"))]
-static SMART_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SMART_WRITE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// The proxy files the lanes of every build and refresh hold now ([`SmartFiles`]).
+#[cfg(not(target_arch = "wasm32"))]
+static SMART_FILES: (Mutex<Vec<std::path::PathBuf>>, std::sync::Condvar) = (Mutex::new(Vec::new()), std::sync::Condvar::new());
+
+/// Holds a photo's proxy files (all the names it can have) while they are checked and written: photos with the same
+/// content share one file, and Build Smart Previews may meet the opening look refresh on a photo.
+#[cfg(not(target_arch = "wasm32"))]
+struct SmartFiles(Vec<std::path::PathBuf>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SmartFiles {
+    /// Waits until no other lane holds any of `paths`, then holds them all.
+    fn hold(paths: Vec<std::path::PathBuf>) -> SmartFiles {
+        let (held, freed) = &SMART_FILES;
+        let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+        while paths.iter().any(|p| held.contains(p)) {
+            held = freed.wait(held).unwrap_or_else(PoisonError::into_inner);
+        }
+        held.extend(paths.iter().cloned());
+        SmartFiles(paths)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for SmartFiles {
+    fn drop(&mut self) {
+        let (held, freed) = &SMART_FILES;
+        held.lock().unwrap_or_else(PoisonError::into_inner).retain(|p| !self.0.contains(p));
+        freed.notify_all();
+    }
+}
+
+/// How many smart previews are built at once: as many photos as Rebuild Previews works on ([`crate::prep::proxy_lanes`]),
+/// and on a phone or tablet no more than its other background work, as each holds a decoded photo or two.
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_lanes() -> usize {
+    if cfg!(target_os = "ios") { crate::prep::background_lanes() } else { crate::prep::proxy_lanes() }
+}
 
 /// What Build / Discard Smart Previews did.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1313,6 +1355,17 @@ impl SmartCounts {
             *st.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(why.clone());
         }
         self.failed.push((id, why));
+    }
+
+    /// What another lane of the same build did.
+    fn add(&mut self, lane: SmartCounts) {
+        self.built += lane.built;
+        self.repaired += lane.repaired;
+        self.refreshed += lane.refreshed;
+        self.stale_kept += lane.stale_kept;
+        self.newer_kept += lane.newer_kept;
+        self.removed += lane.removed;
+        self.failed.extend(lane.failed);
     }
 }
 
@@ -1452,180 +1505,240 @@ fn smart_jobs(
     state: Option<(&PreviewBuild, &TaskGuard)>,
     upgrade: Option<(&crate::smart::PreviewPath, &crate::media::ProbeInfo)>,
 ) -> SmartCounts {
-    let mut n = SmartCounts::default();
-    for SmartJob { id, path, source, ages, original, availability, refresh_only } in jobs {
-        // (a background job also waits while the photo on screen is being made)
-        if state.is_some_and(|(st, task)| {
-            st.cancel.load(Ordering::Relaxed) || (st.background && (crate::prep::wait_for_foreground(&st.cancel) || st.wait_while_held(Some(task))))
-        }) {
-            break;
-        }
-        let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let candidates = path.candidates();
-        // Only migrate a usable old preview. A discard may have run since the probe.
-        if let Some((old, _)) = upgrade
-            && old.load().is_err()
-        {
-            if old.load_candidates().iter().any(|path| crate::read_file::open_regular(path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound))
-            {
-                n.fail(id, "Could not check the old Smart Preview. Reconnect its folder and try again.".into(), state);
+    // (in place: one photo at a time, its failures in the order asked)
+    let lanes = state.map_or(1, |(st, _)| st.lanes).min(jobs.len()).max(1);
+    let low = state.is_some_and(|(st, _)| st.background);
+    let queue = Mutex::new(jobs.into_iter());
+    let lane = || {
+        let mut n = SmartCounts::default();
+        loop {
+            let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some(job) = next else { break };
+            // (a background job also waits while the photo on screen is being made)
+            if state.is_some_and(|(st, task)| {
+                st.cancel.load(Ordering::Relaxed)
+                    || (st.background && (crate::prep::wait_for_foreground(&st.cancel) || st.wait_while_held(Some(task))))
+            }) {
+                break;
             }
-            continue;
-        }
-        // A discard can finish between the opening scan and this writer taking SMART_WRITE.
-        if refresh_only && !candidates.iter().any(|candidate| candidate.exists() && !path.belongs_to_other_interpretation(candidate)) {
-            continue;
-        }
-        // Read either the new shard or a pre-upgrade flat file, without making new work
-        // depend on having the original online.
-        if let Some(retention) = discard {
-            let mut errors = Vec::new();
-            for candidate in &candidates {
-                if path.belongs_to_other_interpretation(candidate) {
-                    continue;
-                }
-                let path = candidate;
-                let guard = retention.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
-                    break;
-                }
-                if guard.counts.contains_key(path) {
-                    continue;
-                }
-                // Keep the retention guard through the unlink, including on cancellation.
-                match std::fs::remove_file(path) {
-                    Ok(()) => {
-                        n.removed += 1;
-                        drop(guard);
-                        availability.invalidate(std::slice::from_ref(path));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => errors.push(format!("{}: {e}", path.display())),
-                }
+            let id = job.id;
+            let build = || smart_job(dir, discard, job, state, upgrade, &mut n);
+            // (a build on its own threads: its decodes together keep within the memory decodes may take, and one photo
+            // that brings its lane down is that photo's failure)
+            let ended = if state.is_some() {
+                crate::guard::catch("building a smart preview", || crate::memory::in_background(build))
+            } else {
+                build();
+                Ok(())
+            };
+            if let Err(why) = ended {
+                n.fail(id, why, state);
             }
-            if !errors.is_empty() {
-                n.fail(id, errors.join("\n"), state);
+            if let Some((st, task)) = state {
+                // (the count and the row in the same order across lanes)
+                let _progress = st.lock_scan_hold();
+                let done = st.done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+                task.progress(done as u64, st.total as u64);
+            }
+        }
+        n
+    };
+    std::thread::scope(|sc| {
+        // (a lane that can't start leaves its photos to the others and to this thread)
+        let others: Vec<_> = (1..lanes)
+            .map_while(|k| {
+                let work = || if low { at_low_priority(lane) } else { lane() };
+                std::thread::Builder::new().name(format!("lc-smart-previews-{k}")).spawn_scoped(sc, work).ok()
+            })
+            .collect();
+        let mut n = lane();
+        for other in others {
+            match other.join() {
+                Ok(done) => n.add(done),
+                // (as it would end on this thread: the build then reads as one that stopped)
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        n
+    })
+}
+
+/// One photo of [`smart_jobs`]: its proxy built, kept or discarded, and counted in `n`.
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_job(
+    dir: &std::path::Path,
+    discard: Option<&std::sync::Mutex<DiscardRetention>>,
+    job: SmartJob,
+    state: Option<(&PreviewBuild, &TaskGuard)>,
+    upgrade: Option<(&crate::smart::PreviewPath, &crate::media::ProbeInfo)>,
+    n: &mut SmartCounts,
+) {
+    let SmartJob { id, path, source, ages, original, availability, refresh_only } = job;
+    let candidates = path.candidates();
+    let old = upgrade.map(|(old, _)| old.candidates()).unwrap_or_default();
+    let _files = SmartFiles::hold([candidates.as_slice(), &old].concat());
+    let _writing = SMART_WRITE.read().unwrap_or_else(PoisonError::into_inner);
+    // Only migrate a usable old preview. A discard may have run since the probe.
+    if let Some((old, _)) = upgrade
+        && old.load().is_err()
+    {
+        if old.load_candidates().iter().any(|path| crate::read_file::open_regular(path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)) {
+            n.fail(id, "Could not check the old Smart Preview. Reconnect its folder and try again.".into(), state);
+        }
+        return;
+    }
+    // A discard can finish between the opening scan and this writer taking the photo's files.
+    if refresh_only && !candidates.iter().any(|candidate| candidate.exists() && !path.belongs_to_other_interpretation(candidate)) {
+        return;
+    }
+    // Read either the new shard or a pre-upgrade flat file, without making new work
+    // depend on having the original online.
+    if let Some(retention) = discard {
+        let mut errors = Vec::new();
+        for candidate in &candidates {
+            if path.belongs_to_other_interpretation(candidate) {
+                continue;
+            }
+            let path = candidate;
+            let guard = retention.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
+                break;
+            }
+            if guard.counts.contains_key(path) {
+                continue;
+            }
+            // Keep the retention guard through the unlink, including on cancellation.
+            match std::fs::remove_file(path) {
+                Ok(()) => {
+                    n.removed += 1;
+                    drop(guard);
+                    availability.invalidate(std::slice::from_ref(path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!("{}: {e}", path.display())),
+            }
+        }
+        if !errors.is_empty() {
+            n.fail(id, errors.join("\n"), state);
+        }
+    } else {
+        let reusable = path.load_candidates().into_iter().find(|candidate| availability.validated(candidate, path.expected_raw()));
+        let valid = reusable.is_some();
+        let existing = reusable.unwrap_or_else(|| path.resolve());
+        let expected_raw = path.expected_raw();
+        if valid {
+            availability.confirm(&existing, expected_raw);
+        }
+        // A valid file kept for the other interpretation (Undo) is not damage here.
+        let damaged = existing.exists() && !path.belongs_to_other_interpretation(&existing);
+        let path = path.write_path();
+        // a complete, current proxy is kept; a missing or damaged one (cut short by a crash or a
+        // full drive) is (re)built, and so is one written by an older encoding, camera-look
+        // fit or raw decode (see `smart::ENCODE_VERSION`, `camera_preview::LOOK_VERSION` and
+        // `smart::SOURCE_VERSION`) when its original can be read
+        let newer = valid && crate::smart::from_newer_build(&existing);
+        let stale = valid && !newer && ages.stale(&existing);
+        if crate::smart::from_newer_build(path) {
+            n.newer_kept += 1;
+            if valid {
+                n.built += 1;
+            } else {
+                n.fail(id, format!("Kept the newer smart preview at {}. This build cannot read it.", path.display()), state);
+            }
+        } else if valid && !stale {
+            n.built += 1;
+            if newer {
+                n.newer_kept += 1;
             }
         } else {
-            let reusable = path.load_candidates().into_iter().find(|candidate| availability.validated(candidate, path.expected_raw()));
-            let valid = reusable.is_some();
-            let existing = reusable.unwrap_or_else(|| path.resolve());
-            let expected_raw = path.expected_raw();
-            if valid {
-                availability.confirm(&existing, expected_raw);
-            }
-            // A valid file kept for the other interpretation (Undo) is not damage here.
-            let damaged = existing.exists() && !path.belongs_to_other_interpretation(&existing);
-            let path = path.write_path();
-            // a complete, current proxy is kept; a missing or damaged one (cut short by a crash or a
-            // full drive) is (re)built, and so is one written by an older encoding, camera-look
-            // fit or raw decode (see `smart::ENCODE_VERSION`, `camera_preview::LOOK_VERSION` and
-            // `smart::SOURCE_VERSION`) when its original can be read
-            let newer = valid && crate::smart::from_newer_build(&existing);
-            let stale = valid && !newer && ages.stale(&existing);
-            if crate::smart::from_newer_build(path) {
-                n.newer_kept += 1;
-                if valid {
-                    n.built += 1;
-                } else {
-                    n.fail(id, format!("Kept the newer smart preview at {}. This build cannot read it.", path.display()), state);
-                }
-            } else if valid && !stale {
-                n.built += 1;
-                if newer {
-                    n.newer_kept += 1;
-                }
+            // Capture provenance before decoding. A reload during that decode makes its
+            // pixels ambiguous; a later reload must leave the captured identity on the bytes.
+            let generation = crate::lens_profiles::generation();
+            let lens_key = crate::lens_profiles::cache_key();
+            // Never relabel pixels from a proxy, even when the destination has no readable header.
+            let source = source.and_then(original_only);
+            // atomic: a failed write leaves no partial proxy that would pass for a built one;
+            // and synced (issue #134): built so the photo can be edited while its original
+            // is offline, when it is the only copy — the sync is small next to the decode
+            // (a clip whose file is here: its poster frame as the sync's previews have it, the frontend's decode of it when it has one)
+            let clip = original.as_deref().filter(|o| crate::files::is_video_file(std::path::Path::new(o)) && std::path::Path::new(o).is_file());
+            let unavailable;
+            let mut loaded = false;
+            let mut mismatch = false;
+            let made = if let Some(o) = clip {
+                let made = crate::smart::encode_pair_video(o, crate::cloud_sync::MINI_EDGE).map(|(smart, _)| smart);
+                unavailable = made.is_err();
+                made
             } else {
-                // Capture provenance before decoding. A reload during that decode makes its
-                // pixels ambiguous; a later reload must leave the captured identity on the bytes.
-                let generation = crate::lens_profiles::generation();
-                let lens_key = crate::lens_profiles::cache_key();
-                // Never relabel pixels from a proxy, even when the destination has no readable header.
-                let source = source.and_then(original_only);
-                // atomic: a failed write leaves no partial proxy that would pass for a built one;
-                // and synced (issue #134): built so the photo can be edited while its original
-                // is offline, when it is the only copy — the sync is small next to the decode
-                // (a clip whose file is here: its poster frame as the sync's previews have it, the frontend's decode of it when it has one)
-                let clip = original.as_deref().filter(|o| crate::files::is_video_file(std::path::Path::new(o)) && std::path::Path::new(o).is_file());
-                let unavailable;
-                let mut loaded = false;
-                let mut mismatch = false;
-                let made = if let Some(o) = clip {
-                    let made = crate::smart::encode_pair_video(o, crate::cloud_sync::MINI_EDGE).map(|(smart, _)| smart);
-                    unavailable = made.is_err();
-                    made
-                } else {
-                    let read = source.ok_or_else(|| "original unavailable; reconnect it and use Build Smart Previews".to_string()).and_then(|s| {
-                        let Some((_, info)) = upgrade else { return hosted_source(original.as_deref(), &s).map_or_else(|| s.load_source(), Ok) };
-                        let (crate::media::SourceRef::File { path, .. }, Some(hash)) = (&s, info.content_hash.as_deref()) else {
-                            return Err("cannot verify the probed original; recheck the photo".into());
-                        };
-                        crate::import::with_verified_source(path, hash, || s.load_source())
-                    });
-                    unavailable = read.is_err();
-                    read.and_then(|src| {
-                        if src.from_proxy || src.reduced {
-                            return Err("smart previews need the original source".to_string());
-                        }
-                        if crate::lens_profiles::generation() != generation {
-                            return Err("lens database changed while decoding the smart preview; retry the build".to_string());
-                        }
-                        loaded = true;
-                        // Undo can restore preview-only ORF catalog facts, but not the old
-                        // decoder. Never store new sensor pixels under that JPEG identity.
-                        if let Some(expected) = expected_raw
-                            && src.info.as_ref().is_none_or(|info| info.raw != expected)
-                        {
-                            mismatch = true;
-                            return Err("source interpretation changed; use Reload from Disk before building smart previews".into());
-                        }
-                        let info = src.info_or(Default::default());
-                        crate::smart::encode_with_lens_key(&src.image.to_f32(), Some(&info), lens_key)
-                    })
-                };
-                let r = made.and_then(|b| {
-                    let parent = path.parent().ok_or_else(|| format!("{}: no parent folder", path.display()))?;
-                    // Only create the leaf shard: do not recreate a missing external drive.
-                    if !parent.is_dir() {
-                        std::fs::create_dir(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-                    }
-                    crate::smart::invalidate_look_check_for_write(dir, lens_key)?;
-                    lightcraft_catalog::safe_file::write_atomic(path, &b).map_err(|e| format!("{}: {e}", path.display()))
+                let read = source.ok_or_else(|| "original unavailable; reconnect it and use Build Smart Previews".to_string()).and_then(|s| {
+                    let Some((_, info)) = upgrade else { return hosted_source(original.as_deref(), &s).map_or_else(|| s.load_source(), Ok) };
+                    let (crate::media::SourceRef::File { path, .. }, Some(hash)) = (&s, info.content_hash.as_deref()) else {
+                        return Err("cannot verify the probed original; recheck the photo".into());
+                    };
+                    crate::import::with_verified_source(path, hash, || s.load_source())
                 });
-                match r {
-                    Ok(()) => {
-                        availability.invalidate(std::slice::from_ref(&path.to_owned()));
-                        n.built += 1;
-                        if stale {
-                            n.refreshed += 1;
-                        } else if damaged {
-                            n.repaired += 1;
-                            if let Some((st, _)) = state {
-                                st.repaired.fetch_add(1, Ordering::Relaxed);
-                            }
+                unavailable = read.is_err();
+                read.and_then(|src| {
+                    if src.from_proxy || src.reduced {
+                        return Err("smart previews need the original source".to_string());
+                    }
+                    if crate::lens_profiles::generation() != generation {
+                        return Err("lens database changed while decoding the smart preview; retry the build".to_string());
+                    }
+                    loaded = true;
+                    // Undo can restore preview-only ORF catalog facts, but not the old
+                    // decoder. Never store new sensor pixels under that JPEG identity.
+                    if let Some(expected) = expected_raw
+                        && src.info.as_ref().is_none_or(|info| info.raw != expected)
+                    {
+                        mismatch = true;
+                        return Err("source interpretation changed; use Reload from Disk before building smart previews".into());
+                    }
+                    let info = src.info_or(Default::default());
+                    crate::smart::encode_with_lens_key(&src.image.to_f32(), Some(&info), lens_key)
+                })
+            };
+            let r = made.and_then(|b| {
+                let parent = path.parent().ok_or_else(|| format!("{}: no parent folder", path.display()))?;
+                // Only create the leaf shard: do not recreate a missing external drive.
+                // (another lane may have made it meanwhile)
+                if !parent.is_dir()
+                    && let Err(e) = std::fs::create_dir(parent)
+                    && !parent.is_dir()
+                {
+                    return Err(format!("{}: {e}", parent.display()));
+                }
+                crate::smart::invalidate_look_check_for_write(dir, lens_key)?;
+                lightcraft_catalog::safe_file::write_atomic(path, &b).map_err(|e| format!("{}: {e}", path.display()))
+            });
+            match r {
+                Ok(()) => {
+                    availability.invalidate(std::slice::from_ref(&path.to_owned()));
+                    n.built += 1;
+                    if stale {
+                        n.refreshed += 1;
+                    } else if damaged {
+                        n.repaired += 1;
+                        if let Some((st, _)) = state {
+                            st.repaired.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    Err(e) if upgrade.is_none() && stale && (!loaded || (refresh_only && !mismatch)) => {
-                        // Keep usable pixels on refresh failure. Explicit builds still report write errors.
-                        log::info!("smart preview {} keeps its older look: {e}", existing.display());
-                        n.built += 1;
-                        n.stale_kept += 1;
-                    }
-                    // As with an old look, retry an unreadable original on explicit Build.
-                    // A broken proxy is neither usable nor a reason to rescan the entire library.
-                    Err(e) if refresh_only && unavailable => {
-                        log::warn!("smart preview {} needs Build Smart Previews when the original is available: {e}", existing.display());
-                    }
-                    Err(e) => n.fail(id, e, state),
                 }
+                Err(e) if upgrade.is_none() && stale && (!loaded || (refresh_only && !mismatch)) => {
+                    // Keep usable pixels on refresh failure. Explicit builds still report write errors.
+                    log::info!("smart preview {} keeps its older look: {e}", existing.display());
+                    n.built += 1;
+                    n.stale_kept += 1;
+                }
+                // As with an old look, retry an unreadable original on explicit Build.
+                // A broken proxy is neither usable nor a reason to rescan the entire library.
+                Err(e) if refresh_only && unavailable => {
+                    log::warn!("smart preview {} needs Build Smart Previews when the original is available: {e}", existing.display());
+                }
+                Err(e) => n.fail(id, e, state),
             }
-        }
-        if let Some((st, task)) = state {
-            let done = st.done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-            task.progress(done as u64, st.total as u64);
         }
     }
-    n
 }
 
 /// Smart previews: build (from the original, at preview size) or discard the proxies that keep
@@ -1672,10 +1785,16 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
             availability: s.media.smart_availability.clone(),
         });
     }
+    if !discard && p.get("ids").is_none() && p.get("id").is_none() && s.work_stopped(crate::work::SMART_PREVIEWS) {
+        // (chosen from the menu, not one photo's kept by itself: smart previews are wanted again, and a refresh that was
+        // stopped does the others from the next opening on)
+        s.work_asked_for(crate::work::SMART_PREVIEWS);
+    }
     let custom = s.smart_previews_dir.is_some();
     let retention = discard.then(|| Arc::new(std::sync::Mutex::new(DiscardRetention::new(&dir, selected, &jobs, &s.catalog))));
     if background {
-        let state = Arc::new(PreviewBuild { total: jobs.len(), what, discard_retention: retention.clone(), ..Default::default() });
+        let lanes = if discard { 1 } else { smart_lanes() };
+        let state = Arc::new(PreviewBuild { total: jobs.len(), what, lanes, discard_retention: retention.clone(), ..Default::default() });
         // (this build always has its row)
         let run = Running { task: Some(task_for(&s.activity, &state)), state: state.clone() };
         if let (Some(task), Some(again)) = (&run.task, again) {
@@ -1741,7 +1860,7 @@ fn pending_discard_retains_the_proxy_an_unselected_photo_regains_on_undo() {
         },
     )
     .unwrap();
-    let gate = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let gate = SMART_WRITE.write().unwrap_or_else(PoisonError::into_inner);
     smart(&mut s, &json!({"id": 1, "background": true, "discard": true})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     drop(gate);
@@ -1758,13 +1877,23 @@ fn pending_discard_retains_the_proxy_an_unselected_photo_regains_on_undo() {
 /// and photos developed from sensor data can need a raw-source refresh. A worker checks the
 /// versions and reads available originals. Offline originals keep their existing proxies.
 /// The folder is never created and no missing proxy is built. A fit or encoding bump rebuilds every raw's proxy (half an
-/// hour of CPU for 330 raws on a Mac, card #847): the work shows a row in the activity stack with its progress and a ✕, runs
-/// at the lowest priority and gives way to the photo on screen. Stopped, the folder is not marked: the next opening goes on
-/// with the proxies still stale. Returns the thread, if started.
+/// hour of CPU for 330 raws on a Mac, card #847): the work shows a row in the activity stack with its progress, takes a few
+/// photos at once ([`smart_lanes`]) at the lowest priority and gives way to the photo on screen. The person can pause and stop
+/// it ([`crate::work::SMART_PREVIEWS`]). Ended early, the folder is not marked: resumed, or at the next opening, it goes on with
+/// the proxies still stale. Returns the thread, if started.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::thread::JoinHandle<()>> {
     let dir = s.media.smart_dir.clone()?;
-    if !dir.is_dir() || (crate::smart::look_checked(&dir) && crate::smart::source_checked(&dir)) {
+    if !dir.is_dir() {
+        return None;
+    }
+    if crate::smart::look_checked(&dir) && crate::smart::source_checked(&dir) {
+        // (held, but nothing is left to go on with)
+        s.work_asked_for(crate::work::SMART_PREVIEWS);
+        s.activity.work_done(crate::work::SMART_PREVIEWS);
+        return None;
+    }
+    if s.work_held(crate::work::SMART_PREVIEWS) {
         return None;
     }
     let max_edge = crate::media::SourceLevel::Preview.max_edge();
@@ -1783,16 +1912,11 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
         .collect();
     let activity = s.activity.clone();
     let hold = s.vision.device_hold.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    s.smart_refresh = Some(cancel.clone());
     std::thread::Builder::new()
         .name("lc-smart-look".into())
-        .spawn(move || match low_priority_pool() {
-            // (the decodes' and encodes' rayon work stays on the pool's lowered threads, not the global pool's)
-            Some(pool) => pool.install(|| refresh_stale(&dir, jobs, &activity, hold)),
-            None => {
-                lower_priority();
-                refresh_stale(&dir, jobs, &activity, hold);
-            }
-        })
+        .spawn(move || at_low_priority(|| refresh_stale(&dir, jobs, smart_lanes(), &activity, hold, cancel)))
         .map_err(|e| log::warn!("smart previews: could not start the look refresh: {e}"))
         .ok()
 }
@@ -1805,35 +1929,53 @@ fn lower_priority() {
     }
 }
 
-/// Threads of their own for the look refresh, at the lowest priority.
+/// Run a lane of the look refresh at the lowest priority, on a thread of a pool of its own: its decodes' and encodes' rayon
+/// work stays on that thread, not the global pool's. (A pool each: in one they shared, a lane waiting for a decode that
+/// holds its share of the memory gate could take up another lane's photo, which waits at that gate, on the same thread.)
 #[cfg(not(target_arch = "wasm32"))]
-fn low_priority_pool() -> Option<rayon::ThreadPool> {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(crate::prep::background_lanes())
-        .thread_name(|i| format!("lc-smart-look-{i}"))
-        .start_handler(|_| lower_priority())
-        .build()
-        .map_err(|e| log::info!("smart previews: the look refresh has no threads of its own ({e})"))
-        .ok()
+fn at_low_priority<R: Send>(lane: impl FnOnce() -> R + Send) -> R {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).thread_name(|_| "lc-smart-look".into()).start_handler(|_| lower_priority()).build();
+    match pool {
+        Ok(pool) => pool.install(lane),
+        Err(e) => {
+            log::info!("smart previews: a lane of the look refresh has no pool of its own ({e})");
+            lower_priority();
+            lane()
+        }
+    }
 }
 
-/// The body of [`refresh_stale_smart_previews`]: rebuild the stale proxies among `jobs`.
+/// The body of [`refresh_stale_smart_previews`]: rebuild the stale proxies among `jobs`, `lanes` at once.
 #[cfg(not(target_arch = "wasm32"))]
-fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>, activity: &crate::activity::Activity, hold: Arc<AtomicU8>) {
+fn refresh_stale(
+    dir: &std::path::Path,
+    jobs: Vec<SmartJob>,
+    lanes: usize,
+    activity: &crate::activity::Activity,
+    hold: Arc<AtomicU8>,
+    cancel: Arc<AtomicBool>,
+) {
     // Wait for any writer that decoded with the previous database before inspecting the files.
     let (generation, lens_key) = {
-        let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _alone = SMART_WRITE.write().unwrap_or_else(PoisonError::into_inner);
         (crate::lens_profiles::generation(), crate::lens_profiles::cache_key())
     };
     let stale: Vec<SmartJob> =
         jobs.into_iter().filter(|job| job.path.needs_refresh(|path| !crate::smart::from_newer_build(path) && job.ages.stale(path))).collect();
-    if !stale.is_empty() {
-        // (a background build: the activity stack's row and ✕, outside the lane of the builds a user asks for, and it gives way
-        // to the photo on screen)
-        let task = activity.smart_refresh();
+    if cancel.load(Ordering::Relaxed) {
+        // (held before it had a row)
+        return;
+    }
+    if stale.is_empty() {
+        // (what a pause left was built meanwhile)
+        activity.work_done(crate::work::SMART_PREVIEWS);
+    } else {
+        // (a background build: the activity stack's row, outside the lane of the builds a user asks for, and it gives way to
+        // the photo on screen)
+        let task = activity.smart_refresh(cancel.clone());
         task.progress(0, stale.len() as u64);
-        let cancel = task.cancel_flag().unwrap_or_default();
-        let state = PreviewBuild { total: stale.len(), what: "smart previews", background: true, hold: Some(hold), cancel, ..Default::default() };
+        let state =
+            PreviewBuild { total: stale.len(), what: "smart previews", lanes, background: true, hold: Some(hold), cancel, ..Default::default() };
         // `custom`: the folder is there already, and must not be recreated if it went away since
         match smart_run(dir, true, None, stale, Some((&state, &task))) {
             // not marked: the next opening goes on with those still stale
@@ -1857,7 +1999,7 @@ fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>, activity: &crate::a
             }
         }
     }
-    let _one = SMART_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _alone = SMART_WRITE.write().unwrap_or_else(PoisonError::into_inner);
     if crate::lens_profiles::generation() != generation {
         return;
     }
@@ -2339,12 +2481,14 @@ mod tests {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod smart_provenance_tests {
-    use super::{Ages, SmartJob, smart_run};
+    use super::{Ages, PreviewBuild, SmartJob, smart_run};
     use crate::media::{SourceLevel, SourceRef};
     use crate::smart::PreviewPath;
     use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
 
     fn temp(tag: &str) -> std::io::Result<std::path::PathBuf> {
         let dir = std::env::temp_dir().join(format!("lc-smart-provenance-{tag}-{}", std::process::id()));
@@ -2371,7 +2515,121 @@ mod smart_provenance_tests {
     }
 
     fn refresh(dir: &Path, jobs: Vec<SmartJob>) {
-        super::refresh_stale(dir, jobs, &Default::default(), Default::default());
+        super::refresh_stale(dir, jobs, super::smart_lanes(), &Default::default(), Default::default(), Default::default());
+    }
+
+    /// `count` photos whose proxies go in one new folder, their original read by `read` (its name).
+    fn lane_jobs(dir: &Path, count: u64, read: impl Fn(&str) + Send + Sync + 'static) -> Vec<SmartJob> {
+        let mut session = crate::Session::new();
+        session.media.file_loader = Some(Arc::new(move |path, _, _| {
+            read(path);
+            Ok((lightcraft_raster::Rgb32f::filled(32, 24, [0.3; 3]), Default::default()))
+        }));
+        // (contents whose files share a shard, which the first lane to write makes)
+        let of = |id: u64, n: u64| {
+            let mut photo = rendered_photo(dir, id, &format!("photo-{id}.jpg"));
+            photo.content_hash = Some(format!("{n:032x}"));
+            photo
+        };
+        let shard = |photo: &Photo| PreviewPath::new(dir, photo).write_path().parent().map(Path::to_owned);
+        let first = shard(&of(1, 0));
+        (0..)
+            .filter(|n| shard(&of(1, *n)) == first)
+            .zip(1..=count)
+            .map(|(n, id)| {
+                let photo = of(id, n);
+                let source = session.media.origin_ref_of(&photo, SourceLevel::Preview.max_edge());
+                job(dir, &photo, source, Ages::of(&photo))
+            })
+            .collect()
+    }
+
+    /// The build of `jobs`, `lanes` at once; `background`: as the opening refresh runs.
+    fn build_in_lanes(
+        dir: &Path,
+        jobs: Vec<SmartJob>,
+        lanes: usize,
+        background: bool,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(super::SmartCounts, u64), String> {
+        let activity = crate::activity::Activity::default();
+        let state = PreviewBuild { total: jobs.len(), what: "smart previews", lanes, background, cancel, ..Default::default() };
+        let task = super::task_for(&activity, &state);
+        let counts = smart_run(dir, false, None, jobs, Some((&state, &task))).map_err(|e| e.to_string())?;
+        let row = activity.list().into_iter().next().ok_or("no row")?;
+        assert_eq!(row.done, state.done.load(Ordering::Relaxed) as u64, "the row and the build count the same");
+        Ok((counts, row.done))
+    }
+
+    /// Building one photo after another, a library's refresh of 4,800 smart previews said 100 hours: a few are built at once.
+    #[test]
+    fn a_few_smart_previews_are_built_at_once() {
+        for background in [false, true] {
+            let dir = temp(if background { "lanes-refresh" } else { "lanes-build" }).unwrap();
+            // (inside the reads now, and the most there ever were: each read waits a moment for two others. More photos than
+            // that takes, as another test's refresh waiting for the writers to finish keeps a lane out of a round)
+            let reads = Arc::new((Mutex::new((0usize, 0usize)), Condvar::new()));
+            let meet = reads.clone();
+            let jobs = lane_jobs(&dir, 12, move |_| {
+                assert!(crate::memory::is_background(), "the lanes' decodes share the memory background decodes may take");
+                let (at, came) = &*meet;
+                let mut n = at.lock().unwrap();
+                n.0 += 1;
+                n.1 = n.1.max(n.0);
+                came.notify_all();
+                let (mut n, _) = came.wait_timeout_while(n, Duration::from_secs(1), |n| n.1 < 3).unwrap();
+                n.0 -= 1;
+            });
+            let files: Vec<_> = jobs.iter().map(|j| j.path.write_path().to_owned()).collect();
+            let (counts, done) = build_in_lanes(&dir, jobs, 3, background, Arc::default()).unwrap();
+            assert_eq!((counts.built, counts.failed.len(), done), (12, 0, 12), "{:?}", counts.failed);
+            assert_eq!(reads.0.lock().unwrap().1, 3, "three at once, and no more");
+            assert!(files.iter().all(|f| crate::smart::is_valid(f)));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Photos with the same content share one file: a lane that comes to it while another writes it waits, and finds it built.
+    #[test]
+    fn lanes_never_build_one_file_twice() {
+        let dir = temp("lanes-shared").unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let mut jobs = lane_jobs(&dir, 6, move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        let shared = jobs[0].path.clone();
+        jobs.iter_mut().for_each(|j| j.path = shared.clone());
+        let (counts, done) = build_in_lanes(&dir, jobs, 3, false, Arc::default()).unwrap();
+        assert_eq!((counts.built, counts.failed.len(), done), (6, 0, 6), "{:?}", counts.failed);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The row's ✕ stops every lane after the photo it is on.
+    #[test]
+    fn a_stopped_build_stops_every_lane() {
+        let dir = temp("lanes-stopped").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let jobs = lane_jobs(&dir, 6, move |_| stop.store(true, Ordering::Relaxed));
+        let (counts, done) = build_in_lanes(&dir, jobs, 2, false, cancel).unwrap();
+        assert!((1..=2).contains(&counts.built) && done == counts.built as u64, "{} built, {done} counted", counts.built);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A photo that brings its lane down fails by itself: the others are built, and its file isn't left held.
+    #[test]
+    fn a_photo_that_panics_fails_alone() {
+        let dir = temp("lanes-panic").unwrap();
+        let again = |bad: &'static str| lane_jobs(&dir, 6, move |path| assert!(!path.ends_with(bad), "a decoder's bug"));
+        let (counts, done) = build_in_lanes(&dir, again("photo-3.jpg"), 2, false, Arc::default()).unwrap();
+        assert_eq!((counts.built, counts.failed.len(), done), (5, 1, 6), "{:?}", counts.failed);
+        assert_eq!(counts.failed[0].0, PhotoId(3));
+        let (counts, _) = build_in_lanes(&dir, again("none"), 2, false, Arc::default()).unwrap();
+        assert_eq!((counts.built, counts.failed.len()), (6, 0), "{:?}", counts.failed);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2720,7 +2978,9 @@ mod smart_provenance_tests {
         let first_source = session.media.origin_ref_of(&first_photo, SourceLevel::Preview.max_edge());
         session.media.file_loader = Some(Arc::new(move |_, _, _| Ok((image.clone(), Default::default()))));
         let second_source = session.media.origin_ref_of(&second_photo, SourceLevel::Preview.max_edge());
-        refresh(&dir, vec![job(&dir, &first_photo, first_source, ages), job(&dir, &second_photo, second_source.clone(), ages)]);
+        // (one lane: the second photo begins once the first one's decode has changed the database)
+        let both = vec![job(&dir, &first_photo, first_source, ages), job(&dir, &second_photo, second_source.clone(), ages)];
+        super::refresh_stale(&dir, both, 1, &Default::default(), Default::default(), Default::default());
         assert_eq!(std::fs::read(&first).unwrap(), older, "a reload during decode preserves the first proxy");
         assert_ne!(crate::lens_profiles::cache_key(), key_a);
         assert!(!crate::smart::is_stale_for(&second, true), "the next original was decoded with the new database");

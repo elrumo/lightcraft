@@ -217,9 +217,9 @@ pub struct TaskInfo {
     /// failed rather than done; Stop is not a failure). At most [`MAX_FAILED`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<u64>,
-    /// The device's own work behind the row ([`crate::work`]: `people`, `index`, `helper:faces`…), when it can be paused
-    /// (`activity.pause`), stopped until it is started again (`activity.stop`) and resumed (`activity.resume`). A plain
-    /// [`Activity::cancel`] only ends the run.
+    /// The device's own work behind the row, or Rebuild Previews ([`crate::work`]: `people`, `index`, `helper:faces`…), when it
+    /// can be paused (`activity.pause`), stopped until it is started again (`activity.stop`) and resumed (`activity.resume`). A
+    /// plain [`Activity::cancel`] only ends the run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<&'static str>,
 }
@@ -368,7 +368,7 @@ impl Entry {
     /// The key of the work whose goal is kept: each run of it takes only the photos still missing. (The background
     /// previews are planned whole each time, and what is done for a server is the server's to count.)
     fn goal_key(&self) -> Option<&'static str> {
-        self.work.get().copied().filter(|w| [crate::work::PEOPLE, crate::work::INDEX, crate::work::FOCUS].contains(w))
+        self.work.get().copied().filter(|w| [crate::work::PEOPLE, crate::work::INDEX, crate::work::FOCUS, crate::work::SMART_PREVIEWS].contains(w))
     }
 
     fn set_queued(&self, yes: bool) {
@@ -438,10 +438,13 @@ impl Activity {
         self.register(kind, label, cancel, Lane::of(kind))
     }
 
-    /// The opening scan shares the file writer but does not occupy a user build slot.
+    /// The opening scan shares the file writer but does not occupy a user build slot. It is the device's own work, paused
+    /// and stopped as such.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn smart_refresh(&self) -> TaskGuard {
-        self.register("smartPreviews", "Building smart previews", Cancel::Yes, None)
+    pub(crate) fn smart_refresh(&self, cancel: Arc<AtomicBool>) -> TaskGuard {
+        let task = self.register("smartPreviews", "Building smart previews", Cancel::Flag(cancel), None);
+        task.set_work(crate::work::SMART_PREVIEWS);
+        task
     }
 
     fn register(&self, kind: &'static str, label: &str, cancel: Cancel, lane: Option<Lane>) -> TaskGuard {
@@ -682,6 +685,14 @@ impl Activity {
     /// The goals of the work the last launch left unfinished.
     pub(crate) fn set_goals(&self, goals: BTreeMap<String, u64>) {
         *lock(&self.inner.goals) = goals;
+    }
+
+    /// The device's own work `key` has `total` photos in all, of which its next run takes those still missing. (Said when it
+    /// is resumed: the row it was held in may still be ending, and tells its goal only then.)
+    pub(crate) fn work_goal(&self, key: &str, total: u64) {
+        if total > 0 {
+            lock(&self.inner.goals).insert(key.into(), total);
+        }
     }
 
     /// The device's own work `key` has nothing left to do: its next run counts from nothing. (Its row is gone.)
