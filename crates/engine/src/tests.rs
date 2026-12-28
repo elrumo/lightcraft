@@ -15,6 +15,7 @@ mod batch_sidebar;
 mod bursts;
 mod color;
 mod constrain_crop;
+mod copy_browsed;
 mod crop_angle;
 mod crop_aspect;
 mod crop_aspects;

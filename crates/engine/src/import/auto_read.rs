@@ -289,7 +289,11 @@ impl AutoReader {
         use std::sync::atomic::Ordering::Relaxed;
         let mut asked: Vec<(usize, SourceRef, Option<SourceRef>)> = Vec::new();
         for (i, it) in items.iter().enumerate() {
+            // (a browsed photo coming in with its record keeps its settings: nothing is worked out for it)
             let PreparedItem::Ready(r) = it else { continue };
+            if r.browsed.is_some() {
+                continue;
+            }
             // (a file that may convert a negative is read by `ScanReader`, which knows the measurement)
             if let Some((from, false)) = self.ask(r) {
                 asked.push((i, from, self.ask_look(r)));
@@ -439,6 +443,7 @@ mod tests {
             generated_dng: false,
             raw_left: None,
             made: Default::default(),
+            browsed: None,
             written: Vec::new(),
             auto_read: None,
             scan: None,

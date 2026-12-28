@@ -851,6 +851,7 @@ mod prepared_tests {
             auto_read: None,
             scan: None,
             made: Default::default(),
+            browsed: None,
         };
         let mut prepared = Prepared {
             scanned: 2,

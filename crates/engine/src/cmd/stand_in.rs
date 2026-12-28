@@ -72,6 +72,15 @@ fn derived_dir(library: &Path, id_part: &str) -> std::path::PathBuf {
     library.join("Derived").join(id_part)
 }
 
+/// Whether the file `info` was read from holds the raw that the stand-in `photo` is shown from was developed from: its DNG is in
+/// a folder named after that raw's content ([`attach`]). `false` for a photo that is its own file. (The catalog has the DNG's size
+/// and content for such a photo, so they say nothing about the original.)
+pub(crate) fn develops(photo: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    let (Some(_), Source::File { path }, Some(hash)) = (&photo.stand_in_for, &photo.source, &info.content_hash) else { return false };
+    let folder = Path::new(path).parent().and_then(Path::file_name);
+    folder.is_some_and(|f| f.to_str() == Some(hash.get(..16).unwrap_or(hash)))
+}
+
 /// Where each stand-in's original was kept before the catalog had a field for it (format 24, [`Photo::stand_in_for`]): the
 /// DNG's path below the library's `Derived` folder (`<hash>/<name>.dng`) → the original's path. Nothing writes it any more; a
 /// library that has it is moved into the catalog when it opens ([`note_stand_ins`]).
@@ -330,7 +339,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests {
-    use lightcraft_catalog::PhotoId;
+    use lightcraft_catalog::{PhotoId, Source};
     use lightcraft_codecs::{EncodeImage, EncodeMeta, Samples, TiffCompression, encode_tiff};
     use serde_json::json;
 
@@ -548,6 +557,95 @@ mod tests {
         assert_eq!((r["photos"].as_u64(), r["new"].as_u64()), (Some(2), Some(0)), "{r}");
         assert_eq!(named(&mut s), ["DSC_0001.dng", "DSC_0002.cr3"]);
         assert_eq!(s.catalog.photos().count(), 2);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder `card` with one raw this build can't decode, browsed, marked and developed by the host, which keeps the DNG of it
+    /// in the library's Derived folder: (session, scratch folder, the raw's path, the photo, the DNG's path).
+    fn browsed_stand_in(tag: &str) -> (crate::Session, std::path::PathBuf, std::path::PathBuf, PhotoId, Source) {
+        let (mut s, dir, files) = library(tag);
+        let raw = files.join("card").join("DSC_0001.cr3");
+        std::fs::create_dir_all(raw.parent().unwrap()).unwrap();
+        std::fs::write(&raw, cr3_with_preview(96, 64)).unwrap();
+        let tiff = dir.join("linear.tif");
+        std::fs::write(&tiff, linear_tiff(64, 48, 1.0)).unwrap();
+        s.execute("library.browse", &json!({"path": raw.parent().unwrap().to_string_lossy()})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        s.execute("photo.attachDecoded", &json!({"id": id.0, "path": tiff.to_string_lossy()})).unwrap();
+        s.execute("photo.flag", &json!({"ids": [id.0], "flag": "pick"})).unwrap();
+        let dng = s.catalog.photo(id).unwrap().source.clone();
+        (s, dir, raw, id, dng)
+    }
+
+    /// Copied or moved into the library with its record (`copyBrowsed`), such a photo keeps the DNG it is shown and edited
+    /// from: the file the person keeps is the one that is copied, and the photo goes by that one from then on, named after it.
+    #[test]
+    fn a_browsed_stand_in_is_copied_by_its_original() {
+        for mode in ["copy", "move"] {
+            let (mut s, dir, raw, id, dng) = browsed_stand_in(&format!("stand-in-browsed-{mode}"));
+            let bytes = std::fs::read(&raw).unwrap();
+            let before = s.catalog.photo(id).unwrap().clone();
+            let r = s
+                .execute(
+                    "library.import",
+                    &json!({"paths": [raw.to_string_lossy()], "mode": mode, "copyBrowsed": true, "destination": dir.join("Photos").to_string_lossy(),
+                        "organize": "flat", "rename": "Trip-{name}"}),
+                )
+                .unwrap();
+            assert_eq!(r["imported"], json!([id.0]), "{mode}: {r}");
+            let copy = dir.join("Photos").join("Trip-DSC_0001.cr3");
+            assert_eq!(std::fs::read(&copy).unwrap(), bytes, "{mode}: the raw itself is what is copied");
+            assert_eq!(raw.exists(), mode == "copy");
+            let p = s.catalog.photo(id).unwrap().clone();
+            assert!(!p.local);
+            assert_eq!(p.kept_path(), Some(&*copy.to_string_lossy()), "{mode}: it goes by the library's file");
+            assert_eq!(p.source, dng, "{mode}: and is still shown from its DNG");
+            assert_eq!((&p.content_hash, &p.format, &p.preview_only, p.width), (&before.content_hash, &before.format, &None, before.width), "{mode}");
+            assert_eq!((p.flag, p.file_name.as_str()), (lightcraft_catalog::Flag::Pick, "Trip-DSC_0001.dng"), "{mode}");
+
+            s.execute("edit.undo", &json!({})).unwrap();
+            let p = s.catalog.photo(id).unwrap();
+            assert!(p.local, "{mode}");
+            assert_eq!(p.source, dng, "{mode}");
+            let at = if mode == "copy" { &raw } else { &copy };
+            assert_eq!(p.kept_path(), Some(&*at.to_string_lossy()), "{mode}: undone, it goes by the file that is still there");
+            drop(s);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Another raw under the same name since (a card formatted and used again): the DNG is not of that one, so the photo is what
+    /// its file shows, until the host develops it.
+    #[test]
+    fn a_browsed_stand_in_of_another_raw_is_left_behind() {
+        let (mut s, dir, raw, id, _) = browsed_stand_in("stand-in-browsed-other");
+        std::fs::write(&raw, cr3_with_preview(80, 60)).unwrap();
+        s.execute(
+            "library.import",
+            &json!({"paths": [raw.to_string_lossy()], "mode": "copy", "copyBrowsed": true, "destination": dir.join("Photos").to_string_lossy(), "organize": "flat"}),
+        )
+        .unwrap();
+        let copy = dir.join("Photos").join("DSC_0001.cr3").to_string_lossy().to_string();
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!((&p.source, &p.stand_in_for), (&Source::File { path: copy }, &None));
+        assert_eq!((p.format.as_str(), p.file_name.as_str(), p.preview_only.is_some()), ("CR3", "DSC_0001.cr3", true));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Added where it is, such a photo keeps what it is shown from too: the raw is not what the catalog has the size and the
+    /// content of, and that doesn't make it a changed file.
+    #[test]
+    fn a_browsed_stand_in_added_in_place_keeps_its_dng() {
+        let (mut s, dir, raw, id, dng) = browsed_stand_in("stand-in-browsed-add");
+        let before = s.catalog.photo(id).unwrap().clone();
+        let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()], "mode": "add"})).unwrap();
+        assert_eq!(r["imported"], json!([id.0]), "{r}");
+        let p = s.catalog.photo(id).unwrap();
+        assert!(!p.local);
+        assert_eq!((&p.source, p.kept_path()), (&dng, before.kept_path()));
+        assert_eq!((&p.content_hash, &p.format, &p.preview_only, p.width), (&before.content_hash, &before.format, &None, before.width));
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

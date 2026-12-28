@@ -2464,7 +2464,8 @@ impl Session {
         }
     }
 
-    fn auto_write_sidecar_ids(&mut self, mut ids: Vec<PhotoId>) {
+    /// Write the sidecars of `ids`, those whose changes write one ([`Session::writes_sidecar`]).
+    pub(crate) fn auto_write_sidecar_ids(&mut self, mut ids: Vec<PhotoId>) {
         // with auto-write off, only Local folder photos (edited in place, beside their files); never a photo opened from
         // the photo library and only looked at (its file is the engine's own copy)
         ids.retain(|id| self.writes_sidecar(*id));

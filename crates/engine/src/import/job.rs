@@ -48,6 +48,9 @@ pub struct ImportJob {
     pub(super) by_path: HashMap<String, (PhotoId, bool, Option<String>)>,
     /// path → the recorded size and format of a browsed (Local) file
     local_files: HashMap<String, (u64, String)>,
+    /// path → the browsed photo of a file this import copies or moves with its record ([`ImportOptions::copy_browsed`];
+    /// empty without it)
+    browsed: HashMap<String, std::sync::Arc<Photo>>,
     /// content hash → the photo that has it (`None`: a file earlier in this import)
     pub(super) by_hash: HashMap<String, Option<PhotoId>>,
     /// Photos open from the photo library and only looked at (local): picked for real, a copy of one joins the library
@@ -544,6 +547,9 @@ pub(super) struct ReadyFile {
     /// ([`super::negative_read`]).
     pub(super) scan: Option<super::negative_read::ScanRead>,
     pub(super) made: Made,
+    /// The browsed photo whose file this is: its record moves to `stored` instead of a new one being made
+    /// ([`ImportOptions::copy_browsed`]).
+    pub(super) browsed: Option<PhotoId>,
 }
 
 /// What became of a file an import was to convert ([`super::convert`]).
@@ -698,6 +704,24 @@ pub fn backup_folder_error(mode: ImportMode, transfer: bool, root: Option<&Path>
     let (b, r) = (crate::import_move::compare_key(backup), crate::import_move::compare_key(root));
     (b.starts_with(&r) || r.starts_with(&b))
         .then(|| format!("the backup folder {} must be outside the destination {} and not contain it", backup.display(), root.display()))
+}
+
+/// What a Move says of a file it doesn't move because it is where it would go already.
+const ALREADY_INSIDE: &str = "already inside the destination or the library: added where it is";
+
+/// Why `opts` can't take browsed photos into the library with their files ([`ImportOptions::copy_browsed`]), if it asks to.
+pub fn copy_browsed_refusal(opts: &ImportOptions) -> Option<&'static str> {
+    if !opts.copy_browsed {
+        None
+    } else if opts.local || opts.mode == ImportMode::Add {
+        Some("copyBrowsed needs mode copy or move: adding in place leaves a browsed photo's file where it is")
+    } else if opts.convert_dng || !opts.convert.is_off() {
+        Some(
+            "copyBrowsed can't be combined with a conversion (dng or convert): a browsed photo keeps its record and its edits, made on the file as it is",
+        )
+    } else {
+        None
+    }
 }
 
 /// Why `opts.backup` can't be this import's backup folder in `s`, if it can't ([`backup_folder_error`]
@@ -893,7 +917,7 @@ fn import_sidecar(
     found_sidecar: Option<&Path>,
     frame: lightcraft_meta::RegionFrame,
     skip_sidecar: bool,
-) -> (Option<crate::sidecar::SidecarData>, bool) {
+) -> Option<crate::sidecar::SidecarData> {
     let raw = info.kind == MediaKind::Raw;
     let target = crate::crs::Target::for_file(info.kind, info.camera_format(), info.preview_only.is_some(), &info.meta.camera);
     info.reframe_regions(frame);
@@ -929,8 +953,7 @@ fn import_sidecar(
     if info.captured.is_none() {
         info.captured = sidecar.as_ref().and_then(|sc| sc.captured.clone());
     }
-    let has_capture = info.captured.is_some();
-    (sidecar, has_capture)
+    sidecar
 }
 
 impl ImportJob {
@@ -946,6 +969,9 @@ impl ImportJob {
         let mode = if transfer && s.library.as_ref().is_some_and(|l| !l.on_disk) { ImportMode::Add } else { mode };
         if mode == ImportMode::Move && opts.local {
             return Err(crate::EngineError::Other("browsing a folder never moves its files".into()));
+        }
+        if let Some(e) = copy_browsed_refusal(&opts) {
+            return Err(crate::cmd::bad("library.import", e));
         }
         let lib_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
         // where copies go: the chosen folder, else the iCloud Drive folder (Keep Photos in iCloud Drive, `icloud::photos`),
@@ -979,6 +1005,7 @@ impl ImportJob {
             stem_rivals: None,
             by_path: HashMap::new(),
             local_files: HashMap::new(),
+            browsed: HashMap::new(),
             by_hash: HashMap::new(),
             photo_library: s.photo_library.photos(),
             restore_sources: HashMap::new(),
@@ -1061,6 +1088,8 @@ impl ImportJob {
     /// of the shared stem sidecars they read ([`crate::sidecar::ImportStems`]).
     fn look_up_library(&mut self) -> Option<lightcraft_catalog::Catalog> {
         let (library, fresh) = self.library.take()?;
+        // (Add in effect where the library keeps its files in its own storage: a browsed photo joins where it is, as ever)
+        let copy_browsed = self.opts.copy_browsed && self.mode != ImportMode::Add;
         // (trashed photos too: a file imported again over one gets its hash, and replaces it as before)
         self.known = super::known_hashes(&library, self.known.prefer_old(), |_| true);
         let mut trashed = std::collections::HashSet::new();
@@ -1078,6 +1107,11 @@ impl ImportJob {
                 self.by_path.insert(path.to_string(), (p.id, p.local, p.content_hash.clone()));
                 if p.local {
                     self.local_files.insert(path.to_string(), (p.file_size, p.format.clone()));
+                }
+                // (its virtual copies go with it. One open from the photo library has no file of the person's to copy, and one
+                // in Recently Deleted is restored, replaced or passed over as ever)
+                if copy_browsed && p.local && !p.deleted && p.copy_of.is_none() && !self.photo_library.contains(&p.id) {
+                    self.browsed.insert(path.to_string(), p.clone());
                 }
             }
             // (a copy that was only browsed in Local isn't in the library; one open from the photo library is brought in)
@@ -1123,7 +1157,8 @@ impl ImportJob {
     ) -> (Vec<String>, HashMap<String, PhotoId>) {
         use std::sync::atomic::Ordering::Relaxed;
         let local = self.opts.local;
-        let is_browsed = |f: &String| !local && matches!(self.by_path.get(f.as_str()), Some((_, true, _)));
+        // (one copied or moved with its record is read whole below, as a new file is)
+        let is_browsed = |f: &String| !local && !self.browsed.contains_key(f) && matches!(self.by_path.get(f.as_str()), Some((_, true, _)));
         let browsed: Vec<(&str, u64)> =
             files.iter().filter(|f| is_browsed(f)).map(|f| (f.as_str(), self.local_files.get(f.as_str()).map_or(0, |(size, _)| *size))).collect();
         let mut looked_at = browsed_files_changed(&browsed, cancel).into_iter();
@@ -1132,6 +1167,7 @@ impl ImportJob {
         let mut changed = HashMap::new();
         for (f, verdict) in files.into_iter().zip(verdicts) {
             match self.by_path.get(f.as_str()).cloned() {
+                Some((_, true, _)) if !local && self.browsed.contains_key(&f) => todo.push(f),
                 // A known deleted path is only a candidate. Its bytes might belong to another photo now.
                 Some((id, _, _)) if !local && self.restore_sources.contains_key(&id) => {
                     self.cache.remove(&f);
@@ -1198,6 +1234,35 @@ impl ImportJob {
 
     fn can_transfer(&self, path: &str) -> bool {
         !self.copy_root.iter().chain(&self.lib_dir).any(|dir| crate::import_move::inside(Path::new(path), dir))
+    }
+
+    /// The photo a file is going to be, as far as the name and folder templates read it (undated: the import time), and whether its
+    /// date is a capture time.
+    fn as_catalogued(
+        &self,
+        path: &str,
+        own: &str,
+        info: &ProbeInfo,
+        sidecar: Option<&crate::sidecar::SidecarData>,
+        browsed: Option<&Photo>,
+    ) -> (Photo, bool) {
+        let has_capture = info.captured.is_some();
+        let source = Source::File { path: path.to_string() };
+        if let Some(p) = browsed {
+            // (its record is that already, with what was changed since it was browsed. A date that isn't the file's own is one of
+            // a sidecar or the person's. One developed through a stand-in has its DNG's name and place)
+            let dated = p.captured.is_some() && p.captured != info.file_modified;
+            return (Photo { source, file_name: own.to_string(), ..p.clone() }, has_capture || dated);
+        }
+        let mut q = Photo::new(PhotoId(0), source, own, &info.format, 0, 0, &self.now);
+        // (no date in the file or its sidecar: the file's own, as the import will date it)
+        q.captured = info.captured.clone().or_else(|| info.file_modified.clone());
+        q.meta = info.meta.clone();
+        if let Some(sc) = sidecar {
+            // (the templates read no develop setting: `q`'s are dropped, so no profile list is needed)
+            crate::sidecar::merge_into(&mut q, sc, &[], &self.now);
+        }
+        (q, has_capture)
     }
 
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
@@ -1341,17 +1406,25 @@ impl ImportJob {
                     duplicate_of = None;
                 }
             }
+            // the record that goes with the file into the destination
+            let browsed = self.browsed.get(&path).filter(|_| !opts.local).cloned();
             // a browsed file replaced since it was browsed, and not a copy of what the library has: its record takes what the
-            // file is now (size, dimensions, content) as it joins the library
+            // file is now (size, dimensions, content) as it joins the library. So does one that was to be copied and is
+            // inside the destination or the library already
+            let in_place = browsed.as_ref().filter(|_| self.copy_root.is_none() || !self.can_transfer(&path)).map(|p| p.id);
             if duplicate_of.is_none()
-                && let Some(id) = changed.remove(&path)
+                && let Some(id) = changed.remove(&path).or(in_place)
             {
+                if in_place.is_some() && mode == ImportMode::Move {
+                    plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: ALREADY_INSIDE.into() })));
+                }
                 if let Some(h) = &info.content_hash {
                     self.by_hash.insert(h.clone(), Some(id));
                 }
                 self.by_path.insert(path, (id, false, info.content_hash.clone()));
                 self.done.fetch_add(1, Relaxed);
-                plan.slots.push(Slot::Item(PreparedItem::Promote(id, Some(Box::new(info)))));
+                let as_browsed = browsed.is_some_and(|p| !crate::cmd::convert::file_changed(&p, &info));
+                plan.slots.push(Slot::Item(PreparedItem::Promote(id, (!as_browsed).then(|| Box::new(info)))));
                 continue;
             }
             // the XMP sidecar (or a file's embedded XMP), read before copying: its capture time files
@@ -1365,7 +1438,7 @@ impl ImportJob {
             let dated = info.captured.is_some();
             let skip_sidecar = duplicate_of.is_some() && info.captured.is_some() && !opts.read_duplicates;
             let found_sidecar = sidecar_file.as_ref().map(|(f, _)| f.as_path());
-            let (sidecar, has_capture) = import_sidecar(&path, &mut info, found_sidecar, self.region_frame, skip_sidecar);
+            let sidecar = import_sidecar(&path, &mut info, found_sidecar, self.region_frame, skip_sidecar);
             if let Some((hash, existing)) = duplicate_of {
                 self.done.fetch_add(1, Relaxed);
                 // (no date in the file or its sidecar: the file's own, as the import dates a photo)
@@ -1392,14 +1465,7 @@ impl ImportJob {
                 (ImportMode::Copy | ImportMode::Move, Some(root)) if self.can_transfer(&path) => {
                     // the templates see the photo as it will be catalogued (undated: the import time)
                     let own = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let mut q = Photo::new(PhotoId(0), Source::File { path: path.clone() }, &own, &info.format, 0, 0, &self.now);
-                    // (no date in the file or its sidecar: the file's own, as the import will date it)
-                    q.captured = info.captured.clone().or_else(|| info.file_modified.clone());
-                    q.meta = info.meta.clone();
-                    if let Some(sc) = &sidecar {
-                        // (the templates read no develop setting: `q`'s are dropped, so no profile list is needed)
-                        crate::sidecar::merge_into(&mut q, sc, &[], &self.now);
-                    }
+                    let (q, has_capture) = self.as_catalogued(&path, &own, &info, sidecar.as_ref(), browsed.as_deref());
                     let name = if let Some(template) = opts.rename.as_deref().filter(|t| !t.trim().is_empty()) {
                         let Some(seq) = self.seq else {
                             self.done.fetch_add(1, Relaxed);
@@ -1454,12 +1520,12 @@ impl ImportJob {
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
                     plan.pending_hashes.extend(info.content_hash.clone());
-                    plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, convert, backup });
+                    let browsed = browsed.map(|p| p.id);
+                    plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, convert, backup, browsed });
                     continue;
                 }
                 (ImportMode::Move, _) => {
-                    let reason = "already inside the destination or the library: added where it is";
-                    plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
+                    plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: ALREADY_INSIDE.into() })));
                     path.clone()
                 }
                 _ => path.clone(),
@@ -1489,6 +1555,7 @@ impl ImportJob {
                 auto_read: None,
                 scan: None,
                 made: Made::AsItWas,
+                browsed: None,
             }))));
         }
         self.run_plan(&mut plan, &mut out, cancel);

@@ -38,6 +38,8 @@ pub(super) struct Transfer {
     pub(super) convert: Option<Conversion>,
     /// [`ImportOptions::backup`]: the backup folder.
     pub(super) backup: Option<PathBuf>,
+    /// The browsed photo whose file it is ([`ReadyFile::browsed`]).
+    pub(super) browsed: Option<PhotoId>,
 }
 
 /// What a transfer that converts needs besides ([`super::convert`]).
@@ -250,6 +252,8 @@ fn converted(t: Transfer, new: super::convert::Written) -> PreparedItem {
         auto_read: None,
         scan: None,
         made: Made::From(Box::new(from), original),
+        // (a browsed photo's file is never converted: `copy_browsed_refusal`)
+        browsed: None,
     }))
 }
 
@@ -278,7 +282,7 @@ fn transfer(path: &str, info: &ProbeInfo, root: &Path, dir: &Path, how: How) -> 
 
 /// The item of a file copied or moved as it is, or copied as DNG.
 fn transferred(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>, made: Made) -> PreparedItem {
-    let Transfer { path, mut info, sidecar, root, dir, how, dng, backup, .. } = t;
+    let Transfer { path, mut info, sidecar, root, dir, how, dng, backup, browsed, .. } = t;
     let mut input_hash = None;
     let mut generated_dng = false;
     let mut raw_left = None;
@@ -363,6 +367,7 @@ fn transferred(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>, made:
         auto_read: None,
         scan: None,
         made,
+        browsed,
     }))
 }
 
@@ -835,14 +840,97 @@ fn promotion_hash<'a>(s: &'a Session, id: PhotoId, fresh: Option<&'a ProbeInfo>)
 }
 
 fn promote_photo(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, ops: &mut Vec<Op>) {
-    if !s.catalog.photo(id).is_some_and(|p| p.local && !p.deleted) {
-        return;
-    }
-    if let Some(info) = fresh {
+    let Some(photo) = s.catalog.photo(id).filter(|p| p.local && !p.deleted) else { return };
+    // (the file read is not the one a photo developed through a stand-in is shown from: that one stays as it is)
+    if let Some(info) = fresh.filter(|info| !crate::cmd::stand_in::develops(photo, info)) {
         let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| p.id);
         crate::cmd::convert::reload_ops(&s.catalog, id, info, ops, &mut Vec::new(), targets, |target| target == id);
     }
     ops.push(Op::SetLocal { id, local: false });
+}
+
+/// The browsed (Local) photos a batch brings into the library with a copy of their file, or the file itself moved
+/// ([`ImportOptions::copy_browsed`]).
+#[derive(Default)]
+struct BrowsedIn {
+    /// The browsed virtual copies, by their original: made with the first photo, not for each.
+    copies: Option<HashMap<PhotoId, Vec<PhotoId>>>,
+    /// The photos whose file was moved: undoing the import leaves them on it, as their old file is gone.
+    moved: std::collections::HashSet<PhotoId>,
+    /// The photos with something to write in a sidecar beside the new file: what was changed since they were browsed.
+    changed: Vec<PhotoId>,
+}
+
+impl BrowsedIn {
+    /// The operations that take the browsed `photo` and its virtual copies into the library on the file at `stored`, which
+    /// holds what `info` says. Everything else about them stays.
+    fn join(&mut self, s: &Session, photo: &Photo, stored: &str, info: &ProbeInfo, moved: bool, ops: &mut Vec<Op>) {
+        let copies = self.copies.get_or_insert_with(|| {
+            let mut copies: HashMap<PhotoId, Vec<PhotoId>> = HashMap::new();
+            for p in s.catalog.photos().filter(|p| p.local) {
+                if let Some(of) = p.copy_of {
+                    copies.entry(of).or_default().push(p.id);
+                }
+            }
+            copies
+        });
+        let family: Vec<_> = std::iter::once(photo.id)
+            .chain(copies.get(&photo.id).into_iter().flatten().copied())
+            .filter_map(|id| s.catalog.photo(id))
+            .filter(|p| crate::cmd::convert::shares_reload_source(p, photo))
+            .collect();
+        for p in &family {
+            // Keep Originals Where They Are: a photo browsed in a folder is marked as one whose original stays there and
+            // never goes to a sync server. This one's original is the library's from now on, as a new file's copy is.
+            if p.origin.is_some() {
+                let here = Photo { origin: None, ..(***p).clone() };
+                ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(here) }]);
+            }
+            ops.push(Op::SetLocal { id: p.id, local: false });
+        }
+        if crate::cmd::stand_in::develops(photo, info) {
+            // the person's file is the one in the library now, and the photo is shown from the DNG developed of it as before
+            let dng = Path::new(stored).with_extension("dng").file_name().map(|n| n.to_string_lossy().to_string());
+            for p in &family {
+                ops.push(Op::SetStandIn { id: p.id, path: Some(stored.to_string()) });
+                if let Some(file_name) = dng.clone().filter(|n| *n != p.file_name) {
+                    ops.push(Op::Relink { id: p.id, file_name, source: p.source.clone(), format: None, kind: None, converted_from: None });
+                }
+            }
+        } else {
+            if crate::cmd::convert::file_changed(photo, info) {
+                let ids = family.iter().map(|p| p.id);
+                crate::cmd::convert::reload_ops(&s.catalog, photo.id, info, ops, &mut Vec::new(), ids, |target| target == photo.id);
+            }
+            // (a stand-in of the raw that had this name before goes)
+            ops.extend(family.iter().filter(|p| p.stand_in_for.is_some()).map(|p| Op::SetStandIn { id: p.id, path: None }));
+            ops.extend(family.iter().map(|p| crate::cmd::missing::relink_op(p.id, stored)));
+        }
+        if moved {
+            self.moved.extend(family.iter().map(|p| p.id));
+        }
+        if !photo.untouched_local() {
+            self.changed.push(photo.id);
+        }
+    }
+
+    /// Whether undoing the import applies `op`: of what is about the photos whose file was moved alone, only that they are
+    /// out of the library again.
+    fn undone(&self, op: &Op) -> bool {
+        let (mut moved, mut others) = (false, false);
+        op.photo_ids(&mut |id| if self.moved.contains(&id) { moved = true } else { others = true });
+        others || !moved || matches!(op, Op::SetLocal { .. })
+    }
+
+    /// After the commit that brought them in: its undo step leaves the photos whose file was moved on the file they have.
+    fn keep_moved_files(&self, s: &mut Session) {
+        if self.moved.is_empty() {
+            return;
+        }
+        if let Some(Op::Batch { ops }) = s.undo.last_mut().map(|step| &mut step.op) {
+            ops.retain(|op| self.undone(op));
+        }
+    }
 }
 
 /// Record hashes a transfer can match, using the new content for browsed files that will be promoted.
@@ -1114,6 +1202,7 @@ pub fn commit_batch(
     if let Some(paths) = &mut held_paths {
         paths.include_changes(s);
     }
+    let mut browsed_in = BrowsedIn::default();
     for item in prepared.items {
         let Some(it) = batch.reconcile(s, opts, item, &mut ops, &mut report) else { continue };
         match it {
@@ -1182,6 +1271,15 @@ pub fn commit_batch(
             PreparedItem::Cancelled => {}
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
+                // (one forgotten since the file was looked at comes in as a new photo)
+                let browsed = r.browsed.and_then(|id| s.catalog.photo(id)).cloned();
+                if let Some(p) = browsed.as_ref().filter(|p| !p.local || p.deleted) {
+                    // it joined the library where it was, or went to Recently Deleted, while its file was copied
+                    r.undo_disk();
+                    let (existing, existing_deleted) = (Some(p.id.0), p.deleted);
+                    report.duplicates.push(Duplicate { path: r.path, existing, reason: "path", existing_deleted, file: None });
+                    continue;
+                }
                 let hashes: Vec<String> = r.hashes().cloned().collect();
                 let ReadyFile { path, stored, info, input_hash, sidecar, sidecar_file, placed: pl, backup, auto_read, scan, made, .. } = *r;
                 let motion = opts.motions.get(&path).cloned();
@@ -1193,13 +1291,20 @@ pub fn commit_batch(
                 let sidecar_wb = sidecar.as_ref().is_some_and(|sc| sc.names_wb());
                 let sidecar_auto = sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone());
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
+                let moved = pl.is_some();
                 placed.extend(pl.map(|p| (p, backed_up)));
-                let id = s.catalog.alloc_photo_id();
+                let id = browsed.as_ref().map(|p| p.id).unwrap_or_else(|| s.catalog.alloc_photo_id());
                 batch.owners.extend(hashes.iter().map(|h| (h.clone(), id)));
                 for old in hashes.iter().filter_map(|h| trash_hash.get(h)).chain(trash_path.get(&stored)) {
                     if purged.insert(*old) {
                         purge.push(*old);
                     }
+                }
+                if let Some(photo) = browsed {
+                    browsed_in.join(s, &photo, &stored, &info, moved, &mut ops);
+                    motions.extend(motion.filter(|_| !s.live_photos.is_live(&photo)).map(|clip| (id, clip)));
+                    report.imported.push(id.0);
+                    continue;
                 }
                 // a copy is catalogued under its new name
                 let name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
@@ -1334,6 +1439,7 @@ pub fn commit_batch(
         placed.iter().for_each(|(p, _)| crate::import_move::rollback(p));
         return Err(e);
     }
+    browsed_in.keep_moved_files(s);
     // A failed Restore must leave any verified duplicate available. Remove unused copies only
     // after the catalog publishes its choice, and only when their original identity still matches.
     for copy in batch.cleanup {
@@ -1353,6 +1459,9 @@ pub fn commit_batch(
         let keep = if opts.mode == ImportMode::Move { crate::live_photo::Keep::Move } else { crate::live_photo::Keep::Copy };
         report.live = s.attach_imported_motions(&motions, keep);
     }
+    // (after a Move has looked at the sidecars it placed: what was changed while a photo was only browsed goes into the
+    // sidecar of its new file, when changes are written into XMP)
+    s.auto_write_sidecar_ids(browsed_in.changed);
     s.save_sidecar_times();
     Ok(report)
 }
@@ -1948,6 +2057,7 @@ mod tests {
                     auto_read: None,
                     scan: None,
                     made: Made::AsItWas,
+                    browsed: None,
                 }))
             };
             let mut items =
