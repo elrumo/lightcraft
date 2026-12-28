@@ -342,6 +342,8 @@ impl Session {
         let Some(mut st) = self.sync.take() else { return Err(not_synced()) };
         st.config = cfg;
         st.plan_gen += 1;
+        // (what is no longer kept offline counts against the smart previews' limit now)
+        st.smart_room = None;
         self.stop_unwanted(&mut st);
         self.sync = Some(st);
         self.persist()
@@ -717,7 +719,7 @@ impl Session {
     }
 
     /// Delete the smart preview `name` of photo `id`.
-    fn remove_smart(&mut self, st: &mut SyncState, id: PhotoId, name: &str) -> bool {
+    pub(super) fn remove_smart(&mut self, st: &mut SyncState, id: PhotoId, name: &str) -> bool {
         let Some(path) = self.media.smart_dir.as_ref().map(|d| d.join(name)) else { return false };
         if let Err(e) = std::fs::remove_file(&path) {
             log::warn!("sync: can't remove the preview {}: {e}", path.display());

@@ -489,3 +489,120 @@ fn a_local_library_has_nothing_to_fetch_for_the_opened_photo() {
     s.execute("sync.opened", &json!({"id": null})).unwrap();
     assert_eq!(s.sync_preview_status(id), None);
 }
+
+/// The file of photo `id`'s smart preview.
+fn smart_file(library: &Path, s: &Session, id: PhotoId) -> PathBuf {
+    library.join("Smart Previews").join(crate::smart::synced_file_name(s.catalog.photo(id).unwrap()))
+}
+
+/// Make `file` 700 KB big and last used `day` days after 1970.
+fn grow_and_age(file: &Path, day: u64) {
+    let f = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+    f.set_len(700 << 10).unwrap();
+    f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(day * 24 * 3600)).unwrap();
+}
+
+/// The smart previews of photos not kept offline stay under their limit: the ones used longest ago go, their photos get a
+/// small preview for the grid, and nothing fetches them again until they are opened. What is kept offline or on screen
+/// stays, and what is kept offline doesn't count.
+#[test]
+fn smart_previews_of_photos_not_kept_offline_stay_under_their_limit() {
+    let mut f = Fake::new();
+    let (mut b, root, ids) = device_of("smart-limit", 5, &mut f);
+    let status = |b: &mut Session| b.execute("sync.status", &json!({})).unwrap()["smartBudgetMb"].clone();
+    assert_eq!(status(&mut b), json!(crate::cloud_sync::SMART_BUDGET_MB), "a limit is on by default");
+    offline_all(&mut b, &ids, false);
+    sync(&mut b, &mut f);
+    let rest: Vec<u64> = ids[1..].iter().map(|id| id.0).collect();
+    b.execute("photo.makeAvailableOffline", &json!({"ids": rest, "on": false})).unwrap();
+    let files: Vec<PathBuf> = ids.iter().map(|id| smart_file(&root.join("b"), &b, *id)).collect();
+    for (day, file) in files.iter().enumerate() {
+        grow_and_age(file, day as u64);
+    }
+    // photo 0 is kept offline and photo 1 is on screen: the two used longest ago
+    b.execute("sync.opened", &json!({"id": ids[1].0})).unwrap();
+    sync(&mut b, &mut f);
+    let there = || files.iter().map(|p| p.exists()).collect::<Vec<_>>();
+    assert_eq!(there(), [true; 5], "far under the default limit");
+
+    // no limit, then one under what the four not kept offline take (2.7 MB)
+    b.execute("sync.smartBudget", &json!({"mb": null})).unwrap();
+    assert_eq!(status(&mut b), Value::Null);
+    sync(&mut b, &mut f);
+    assert_eq!(there(), [true; 5]);
+    f.requests.clear();
+    b.execute("sync.smartBudget", &json!({"mb": 2})).unwrap();
+    assert_eq!(status(&mut b), json!(2));
+    sync(&mut b, &mut f);
+    assert_eq!(there(), [true, true, false, false, true], "down to nine tenths of the limit");
+    assert!(!f.requests.iter().any(|r| r.contains("/blobs/smart/")), "not fetched again: {:?}", f.requests);
+    for id in &ids[2..4] {
+        let mini = crate::cloud_sync::mini_file_name(b.catalog.photo(*id).unwrap());
+        assert!(root.join("b/Smart Previews").join(mini).exists(), "the grid keeps a small preview");
+        assert_eq!(b.synced_tier(b.catalog.photo(*id).unwrap()), Some(1));
+    }
+    // opened, it comes back
+    b.execute("sync.opened", &json!({"id": ids[2].0})).unwrap();
+    sync(&mut b, &mut f);
+    assert!(files[2].exists());
+    // out of offline use, a photo counts, and goes first
+    b.execute("sync.smartBudget", &json!({"mb": 1})).unwrap();
+    b.execute("photo.makeAvailableOffline", &json!({"ids": [ids[0].0], "on": false})).unwrap();
+    sync(&mut b, &mut f);
+    assert!(!files[0].exists() && files[2].exists());
+    assert!(b.execute("sync.smartBudget", &json!({"mb": 0})).is_err() && b.execute("sync.smartBudget", &json!({})).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The limit is looked at again once as much has come as there was room for, not at every step.
+#[test]
+fn smart_previews_that_come_later_are_held_to_the_limit_too() {
+    let mut f = Fake::new();
+    let (mut b, root, ids) = device_of("smart-limit-later", 3, &mut f);
+    b.execute("sync.smartBudget", &json!({"mb": 1})).unwrap();
+    // (a preview of the server's that weighs 700 KB)
+    for ((kind, _), bytes) in &mut f.blobs {
+        if kind == "smart" {
+            bytes.resize(700 << 10, 0);
+        }
+    }
+    for id in &ids {
+        b.execute("sync.opened", &json!({"id": id.0})).unwrap();
+        sync(&mut b, &mut f);
+        assert!(smart_file(&root.join("b"), &b, *id).exists(), "the one on screen stays");
+    }
+    let left = ids.iter().filter(|id| smart_file(&root.join("b"), &b, **id).exists()).count();
+    assert_eq!(left, 1, "one fits");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A photo of this device's own keeps its smart preview when its file is somewhere else (a drive that may be unplugged)
+/// or gone; a copy in the library's folder that the server has too doesn't need one.
+#[test]
+fn a_file_kept_outside_the_library_keeps_its_smart_preview() {
+    for (mode, stays) in [("add", true), ("copy", false)] {
+        let mut f = Fake::new();
+        let root = temp_dir(&format!("smart-limit-own-{mode}"));
+        for i in 0..3 {
+            write_png(&root.join(format!("in/p{i}.png")), i + 1);
+        }
+        let mut a = open(&root.join("a"));
+        a.execute("library.import", &json!({"paths": [root.join("in").to_string_lossy()], "mode": mode})).unwrap();
+        a.selection = crate::Selection::default();
+        sign_in(&mut a);
+        sync(&mut a, &mut f);
+        let ids: Vec<PhotoId> = a.catalog.photos().map(|p| p.id).collect();
+        let files: Vec<PathBuf> = ids.iter().map(|id| smart_file(&root.join("a"), &a, *id)).collect();
+        for file in &files {
+            grow_and_age(file, 1);
+        }
+        // (its original was deleted by hand: the preview is what is left of it here)
+        let Source::File { path } = &a.catalog.photo(ids[0]).unwrap().source else { panic!("a file") };
+        std::fs::remove_file(path).unwrap();
+        a.execute("sync.smartBudget", &json!({"mb": 1})).unwrap();
+        sync(&mut a, &mut f);
+        assert!(files[0].exists(), "{mode}");
+        assert_eq!((files[1].exists(), files[2].exists()), (stays, stays), "{mode}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

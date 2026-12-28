@@ -120,6 +120,8 @@ const SNAPSHOT_PAGE: usize = 2000;
 const BLOB_PARALLEL: usize = 4;
 /// Downloaded originals are checked against their budget this often (and right after one arrives).
 const EVICT_EVERY: Duration = Duration::from_secs(60);
+/// What the smart previews of photos not kept offline may take unless the user says otherwise, in MB: about 5,000 photos.
+pub const SMART_BUDGET_MB: u64 = 5_000;
 /// The server's storage numbers are asked for at most this often (it walks every photo file).
 const USAGE_EVERY: Duration = Duration::from_secs(20);
 /// What the server is doing (scans, previews…) is asked for this often while someone looks.
@@ -200,6 +202,10 @@ pub struct SyncConfig {
     /// ago are deleted beyond it (never one the server doesn't have, one that is open, selected or available
     /// offline; not at all with [`SyncConfig::store_originals`]). `None`: no limit.
     pub originals_budget_mb: Option<u64>,
+    /// The most the smart previews of photos not kept offline may take on this device, in MB, as the user set it (0: no
+    /// limit). `None`: [`SMART_BUDGET_MB`]. Read it with [`SyncConfig::smart_limit_mb`]. (Written only when set.)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smart_budget_mb: Option<u64>,
     /// Don't talk to the server for now (File → Pause Syncing).
     pub paused: bool,
     /// Let the server build the previews of the originals this device uploads, instead of building them here
@@ -250,6 +256,12 @@ pub struct Filling {
 }
 
 impl SyncConfig {
+    /// The most the smart previews of photos not kept offline may take on this device, in MB (`None`: no limit): the ones
+    /// used longest ago are deleted beyond it (`evict.rs`).
+    pub fn smart_limit_mb(&self) -> Option<u64> {
+        Some(self.smart_budget_mb.unwrap_or(SMART_BUDGET_MB)).filter(|mb| *mb > 0)
+    }
+
     /// Whether the server builds the previews of what this device uploads ([`SyncConfig::server_previews`]).
     pub fn server_builds_previews(&self) -> bool {
         self.server_previews.unwrap_or(cfg!(any(target_os = "ios", target_arch = "wasm32")))
@@ -594,7 +606,11 @@ pub struct SyncState {
     landed: bool,
     /// When downloaded originals are next checked against their budget (`None`: now).
     evict_at: Option<Instant>,
-    /// The photo whose original was last marked as used ([`Session::touch_active_original`]).
+    /// Bytes of smart previews that may still arrive before the previews folder is measured against its limit again
+    /// (`None`: now), and the measuring under way ([`Session::limit_smart`]).
+    smart_room: Option<u64>,
+    smart_look: Option<std::thread::JoinHandle<Vec<evict::SmartFile>>>,
+    /// The photo whose files were last marked as used ([`Session::touch_active`]).
     touched: Option<PhotoId>,
     written_config: String,
     /// The user presets as last synced (the base of [`merge_presets`]).
@@ -814,6 +830,8 @@ impl SyncState {
             have: None,
             landed: false,
             evict_at: None,
+            smart_room: None,
+            smart_look: None,
             touched: None,
             written_config: String::new(),
             presets_base: Vec::new(),
@@ -1213,6 +1231,7 @@ impl SyncState {
             "offlinePhotos": self.config.offline_photos,
             "storeOriginals": self.config.store_originals,
             "originalsBudgetMb": self.config.originals_budget_mb,
+            "smartBudgetMb": self.config.smart_limit_mb(),
             "merged": self.merged,
             "serverPreviews": self.config.server_builds_previews(),
             "allPreviews": self.config.all_previews,
@@ -1858,6 +1877,15 @@ impl Session {
         self.persist()
     }
 
+    /// Keep the smart previews of photos not kept offline under `mb` megabytes, deleting the ones used longest ago
+    /// (`None`: no limit).
+    pub fn sync_smart_budget(&mut self, mb: Option<u64>) -> Result<()> {
+        let st = self.sync.as_mut().ok_or_else(|| EngineError::Other("this library isn't synced".into()))?;
+        st.config.smart_budget_mb = Some(mb.unwrap_or(0));
+        st.smart_room = None;
+        self.persist()
+    }
+
     /// Download the mini previews of these photos (synced ones whose original isn't here and that
     /// have no preview here) whatever the grid shows: for work that needs their pixels, like indexing
     /// them for search on this device. Returns how many are on their way.
@@ -2148,7 +2176,7 @@ impl Session {
         // screen, the grid's cells) downloads meanwhile, but nothing is planned or sent from a library that is
         // about to be replaced
         let reading = st.needs_snapshot && st.config.filling.is_none();
-        self.touch_active_original(st);
+        self.touch_active(st);
         if !reading && st.config.originals_budget_mb.is_some() && st.evict_at.is_none_or(|t| now >= t) {
             self.evict_originals(st);
             st.evict_at = Some(now + EVICT_EVERY);
@@ -2158,6 +2186,9 @@ impl Session {
         }
         if st.have.is_none() {
             st.have = Some(self.read_have());
+        }
+        if !reading {
+            self.limit_smart(st, now);
         }
         self.plan_transfers(st, reading, now);
         self.start_open(st, now, tasks);
@@ -3426,6 +3457,7 @@ impl Session {
                     if let Some(have) = st.have.as_mut() {
                         have.extend(names);
                     }
+                    st.smart_arrived(&smart);
                     st.ready.push_front(Job::Put { key, blob: Blob::Smart, path: smart, id, offset: 0 });
                 }
                 (_, None) => self.upload_finished(st, key),
@@ -3530,6 +3562,9 @@ impl Session {
                         s.proxies.insert(n.clone());
                     }
                     have.insert(n);
+                    if blob == Blob::Smart {
+                        st.smart_arrived(&dest);
+                    }
                 }
             }
         }
