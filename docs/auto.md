@@ -33,10 +33,12 @@ lighter still, or one just brought out of the dark darker again.
 ## Faces
 
 `faces` (`[[x0, y0, x1, y1], …]`, 0 to 1 of the uncropped, upright photo, y down) are the ones a detector found. A frontend that
-has one passes them with a single photo; without them Auto reads the whole frame. A face in the dark is brought most of the way
-to a normal one even when a window behind it gets brighter; a face that is lit well keeps the photo from being brightened past
-it; one that is nearly blown out brings Exposure down. Faces outside the crop, and ones much smaller
-than the largest, don't count; ones that are small in the frame count less than the scene around them.
+has one passes them with a single photo; without them Auto reads the whole frame. For a selection it runs Auto photo by photo,
+each with its own faces and the same number as `run`: they are one undo step as long as nothing else is done in between.
+
+A face in the dark is brought most of the way to a normal one even when a window behind it gets brighter; a face that is lit
+well keeps the photo from being brightened past it; one that is nearly blown out brings Exposure down. Faces outside the crop,
+and ones much smaller than the largest, don't count; ones that are small in the frame count less than the scene around them.
 
 ## White balance
 

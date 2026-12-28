@@ -9,7 +9,8 @@
 - A clear colour cast is taken out too, when the white balance is still As Shot. Sunsets keep their colour.
 - The settings are ordinary slider values in one undo step. Photos edited before don't change.
 - Agents and frontends can pass the faces of a photo (`develop.auto {"ids": [1], "faces": [[0.4, 0.2, 0.6, 0.5]]}`): Exposure then
-  goes by them first. See [Auto Settings](auto.md).
+  goes by them first. For several photos, run it on each with its own faces and the same number as `"run"`: they are one undo step. See
+  [Auto Settings](auto.md).
 
 ### The depth of a selfie from an upright front camera is no longer on its side
 - A HEIC says how to turn its picture and how to turn its depth map, and the two can differ, as they appear to in selfies from an

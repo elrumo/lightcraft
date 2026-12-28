@@ -1048,7 +1048,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Auto Settings",
                 ["Photo"],
                 Some("Shift+A"),
-                "{ids?, faces?: [[x0,y0,x1,y1],…] (normalized boxes on the uncropped, oriented photo, y down: the faces a detector found, as a native frontend's Vision gets them from `mask.inputImage`; read when one photo is named or selected)} — the Light and Vibrance each photo needs, measured on it (`docs/auto.md`), and its white balance when it is As Shot and the photo has a clear colour cast → the first photo's values",
+                "{ids?, faces?: [[x0,y0,x1,y1],…] (normalized boxes on the uncropped, oriented photo, y down: the faces a detector found, as a native frontend's Vision gets them from `mask.inputImage`; read when one photo is named or selected), run?: number (one photo of many, done one by one, each with its own faces: a number of the caller's, the same for all of them. They are one undo step as long as nothing else is done in between)} — the Light and Vibrance each photo needs, measured on it (`docs/auto.md`), and its white balance when it is As Shot and the photo has a clear colour cast → the first photo's values",
                 has_selection,
                 |s, p| {
                     const C: &str = "develop.auto";
@@ -1087,7 +1087,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         return Err(bad(C, e));
                     }
                     if !ops.is_empty() {
-                        s.commit("Auto", Op::Batch { ops })?;
+                        s.auto_commit(Op::Batch { ops }, p.get("run").and_then(Value::as_u64))?;
                     }
                     Ok(first.unwrap_or_default())
                 }
