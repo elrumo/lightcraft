@@ -4178,6 +4178,50 @@ fn a_frame_whose_hovered_mask_changed_asks_for_another() {
     assert!(!asks(&mut h, None, None), "nowhere near");
 }
 
+/// A frame that leaves an AI mask result unapplied asks for another one, also when the worker answers during the
+/// frame: too late for its look at the results, and idle by the time it plans the next frame. The result then doesn't
+/// wait for the pointer to move.
+#[test]
+fn a_frame_that_leaves_an_ai_mask_result_behind_asks_for_another() {
+    if !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        lightcraft_testkit::skip!(Model, "built without the segmentation model");
+        return;
+    }
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    if let Some(remote) = app.session.segmenter.remote_endpoint() {
+        lightcraft_testkit::skip!(Model, "LIGHTCRAFT_SAM3_REMOTE is set ({remote}), so the worker asks the remote model");
+        return;
+    }
+    // a folder that looks installed: the model can't load, so the worker answers each request at once, with an error
+    let dir = std::env::temp_dir().join(format!("lc-sam3-ui-late-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, bytes) in [("model.safetensors", &b"not a model"[..]), ("vocab.json", b"{}"), ("merges.txt", b"")] {
+        std::fs::write(dir.join(file), bytes).unwrap();
+    }
+    app.session.segmenter.dir = Some(dir.clone());
+    let photo = app.session.active().unwrap();
+    let ctx = egui::Context::default();
+    let asks = |app: &mut LightcraftApp| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| app.ai_mask_detail(&ctx, 0.0));
+        out.textures_delta.clear();
+        out.viewport_output.values().any(|v| v.repaint_delay < Duration::MAX)
+    };
+    let until = std::time::Instant::now() + SETTLE;
+    // (many rounds: the worker has to answer at the one moment that matters)
+    for round in 0..3_000 {
+        app.session.segment_prepare(photo).unwrap();
+        while asks(&mut app) {
+            assert!(std::time::Instant::now() < until, "round {round}: the frames never stop");
+        }
+        while app.session.segmenter.busy() {
+            assert!(std::time::Instant::now() < until, "round {round}: the worker never answers");
+            std::thread::yield_now();
+        }
+        assert_eq!(app.session.segment_poll().messages, Vec::<String>::new(), "round {round}: no frame would show this");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Picking another mask or another photo (also with the arrow keys), Undo, or a Brush request that makes a new mask
 /// while a live Brush stroke is held ends the stroke first: its next live update or its release can't replace the
 /// picked mask's strokes, the stroke before the undone one, or start a mask on the new photo, and the pointer

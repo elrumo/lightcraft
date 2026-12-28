@@ -1192,11 +1192,15 @@ impl LightcraftApp {
     /// AI masks: apply finished background requests (clicks, descriptions, detail passes) and
     /// show their errors; start a zoomed-in detail pass once the clicking stops
     /// (`ui.detail_due`); watch the model download. Never waits for the model.
-    fn ai_mask_detail(&mut self, ctx: &egui::Context, now: f64) {
+    pub(crate) fn ai_mask_detail(&mut self, ctx: &egui::Context, now: f64) {
+        // (looked at before the results are applied: a reply that comes in after that needs another frame, and the
+        // worker is idle again by the time this one asks for it; one that was idle already had sent them all)
+        let seg = &self.session.segmenter;
+        let (was_busy, was_detail_busy) = (seg.busy(), seg.detail_busy());
         let polled = self.session.segment_poll();
         self.apply_ai_mask_results(ctx, now, polled);
         let seg = &self.session.segmenter;
-        if seg.busy() || seg.pending_clicks().is_some() {
+        if was_busy || seg.busy() || seg.pending_clicks().is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         let download = seg.download_status();
@@ -1224,7 +1228,7 @@ impl LightcraftApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(150));
             }
         }
-        if self.session.segmenter.detail_busy() {
+        if was_detail_busy || self.session.segmenter.detail_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
