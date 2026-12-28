@@ -2,7 +2,8 @@
 //! chose again, from their originals, and puts them on the sync server in place of the ones it has (a preview built
 //! by an older decoder, a wrong frame, a blank one). The original is this device's own file when it has it, else it
 //! is fetched into a scratch file and deleted after. The new previews are also this device's own, so its grid shows
-//! them at once. A few photos are worked on at once, off the UI thread, under one row in the activity stack.
+//! them at once. A few photos are worked on at once, off the UI thread, under one row in the activity stack. The person can
+//! pause it ([`crate::work::REBUILD_PREVIEWS`]): the photos not begun wait in the hold, after a restart too.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -14,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::{Body, Done, NEXT_TASK, PATH_PREFIX, Task, blob_key, why};
 use crate::activity::{Cancel, TaskGuard};
+use crate::work::Held;
 use crate::{EngineError, Result, Session};
 
 /// The most photo ids `sync.status` lists as being rebuilt (the ones next in line; the count has them all).
@@ -103,12 +105,22 @@ impl Rebuild {
         let url = format!("{}{path}", self.server.trim_end_matches('/'));
         super::run(&Task::Http { id: NEXT_TASK.fetch_add(1, Ordering::Relaxed), method, url, token: self.token.clone(), body, save_to })
     }
-}
 
-/// How many photos are built at once: each waits on the network for its original, then decodes it (a raw takes a core
-/// and a few hundred megabytes for a moment).
-fn workers() -> usize {
-    std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 4)
+    /// Takes the photos not begun out of the line, for the hold: the workers end after those in hand, which count as done
+    /// already. `None` when nothing runs.
+    fn hold(&self) -> Option<Held> {
+        let mut queue = lock(&self.queue);
+        if self.workers.load(Ordering::Relaxed) == 0 || self.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let photos: Vec<u64> = queue.iter().map(|w| w.id.0).collect();
+        let mut pending = lock(&self.pending);
+        for w in queue.drain(..) {
+            pending.remove(&w.id);
+        }
+        let total = self.total.fetch_sub(photos.len(), Ordering::Relaxed);
+        Some(Held { stopped: false, done: total.saturating_sub(photos.len()) as u64, total: total as u64, photos })
+    }
 }
 
 /// A worker: builds photos until none are left or the rebuild is cancelled.
@@ -197,8 +209,21 @@ impl Session {
         out
     }
 
+    /// Pause the rebuild that runs, if one does: how far it is and the photos it has not begun, which it forgets.
+    pub(crate) fn sync_rebuild_hold(&self) -> Option<Held> {
+        self.sync.as_ref()?.rebuild.as_ref()?.0.hold()
+    }
+
+    /// End the rebuild that runs, if one does, after the photos in hand.
+    pub(crate) fn sync_rebuild_cancel(&self) {
+        if let Some(h) = self.sync.as_ref().and_then(|st| st.rebuild.as_ref()) {
+            h.0.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Build the previews of `ids` again on this device and put them on the server (`sync.rebuildPreviews`). Photos
-    /// already queued are left where they are. Returns how many were added.
+    /// already queued are left where they are. A rebuild that was paused goes on with them, its photos first. Returns how
+    /// many were added.
     pub fn sync_rebuild_previews(&mut self, ids: &[PhotoId]) -> Result<usize> {
         let st = self.sync.as_ref().ok_or_else(|| EngineError::Other("this library isn't synced".into()))?;
         if !st.signed_in() {
@@ -209,21 +234,28 @@ impl Session {
         let current =
             st.rebuild.as_ref().map(|h| h.0.clone()).filter(|j| j.server == server && j.token == token && !j.cancel.load(Ordering::Relaxed));
         let job = current.unwrap_or_else(|| Arc::new(Rebuild { server, token, ..Rebuild::default() }));
+        let held = self.take_held_rebuild();
+        if held.is_some()
+            && let Err(e) = self.save_prefs()
+        {
+            log::warn!("sync: the paused rebuild: {e}");
+        }
+        let held = held.unwrap_or_default();
         let mut items = Vec::new();
         {
-            let pending = lock(&job.pending);
-            for id in ids {
-                let Some(p) = self.catalog.photo(*id) else { continue };
-                if pending.contains(id) || p.deleted || !p.in_library() {
+            let mut taken = lock(&job.pending).clone();
+            for id in held.photos.iter().map(|id| PhotoId(*id)).chain(ids.iter().copied()) {
+                let Some(p) = self.catalog.photo(id) else { continue };
+                if p.deleted || !p.in_library() || !taken.insert(id) {
                     continue;
                 }
-                let (Some(key), Some((smart, mini))) = (blob_key(p), self.proxy_paths(*id)) else { continue };
+                let (Some(key), Some((smart, mini))) = (blob_key(p), self.proxy_paths(id)) else { continue };
                 // (this device's own file when it has it: nothing to fetch)
                 let original = match &p.source {
                     Source::File { path } if !path.starts_with(PATH_PREFIX) && Path::new(path).is_file() => Some(path.clone()),
                     _ => None,
                 };
-                items.push(Work { id: *id, key, ext: super::scratch_ext(p), original, smart, mini, catalogued: Some((p.width, p.height)) });
+                items.push(Work { id, key, ext: super::scratch_ext(p), original, smart, mini, catalogued: Some((p.width, p.height)) });
             }
         }
         let added = items.len();
@@ -234,14 +266,21 @@ impl Session {
             let mut queue = lock(&job.queue);
             lock(&job.pending).extend(items.iter().map(|w| w.id));
             queue.extend(items);
-            job.total.fetch_add(added, Ordering::Relaxed);
             let running = job.workers.load(Ordering::Relaxed);
-            let want = workers().min(running + queue.len()).saturating_sub(running);
+            if running == 0 {
+                // (the bar goes on from where it was paused. While the photos then in hand are still built the run counts on)
+                let before = usize::try_from(held.done).unwrap_or(0);
+                job.done.store(before, Ordering::Relaxed);
+                job.total.store(before, Ordering::Relaxed);
+            }
+            job.total.fetch_add(added, Ordering::Relaxed);
+            let want = crate::prep::proxy_lanes().min(running + queue.len()).saturating_sub(running);
             job.workers.fetch_add(want, Ordering::Relaxed);
             want
         };
         if start > 0 && lock(&job.guard).is_none() {
             let guard = self.activity.start("sync", "Rebuilding previews", Cancel::Flag(job.cancel.clone()));
+            guard.set_work(crate::work::REBUILD_PREVIEWS);
             *lock(&job.guard) = Some(guard);
         }
         job.progress();
@@ -289,3 +328,6 @@ impl Session {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
