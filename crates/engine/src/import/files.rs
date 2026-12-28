@@ -424,12 +424,20 @@ pub fn launch_path_until(
     Some(LaunchPath::Import(shown))
 }
 
+/// Whether the original of a deleted photo is gone with it: one an import converted, or a raw a stand-in was developed from. The
+/// deleted photo can't be restored for it, and the original imported again is a new photo. (Convert to DNG keeps its originals,
+/// and restores its DNG for them.) Asks the disk, for such a photo alone.
+pub(super) fn lost_original(p: &lightcraft_catalog::Photo) -> bool {
+    p.deleted && p.dng_origin.is_none() && p.converted_from.is_some() && p.kept_path().is_some_and(|f| !Path::new(f).exists())
+}
+
 /// The content hashes of `c`'s photos whose file size `keep` takes ([`lightcraft_preview::KnownHashes`]): what a file
 /// probed now is checked against, so a file the library had before HB-532 keeps its old hash. `prefer_old`: new files
 /// get the old hash too ([`Session::new_files_get_old_hash`]).
 pub fn known_hashes(c: &lightcraft_catalog::Catalog, prefer_old: bool, keep: impl Fn(u64) -> bool) -> lightcraft_preview::KnownHashes {
     let photos = c.photos().flat_map(|p| p.content_hashes()).filter(|(size, _)| keep(*size));
-    lightcraft_preview::KnownHashes::new(photos, prefer_old)
+    // (a stand-in of a build that didn't note its raw: the size of that one isn't known)
+    lightcraft_preview::KnownHashes::new(photos, prefer_old).with_starts(c.photos().filter_map(|p| p.original_hash_start()))
 }
 
 /// Probe files (headers + content hash) as an import would.

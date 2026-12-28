@@ -647,7 +647,9 @@ impl Prepared {
             if let Some(path) = photo.kept_path() {
                 paths.insert(normalize_import_path(path), photo.id);
             }
-            hashes.extend(photo.content_hashes().map(|(_, hash)| (hash.to_string(), photo.id)));
+            // (the original of a deleted photo that is gone with it is a new photo, as in the first look)
+            let lost = photo.imported_raw_hash().filter(|_| super::files::lost_original(photo));
+            hashes.extend(photo.content_hashes().filter(|(_, hash)| Some(*hash) != lost).map(|(_, hash)| (hash.to_string(), photo.id)));
         }
         let mut items = Vec::with_capacity(self.items.len());
         for item in std::mem::take(&mut self.items) {
@@ -1118,10 +1120,12 @@ impl ImportJob {
             if (!p.local || self.photo_library.contains(&p.id))
                 && let Some(h) = &p.content_hash
             {
-                // (a deleted photo an import converted, its file gone: the original can't stand in for it, and is a new photo)
-                let gone = p.deleted && p.dng_origin.is_none() && p.converted_from.is_some() && p.kept_path().is_some_and(|f| !Path::new(f).exists());
-                if let Some(raw) = p.imported_raw_hash().filter(|_| !gone) {
+                if let Some(raw) = p.imported_raw_hash().filter(|_| !super::files::lost_original(p)) {
                     self.by_hash.entry(raw.to_owned()).or_insert(Some(p.id));
+                }
+                // (all a stand-in of an older build has of its raw: [`Self::owner_of`] looks for it too)
+                if let Some(start) = p.original_hash_start().filter(|_| !p.deleted) {
+                    self.by_hash.entry(start.to_owned()).or_insert(Some(p.id));
                 }
                 // Restoring a deleted master updates its same-source virtual copies too.
                 if !p.copy_of.is_some_and(|id| self.restore_sources.contains_key(&id) && self.by_hash.get(h) == Some(&Some(id))) {
@@ -1208,22 +1212,20 @@ impl ImportJob {
         (todo, changed)
     }
 
+    /// The photo that has the content `hash`, in the library or in this import (`Some(None)`: one it hasn't made yet).
+    fn owner_of(&self, hash: &str) -> Option<Option<PhotoId>> {
+        self.by_hash.get(hash).or_else(|| self.by_hash.get(hash.get(..16)?)).copied()
+    }
+
     /// A browsed file this import brings into the library (its size unchanged): a duplicate of a library photo with
     /// the same content, or promoted (and from then on the library's).
     fn promote_browsed(&mut self, f: String, id: PhotoId, hash: Option<String>) -> PreparedItem {
         // a library photo with the same content comes first, and a file promoted earlier
         // (here or in a previous batch) counts as the library's from then on
         if let Some(h) = &hash {
-            if let Some(existing) = self.by_hash.get(h) {
+            if let Some(existing) = self.owner_of(h) {
                 let format = self.local_files.get(&f).map(|(_, format)| format.clone());
-                return PreparedItem::Duplicate {
-                    path: f,
-                    existing: *existing,
-                    reason: "content",
-                    hash,
-                    restore: RestoreTarget::Decide { format },
-                    file: None,
-                };
+                return PreparedItem::Duplicate { path: f, existing, reason: "content", hash, restore: RestoreTarget::Decide { format }, file: None };
             }
             self.by_hash.insert(h.clone(), Some(id));
         }
@@ -1310,7 +1312,7 @@ impl ImportJob {
         let known: std::collections::HashSet<&str> = todo
             .iter()
             .zip(&probed)
-            .filter(|(_, p)| skipped && p.as_ref().is_ok_and(|i| i.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h))))
+            .filter(|(_, p)| skipped && p.as_ref().is_ok_and(|i| i.content_hash.as_ref().is_some_and(|h| self.owner_of(h).is_some())))
             .map(|(f, _)| f.as_str())
             .collect();
         let mut found =
@@ -1369,7 +1371,7 @@ impl ImportJob {
             });
             let mut duplicate_of = info.content_hash.as_ref().filter(|_| !opts.local).and_then(|h| match own_deleted {
                 Some(id) => Some((h.clone(), Some(id))),
-                None => self.by_hash.get(h).map(|existing| (h.clone(), *existing)),
+                None => self.owner_of(h).map(|existing| (h.clone(), existing)),
             });
             // Only a transfer can regenerate a missing DNG. A Local promotion or in-place Add
             // keeps the duplicate match so Restore must verify the old DNG or report a failure.

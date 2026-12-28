@@ -904,7 +904,14 @@ impl BrowsedIn {
             }
             // (a stand-in of the raw that had this name before goes)
             ops.extend(family.iter().filter(|p| p.stand_in_for.is_some()).map(|p| Op::SetStandIn { id: p.id, path: None }));
-            ops.extend(family.iter().map(|p| crate::cmd::missing::relink_op(p.id, stored)));
+            ops.extend(family.iter().map(|p| match crate::cmd::missing::relink_op(p.id, stored) {
+                // (and what it was developed from with it: a format given says what the new file is made of)
+                Op::Relink { id, file_name, source, .. } if p.stand_in_for.is_some() && !info.format.is_empty() => {
+                    let converted_from = info.converted_from.clone().map(Box::new);
+                    Op::Relink { id, file_name, source, format: Some(info.format.clone()), kind: None, converted_from }
+                }
+                op => op,
+            }));
         }
         if moved {
             self.moved.extend(family.iter().map(|p| p.id));

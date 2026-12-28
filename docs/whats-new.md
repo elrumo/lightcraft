@@ -8,6 +8,13 @@
 - A flag changed or removed in another app since LightCraft wrote the sidecar is read back too. Sidecars are not rewritten for this: each
   gets the flag when its photo is next changed or saved. See [XMP interoperability](xmp-interop.md).
 
+### A raw developed by the system's decoder is recognised when it is imported again
+- Raws only the system can decode (Nikon's high-efficiency ones on a Mac, for example) are shown from a DNG made for them. After that,
+  putting the same card in again added those photos a second time. They are now reported as already in the library, and marked in the
+  import review. This includes photos developed before this version.
+- On another device that synced such a photo the raw is still new, as that device and the server have only the DNG. Second copies
+  already in a library are left as they are.
+
 ### Auto looks at each photo
 - *Auto* used to set the same Highlights, Shadows, Contrast and Vibrance on every photo. It now measures the photo and moves only
   the sliders it needs, as far as it needs them: a photo that is fine is left nearly as it is, an underexposed one gets brighter,

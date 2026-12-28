@@ -577,6 +577,8 @@ pub struct Photo {
     /// The file an import made this photo's file from, when it converted it (a DNG from a CR3, a JPEG XL from a JPEG). The photo's
     /// own [`Photo::content_hash`], size and format are the converted file's; this is what tells that the original, met again, is
     /// this photo ([`Photo::content_hashes`]). `None` for every other photo. Set when the photo is added (catalog format 25).
+    /// Also the raw a stand-in was developed from ([`Photo::stand_in_for`]), without a format: its DNG is developed as the DNG it
+    /// is ([`Photo::camera_format`]). That one is this device's, and never sent ([`crate::sync::portable`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub converted_from: Option<Box<ConvertedFrom>>,
 }
@@ -859,6 +861,21 @@ impl Photo {
     pub fn content_hashes(&self) -> impl Iterator<Item = (u64, &str)> {
         let own = self.content_hash.as_deref().map(|h| (self.file_size, h));
         own.into_iter().chain(self.converted_from.as_deref().map(|c| (c.size, c.hash.as_str())).filter(|(_, h)| !h.is_empty()))
+    }
+    /// How the content hash of the raw a stand-in was developed from begins (16 digits): its DNG's folder is named after that hash.
+    /// All there is of it for a photo developed by a build that didn't note the raw yet; `None` for one that has the note
+    /// ([`Photo::converted_from`]), and for every photo that is not a stand-in.
+    pub fn original_hash_start(&self) -> Option<&str> {
+        let (Some(_), None, None, Source::File { path }) = (&self.stand_in_for, &self.converted_from, self.copy_of, &self.source) else {
+            return None;
+        };
+        let folder = std::path::Path::new(path).parent()?.file_name()?.to_str()?;
+        (folder.len() == 16 && folder.bytes().all(|b| b.is_ascii_hexdigit())).then_some(folder)
+    }
+    /// Whether a file with the content `hash` is this photo again: its own file, the original that file was converted from
+    /// ([`Photo::content_hashes`]), or the raw a stand-in was developed from.
+    pub fn is_known_by(&self, hash: &str) -> bool {
+        self.content_hashes().any(|(_, own)| own == hash) || self.original_hash_start().is_some_and(|start| hash.starts_with(start))
     }
     /// The file that is this photo for the folder it is in: the original a stand-in was developed from, else the photo's own
     /// file. `None` for a demo scene. (Where the pixels are read from, and whether the disk is there, go by [`Photo::source`].)
@@ -1318,6 +1335,29 @@ mod edited_tests {
         let back: Photo = serde_json::from_str(&json).unwrap();
         assert!(!back.proraw_local_tone);
         assert!(serde_json::from_str::<Photo>(&serde_json::to_string(&p).unwrap()).unwrap().proraw_local_tone, "kept when true");
+    }
+
+    #[test]
+    fn a_stand_in_s_folder_says_how_its_raw_s_hash_begins() {
+        let start = "0123456789abcdef";
+        let at = |path: &str| {
+            let mut p = Photo::new(PhotoId(1), Source::File { path: path.into() }, "a.dng", "DNG", 10, 10, "2026-10-01T00:00:00");
+            p.stand_in_for = Some(Box::new("/Trip/a.nef".into()));
+            p
+        };
+        let p = at("/lib/Derived/0123456789abcdef/a.dng");
+        assert_eq!(p.original_hash_start(), Some(start));
+        assert!(p.is_known_by("0123456789abcdef0123456789abcdef") && !p.is_known_by("0123456789abcdee0123456789abcdef"));
+        // no hash to name the folder after; not a stand-in; a virtual copy; one that has the whole hash
+        for path in ["/lib/Derived/photo-1/a.dng", "/lib/Derived/photo-1234567890/a.dng", "a.dng", ""] {
+            assert_eq!(at(path).original_hash_start(), None, "{path}");
+        }
+        assert_eq!(Photo { stand_in_for: None, ..p.clone() }.original_hash_start(), None);
+        assert_eq!(Photo { copy_of: Some(PhotoId(2)), ..p.clone() }.original_hash_start(), None);
+        let whole = ConvertedFrom { hash: "0123456789abcdef0000000000000000".into(), ..Default::default() };
+        let noted = Photo { converted_from: Some(Box::new(whole)), ..p };
+        assert_eq!(noted.original_hash_start(), None);
+        assert!(noted.is_known_by("0123456789abcdef0000000000000000") && !noted.is_known_by("0123456789abcdef0123456789abcdef"));
     }
 
     #[test]

@@ -66,11 +66,17 @@ pub(super) fn library_hashes<'a>(
     if wanted.is_empty() {
         return by_hash;
     }
+    let starts: HashMap<&str, &str> = wanted.iter().filter_map(|h| Some((h.get(..16)?, *h))).collect();
     for p in photos {
         if let Some(raw) = p.imported_raw_hash()
             && wanted.contains(raw)
+            && !super::files::lost_original(p)
         {
             by_hash.entry(raw.to_owned()).or_insert(p.id);
+        }
+        // (a stand-in of a build that didn't note its raw)
+        if let Some(raw) = p.original_hash_start().filter(|_| !p.deleted).and_then(|start| starts.get(start)) {
+            by_hash.entry((*raw).to_owned()).or_insert(p.id);
         }
         if let Some(h) = &p.content_hash
             && wanted.contains(h.as_str())

@@ -1080,6 +1080,53 @@ fn a_reload_keeps_where_history_stands() {
     assert_eq!(merged.photo(new).unwrap().history_cursor, Some(0), "a merge keeps it too");
 }
 
+/// The raw a stand-in was developed from is on this device alone, which knows it again by its content (card #1105): the server and
+/// the other devices are not told, so none of them passes over a raw it never had, and a server of an older format gets the photo. A
+/// reload of the library and joining a server's keep it here. A photo converted as it was imported still tells what it was.
+#[test]
+fn the_raw_of_a_stand_in_is_this_device_s() {
+    use crate::ConvertedFrom;
+    let mut c = Catalog::default();
+    let raw = Some(Box::new(ConvertedFrom { hash: "aa11".into(), size: 30, name: "DSC_1.NEF".into(), format: String::new() }));
+    let (mut ids, mut out) = (Vec::new(), Outbox::default());
+    for stand_in in [true, false] {
+        let Op::AddPhoto { mut photo } = add_photo(&mut c) else { panic!("add_photo() adds a photo") };
+        photo.source = Source::File { path: "/lib/Derived/0123456789abcdef/DSC_1.dng".into() };
+        photo.converted_from = raw.clone();
+        photo.stand_in_for = stand_in.then(|| Box::new("/Trip/DSC_1.NEF".to_string()));
+        ids.push(photo.id);
+        let add = Op::AddPhoto { photo };
+        let inverse = c.apply(add.clone()).unwrap();
+        out.record(&add, &inverse, &c);
+    }
+    let (id, converted) = (ids[0], ids[1]);
+    assert_eq!((portable(c.photo(id).unwrap()).converted_from, portable(c.photo(converted).unwrap()).converted_from), (None, raw.clone()));
+    let sent = |ops: &[Op]| ops.iter().filter_map(|op| if let Op::AddPhoto { photo } = op { Some(photo.id) } else { None }).collect::<Vec<_>>();
+    assert_eq!(sent(&out.clone().take_push_for(10, &c, 27).0), [id], "a server that can't keep the note waits for the converted one alone");
+    assert_eq!(sent(&out.take_push_for(10, &c, 28).0), [id, converted]);
+
+    let server = |as_id: PhotoId| {
+        let mut p = portable(c.photo(id).unwrap());
+        p.id = as_id;
+        let mut page = Catalog::default();
+        page.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        page
+    };
+    let kept = |c: &Catalog, id: PhotoId| c.photo(id).map(|p| (p.converted_from.clone(), p.stand_in_for.as_deref().cloned()));
+    let here = kept(&c, id);
+    let mut page = server(id);
+    share_unchanged(&c, &mut page);
+    assert_eq!(kept(&page, id), here, "nothing changed on the server");
+    let mut page = server(id);
+    page.apply(develop(&page, id, |s| s.light.exposure = 1.0)).unwrap();
+    carry_local(&c, &mut page);
+    assert_eq!(kept(&page, id), here, "edited elsewhere");
+    let new = PhotoId(id.0 + 1000);
+    let mut merged = server(new);
+    crate::merge::carry_local_mapped(&c, &mut merged, &std::collections::HashMap::from([(id, new)]));
+    assert_eq!(kept(&merged, new), here, "joined");
+}
+
 /// The queued moves to the latest rendering process go (HB-627); edits, a move to an older process and a photo's
 /// addition stay, and so does a move that also changed something else.
 #[test]

@@ -174,6 +174,15 @@ are not a concern for it, so the file never has to be re-derived elsewhere. Sync
   `photo.attachDecoded`; this device's, like the source path, so never synced). Libraries of older builds kept it in the
   library's `stand-ins.json` (DNG path below `Derived` → original): `stand_in::note_stand_ins` moves what it lists into the
   catalog when such a library opens, for the photos whose source is still that DNG and that don't say yet.
+- The photo is known by its raw too (card #1105: with the DNG's size and content in the catalog, the same card put in again brought
+  the raw in a second time). `Photo::converted_from` holds the raw's hash, size and name, as for a photo converted on import, so an
+  import, its review and the list of a camera's files find it. Its `format` is left empty: named, `Photo::camera_format` would have the
+  DNG developed as that camera's raw. A stand-in made before has no such note, but its folder in `Derived` is named after the first 16
+  digits of the raw's hash (`Photo::original_hash_start`), and an import and its review go by those (a file on a camera is only
+  recognised once it is fetched). In Recently Deleted, a photo is known by its raw only while the raw it kept is there, and one without
+  the note not at all, so the last copy of a raw is never passed over.
+- That note stays on this device (`sync::portable`): the server and the other devices get the DNG and never had the raw, so there
+  the raw still comes in as a photo of its own.
 - The host also sends its default rendering as `previewPath`. With it the engine's existing DNG tone fit
   (`fit_dng_tone`, "DNGTONE accepted") gives the raw Apple's starting look; without it the raw renders flat and dark
   (mean luma 108 against 135 on an OM-1 file).

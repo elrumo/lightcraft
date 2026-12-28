@@ -222,8 +222,11 @@ pub fn portable(p: &Photo) -> Photo {
     p.history_cursor = None;
     p.local = false;
     p.local_baseline = None;
-    // (a path on this disk, as the source's was)
-    p.stand_in_for = None;
+    // (a path on this disk, as the source's was. The raw itself is on this device alone: another one, which gets the DNG, must
+    // not pass that raw over as a photo it has)
+    if p.stand_in_for.take().is_some() {
+        p.converted_from = None;
+    }
     p.lens_checked = String::new();
     p.sidecar_read_profile = None;
     p
@@ -430,7 +433,8 @@ fn needs_v28(op: &Op) -> bool {
 fn photo_needs_v28(p: &Photo) -> bool {
     p.source_relative_wb.is_some()
         || p.dng_origin.is_some()
-        || p.converted_from.is_some()
+        // (a stand-in's stays here, [`portable`])
+        || (p.converted_from.is_some() && p.stand_in_for.is_none())
         || meta_needs_v28(&p.meta)
         || p.analysis.as_ref().is_some_and(|a| a.rank.is_some())
         || p.embedded_lens.as_deref().is_some_and(lens_needs_v28)

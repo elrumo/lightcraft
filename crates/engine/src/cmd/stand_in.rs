@@ -67,6 +67,20 @@ fn fitted_tone(
     None
 }
 
+/// What a photo keeps of the raw at `original` (its `bytes`) once it is shown from a stand-in, whose size and content the catalog has
+/// from then on: imported again, or met on a card, that raw is still this photo (card #1105: it came in a second time). Without
+/// the raw's format, which would have the DNG developed as that camera's file ([`lightcraft_catalog::Photo::camera_format`]).
+fn raw_note(master: &lightcraft_catalog::Photo, original: &str, bytes: &[u8], prefer_old: bool) -> lightcraft_catalog::ConvertedFrom {
+    let (size, known) = (bytes.len() as u64, master.content_hash.as_deref());
+    // (a Duplicate doesn't stand for its original's file, before or after)
+    if known.is_some_and(|h| h.contains(":dup")) {
+        return Default::default();
+    }
+    let hash = lightcraft_preview::KnownHashes::new(known.map(|h| (size, h)), prefer_old).hash(bytes).to_string();
+    let name = Path::new(original).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    lightcraft_catalog::ConvertedFrom { hash, size, name, format: String::new() }
+}
+
 /// The folder of a library's stand-in DNGs.
 fn derived_dir(library: &Path, id_part: &str) -> std::path::PathBuf {
     library.join("Derived").join(id_part)
@@ -192,6 +206,7 @@ fn attach(s: &mut Session, p: &Value) -> Result<Value> {
     }
     .map_err(|e| bad(C, e))?;
     let mut meta = lightcraft_meta::extract(&original_bytes);
+    let from = Box::new(raw_note(&master, original, &original_bytes, s.new_files_get_old_hash()));
     drop(original_bytes);
     meta.orientation = None;
 
@@ -256,7 +271,7 @@ fn attach(s: &mut Session, p: &Value) -> Result<Value> {
                     source: Source::File { path: out_path.clone() },
                     format: Some("DNG".into()),
                     kind: None,
-                    converted_from: None,
+                    converted_from: Some(from.clone()),
                 },
                 Op::SetStandIn { id: g.id, path: Some(original.clone()) },
             ]
@@ -339,9 +354,9 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests {
-    use lightcraft_catalog::{PhotoId, Source};
+    use lightcraft_catalog::{Op, PhotoId, Source};
     use lightcraft_codecs::{EncodeImage, EncodeMeta, Samples, TiffCompression, encode_tiff};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use crate::files::tests::cr3_with_preview;
 
@@ -371,11 +386,44 @@ mod tests {
         (s, dir, files)
     }
 
+    /// A raw this build shows from its JPEG, with content of its own for each `name` (names of one length: files of one size).
+    fn raw_bytes(name: &str) -> Vec<u8> {
+        let mut raw = cr3_with_preview(96, 64);
+        raw.extend_from_slice(&(8 + name.len() as u32).to_be_bytes());
+        raw.extend_from_slice(b"free");
+        raw.extend_from_slice(name.as_bytes());
+        raw
+    }
+
     fn import_preview_only(s: &mut crate::Session, files: &std::path::Path, name: &str) -> PhotoId {
         let path = files.join(name);
-        std::fs::write(&path, cr3_with_preview(96, 64)).unwrap();
+        std::fs::write(&path, raw_bytes(name)).unwrap();
         let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
         PhotoId(r["imported"][0].as_u64().unwrap())
+    }
+
+    /// Import `file`: copied into the scratch folder's `Photos`, unless `with` says otherwise.
+    fn import(s: &mut crate::Session, dir: &std::path::Path, file: &std::path::Path, with: Value) -> Value {
+        let mut p =
+            json!({"paths": [file.to_string_lossy()], "mode": "copy", "destination": dir.join("Photos").to_string_lossy(), "organize": "flat"});
+        if let (Value::Object(p), Value::Object(with)) = (&mut p, with) {
+            p.extend(with);
+        }
+        s.execute("library.import", &p).unwrap()
+    }
+
+    /// What the host does for the photo: its own decoder's picture becomes its stand-in.
+    fn develop(s: &mut crate::Session, dir: &std::path::Path, id: PhotoId) {
+        let tiff = dir.join("host.tif");
+        std::fs::write(&tiff, linear_tiff(64, 48, 1.0 + id.0 as f32 / 16.0)).unwrap();
+        s.execute("photo.attachDecoded", &json!({"id": id.0, "path": tiff.to_string_lossy()})).unwrap();
+    }
+
+    /// The photo as a build before the raw's note left it.
+    fn forget_note(s: &mut crate::Session, id: PhotoId) {
+        let p = s.catalog.photo(id).unwrap().clone();
+        let (file_name, source, format) = (p.file_name.clone(), p.source.clone(), Some(p.format.clone()));
+        s.apply_quiet(Op::Relink { id, file_name, source, format, kind: None, converted_from: None }).unwrap();
     }
 
     /// A raw shown from its JPEG becomes a raw again from the host's linear development: a DNG in the library's Derived
@@ -462,7 +510,6 @@ mod tests {
     /// DSLR's stand-in and a photo that is not a stand-in keep theirs; nothing is an undo step, and it lasts.
     #[test]
     fn a_stand_in_s_second_lens_correction_goes_when_the_library_opens() {
-        use lightcraft_catalog::Op;
         use lightcraft_develop::{EmbeddedLens, LensOrigin};
         let (mut s, dir, files) = library("stand-in-old-lens");
         let tiff = dir.join("linear.tif");
@@ -482,7 +529,6 @@ mod tests {
             s.apply_quiet(Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
             s.apply_quiet(Op::SetEmbeddedLens { id, lens: Some(Box::new(profile)) }).unwrap();
         };
-        // (each attached before the next import: the same test file again would be a duplicate of an unattached one)
         let stand_in = |s: &mut crate::Session, name: &str| {
             let id = import_preview_only(s, &files, name);
             s.execute("photo.attachDecoded", &json!({"id": id.0, "path": tiff.to_string_lossy()})).unwrap();
@@ -629,6 +675,7 @@ mod tests {
         let copy = dir.join("Photos").join("DSC_0001.cr3").to_string_lossy().to_string();
         let p = s.catalog.photo(id).unwrap();
         assert_eq!((&p.source, &p.stand_in_for), (&Source::File { path: copy }, &None));
+        assert_eq!(p.converted_from, None, "nor is it known by the raw the DNG was of");
         assert_eq!((p.format.as_str(), p.file_name.as_str(), p.preview_only.is_some()), ("CR3", "DSC_0001.cr3", true));
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
@@ -646,6 +693,203 @@ mod tests {
         assert!(!p.local);
         assert_eq!((&p.source, p.kept_path()), (&dng, before.kept_path()));
         assert_eq!((&p.content_hash, &p.format, &p.preview_only, p.width), (&before.content_hash, &before.format, &None, before.width));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The raw a stand-in was developed from is that photo again, as it was before (card #1105: put the card in once more, and it
+    /// came in a second time): copied or added, from another folder and under another name, in the import review and in the list of
+    /// a camera's files, and after the library is opened again. Another raw of the same size, or of the same name, is new.
+    #[test]
+    fn the_raw_of_a_stand_in_imported_again_is_that_photo() {
+        let (mut s, dir, files) = library("stand-in-again");
+        let card = files.join("DSC_0001.cr3");
+        std::fs::write(&card, raw_bytes("DSC_0001.cr3")).unwrap();
+        let r = import(&mut s, &dir, &card, json!({}));
+        let id = PhotoId(r["imported"][0].as_u64().unwrap_or_else(|| panic!("{r}")));
+        let before = import(&mut s, &dir, &card, json!({}));
+        assert_eq!((&before["imported"], &before["duplicates"][0]["reason"]), (&json!([]), &json!("content")), "before: {before}");
+        develop(&mut s, &dir, id);
+
+        let elsewhere = files.join("other").join("renamed.cr3");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::copy(&card, &elsewhere).unwrap();
+        let size = std::fs::metadata(&card).unwrap().len();
+        let on_camera = |s: &crate::Session, name: &str, size: u64| {
+            let file = crate::devices::CameraFile { id: name.into(), name: name.into(), size, ..Default::default() };
+            crate::devices::review(&s.catalog, vec![file])[0].existing
+        };
+        let check = |s: &mut crate::Session, when: &str| {
+            for (file, mode) in [(&card, "copy"), (&card, "add"), (&elsewhere, "copy"), (&elsewhere, "add")] {
+                let r = import(s, &dir, file, json!({"mode": mode}));
+                assert_eq!(r["imported"], json!([]), "{when}, {mode} {file:?}: {r}");
+                let d = &r["duplicates"][0];
+                assert_eq!((&d["existing"], &d["reason"]), (&json!(id.0), &json!("content")), "{when}, {mode} {file:?}: {r}");
+                let r = s.execute("library.importPreview", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+                let c = &r["candidates"][0];
+                assert_eq!((&c["duplicate"], &c["existing"]), (&json!("content"), &json!(id.0)), "{when}, reviewed: {r}");
+            }
+            assert_eq!(s.catalog.photos().count(), 1, "{when}");
+            assert_eq!(on_camera(s, "DSC_0001.cr3", size), Some(id.0), "{when}: on the camera");
+            assert_eq!(on_camera(s, "DSC_0002.cr3", size), None, "{when}: another file of the camera");
+        };
+        check(&mut s, "developed");
+        // its size and content are its DNG's, and it is developed as that DNG: nothing of how it looks comes from the raw's note
+        let p = s.catalog.photo(id).unwrap().clone();
+        let from = p.converted_from.as_deref().unwrap();
+        assert_eq!((from.name.as_str(), from.size, from.format.as_str()), ("DSC_0001.cr3", size, ""));
+        let bare = lightcraft_catalog::Photo { converted_from: None, ..(*p).clone() };
+        assert_eq!((p.camera_format(), p.relative_wb(), p.fitted_look()), (bare.camera_format(), bare.relative_wb(), bare.fitted_look()));
+        assert_eq!((p.camera_format(), p.camera_defaults()), ("DNG", bare.camera_defaults()));
+        // reading its file again leaves the note
+        s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+        check(&mut s, "reloaded");
+        s.persist().unwrap();
+        drop(s);
+        let mut s = crate::Session::new().with_fs();
+        s.open_library(dir.join("lib"), false).unwrap();
+        check(&mut s, "opened again");
+
+        // the same size, and the same name, but another raw
+        let same_size = files.join("DSC_0002.cr3");
+        std::fs::write(&same_size, raw_bytes("DSC_0002.cr3")).unwrap();
+        assert_eq!(std::fs::metadata(&same_size).unwrap().len(), size);
+        assert_eq!(import(&mut s, &dir, &same_size, json!({}))["imported"].as_array().map(Vec::len), Some(1));
+        std::fs::write(&elsewhere, raw_bytes("another raw.cr3")).unwrap();
+        let same_name = elsewhere.with_file_name("DSC_0001.cr3");
+        std::fs::rename(&elsewhere, &same_name).unwrap();
+        assert_eq!(import(&mut s, &dir, &same_name, json!({}))["imported"].as_array().map(Vec::len), Some(1));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in of a build that didn't note the raw has the beginning of the raw's hash in its DNG's folder, by either hash function
+    /// (a library keeps the older one for the files it had then): that raw is a duplicate too, and no other file is.
+    #[test]
+    fn a_stand_in_without_the_note_knows_its_raw_by_its_folder() {
+        for old_hash in [false, true] {
+            let (mut s, dir, files) = library(&format!("stand-in-unnoted-{old_hash}"));
+            let card = files.join("DSC_0001.cr3");
+            let bytes = raw_bytes("DSC_0001.cr3");
+            std::fs::write(&card, &bytes).unwrap();
+            let id = PhotoId(import(&mut s, &dir, &card, json!({}))["imported"][0].as_u64().unwrap());
+            let hash = if old_hash { lightcraft_preview::hash_bytes(&bytes) } else { lightcraft_preview::content_hash(&bytes) }.to_string();
+            let p = s.catalog.photo(id).unwrap().clone();
+            s.apply_quiet(Op::SetContent {
+                id,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: Some(hash.clone()),
+                preview_only: p.preview_only.clone(),
+                preview_checked: p.preview_checked.clone(),
+            })
+            .unwrap();
+            develop(&mut s, &dir, id);
+            assert_eq!(s.catalog.photo(id).unwrap().converted_from.as_deref().map(|c| c.hash.clone()), Some(hash), "the hash the library had");
+            forget_note(&mut s, id);
+
+            for mode in ["copy", "add"] {
+                let r = import(&mut s, &dir, &card, json!({"mode": mode}));
+                let d = &r["duplicates"][0];
+                assert_eq!((&r["imported"], &d["existing"], &d["reason"]), (&json!([]), &json!(id.0), &json!("content")), "{old_hash} {mode}: {r}");
+            }
+            let r = s.execute("library.importPreview", &json!({"paths": [card.to_string_lossy()]})).unwrap();
+            assert_eq!((&r["candidates"][0]["duplicate"], &r["candidates"][0]["existing"]), (&json!("content"), &json!(id.0)), "{old_hash}: {r}");
+            let other = files.join("DSC_0002.cr3");
+            std::fs::write(&other, raw_bytes("DSC_0002.cr3")).unwrap();
+            assert_eq!(import(&mut s, &dir, &other, json!({}))["imported"].as_array().map(Vec::len), Some(1), "{old_hash}: another raw");
+            // in Recently Deleted it is not taken for the raw: too little is known to pass over what may be the only copy
+            s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(import(&mut s, &dir, &card, json!({}))["imported"].as_array().map(Vec::len), Some(1), "{old_hash}: deleted");
+            drop(s);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// In Recently Deleted, a stand-in's photo is what the import was asked to do with deleted photos: left there, brought back as it
+    /// was, or replaced by a new one, which leaves the raw it kept alone. Once that raw is gone, the one imported is a new photo.
+    #[test]
+    fn a_deleted_stand_in_met_again_by_its_raw() {
+        for (on_deleted, kept) in [("skip", true), ("restore", true), ("fresh", true), ("skip", false), ("restore", false), ("fresh", false)] {
+            let (mut s, dir, files) = library(&format!("stand-in-deleted-{on_deleted}-{kept}"));
+            let card = files.join("DSC_0001.cr3");
+            let bytes = raw_bytes("DSC_0001.cr3");
+            std::fs::write(&card, &bytes).unwrap();
+            let id = PhotoId(import(&mut s, &dir, &card, json!({}))["imported"][0].as_u64().unwrap());
+            develop(&mut s, &dir, id);
+            let photo = s.catalog.photo(id).unwrap().clone();
+            let own = std::path::PathBuf::from(photo.kept_path().unwrap());
+            s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+            if !kept {
+                std::fs::remove_file(&own).unwrap();
+            }
+            let r = import(&mut s, &dir, &card, json!({"onDeleted": on_deleted}));
+            let case = format!("{on_deleted}, its raw {}: {r}", if kept { "there" } else { "gone" });
+            let old = s.catalog.photo(id).cloned();
+            let new = r["imported"][0].as_u64().map(PhotoId);
+            match (on_deleted, kept) {
+                ("skip", true) => {
+                    assert_eq!((new, &r["duplicates"][0]["existingDeleted"]), (None, &json!(true)), "{case}");
+                    assert!(old.unwrap().deleted, "{case}");
+                }
+                ("restore", true) => {
+                    let old = old.unwrap();
+                    assert_eq!((new, &r["restored"]), (None, &json!([id.0])), "{case}");
+                    assert_eq!((old.deleted, &old.source, old.kept_path()), (false, &photo.source, photo.kept_path()), "{case}");
+                }
+                _ => {
+                    let new = s.catalog.photo(new.unwrap_or_else(|| panic!("{case}"))).unwrap();
+                    assert!(!new.deleted && new.stand_in_for.is_none(), "{case}");
+                    assert_eq!(std::fs::read(new.kept_path().unwrap()).unwrap(), bytes, "{case}");
+                    assert_eq!(old.is_none(), on_deleted == "fresh", "{case}");
+                }
+            }
+            assert_eq!(own.exists(), kept || new.is_some_and(|n| s.catalog.photo(n).unwrap().kept_path() == photo.kept_path()), "{case}");
+            assert_eq!(std::fs::read(&card).unwrap(), bytes, "{case}");
+            drop(s);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A card browsed again, its raw developed by the host there too: imported, it is the photo the library has.
+    #[test]
+    fn a_browsed_stand_in_the_library_has_is_a_duplicate() {
+        for (mode, copy_browsed) in [("add", false), ("copy", false), ("copy", true)] {
+            let (mut s, dir, raw, browsed, _) = browsed_stand_in(&format!("stand-in-browsed-again-{mode}-{copy_browsed}"));
+            // (the library's own came in from elsewhere, and was developed too)
+            let own = dir.join("own.cr3");
+            std::fs::copy(&raw, &own).unwrap();
+            let id = PhotoId(import(&mut s, &dir, &own, json!({}))["imported"][0].as_u64().unwrap());
+            develop(&mut s, &dir, id);
+            let r = s.execute("library.importPreview", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+            assert_eq!((&r["candidates"][0]["duplicate"], &r["candidates"][0]["existing"]), (&json!("content"), &json!(id.0)), "{mode}: {r}");
+            let r = import(&mut s, &dir, &raw, json!({"mode": mode, "copyBrowsed": copy_browsed}));
+            assert_eq!((&r["imported"], &r["duplicates"][0]["existing"]), (&json!([]), &json!(id.0)), "{mode} {copy_browsed}: {r}");
+            assert!(s.catalog.photo(browsed).unwrap().local, "{mode} {copy_browsed}");
+            drop(s);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A physical Duplicate has a file of its own, and doesn't stand for the raw it was copied from: developed by the host, it
+    /// doesn't either, and with its original gone from the library that raw is new.
+    #[test]
+    fn the_stand_in_of_a_duplicate_does_not_claim_the_raw() {
+        let (mut s, dir, files) = library("stand-in-of-a-duplicate");
+        let card = files.join("DSC_0001.cr3");
+        std::fs::write(&card, raw_bytes("DSC_0001.cr3")).unwrap();
+        let id = PhotoId(import(&mut s, &dir, &card, json!({}))["imported"][0].as_u64().unwrap());
+        s.execute("photo.duplicate", &json!({"ids": [id.0]})).unwrap();
+        let twin = s.catalog.photos().map(|p| p.id).find(|p| *p != id).unwrap();
+        assert!(s.catalog.photo(twin).unwrap().content_hash.as_deref().unwrap().contains(":dup"));
+        develop(&mut s, &dir, twin);
+        assert_eq!(s.catalog.photo(twin).unwrap().imported_raw_hash(), None);
+        let r = import(&mut s, &dir, &card, json!({}));
+        assert_eq!(r["duplicates"][0]["existing"], json!(id.0), "{r}");
+        let gone = s.catalog.delete_photos_permanently_ops(&[id]);
+        s.apply_quiet(gone).unwrap();
+        assert_eq!(import(&mut s, &dir, &card, json!({}))["imported"].as_array().map(Vec::len), Some(1));
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

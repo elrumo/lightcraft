@@ -143,6 +143,8 @@ pub fn content_is(bytes: &[u8], hash: &str) -> bool {
 pub struct KnownHashes {
     /// (file size, content hash), sorted (shared: a library may hold millions).
     known: std::sync::Arc<[(u64, u128)]>,
+    /// The first 64 bits of hashes of which the library has no more, nor the file's size, sorted.
+    starts: std::sync::Arc<[u64]>,
     prefer_old: bool,
 }
 
@@ -153,7 +155,19 @@ impl KnownHashes {
         let mut known: Vec<(u64, u128)> = photos.into_iter().filter_map(|(size, h)| Some((size, Hash128::parse(h.split(':').next()?)?.0))).collect();
         known.sort_unstable();
         known.dedup();
-        KnownHashes { known: known.into(), prefer_old }
+        KnownHashes { known: known.into(), starts: Default::default(), prefer_old }
+    }
+
+    /// The same, with files the library knows only the beginning of the hash of (16 hex digits; anything else is skipped):
+    /// their sizes aren't known, so while there are any, every file is hashed both ways.
+    #[must_use]
+    pub fn with_starts<'a>(mut self, starts: impl IntoIterator<Item = &'a str>) -> Self {
+        let digits = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let mut starts: Vec<u64> = starts.into_iter().filter(|s| digits(s)).filter_map(|s| u64::from_str_radix(s, 16).ok()).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        self.starts = starts.into();
+        self
     }
 
     /// Do new files get the old hash?
@@ -163,7 +177,7 @@ impl KnownHashes {
 
     /// The same library, where new files get the old hash.
     pub fn preferring_old(&self) -> KnownHashes {
-        KnownHashes { known: self.known.clone(), prefer_old: true }
+        KnownHashes { prefer_old: true, ..self.clone() }
     }
 
     fn of_size(&self, size: u64) -> &[(u64, u128)] {
@@ -172,10 +186,11 @@ impl KnownHashes {
         self.known.get(from..to).unwrap_or(&[])
     }
 
-    /// A hasher for a file of `size` bytes: both hashes when a photo has that size (or new files get the old one),
-    /// else the new one only. Its result is [`KnownHashes::finish`].
+    /// A hasher for a file of `size` bytes: both hashes when a photo has that size (or new files get the old one, or a
+    /// photo of any size may be the file, [`KnownHashes::with_starts`]), else the new one only. Its result is
+    /// [`KnownHashes::finish`].
     pub fn hasher(&self, size: u64) -> ContentHasher {
-        if self.prefer_old || !self.of_size(size).is_empty() { ContentHasher::both() } else { ContentHasher::new() }
+        if self.prefer_old || !self.starts.is_empty() || !self.of_size(size).is_empty() { ContentHasher::both() } else { ContentHasher::new() }
     }
 
     /// The content hash of a file of `size` bytes, hashed by [`KnownHashes::hasher`], in this library.
@@ -183,7 +198,8 @@ impl KnownHashes {
         let new = h.finish();
         let Some(old) = h.finish_old() else { return new };
         let (first, second) = if self.prefer_old { (old, new) } else { (new, old) };
-        let has = |x: Hash128| self.of_size(size).iter().any(|&(_, k)| k == x.0);
+        let begins = |x: Hash128| self.starts.binary_search(&((x.0 >> 64) as u64)).is_ok();
+        let has = |x: Hash128| self.of_size(size).iter().any(|&(_, k)| k == x.0) || begins(x);
         if !has(first) && has(second) { second } else { first }
     }
 
@@ -370,6 +386,25 @@ mod tests {
         let mut h = k.hasher(size);
         h.update(&file[..3]).update(&file[3..]);
         assert_eq!(k.finish(&h, size), old);
+    }
+
+    /// A library that knows only how a file's hash begins, and not its size: the file gets the hash that begins so, whichever
+    /// function made it, and every other file what it gets anyway.
+    #[test]
+    fn a_file_known_by_the_beginning_of_its_hash_keeps_that_hash() {
+        let (file, other) = (b"raw file".as_slice(), b"another".as_slice());
+        let (old, new) = (hash_bytes(file), content_hash(file));
+        let start = |h: Hash128| h.to_string()[..16].to_string();
+        let lib = |starts: &[String], prefer_old| KnownHashes::new(std::iter::empty(), prefer_old).with_starts(starts.iter().map(String::as_str));
+        for prefer_old in [false, true] {
+            assert_eq!(lib(&[start(old)], prefer_old).hash(file), old);
+            assert_eq!(lib(&[start(new)], prefer_old).hash(file), new);
+            assert_eq!(lib(&[start(old)], prefer_old).hash(other), if prefer_old { hash_bytes(other) } else { content_hash(other) });
+        }
+        assert_eq!(lib(&[start(new)], false).preferring_old().hash(file), new);
+        // not beginnings of a hash: nothing is known, and only the new hash is computed
+        let junk = lib(&["photo-12".into(), "+123456789abcdef".into(), "zz23456789abcdef".into(), old.to_string()], false);
+        assert_eq!(junk.hasher(8).finish_old(), None);
     }
 
     #[test]
