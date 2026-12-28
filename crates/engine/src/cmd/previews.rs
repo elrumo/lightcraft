@@ -1263,17 +1263,19 @@ fn preview_fitted_look(photo: &lightcraft_catalog::Photo) -> bool {
 struct Ages {
     look: bool,
     source: bool,
+    /// A DNG made of a camera's raw ([`crate::smart::source_stale`]).
+    converted: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Ages {
     fn of(p: &lightcraft_catalog::Photo) -> Ages {
-        Ages { look: preview_fitted_look(p), source: p.develops_raw() }
+        Ages { look: preview_fitted_look(p), source: p.develops_raw(), converted: p.converted_from.is_some() }
     }
     /// Whether the complete proxy at `path` is out of date in a way that applies to this photo: for the look (an older
     /// fit, or an older encoding, [`crate::smart::is_stale_for`]) or for the raw decode.
     fn stale(self, path: &std::path::Path) -> bool {
-        crate::smart::is_stale_for(path, self.look) || (self.source && crate::smart::source_stale(path))
+        crate::smart::is_stale_for(path, self.look) || (self.source && crate::smart::source_stale(path, self.converted))
     }
 }
 
@@ -2466,7 +2468,7 @@ mod smart_provenance_tests {
             SourceRef::Fit { from: Box::new(loaded), max_edge: 24 },
             SourceRef::Smart { path: cached_path.clone(), decoded: None },
         ];
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: true, converted: false };
         for (i, source) in sources.into_iter().enumerate() {
             let photo = rendered_photo(&dir, 2, &format!("missing-{i}.jpg"));
             let target = crate::smart::sharded_file_path(&dir, &photo);
@@ -2634,7 +2636,7 @@ mod smart_provenance_tests {
         let photo = rendered_photo(&dir, 1, "original.jpg");
         let target = crate::smart::sharded_file_path(&dir, &photo);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        let ages = Ages { look: true, source: true };
+        let ages = Ages { look: true, source: true, converted: false };
         for replace in [false, true] {
             for existing in [None, Some(b"broken".to_vec()), Some(old.clone())] {
                 std::fs::write(&database, DB).unwrap();

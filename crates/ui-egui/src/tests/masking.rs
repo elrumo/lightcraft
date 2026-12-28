@@ -4180,7 +4180,7 @@ fn a_frame_whose_hovered_mask_changed_asks_for_another() {
 
 /// A frame that leaves an AI mask result unapplied asks for another one, also when the worker answers during the
 /// frame: too late for its look at the results, and idle by the time it plans the next frame. The result then doesn't
-/// wait for the pointer to move.
+/// wait for whatever draws the window next (input, or another part's timer).
 #[test]
 fn a_frame_that_leaves_an_ai_mask_result_behind_asks_for_another() {
     if !lightcraft_engine::segment::Segmenter::AVAILABLE {

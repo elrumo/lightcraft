@@ -405,8 +405,14 @@ fn segment(jpg: &[u8], tag: &[u8]) -> Option<Vec<u8>> {
 ///
 /// 0: no field (before it existed); 1: raws that don't bin at preview size (`files::bin_factor` is `None`: Bayer
 /// sensors under about 4600 px on the long side, X-Trans under about 5760 px) demosaic the white-balanced mosaic with
-/// the clip mask (#1328).
-pub const SOURCE_VERSION: u32 = 1;
+/// the clip mask (#1328); 2: a DNG made of a camera's raw ([`lightcraft_catalog::Photo::converted_from`]), whose proxy a
+/// frontend's own developer ([`set_host_developer`]) could write black or in another camera's colours. Only those photos'
+/// proxies go stale for it ([`source_stale`]).
+pub const SOURCE_VERSION: u32 = 2;
+
+/// The newest [`SOURCE_VERSION`] that changed every raw's decode: a proxy from this one on is current for a photo that is
+/// not a DNG made of a camera's raw.
+const RAWS_SOURCE_VERSION: u32 = 1;
 
 /// The header field that records [`SOURCE_VERSION`].
 const SOURCE_FIELD: &str = "source_version";
@@ -1160,11 +1166,12 @@ pub fn from_newer_build(path: &Path) -> bool {
     })
 }
 
-/// Whether the complete proxy at `path` holds a source decoded by an older raw decode than this build's
-/// ([`SOURCE_VERSION`]); only a raw's proxy is out of date for it, which the caller knows. As [`is_stale`]: a proxy
-/// from a newer build, or one that is incomplete, is not.
-pub fn source_stale(path: &Path) -> bool {
-    complete_header(path).is_some_and(|h| header_version(&h, SOURCE_FIELD) < u64::from(SOURCE_VERSION))
+/// Whether the complete proxy at `path` holds a source decoded by an older raw decode than this build's for its photo
+/// ([`SOURCE_VERSION`]; `converted`: the photo is a DNG made of a camera's raw); only a raw's proxy is out of date for it,
+/// which the caller knows. As [`is_stale`]: a proxy from a newer build, or one that is incomplete, is not.
+pub fn source_stale(path: &Path, converted: bool) -> bool {
+    let current = if converted { SOURCE_VERSION } else { RAWS_SOURCE_VERSION };
+    complete_header(path).is_some_and(|h| header_version(&h, SOURCE_FIELD) < u64::from(current))
 }
 
 /// The marker file in a smart previews folder: the camera-look fit version and encode version its

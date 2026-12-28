@@ -143,6 +143,9 @@ impl Panel {
 /// Once per frame: apply finished work (a search, a download, a finished index), announce what
 /// the user should hear, and keep repainting while something runs.
 pub fn frame(app: &mut LightcraftApp, ctx: &egui::Context) {
+    // (looked at before the results are applied: photos found after that need another frame, and the search is over by the
+    // time this one asks for it; one that was over already had sent them)
+    let was_searching = app.session.vision.searching();
     let polled = app.session.vision_poll();
     if polled.changed {
         ctx.request_repaint();
@@ -153,7 +156,7 @@ pub fn frame(app: &mut LightcraftApp, ctx: &egui::Context) {
     let v = &app.session.vision;
     let download = v.download_status();
     let downloading = download["running"].as_bool() == Some(true);
-    if v.busy() || v.searching() {
+    if was_searching || v.busy() || v.searching() {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     if downloading {

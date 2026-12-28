@@ -349,3 +349,34 @@ fn the_words_box_asks_before_downloading_anything() {
     assert!(!h.app.ui.ai_text_offer && !h.app.session.vision.text);
     assert!(!has(&h, "panel:describe:textInstall"));
 }
+
+/// A frame that leaves a finished search unapplied asks for another one, also when the search ends during the frame: too
+/// late for its look at the results, and over by the time it plans the next frame. The photos found then don't wait for
+/// whatever draws the window next (input, or another part's timer).
+#[test]
+fn a_frame_that_leaves_a_search_result_behind_asks_for_another() {
+    let mut session = Session::with_demo();
+    session.vision.set_embedder(Arc::new(FakeEmbedder));
+    session.vision_index(None, true).unwrap();
+    let mut app = LightcraftApp::new(session, Services::default());
+    let ctx = egui::Context::default();
+    let asks = |app: &mut LightcraftApp| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| crate::panels::ai_search::frame(app, &ctx));
+        out.textures_delta.clear();
+        out.viewport_output.values().any(|v| v.repaint_delay < Duration::MAX)
+    };
+    let until = Instant::now() + SETTLE;
+    // (many rounds: the search has to end at the one moment that matters)
+    for round in 0..500 {
+        app.session.vision_search("red", 5, false, "local").unwrap();
+        while asks(&mut app) {
+            assert!(Instant::now() < until, "round {round}: the frames never stop");
+        }
+        while app.session.vision.searching() {
+            assert!(Instant::now() < until, "round {round}: the search never ends");
+            std::thread::yield_now();
+        }
+        let left = app.session.vision_poll();
+        assert_eq!((left.changed, left.messages), (false, Vec::<String>::new()), "round {round}: no frame would show this");
+    }
+}
