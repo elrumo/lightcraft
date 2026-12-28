@@ -352,3 +352,72 @@ fn opening_on_missing_photos_checks_no_originals() {
     assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 0, "opening a full Missing view checked originals");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A library photo (`lib.png`), and a card of five photos browsed in Local, one in a folder of its own.
+fn card(tag: &str) -> (PathBuf, PathBuf, Session, Vec<lightcraft_catalog::PhotoId>) {
+    let root = temp_dir(&format!("card-{tag}"));
+    let (card, lib) = (root.join("card"), root.join("lib"));
+    for (i, n) in ["1.png", "2.png", "3.png", "4.png", "sub/5.png"].iter().enumerate() {
+        png(&card.join(n), i as u8 + 1);
+    }
+    png(&root.join("elsewhere").join("lib.png"), 50);
+    png(&root.join("cards").join("other.png"), 51);
+    let clock = Arc::new(Mutex::new("2026-08-01T10:00:00".to_string()));
+    let mut s = open(&lib, &clock);
+    s.execute("library.import", &json!({"paths": [root.join("elsewhere").join("lib.png").to_string_lossy()], "mode": "add"})).unwrap();
+    // (a folder whose name starts with the card's is another folder)
+    s.execute("library.browse", &json!({"path": root.join("cards").to_string_lossy()})).unwrap();
+    s.execute("library.browse", &json!({"path": card.to_string_lossy(), "subfolders": true})).unwrap();
+    let ids = ["1.png", "2.png", "3.png", "4.png", "5.png", "lib.png", "other.png"]
+        .iter()
+        .map(|n| s.catalog.photos().find(|p| p.file_name == *n).unwrap().id)
+        .collect();
+    s.undo.clear();
+    (root, card, s, ids)
+}
+
+fn flag(s: &mut Session, ids: &[lightcraft_catalog::PhotoId], flag: &str) {
+    s.execute("photo.flag", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "flag": flag})).unwrap();
+}
+
+/// `library.marks`: how far going through a folder has got, whatever the filter bar leaves out.
+#[test]
+fn marks_count_the_whole_source_in_its_order() {
+    let (root, _, mut s, ids) = card("marks");
+    let marks = |s: &mut Session| {
+        let r = s.execute("library.marks", &json!({})).unwrap();
+        (["total", "picks", "rejects", "rated", "undecided"].map(|k| r[k].as_u64().unwrap()), r["firstUndecided"].as_u64())
+    };
+    let first = |s: &mut Session| s.visible().first().map(|id| id.0);
+    assert_eq!(marks(&mut s), ([5, 0, 0, 0, 5], first(&mut s)));
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+    flag(&mut s, &[ids[0]], "pick");
+    flag(&mut s, &[ids[2]], "reject");
+    s.execute("photo.rate", &json!({"ids": [ids[1].0], "rating": 2})).unwrap();
+    assert_eq!(marks(&mut s), ([5, 1, 1, 1, 2], Some(ids[3].0)));
+    // a pick with stars counts as both
+    s.execute("photo.rate", &json!({"ids": [ids[0].0], "rating": 5})).unwrap();
+    assert_eq!(marks(&mut s), ([5, 1, 1, 2, 2], Some(ids[3].0)));
+
+    // the filter bar changes nothing, and stays, as does the view
+    s.execute("library.filter", &json!({"flag": "pick"})).unwrap();
+    let (generation, shown) = s.visible_shared();
+    assert_eq!(shown.as_ref(), [ids[0]]);
+    assert_eq!(marks(&mut s), ([5, 1, 1, 2, 2], Some(ids[3].0)));
+    let (after, same) = s.visible_shared();
+    assert_eq!((after, same), (generation, shown), "the view is as it was, to a frontend too");
+    s.execute("library.clearFilter", &json!({})).unwrap();
+    assert_eq!(s.visible().len(), 5);
+
+    // the order is the view's
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": false})).unwrap();
+    assert_eq!(marks(&mut s).1, Some(ids[4].0));
+    for id in &ids[3..5] {
+        flag(&mut s, &[*id], "reject");
+    }
+    assert_eq!(marks(&mut s), ([5, 1, 3, 2, 0], None));
+    // an empty view
+    s.browse = None;
+    assert_eq!(marks(&mut s), ([0, 0, 0, 0, 0], None));
+    let _ = std::fs::remove_dir_all(&root);
+}

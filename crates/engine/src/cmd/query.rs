@@ -484,6 +484,23 @@ fn pagination_usize(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
+/// `library.marks`: the picks, rejects and stars given in the current source, and what has none yet.
+fn marks(s: &mut Session) -> Value {
+    use lightcraft_catalog::Flag;
+    let shown = s.visible_unfiltered();
+    let (mut picks, mut rejects, mut rated, mut undecided, mut first) = (0usize, 0usize, 0usize, 0usize, None);
+    for p in shown.iter().filter_map(|id| s.catalog.photo(*id)) {
+        picks += usize::from(p.flag == Flag::Pick);
+        rejects += usize::from(p.flag == Flag::Reject);
+        rated += usize::from(p.rating > 0);
+        if p.flag == Flag::None && p.rating == 0 {
+            undecided += 1;
+            first = first.or(Some(p.id.0));
+        }
+    }
+    json!({"total": shown.len(), "picks": picks, "rejects": rejects, "rated": rated, "undecided": undecided, "firstUndecided": first})
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view; omit sort to use the current library.sort; a stacked photo has `stack: {count, position, collapsed}`", always, |s, p| {
@@ -617,6 +634,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 Ok(stats)
             }
+        ),
+        cmd!(
+            read "library.marks",
+            "Marks in View",
+            [],
+            None,
+            "{} → {total, picks, rejects, rated, undecided, firstUndecided: photoId | null} — how far going through the current source has got: all of its photos in the view's order, whatever the filter bar, a search or the view's narrowing leaves out. `rated` have a star or more, `undecided` neither a flag nor a star; `firstUndecided` is where to carry on",
+            always,
+            |s, _| Ok(marks(s))
         ),
         cmd!(read "library.state", "Library State", [], None, "{}", always, |s, _| {
             let label = match (s.source, s.library_folder.as_deref()) {

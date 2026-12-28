@@ -3810,6 +3810,28 @@ impl Session {
         self.visible_stacked.values().fold(self.visible.len(), |n, k| n.saturating_add(k.saturating_sub(1)))
     }
 
+    /// What the view would show with the filter bar, a search and [`Session::narrow`] put aside: all of the current
+    /// source in its order, stacks as they are shown. The view itself stays as it is.
+    pub fn visible_unfiltered(&mut self) -> Vec<PhotoId> {
+        if self.filter == Filter::default() && self.narrow.is_none() {
+            return self.visible().to_vec();
+        }
+        let filter = std::mem::take(&mut self.filter);
+        let kept = (
+            self.base.take(),
+            self.visible_key.take(),
+            self.visible_clock_minute.take(),
+            self.visible.clone(),
+            self.visible_gen,
+            self.visible_stacked.clone(),
+            self.visible_albums.clone(),
+        );
+        let all = self.visible_unnarrowed().to_vec();
+        self.filter = filter;
+        (self.base, self.visible_key, self.visible_clock_minute, self.visible, self.visible_gen, self.visible_stacked, self.visible_albums) = kept;
+        all
+    }
+
     /// Whether what the current source holds can change with a develop edit (a smart album
     /// whose rules read develop state; see [`lightcraft_catalog::revision`]).
     fn source_reads_develop(&self) -> bool {
