@@ -111,7 +111,7 @@ depth gets the estimate from `lensBlur.estimate`.
 ## Commands
 
 `relight.info`, `relight.apply {on?}`, `relight.surface {on?}`, `relight.materialApply {w, h, planes | data}`, `relight.materialClear`, `relight.color {color: [r,g,b] | "#rrggbb"}`, `relight.reset`;
-`depthMap.info` (with every palette's stops for the pickers), `depthMap.apply {on?}`, `depthMap.palette {palette}`,
+`depthMap.info` (with every palette's stops for the pickers), `depthMap.apply {on?, id?}` (`id`: a photo that isn't open), `depthMap.palette {palette}`,
 `depthMap.colors {near?, far?}`, `depthMap.invert {on?}`, `depthMap.reset`, `depthMap.export` (above). The sliders are `relight.*` and
 `depthMap.*` through `develop.set`; Copy Settings and presets have a Relight and a Depth Map group.
 

@@ -107,6 +107,16 @@ fn a_portraits_own_depth_lights_and_draws_without_the_model() {
     assert!(near > far + 100.0, "near (left) {near} vs far (right) {far}");
     s.execute("depthMap.apply", &json!({"on": false})).unwrap();
     assert_eq!(s.render_now(id, 96, 64).unwrap().image, plain);
+    // a photo named by its id, with nothing open (the camera's Depth mode turns it on for the shot it just took)
+    s.selection = crate::Selection::default();
+    assert!(s.execute("depthMap.apply", &json!({})).is_err(), "no photo open and none named");
+    let i = s.execute("depthMap.apply", &json!({"id": id.0})).unwrap();
+    assert_eq!(i, json!({"id": id.0, "enabled": true}));
+    assert_eq!(s.render_now(id, 96, 64).unwrap().image, drawn);
+    assert!(s.execute("depthMap.apply", &json!({"id": 987_654_321u64})).is_err());
+    s.selection = crate::Selection::single(id);
+    s.execute("depthMap.apply", &json!({"id": id.0, "on": false})).unwrap();
+    assert_eq!(s.render_now(id, 96, 64).unwrap().image, plain);
     // a light on the right, close to the far side
     s.execute("relight.apply", &json!({})).unwrap();
     s.execute("develop.set", &json!({"values": {"relight.x": 1.2, "relight.y": 0.5, "relight.distance": 40.0, "relight.shadows": 0.0}})).unwrap();
