@@ -1279,12 +1279,121 @@ fn auto_applies_to_every_selected_photo() {
     let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
     assert_eq!(ids.len(), 3, "the demo library has enough photos to select");
     s.execute("library.select", &json!({"ids": ids.clone(), "active": ids[1]})).unwrap();
+    let before: Vec<_> = ids.iter().map(|id| (*s.develop_of(PhotoId(*id)).unwrap()).clone()).collect();
+    let wanted: Vec<_> = ids.iter().map(|id| auto_for(&mut s, PhotoId(*id), &[])).collect();
+    assert!(wanted.iter().any(|w| w.light != wanted[0].light), "photos that differ get different settings");
     s.execute("develop.auto", &json!({})).unwrap();
-    for id in ids {
-        let d = (*s.develop_of(PhotoId(id)).unwrap()).clone();
-        assert_eq!(d.light.contrast, 68.0, "photo {id} got Auto's contrast");
-        assert_eq!(d.color.vibrance, 30.0, "photo {id} got Auto's vibrance");
+    for (id, want) in ids.iter().zip(&wanted) {
+        assert_eq!(*s.develop_of(PhotoId(*id)).unwrap(), *want, "photo {id} got the Auto measured on it");
     }
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (id, b) in ids.iter().zip(&before) {
+        assert_eq!(*s.develop_of(PhotoId(*id)).unwrap(), *b, "one undo restores photo {id}");
+    }
+}
+
+/// What Auto works out for a photo of the library, with the faces a frontend found on it.
+fn auto_for(s: &mut Session, id: lightcraft_catalog::PhotoId, faces: &[[f64; 4]]) -> lightcraft_develop::DevelopSettings {
+    let src = s.source_now(id, crate::media::SourceLevel::Thumb).unwrap();
+    let now = s.develop_of(id).unwrap_or_default();
+    let auto = lightcraft_pipeline::auto_look::measured(&src, &s.source_info(id), &now, faces);
+    assert_ne!(auto, *now, "Auto has something to do on photo {id:?}");
+    auto
+}
+
+/// The faces a frontend found reach Auto when one photo is named or selected; with several photos nobody can say whose they
+/// are, and boxes that aren't four numbers are left out.
+#[test]
+fn auto_uses_the_faces_of_a_single_photo() {
+    use lightcraft_catalog::PhotoId;
+    let mut s = demo();
+    // (a quarter of a photo stands in for the face)
+    let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    let boxes = [[0.0, 0.0, 0.5, 0.5], [0.5, 0.0, 1.0, 0.5], [0.0, 0.5, 0.5, 1.0], [0.5, 0.5, 1.0, 1.0]];
+    let found = ids.iter().flat_map(|id| boxes.map(|b| (*id, b))).find(|(id, b)| {
+        let src = s.source_now(*id, crate::media::SourceLevel::Thumb).unwrap();
+        let auto = |f: &[[f64; 4]]| lightcraft_pipeline::auto_look::measured(&src, &s.source_info(*id), &s.develop_of(*id).unwrap_or_default(), f);
+        auto(&[*b]).light != auto(&[]).light
+    });
+    let (id, face) = found.expect("a face changes what Auto does on some demo photo");
+    let (with, without) = (auto_for(&mut s, id, &[face]), auto_for(&mut s, id, &[]));
+    let reply = s.execute("develop.auto", &json!({"ids": [id.0], "faces": [face, "junk", [1, 2], [null, 0, 0, 0]]})).unwrap();
+    assert_eq!(*s.develop_of(id).unwrap(), with);
+    assert_eq!(reply["exposure"], json!(with.light.exposure), "{reply}");
+    assert_eq!(reply["wb"]["mode"], json!(with.wb.mode), "{reply}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let other = ids.iter().copied().find(|i| *i != id).unwrap();
+    s.execute("develop.auto", &json!({"ids": [id.0, other.0], "faces": [face]})).unwrap();
+    assert_eq!(*s.develop_of(id).unwrap(), without, "with two photos the faces are not used");
+    for junk in [json!("x"), json!({}), json!([[]]), json!([[1e300, -1e300, 1e300, 0]]), json!([[0, 0, 0, 0]])] {
+        s.execute("develop.auto", &json!({"ids": [id.0], "faces": junk})).unwrap();
+    }
+}
+
+/// A frontend with a face detector runs Auto photo by photo, each with its own faces: those of one `run` are one undo step,
+/// as a selection's Auto is, unless something else was done in between.
+#[test]
+fn auto_photo_by_photo_is_one_undo_step() {
+    use lightcraft_catalog::Op;
+    fn levels(op: &Op) -> usize {
+        if let Op::Batch { ops } = op { 1 + ops.iter().map(levels).max().unwrap_or(0) } else { 0 }
+    }
+    let mut s = demo();
+    let ids: Vec<_> = s.catalog.photos().map(|p| p.id).take(4).collect();
+    let looks = |s: &Session| ids.iter().map(|id| (*s.develop_of(*id).unwrap()).clone()).collect::<Vec<_>>();
+    let auto = |s: &mut Session, n: usize, run: serde_json::Value| s.execute("develop.auto", &json!({"ids": [ids[n].0], "run": run})).unwrap();
+    let before = looks(&s);
+    let depth = s.undo_depth();
+    auto(&mut s, 0, json!(7));
+    let one = levels(&s.undo.last().unwrap().op);
+    for n in 1..4 {
+        auto(&mut s, n, json!(7));
+    }
+    let after = looks(&s);
+    assert!(before.iter().zip(&after).all(|(b, a)| b != a), "Auto has something to do on each");
+    assert_eq!(s.undo_depth(), depth + 1);
+    let step = s.undo.last().unwrap();
+    assert_eq!(step.label, "Auto");
+    assert_eq!(levels(&step.op), one, "a long run is as many photos wide, not as many levels deep");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(looks(&s), before, "one Undo takes all of them back");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(looks(&s), after, "one Redo brings all of them back");
+
+    let steps = |s: &mut Session, more: usize, what: &str, edit: &mut dyn FnMut(&mut Session)| {
+        let depth = s.undo_depth();
+        edit(s);
+        assert_eq!(s.undo_depth(), depth + more, "{what}");
+    };
+    steps(&mut s, 3, "an edit in between keeps what is before and after it apart", &mut |s| {
+        auto(s, 0, json!(8));
+        s.execute("photo.rate", &json!({"ids": [ids[3].0], "rating": 4})).unwrap();
+        auto(s, 1, json!(8));
+        auto(s, 2, json!(8));
+    });
+    steps(&mut s, 1, "an undo in between too", &mut |s| {
+        auto(s, 0, json!(9));
+        auto(s, 1, json!(9));
+        s.execute("edit.undo", &json!({})).unwrap();
+        auto(s, 2, json!(9));
+    });
+    steps(&mut s, 3, "Auto on another photo meanwhile is no part of the run", &mut |s| {
+        auto(s, 0, json!(10));
+        auto(s, 3, json!(null));
+        auto(s, 1, json!(10));
+        auto(s, 2, json!(10));
+    });
+    steps(&mut s, 4, "another run, none, and what is no number", &mut |s| {
+        auto(s, 0, json!(11));
+        auto(s, 1, json!(12));
+        auto(s, 2, json!("12"));
+        auto(s, 3, json!(-1));
+    });
+    steps(&mut s, 2, "a paste whose AI work is still to come is not joined", &mut |s| {
+        s.execute("photo.rate", &json!({"ids": [ids[3].0], "rating": 2})).unwrap();
+        s.open_paste_step();
+        auto(s, 0, json!(13));
+    });
 }
 
 /// Auto Fix applies to the whole selection in one undo step, skips what it can't read and refuses
@@ -1323,15 +1432,16 @@ fn auto_fix_applies_to_the_selection_in_one_undo_step() {
 /// A photo that can't be read is left out: the rest of the selection still gets Auto.
 #[test]
 fn auto_skips_a_selected_photo_it_cannot_read() {
-    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    use lightcraft_catalog::{Op, Photo, Source};
     let mut s = demo();
     let good = s.catalog.photos().next().unwrap().id;
     let missing = s.catalog.alloc_photo_id();
     let photo = Photo::new(missing, Source::File { path: "/lightcraft-test/missing.jpg".into() }, "missing.jpg", "JPEG", 100, 100, "");
     s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
     s.execute("library.select", &json!({"ids": [missing.0, good.0], "active": good.0})).unwrap();
+    let want = auto_for(&mut s, good, &[]);
     s.execute("develop.auto", &json!({})).unwrap();
-    assert_eq!(s.develop_of(PhotoId(good.0)).unwrap().color.vibrance, 30.0, "the readable photo got Auto");
+    assert_eq!(*s.develop_of(good).unwrap(), want, "the readable photo got Auto");
     s.execute("library.select", &json!({"ids": [missing.0], "active": missing.0})).unwrap();
     assert!(s.execute("develop.auto", &json!({})).is_err(), "with nothing readable the error is reported");
     assert!(s.execute("develop.auto", &json!({"ids": [good.0, 999_999]})).is_err(), "a wrong id is refused, not skipped");
@@ -1358,17 +1468,19 @@ fn auto_on_named_photos_needs_no_selection() {
         assert!(dev(&s, *id).is_unedited(), "photo {id} is untouched by the refused calls");
     }
     // named photos need no selection
+    let wanted: Vec<_> = ids.iter().map(|id| auto_for(&mut s, PhotoId(*id), &[])).collect();
     s.execute("develop.auto", &json!({"ids": ids.clone()})).unwrap();
-    for id in &ids {
-        assert_eq!(dev(&s, *id).color.vibrance, 30.0, "photo {id} got Auto with nothing selected");
+    for (id, want) in ids.iter().zip(&wanted) {
+        assert_eq!(dev(&s, *id), *want, "photo {id} got Auto with nothing selected");
     }
     // and a selected photo is not a target when the call names its photos
     s.selection.active = Some(PhotoId(bystander));
     let untouched = dev(&s, bystander);
     s.execute("develop.auto", &json!({"ids": ids.clone()})).unwrap();
     assert_eq!(dev(&s, bystander), untouched, "the selected photo is not a target of a call that names its photos");
+    let want = auto_for(&mut s, PhotoId(single), &[]);
     s.execute("develop.auto", &json!({"id": single})).unwrap();
-    assert_eq!(dev(&s, single).color.vibrance, 30.0, "the photo named by `id` got Auto");
+    assert_eq!(dev(&s, single), want, "the photo named by `id` got Auto");
     assert_eq!(dev(&s, bystander), untouched, "nor of a call that names one photo by `id`");
 }
 

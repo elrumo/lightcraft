@@ -8,6 +8,16 @@
 - A flag changed or removed in another app since LightCraft wrote the sidecar is read back too. Sidecars are not rewritten for this: each
   gets the flag when its photo is next changed or saved. See [XMP interoperability](xmp-interop.md).
 
+### Auto looks at each photo
+- *Auto* used to set the same Highlights, Shadows, Contrast and Vibrance on every photo. It now measures the photo and moves only
+  the sliders it needs, as far as it needs them: a photo that is fine is left nearly as it is, an underexposed one gets brighter,
+  fog stays soft and night stays dark.
+- A clear colour cast is taken out too, when the white balance is still As Shot. Sunsets keep their colour.
+- The settings are ordinary slider values in one undo step. Photos edited before don't change.
+- Agents and frontends can pass the faces of a photo (`develop.auto {"ids": [1], "faces": [[0.4, 0.2, 0.6, 0.5]]}`): Exposure then
+  goes by them first. For several photos, run it on each with its own faces and the same number as `"run"`: they are one undo step. See
+  [Auto Settings](auto.md).
+
 ### The depth of a selfie from an upright front camera is no longer on its side
 - A HEIC says how to turn its picture and how to turn its depth map, and the two can differ, as they appear to in selfies from an
   iPhone whose front sensor stands upright (iPhone 17). The map was turned like the picture, so Depth Map, Lens Blur, Relight, Flash and

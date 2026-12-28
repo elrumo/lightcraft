@@ -68,24 +68,11 @@ impl Prepared {
                 }
             };
             let info = source.info_or(input.info);
+            let src = source.image.to_f32();
             let develop = if self.fix {
-                lightcraft_pipeline::auto::auto_fix(&source.image.to_f32(), &info, &input.settings)
+                lightcraft_pipeline::auto::auto_fix(&src, &info, &input.settings)
             } else {
-                let auto = lightcraft_pipeline::auto::auto_tone(
-                    &lightcraft_pipeline::negative::positive(&source.image.to_f32(), &input.settings),
-                    &info,
-                    &input.settings,
-                );
-                let mut develop = (*input.settings).clone();
-                develop.light.exposure = auto.exposure;
-                develop.light.contrast = auto.contrast;
-                develop.light.highlights = auto.highlights;
-                develop.light.shadows = auto.shadows;
-                develop.light.whites = auto.whites;
-                develop.light.blacks = auto.blacks;
-                develop.color.vibrance = auto.vibrance;
-                develop.color.saturation = auto.saturation;
-                develop
+                lightcraft_pipeline::auto_look::measured(&src, &info, &input.settings, &[])
             };
             settings.push((input.id, input.settings, develop));
             if let Some(p) = progress {
@@ -150,6 +137,16 @@ mod tests {
     fn app() -> LightcraftApp {
         LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default())
     }
+    /// The app's deferred run sets what the engine's own command sets.
+    fn same_as_the_engine(app: &LightcraftApp, command: &str, ids: &[lightcraft_engine::catalog::PhotoId]) {
+        let mut engine = lightcraft_engine::Session::with_demo();
+        engine.execute(command, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+        for id in ids {
+            let now = app.session.develop_of(*id).unwrap();
+            assert!(!now.is_unedited(), "photo {id:?} got {command}");
+            assert_eq!(*now, *engine.develop_of(*id).unwrap(), "photo {id:?}");
+        }
+    }
     #[test]
     fn selection_auto_is_deferred_and_commits_once() {
         let mut app = app();
@@ -168,9 +165,7 @@ mod tests {
             crate::headless::test_wait(std::time::Duration::from_secs(60))
         ));
         assert_eq!(app.session.commits(), before + 1);
-        for id in ids {
-            assert_eq!(app.session.develop_of(id).unwrap().color.vibrance, 30.0);
-        }
+        same_as_the_engine(&app, "develop.auto", &ids);
     }
     #[test]
     fn selection_auto_does_not_overwrite_newer_edits_or_another_library() {
@@ -201,8 +196,6 @@ mod tests {
             crate::headless::test_wait(std::time::Duration::from_secs(60))
         ));
         assert_eq!(app.session.commits(), before + 1);
-        for id in ids {
-            assert_eq!(app.session.develop_of(id).unwrap().color.vibrance, 30.0, "photo {id:?} got the tone of Auto Settings");
-        }
+        same_as_the_engine(&app, "develop.autoFix", &ids);
     }
 }
