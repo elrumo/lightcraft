@@ -94,6 +94,24 @@ fn a_face_outside_the_crop_does_not_count() {
     assert_eq!(auto_look::measured(&src, &info, &s, &[FACE]), auto_look::measured(&src, &info, &s, &[]));
 }
 
+/// A detector looks at the photo as `mask.inputImage` draws it: turned as the photo is, never flipped.
+#[test]
+fn a_face_is_found_again_in_a_turned_and_a_flipped_photo() {
+    let ([x0, y0, x1, y1], dark) = ([0.05, 0.1, 0.3, 0.5], [0.05, 0.036, 0.029]);
+    let src = photo(|x, y| if (x0..x1).contains(&f64::from(x)) && (y0..y1).contains(&f64::from(y)) { dark } else { [0.7 * texture(x, y); 3] });
+    let light = |s: &DevelopSettings, face: [f64; 4]| auto_look::measured(&src, &SourceInfo::default(), s, &[face]).light;
+    let near =
+        |a: &lightcraft_develop::Light, b: &lightcraft_develop::Light| (a.exposure - b.exposure).abs() < 0.1 && (a.shadows - b.shadows).abs() <= 5.0;
+    let upright = light(&DevelopSettings::default(), [x0, y0, x1, y1]);
+    let turned = DevelopSettings { orientation: lightcraft_geom::Orientation::Rotate90, ..Default::default() };
+    assert!(near(&light(&turned, [1.0 - y1, x0, 1.0 - y0, x1]), &upright), "the box is of the turned photo");
+    assert!(!near(&light(&turned, [x0, y0, x1, y1]), &upright), "the same numbers are another place there");
+    let mut flipped = DevelopSettings::default();
+    flipped.crop.flip_h = true;
+    assert!(near(&light(&flipped, [x0, y0, x1, y1]), &upright), "a flip does not move the box");
+    assert!(!near(&light(&flipped, [1.0 - x1, y0, 1.0 - x0, y1]), &upright), "the mirrored box is another place");
+}
+
 #[test]
 fn highlights_come_down_only_when_they_are_about_to_blow_out() {
     let sky = photo(|x, y| if y < 0.3 { [0.93 + 0.07 * (texture(x, y) - 1.0); 3] } else { ordinary(x, y).map(|v| v * 0.4) });
