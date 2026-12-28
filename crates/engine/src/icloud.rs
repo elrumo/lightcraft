@@ -552,7 +552,7 @@ impl Session {
         };
         let key = lightcraft_catalog::sync::content_key(p)?;
         let mut data = json!({
-            "xmp": crate::sidecar::sidecar_packet(p, &self.catalog),
+            "xmp": crate::sidecar::own_packet(p, &self.catalog),
             "name": p.file_name,
             "asset": cloud,
             "versions": p.versions,

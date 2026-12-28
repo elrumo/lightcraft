@@ -389,6 +389,43 @@ fn reading_metadata_leaves_the_sidecar_alone_with_auto_write_on() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A sidecar written before the flags for other apps (`xmpDM:pick`) isn't rewritten to get them: not when its folder is
+/// browsed, nor when another photo is marked. Marking its own photo adds them.
+#[test]
+fn an_older_sidecar_gets_the_flags_for_other_apps_only_when_its_photo_changes() {
+    let src = temp_dir("older-pick");
+    for (name, seed) in [("a.png", 1), ("b.png", 2)] {
+        write_png(&src.join(name), seed);
+    }
+    let mut marked = lightcraft_catalog::Photo::new(
+        PhotoId(1),
+        lightcraft_catalog::Source::File { path: src.join("a.png").to_string_lossy().into_owned() },
+        "a.png",
+        "PNG",
+        40,
+        24,
+        "2026-01-01T00:00:00",
+    );
+    marked.flag = Flag::Pick;
+    let old = crate::sidecar::own_packet(&marked, &lightcraft_catalog::Catalog::new());
+    assert!(old.contains("lc:flag") && !old.contains("xmpDM"), "{old}");
+    std::fs::write(src.join("a.xmp"), &old).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    for _ in 0..2 {
+        s.execute("library.browse", &json!({"path": src.to_string_lossy()})).unwrap();
+    }
+    let id = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let (a, b) = (id(&s, "a.png"), id(&s, "b.png"));
+    assert_eq!(s.catalog.photo(a).unwrap().flag, Flag::Pick);
+    s.execute("photo.flag", &json!({"ids": [b.0], "flag": "reject"})).unwrap();
+    assert_eq!(std::fs::read_to_string(src.join("a.xmp")).unwrap(), old);
+    assert!(std::fs::read_to_string(src.join("b.xmp")).unwrap().contains("<xmpDM:pick>-1</xmpDM:pick>"));
+    s.execute("photo.rate", &json!({"ids": [a.0], "rating": 2})).unwrap();
+    assert!(std::fs::read_to_string(src.join("a.xmp")).unwrap().contains("<xmpDM:pick>1</xmpDM:pick>"));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// The open-time keyword repair runs outside a command, so it writes the repaired photos' sidecars itself
 /// when automatic XMP writing is on (CodeRabbit on #2922): another app reading the sidecar sees one keyword a line.
 #[test]

@@ -79,7 +79,7 @@ pub use exif::{from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_
 pub use focus::FocusPoint;
 pub use iptc::parse_iptc;
 pub use lightcraft_geom::{Orientation, Rect};
-pub use xmp::{CRS_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
+pub use xmp::{CRS_NS, LC_NS, RegionFrame, XMP_DM_NS, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
 
 /// Which properties [`merge_xmp`] takes from the fresh packet.
 #[derive(Clone, Copy, Debug, Default)]

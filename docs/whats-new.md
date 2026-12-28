@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Picks and rejects travel to and from Lightroom Classic
+- XMP sidecars now carry the flag the way Lightroom Classic 13.2 and later keeps it (`xmpDM:pick` and `xmpDM:good`), so picks and
+  rejects made here show there, and the other way round. Before, only a reject was understood, by its rating of -1.
+- A flag changed or removed in another app since LightCraft wrote the sidecar is read back too. Sidecars are not rewritten for this: each
+  gets the flag when its photo is next changed or saved. See [XMP interoperability](xmp-interop.md).
+
 ### The depth of a selfie from an upright front camera is no longer on its side
 - A HEIC says how to turn its picture and how to turn its depth map, and the two can differ, as they appear to in selfies from an
   iPhone whose front sensor stands upright (iPhone 17). The map was turned like the picture, so Depth Map, Lens Blur, Relight, Flash and

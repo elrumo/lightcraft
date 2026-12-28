@@ -3,7 +3,8 @@
 //! **Write** ([`Session::save_sidecar`], `photo.saveMetadataToFile`, or automatically after every
 //! change when [`XmpPrefs::auto_write`] is on): rating, colour label, title, caption, copyright,
 //! creator, keywords, capture time and GPS in the standard namespaces, plus our complete develop
-//! settings (`lc:settings`, JSON), the pick/reject flag (`lc:flag`) and location (`lc:location`), and, as the
+//! settings (`lc:settings`, JSON), the pick/reject flag (`lc:flag`, and as `xmpDM:pick` and `xmpDM:good` for Lightroom
+//! Classic) and location (`lc:location`), and, as the
 //! metadata policy allows, the film notes (`lc:filmStock`, `lc:filmCamera` and `lc:filmLens`; the stock also as
 //! `AnalogExif:Film`, which other apps know).
 //! A sidecar is written only beside an original that is an existing file at an absolute path;
@@ -430,6 +431,9 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
     {
         out.flag = Some(f);
     }
+    if let Some(flag) = pick_flag_of_another_app(&d.properties, out.flag) {
+        out.flag = Some(flag);
+    }
     if let Some(l) = &m.label {
         out.label = Some(ColorLabel::parse(l.trim()));
         out.label_text = Some(l.trim().to_string());
@@ -493,6 +497,35 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         None => None,
     };
     Ok(out)
+}
+
+/// The flag another app's pick properties say, where it takes the place of `ours` (what `xmp:Rating` and `lc:flag` say).
+///
+/// Lightroom Classic keeps its flags in `xmpDM:pick` (1, 0, -1), beside the `lc:` properties it doesn't know. LightCraft
+/// writes the same property and, in `lc:pick`, the value it gave it, so a value that differs now is a flag set (or taken
+/// off) in the other app since, and wins. Without `lc:pick` (the other app's own sidecar, or one an older LightCraft
+/// saved last) nothing says which of the two is newer: a pick or reject of ours stands, and only a flag of theirs is
+/// taken over none, as a `0` there can be an app that never had the photo flagged.
+fn pick_flag_of_another_app(properties: &std::collections::BTreeMap<String, Vec<String>>, ours: Option<Flag>) -> Option<Flag> {
+    let value = |k: &str| properties.get(k).and_then(|v| v.first()).and_then(|v| pick_value(v));
+    let theirs = value("xmpDM:pick")?;
+    match value("lc:pick") {
+        // (a `-1` rating beside our own reject is ours too, so it doesn't hold the photo rejected; beside another flag
+        // of ours it is another app's reject, which stands)
+        Some(written) if written != theirs => (written == Flag::Reject || ours != Some(Flag::Reject)).then_some(theirs),
+        Some(_) => None,
+        None => (theirs != Flag::None && ours.is_none_or(|f| f == Flag::None)).then_some(theirs),
+    }
+}
+
+/// The flag a value of `xmpDM:pick` stands for; `None` for anything but the three it can have.
+fn pick_value(v: &str) -> Option<Flag> {
+    match v.trim() {
+        "1" => Some(Flag::Pick),
+        "0" => Some(Flag::None),
+        "-1" => Some(Flag::Reject),
+        _ => None,
+    }
 }
 
 /// What [`merge_into`] did to a photo's develop settings.
@@ -1299,6 +1332,13 @@ pub fn sidecar_packet(p: &Photo, cat: &lightcraft_catalog::Catalog) -> String {
     sidecar_packet_with(p, cat, false, None, crate::export::MetadataPolicy::All)
 }
 
+/// [`sidecar_packet`] for LightCraft alone: without the pick flags written for other apps ([`with_pick_flag`]), which
+/// `lc:flag` already says. An iCloud edit record holds this one: it is sent again whenever its text changes, so a
+/// property more in it would send every edit of the library again.
+pub(crate) fn own_packet(p: &Photo, cat: &lightcraft_catalog::Catalog) -> String {
+    base_packet(p, cat, false, None, crate::export::MetadataPolicy::All)
+}
+
 /// [`sidecar_packet`], without any location (GPS, sublocation, city, state, country) when
 /// `remove_location` is set (an export with "Remove location info"). `rights` replaces the photo's rights
 /// fields (an export's override, issue #5067): for an Original export it goes in the XMP sidecar, and the
@@ -1306,6 +1346,17 @@ pub fn sidecar_packet(p: &Photo, cat: &lightcraft_catalog::Catalog) -> String {
 /// fields: All writes the film stock, camera and lens (and a scan's own camera, below), All except camera the stock
 /// only, Copyright and None none.
 pub fn sidecar_packet_with(
+    p: &Photo,
+    cat: &lightcraft_catalog::Catalog,
+    remove_location: bool,
+    rights: Option<&crate::export::RightsOverride>,
+    policy: crate::export::MetadataPolicy,
+) -> String {
+    with_pick_flag(base_packet(p, cat, remove_location, rights, policy), p.flag)
+}
+
+/// [`sidecar_packet_with`] without the pick flags other apps read.
+fn base_packet(
     p: &Photo,
     cat: &lightcraft_catalog::Catalog,
     remove_location: bool,
@@ -1383,6 +1434,36 @@ pub fn sidecar_packet_with(
     lightcraft_meta::write_xmp_lc(&meta, &lc)
 }
 
+/// `packet` with `flag` as Lightroom Classic keeps it: `xmpDM:pick` 1, 0 or -1 and, since its version 13.2, `xmpDM:good`
+/// true for a pick, false for a reject and none without a flag. `lc:pick` repeats the value written, which tells a
+/// later change made by another app ([`pick_flag_of_another_app`]).
+fn with_pick_flag(packet: String, flag: Flag) -> String {
+    let (pick, good) = match flag {
+        Flag::None => ("0", None),
+        Flag::Pick => ("1", Some("true")),
+        Flag::Reject => ("-1", Some("false")),
+    };
+    let good = good.map(|g| format!("\n   <xmpDM:good>{g}</xmpDM:good>")).unwrap_or_default();
+    let packet = with_properties(packet, "xmpDM", lightcraft_meta::XMP_DM_NS, &format!("\n   <xmpDM:pick>{pick}</xmpDM:pick>{good}"));
+    with_properties(packet, "lc", lightcraft_meta::LC_NS, &format!("\n   <lc:pick>{pick}</lc:pick>"))
+}
+
+/// `packet` (a fresh one, [`base_packet`]) with `elements`, properties of the namespace `prefix` = `uri`, at the start of
+/// its first description (the one a merge takes the photo's properties from), which then declares the namespace.
+fn with_properties(packet: String, prefix: &str, uri: &str, elements: &str) -> String {
+    let Some(start) = packet.find("<rdf:Description") else { return packet };
+    let Some(close) = packet.get(start..).and_then(|t| t.find('>')).map(|i| start + i) else { return packet };
+    let self_closing = packet.get(..close).is_some_and(|h| h.ends_with('/'));
+    let head_end = if self_closing { close - 1 } else { close };
+    let (Some(head), Some(tail)) = (packet.get(..head_end), packet.get(close + 1..)) else { return packet };
+    let ns = if head.get(start..).is_some_and(|t| t.contains(&format!("xmlns:{prefix}="))) {
+        String::new()
+    } else {
+        format!("\n    xmlns:{prefix}=\"{uri}\"")
+    };
+    if self_closing { format!("{head}{ns}>{elements}\n  </rdf:Description>{tail}") } else { format!("{head}{ns}>{elements}{tail}") }
+}
+
 /// `packet` (a fresh sidecar packet from [`sidecar_packet_with`]) with `look` (a
 /// [`crate::profile_refs::sidecar_look`] value) as its `crs:Look`: the profile's name, group, UUID
 /// and amount, in the photo's description, where the other app and [`crate::profile_refs::look_ref`]
@@ -1402,18 +1483,7 @@ pub fn with_look(packet: String, look: Option<&Value>) -> String {
         .map(|g| format!(r#"<crs:Group><rdf:Alt><rdf:li xml:lang="x-default">{}</rdf:li></rdf:Alt></crs:Group>"#, esc(g)))
         .unwrap_or_default();
     let element = format!("\n   <crs:Look><rdf:Description {attrs}>{group}</rdf:Description></crs:Look>");
-    // into the first description (the one a merge takes the photo's properties from), declaring the namespace
-    let Some(start) = packet.find("<rdf:Description") else { return packet };
-    let Some(close) = packet.get(start..).and_then(|t| t.find('>')).map(|i| start + i) else { return packet };
-    let self_closing = packet.get(..close).is_some_and(|h| h.ends_with('/'));
-    let head_end = if self_closing { close - 1 } else { close };
-    let (Some(head), Some(tail)) = (packet.get(..head_end), packet.get(close + 1..)) else { return packet };
-    let ns = if head.get(start..).is_some_and(|t| t.contains("xmlns:crs=")) {
-        String::new()
-    } else {
-        format!("\n    xmlns:crs=\"{}\"", lightcraft_meta::CRS_NS)
-    };
-    if self_closing { format!("{head}{ns}>{element}\n  </rdf:Description>{tail}") } else { format!("{head}{ns}>{element}{tail}") }
+    with_properties(packet, "crs", lightcraft_meta::CRS_NS, &element)
 }
 
 /// The properties LightCraft writes and owns in a sidecar: replaced on every save (removed when
@@ -1437,13 +1507,14 @@ pub const OWNED: &[&str] = &[
     "xmpRights:Marked",
     "xmpRights:UsageTerms",
     "xmpRights:WebStatement",
+    "xmpDM:pick",
     "lc:*",
 ];
 
 /// Properties replaced only when LightCraft has a value (capture time; GPS, which a sidecar
 /// without one leaves as the file has it; the film stock, which a photo imported before LightCraft read it doesn't have
-/// (but see `film_cleared`); a scan of film's camera, which only a scan's sidecar carries): otherwise the sidecar's own
-/// value stays. Anything else LightCraft writes (`xmp:CreatorTool`) goes only into new sidecars.
+/// (but see `film_cleared`); a scan of film's camera, which only a scan's sidecar carries; `xmpDM:good`,
+/// but see `good_is_the_flags`): otherwise the sidecar's own value stays. Anything else LightCraft writes (`xmp:CreatorTool`) goes only into new sidecars.
 pub const OWNED_IF_STATED: &[&str] = &[
     "exif:DateTimeOriginal",
     "photoshop:DateCreated",
@@ -1457,6 +1528,7 @@ pub const OWNED_IF_STATED: &[&str] = &[
     "exif:FNumber",
     "exif:ExposureTime",
     "exif:ISOSpeedRatings",
+    "xmpDM:good",
 ];
 
 /// The other app's properties that stand beside LightCraft's develop settings, added to [`OWNED`] whenever the
@@ -1546,6 +1618,18 @@ fn look_reference_replaced(old: &str, fresh: &str, profile: &ProfileAtSave) -> b
         (None, _) => false,
         (Some(_), None) => true,
     }
+}
+
+/// Whether the `xmpDM:good` of the sidecar `old` belongs to its pick flag, so it goes with the flag: `xmpDM:pick` beside it
+/// is the pick or the reject it repeats. One alone, or beside a `0`, is a video editor's mark of a good take, which a
+/// save of a photo without a flag leaves.
+fn good_is_the_flags(old: &str) -> bool {
+    // (most sidecars have none: they aren't read again for it)
+    old.contains(":good")
+        && lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).is_ok_and(|d| {
+            let value = |k: &str| d.properties.get(k).and_then(|v| v.first()).map(|v| v.trim().to_ascii_lowercase());
+            matches!((value("xmpDM:pick").as_deref(), value("xmpDM:good").as_deref()), (Some("1"), Some("true")) | (Some("-1"), Some("false")))
+        })
 }
 
 /// Whether the photo of `fresh` had its film cleared here since the sidecar `old` was written: `old` has the
@@ -1643,6 +1727,9 @@ fn sidecar_contents(
     }
     if text.is_ok_and(|old| film_cleared(old, &fresh)) {
         owned.push("AnalogExif:Film");
+    }
+    if text.is_ok_and(good_is_the_flags) {
+        owned.push("xmpDM:good");
     }
     let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let why = match text {
@@ -3091,6 +3178,119 @@ mod tests {
             let sc = parse_sidecar(&theirs, crate::crs::Target::RawAbsolute).unwrap();
             assert_eq!((sc.rating, sc.flag), (Some(0), Some(Flag::Reject)), "lc:flag {flag:?}");
         }
+    }
+
+    /// The one value of property `k` in packet `x`.
+    fn property(x: &str, k: &str) -> Option<String> {
+        lightcraft_meta::parse_xmp(x).unwrap().properties.get(k).and_then(|v| v.first()).cloned()
+    }
+
+    #[test]
+    fn flags_are_written_as_lightrooms_pick_and_read_back() {
+        let cat = lightcraft_catalog::Catalog::new();
+        for (flag, pick, good) in [(Flag::Pick, "1", Some("true")), (Flag::None, "0", None), (Flag::Reject, "-1", Some("false"))] {
+            for rating in [0, 3] {
+                let mut p = photo();
+                (p.flag, p.rating) = (flag, rating);
+                let x = sidecar_packet(&p, &cat);
+                assert_eq!(property(&x, "xmpDM:pick").as_deref(), Some(pick), "{x}");
+                assert_eq!(property(&x, "lc:pick").as_deref(), Some(pick), "{x}");
+                assert_eq!(property(&x, "xmpDM:good").as_deref(), good, "{x}");
+                let sc = parse_sidecar(&x, crate::crs::Target::RawAbsolute).unwrap();
+                assert_eq!((sc.rating, sc.flag), (Some(rating), Some(flag)), "{x}");
+            }
+        }
+    }
+
+    /// Lightroom Classic changes its own property and keeps the `lc:` ones it doesn't know.
+    #[test]
+    fn a_flag_lightroom_changed_since_our_save_wins() {
+        let cat = lightcraft_catalog::Catalog::new();
+        let value = |f: Flag| match f {
+            Flag::None => "0",
+            Flag::Pick => "1",
+            Flag::Reject => "-1",
+        };
+        let all = [Flag::None, Flag::Pick, Flag::Reject];
+        for (ours, theirs, rating) in all.iter().flat_map(|o| all.iter().flat_map(move |t| [0, 3].map(|r| (*o, *t, r)))) {
+            let mut p = photo();
+            (p.flag, p.rating) = (ours, rating);
+            let x = sidecar_packet(&p, &cat);
+            let was = format!("<xmpDM:pick>{}</xmpDM:pick>", value(ours));
+            assert!(x.contains(&was), "{x}");
+            let x = x.replace(&was, &format!("<xmpDM:pick>{}</xmpDM:pick>", value(theirs)));
+            let sc = parse_sidecar(&x, crate::crs::Target::RawAbsolute).unwrap();
+            assert_eq!((sc.rating, sc.flag), (Some(rating), Some(theirs)), "ours {ours:?}, then theirs {theirs:?}: {x}");
+        }
+    }
+
+    /// A sidecar with no record of what we wrote as `xmpDM:pick`: Lightroom's own, or one saved by a LightCraft that
+    /// knew only `lc:flag`, to which Lightroom may have added a `0` for a photo it never had flagged.
+    #[test]
+    fn without_our_mark_a_flag_of_ours_stands_and_a_flag_of_theirs_is_taken() {
+        let read = |rest: &str| {
+            let x = format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""
+                    xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dm="http://ns.adobe.com/xmp/1.0/DynamicMedia/" xmlns:lc="{}" {rest}/></rdf:RDF></x:xmpmeta>"#,
+                lightcraft_meta::LC_NS
+            );
+            parse_sidecar(&x, crate::crs::Target::RawAbsolute).unwrap().flag
+        };
+        // Lightroom's own sidecar, whatever prefix it gives the namespace
+        assert_eq!(read(r#"dm:pick="1" dm:good="true""#), Some(Flag::Pick));
+        assert_eq!(read(r#"dm:pick="-1" dm:good="false""#), Some(Flag::Reject));
+        assert_eq!(read(r#"dm:pick="0""#), None, "no flag there is no reason to take one off here");
+        // an older sidecar of ours
+        assert_eq!(read(r#"lc:flag="pick" dm:pick="0""#), Some(Flag::Pick));
+        assert_eq!(read(r#"lc:flag="reject" dm:pick="0""#), Some(Flag::Reject));
+        assert_eq!(read(r#"lc:flag="none" dm:pick="1""#), Some(Flag::Pick));
+        // a reject by rating, and values that say nothing
+        assert_eq!(read(r#"xmp:Rating="-1" lc:flag="pick" lc:pick="1" dm:pick="1""#), Some(Flag::Reject));
+        assert_eq!(read(r#"xmp:Rating="-1" lc:flag="none" lc:pick="0" dm:pick="1""#), Some(Flag::Reject));
+        for odd in ["", "2", "yes", "99999999999999999999", "1.0"] {
+            assert_eq!(read(&format!(r#"lc:flag="pick" lc:pick="1" dm:pick="{odd}""#)), Some(Flag::Pick), "{odd:?}");
+        }
+        assert_eq!(read(r#"lc:flag="pick" lc:pick="1""#), Some(Flag::Pick), "a property taken out says nothing");
+    }
+
+    /// `xmpDM:good` goes with the flag it belongs to; a video editor's own mark stays.
+    #[test]
+    fn a_save_replaces_the_flags_of_the_file_and_keeps_a_good_take() {
+        let dir = std::env::temp_dir().join(format!("lc-pick-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.xmp");
+        let save = |flag: Flag, there: &str| {
+            let old = format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/" {there} xmpDM:scene="12"/></rdf:RDF></x:xmpmeta>"#
+            );
+            std::fs::write(&path, old).unwrap();
+            let mut p = photo();
+            p.flag = flag;
+            let packet = sidecar_packet(&p, &lightcraft_catalog::Catalog::new());
+            let profile = ProfileAtSave { known: true, at_read: None, luts: &[] };
+            let (x, merged, backup) = sidecar_contents(&path, packet, "t", false, false, &profile).unwrap();
+            assert!(merged && backup.is_none());
+            assert_eq!(property(&x, "xmpDM:scene").as_deref(), Some("12"), "{x}");
+            (property(&x, "xmpDM:pick"), property(&x, "xmpDM:good"))
+        };
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(save(Flag::None, r#"xmpDM:pick="1" xmpDM:good="true""#), (s("0"), None));
+        assert_eq!(save(Flag::Reject, r#"xmpDM:pick="1" xmpDM:good="true""#), (s("-1"), s("false")));
+        assert_eq!(save(Flag::None, r#"xmpDM:good="true""#), (s("0"), s("true")));
+        assert_eq!(save(Flag::None, r#"xmpDM:pick="0" xmpDM:good="true""#), (s("0"), s("true")), "nor by the save after that one");
+        assert_eq!(save(Flag::Pick, ""), (s("1"), s("true")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An iCloud edit record is sent again when its text changes: the packet in it stays as it was before the flags for
+    /// other apps, or every edit of every library would be sent again.
+    #[test]
+    fn the_packet_an_icloud_record_holds_has_no_flags_for_other_apps() {
+        let cat = lightcraft_catalog::Catalog::new();
+        let p = photo();
+        let own = own_packet(&p, &cat);
+        assert!(!own.contains("xmpDM") && !own.contains("lc:pick"), "{own}");
+        assert_eq!(parse_sidecar(&own, crate::crs::Target::RawAbsolute), parse_sidecar(&sidecar_packet(&p, &cat), crate::crs::Target::RawAbsolute));
     }
 
     #[test]
