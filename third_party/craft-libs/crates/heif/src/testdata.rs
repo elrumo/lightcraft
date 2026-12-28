@@ -62,6 +62,11 @@ pub struct Spec<'a> {
     pub gain: Option<&'a dyn Fn(u32, u32) -> u16>,
     pub gain_size: (u32, u32),
     pub tmap: Option<Vec<u8>>,
+    /// A depth map (monochrome) of `depth_size`, as an auxiliary image.
+    pub depth: Option<&'a dyn Fn(u32, u32) -> u16>,
+    pub depth_size: (u32, u32),
+    /// Properties of the gain map's and the depth map's own items (their `irot` and `imir`), in association order.
+    pub map_props: Vec<Prop>,
 }
 
 impl<'a> Spec<'a> {
@@ -82,6 +87,9 @@ impl<'a> Spec<'a> {
             gain: None,
             gain_size: (0, 0),
             tmap: None,
+            depth: None,
+            depth_size: (0, 0),
+            map_props: Vec::new(),
         }
     }
 }
@@ -524,33 +532,37 @@ impl File {
     }
 }
 
+/// The property box of `p`.
+fn property(p: &Prop) -> Vec<u8> {
+    match p {
+        Prop::Icc(icc) => bx(b"colr", &[b"prof".as_slice(), icc].concat()),
+        Prop::Nclx(pr, tc, mc, full) => {
+            let mut c = b"nclx".to_vec();
+            for v in [pr, tc, mc] {
+                c.extend_from_slice(&v.to_be_bytes());
+            }
+            c.push(if *full { 0x80 } else { 0 });
+            bx(b"colr", &c)
+        }
+        Prop::Irot(a) => bx(b"irot", &[a & 3]),
+        Prop::Imir(a) => bx(b"imir", &[a & 1]),
+        Prop::Clap(w, h, ho, vo) => {
+            let mut c = Vec::new();
+            for v in [*w as i32, 1, *h as i32, 1, *ho, 1, *vo, 1] {
+                c.extend_from_slice(&v.to_be_bytes());
+            }
+            bx(b"clap", &c)
+        }
+    }
+}
+
 /// Writes the HEIF file `spec` describes.
 pub fn build(spec: &Spec<'_>) -> Vec<u8> {
     let mut f = File::default();
     let primary = f.image(spec.width, spec.height, spec.bit_depth, false, spec.sample);
     let mut assoc = Vec::new();
     for p in &spec.props {
-        let b = match p {
-            Prop::Icc(icc) => bx(b"colr", &[b"prof".as_slice(), icc].concat()),
-            Prop::Nclx(pr, tc, mc, full) => {
-                let mut c = b"nclx".to_vec();
-                for v in [pr, tc, mc] {
-                    c.extend_from_slice(&v.to_be_bytes());
-                }
-                c.push(if *full { 0x80 } else { 0 });
-                bx(b"colr", &c)
-            }
-            Prop::Irot(a) => bx(b"irot", &[a & 3]),
-            Prop::Imir(a) => bx(b"imir", &[a & 1]),
-            Prop::Clap(w, h, ho, vo) => {
-                let mut c = Vec::new();
-                for v in [*w as i32, 1, *h as i32, 1, *ho, 1, *vo, 1] {
-                    c.extend_from_slice(&v.to_be_bytes());
-                }
-                bx(b"clap", &c)
-            }
-        };
-        assoc.push((f.prop(b), true, matches!(p, Prop::Clap(..))));
+        assoc.push((f.prop(property(p)), true, matches!(p, Prop::Clap(..))));
     }
     if let Some(it) = f.items.iter_mut().find(|i| i.id == primary) {
         it.props.extend(assoc.iter().map(|&(i, e, _)| (i, e)));
@@ -584,18 +596,24 @@ pub fn build(spec: &Spec<'_>) -> Vec<u8> {
     } else if let Some(alpha) = spec.alpha {
         aux(&mut f, "urn:mpeg:hevc:2015:auxid:1", &|x, y| [alpha(x, y), 0, 0]);
     }
+    // an auxiliary map of its own size, with the properties `map_props` gives its item
+    let map = |f: &mut File, urn: &str, (w, h): (u32, u32), sample: &dyn Fn(u32, u32) -> [u16; 3]| {
+        let id = f.image(w, h, bd, true, sample);
+        let mut props = vec![(f.prop(full_box(b"auxC", 0, &[urn.as_bytes(), &[0]].concat())), true)];
+        props.extend(spec.map_props.iter().map(|p| (f.prop(property(p)), true)));
+        if let Some(it) = f.items.iter_mut().find(|i| i.id == id) {
+            it.props.extend(props);
+        }
+        f.refs.push((b"auxl", id, vec![primary]));
+    };
+    if let Some(depth) = spec.depth {
+        map(&mut f, "urn:mpeg:hevc:2015:auxid:2", spec.depth_size, &|x, y| [depth(x, y), 0, 0]);
+    }
     if let Some(gain) = spec.gain {
         let (gw, gh) = if spec.gain_size == (0, 0) { (spec.width, spec.height) } else { spec.gain_size };
         let sample = |x: u32, y: u32| [gain(x, y), 0, 0];
         match &spec.tmap {
-            None => {
-                let id = f.image(gw, gh, bd, true, &sample);
-                let auxc = f.prop(full_box(b"auxC", 0, &[b"urn:com:apple:photo:2020:aux:hdrgainmap".as_slice(), &[0]].concat()));
-                if let Some(it) = f.items.iter_mut().find(|i| i.id == id) {
-                    it.props.push((auxc, true));
-                }
-                f.refs.push((b"auxl", id, vec![primary]));
-            }
+            None => map(&mut f, "urn:com:apple:photo:2020:aux:hdrgainmap", (gw, gh), &sample),
             Some(iso) => {
                 let id = f.image(gw, gh, bd, true, &sample);
                 let tmap = f.add(b"tmap", iso.clone(), Vec::new());

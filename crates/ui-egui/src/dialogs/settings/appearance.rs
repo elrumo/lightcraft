@@ -485,6 +485,28 @@ pub(crate) fn sync_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                     "Originals downloaded from the server are deleted, the ones used longest ago first, when they take more than this. Only ones the server has; photos you are working on or made available offline keep theirs.",
                 ),
             );
+            // (a preview is about 1 MB: smaller sizes than the originals')
+            let mut smart = c.smart_limit_mb().unwrap_or(0);
+            let smart_sizes = [
+                (0u64, "No limit"),
+                (1_000, "1 GB"),
+                (2_000, "2 GB"),
+                (5_000, "5 GB"),
+                (10_000, "10 GB"),
+                (25_000, "25 GB"),
+                (50_000, "50 GB"),
+                (100_000, "100 GB"),
+            ];
+            if pick(ui, t, "syncSmartBudget", crate::i18n::tr("Smart previews limit"), &smart_sizes, &mut smart) {
+                sync_cmd(app, ui, "sync.smartBudget", json!({"mb": (smart > 0).then_some(smart)}));
+            }
+            hint(
+                ui,
+                t,
+                crate::i18n::tr(
+                    "The same for the smart previews of photos you didn't make available offline. They download again when you open the photo.",
+                ),
+            );
             let mut by_server = c.server_builds_previews();
             if check(ui, "sync.serverPreviews", &mut by_server, "Let the server build the previews of photos added here") {
                 sync_cmd(app, ui, "sync.serverPreviews", json!({"on": by_server}));

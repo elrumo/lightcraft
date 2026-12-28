@@ -323,6 +323,10 @@ pub struct Worker {
     tx: Option<mpsc::Sender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
     pub shared: Arc<Shared>,
+    /// Tests: the worker answers each request before the session that queued it goes on, as a
+    /// loaded machine schedules the two threads now and then ([`Worker::let_it_answer`]).
+    #[cfg(test)]
+    pub answers_first: bool,
 }
 
 impl Worker {
@@ -349,6 +353,15 @@ impl Worker {
 
     pub fn loaded(&self) -> bool {
         !self.dead() && self.shared.loaded.load(Ordering::SeqCst)
+    }
+
+    /// With [`Worker::answers_first`], wait until no request is left.
+    #[cfg(test)]
+    pub fn let_it_answer(&self) {
+        let t = web_time::Instant::now();
+        while self.answers_first && self.pending() > 0 && t.elapsed() < Duration::from_secs(30) {
+            std::thread::yield_now();
+        }
     }
 
     /// Where the model runs (ran, once unloaded) and how long the last photo took.
@@ -436,12 +449,10 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
         }
         let Some(mut job) = queue.pop_front() else { continue };
         let is_detail = matches!(job.kind, Kind::Detail { .. });
-        // counts the job as pending until just before its reply goes out: a caller woken by the
-        // reply must not still see the worker busy with it
+        // counts the job as pending until it is answered
         let done = Done(if is_detail { &shared.detail } else { &shared.pending });
         if queue.iter().any(|later| supersedes(later, &job)) {
-            drop(done);
-            let _ = job.reply.send(Outcome { tag: job.tag, source_key: job.source_key, result: Ok(None), superseded: true, notice: None });
+            answer(done, &job.reply, Outcome { tag: job.tag, source_key: job.source_key, result: Ok(None), superseded: true, notice: None });
             continue;
         }
         // on candle's GPU: what a retry on the CPU needs (running the job takes them)
@@ -479,8 +490,22 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
             state.cache = None;
         }
         shared.loaded.store(state.model.is_some() || state.remote.is_some(), Ordering::SeqCst);
+        answer(done, &job.reply, Outcome { tag: job.tag, source_key: job.source_key, result, superseded: false, notice });
+    }
+}
+
+/// Send a job's `outcome` and stop counting the job (`done`). The session polls for the replies and
+/// takes an idle worker to have sent them all (`segment_poll` gives up on clicks still pending
+/// then), so the reply goes out first. A caller waiting for its own reply ([`Tag::Wait`]) is woken by
+/// it and must not still see the worker busy with it: there the count goes first.
+fn answer(done: Done, reply: &mpsc::Sender<Outcome>, outcome: Outcome) {
+    // (a reply nobody waits for any more is no error)
+    if matches!(outcome.tag, Tag::Wait) {
         drop(done);
-        let _ = job.reply.send(Outcome { tag: job.tag, source_key: job.source_key, result, superseded: false, notice });
+        let _ = reply.send(outcome);
+    } else {
+        let _ = reply.send(outcome);
+        drop(done);
     }
 }
 
@@ -742,6 +767,25 @@ mod tests {
         }
         assert_eq!(w.pending(), 0);
         assert!(!w.encoding() && !w.loaded());
+    }
+
+    /// The session takes an idle worker to have sent every reply it polls for (`segment_poll` gives
+    /// up on clicks still pending then), so such a reply goes out before its job stops counting. A
+    /// caller waiting for its reply is the other way round: once woken, it doesn't see the worker busy.
+    #[test]
+    fn an_idle_worker_has_sent_its_replies_and_a_woken_caller_finds_it_idle() {
+        let mut w = Worker::default();
+        let (tx, rx) = mpsc::channel();
+        for n in 0..5_000 {
+            w.submit(job(Tag::Prepare, &tx)).unwrap();
+            while w.pending() > 0 {
+                std::hint::spin_loop();
+            }
+            assert!(rx.try_recv().is_ok(), "request {n}: the worker is idle and its reply isn't there");
+            w.submit(job(Tag::Wait, &tx)).unwrap();
+            assert!(rx.recv_timeout(Duration::from_secs(30)).is_ok());
+            assert_eq!(w.pending(), 0, "request {n}: the reply came and the worker is still busy with it");
+        }
     }
 
     #[test]

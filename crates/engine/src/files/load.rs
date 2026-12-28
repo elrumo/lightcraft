@@ -401,7 +401,9 @@ fn load_picture(bytes: std::borrow::Cow<'_, [u8]>, max_edge: usize, half: bool) 
     let mut d = lightcraft_codecs::decode(&bytes, lightcraft_codecs::DecodeOptions { half, ..fit_box(max_edge) }).map_err(|e| e.to_string())?;
     // a Portrait photo's depth map (HEIC, JPEG), oriented like the picture
     let orientation = Orientation::from_exif(d.orientation);
-    let depth = lightcraft_codecs::depth::depth(&bytes).map(|z| depth_mattes(z.width, z.height, z.data, orientation));
+    let stored = (d.source_width as usize, d.source_height as usize);
+    let depth = lightcraft_codecs::depth::depth(&bytes)
+        .and_then(|z| map_orientation((z.width, z.height), stored, orientation).map(|turn| depth_mattes(z.width, z.height, z.data, turn)));
     // an HDR photo's gain map (an iPhone HEIC, an Ultra HDR JPEG), turned like the picture
     let hdr_gain = lightcraft_codecs::gainmap::read(&bytes).map(|g| Arc::new(orient_gain(g, orientation)));
     drop(bytes);
@@ -430,8 +432,24 @@ fn orient_gain(mut g: lightcraft_codecs::gainmap::JpegGainMap, o: Orientation) -
     g
 }
 
+/// How a depth map of `map` pixels is turned to lie over its picture, stored `picture` pixels and turned by `o`: like
+/// the picture, or not at all when the map is stored upright already (a camera whose sensor stands upright). `None` when
+/// it lies across the picture either way: which way to turn it isn't known, and a depth on its side is worse than an
+/// estimate.
+fn map_orientation(map: (usize, usize), picture: (usize, usize), o: Orientation) -> Option<Orientation> {
+    let turned = |(w, h): (usize, usize), o: Orientation| if o.swaps_axes() { (h, w) } else { (w, h) };
+    // (a square, or nearly one, neither lies nor stands)
+    let wide = |(w, h): (usize, usize)| w as f64 > h as f64 * 1.05;
+    let tall = |(w, h): (usize, usize)| wide((h, w));
+    let shown = turned(picture, o);
+    [o, Orientation::Normal].into_iter().find(|t| {
+        let m = turned(map, *t);
+        !(wide(m) && tall(shown) || tall(m) && wide(shown))
+    })
+}
+
 /// Mattes holding only a file's depth map: `w × h` disparity as stored, normalized to nearness and
-/// oriented like the picture.
+/// turned by `orientation` ([`map_orientation`]).
 fn depth_mattes(w: usize, h: usize, disparity: Vec<f32>, orientation: Orientation) -> Arc<lightcraft_pipeline::masks::Mattes> {
     let mut m = lightcraft_pipeline::masks::Mattes::default();
     m.set_depth(normalized_depth(w, h, disparity).into_oriented(orientation));

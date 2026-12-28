@@ -213,6 +213,14 @@ fn the_depth_exports_as_data_framed_as_the_photo() {
     let cropped = s.execute("depthMap.export", &json!({"path": png.to_string_lossy(), "long": 300})).unwrap();
     let whole = s.execute("depthMap.export", &json!({"path": png.to_string_lossy(), "long": 300, "crop": false})).unwrap();
     assert!(cropped["width"].as_u64() < whole["width"].as_u64(), "{cropped} {whole}");
+    // at its own size, a crop has the pixels of the photo's own full-size export, so the two stack
+    for rect in [lightcraft_geom::Rect::new(0.0, 0.0, 0.5, 1.0), lightcraft_geom::Rect::new(0.1, 0.2, 0.6, 0.55)] {
+        dv.crop.geometry.rect = rect;
+        s.execute("develop.merge", &json!({"settings": dv.to_json()})).unwrap();
+        let full = s.execute("depthMap.export", &json!({"path": png.to_string_lossy()})).unwrap();
+        let photo = crate::export::output_size(s.catalog.photo(a).unwrap(), &crate::export::ExportOptions::default());
+        assert_eq!((full["width"].as_u64(), full["height"].as_u64()), (Some(photo.0 as u64), Some(photo.1 as u64)), "{full}");
+    }
     // without depth: says so, writes nothing
     let mut plain = Session::with_demo();
     let gone = dir.join("none.png");

@@ -11,6 +11,9 @@ mask parts that follow depth ([depth-masks.md](depth-masks.md)).
    into the settings:
    - iPhone **Portrait** photos: HEIC (a depth auxiliary image) and JPEG (a second, greyscale JPEG after
      the photo). Apple's metadata says whether the map holds disparity or distance, and over what range.
+     A HEIC's map is turned by its own container rotation, which needn't be the picture's (nor does it seem to be
+     in selfies from an iPhone whose front sensor stands upright, iPhone 17). A map that still lies across its photo (one wide, the other
+     tall) isn't used: the photo then gets the estimate.
    - **DNG** files with a DNG 1.5 depth map (`DepthFormat`, `DepthNear`, `DepthFar`).
 2. Otherwise an **estimate** by an AI model, **Depth Anything 3** (Small by default, Base as a choice), made once when Lens Blur is
    first applied and stored with the photo's settings (about 30–60 KB). Renders and exports never run the

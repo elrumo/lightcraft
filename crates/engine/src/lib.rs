@@ -3971,6 +3971,8 @@ mod tests_colorize;
 #[cfg(test)]
 mod tests_crop_autoframe;
 #[cfg(test)]
+mod tests_depth_turn;
+#[cfg(test)]
 mod tests_describe;
 #[cfg(test)]
 mod tests_enhance;

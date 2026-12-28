@@ -28,15 +28,21 @@ impl Workspace {
     }
 
     fn fake_cargo(&self, targets: &[(&str, &str)]) {
-        let manifest = self.0.join("xtask/Cargo.toml");
-        let metadata = json!({"packages": [{"manifest_path": manifest, "name": "fixture"}]});
+        self.fake_cargo_of("fixture", "xtask", "test", targets);
+    }
+
+    /// Cargo for a workspace of one package, `name` in the folder `dir`, whose test binaries are of `kind`.
+    fn fake_cargo_of(&self, name: &str, dir: &str, kind: &str, targets: &[(&str, &str)]) {
+        fs::create_dir_all(self.0.join(dir)).unwrap();
+        let manifest = self.0.join(dir).join("Cargo.toml");
+        let metadata = json!({"packages": [{"manifest_path": manifest, "name": name}]});
         let mut cargo = format!("case \"$1\" in\nmetadata) cat <<'JSON'\n{metadata}\nJSON\n;;\ntest) cat <<'JSON'\n");
         for (target, body) in targets {
             self.executable(target, body);
             let artifact = json!({
                 "reason": "compiler-artifact", "profile": {"test": true},
                 "executable": self.0.join(target), "manifest_path": manifest,
-                "target": {"kind": ["test"], "name": target},
+                "target": {"kind": [kind], "name": target},
             });
             cargo.push_str(&format!("{artifact}\n"));
         }
@@ -53,6 +59,8 @@ impl Workspace {
             .current_dir(&self.0)
             .env("CARGO_MANIFEST_DIR", self.0.join("xtask"))
             .env("CARGO", self.0.join("cargo"))
+            // xtask leaves out packages git doesn't track: these lie under `target/`, which the checkout around them ignores
+            .env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"))
             .env("LIGHTCRAFT_CI_LOCK", "off")
             .env_remove("LIGHTCRAFT_NEXTEST");
         command
@@ -131,6 +139,18 @@ fn a_shard_explains_why_it_ignores_nextest_without_looking_for_it() {
     // The stub Cargo has no nextest: the explanation is about shard selection, not the install.
     assert!(output.status.success() && stderr.contains("LIGHTCRAFT_NEXTEST=1 is ignored"), "{output:?}");
     assert!(!stderr.contains("not installed"), "{stderr}");
+}
+
+#[test]
+fn the_translation_report_runs_as_a_test_of_its_own_package() {
+    let ws = Workspace::new("report", REST_ONLY);
+    // (the report reads the source from its package's folder: xtask's own holds none)
+    let report = "if [ \"$1\" = --exact ]; then echo \"$2 of $CARGO_MANIFEST_DIR in $(pwd -P)\"; fi";
+    ws.fake_cargo_of("lightcraft-ui-egui", "app", "lib", &[("lightcraft_ui_egui", report)]);
+    let (stdout, stderr) = text(&ws.xtask(&["ci", "--shard", "1/2"]).output().unwrap());
+    let app = ws.0.join("app");
+    let want = format!("i18n::tests::translation_gaps_report of {} in {}", app.display(), app.canonicalize().unwrap().display());
+    assert!(stdout.contains(&want), "{want}\n{stdout}\n{stderr}");
 }
 
 #[test]

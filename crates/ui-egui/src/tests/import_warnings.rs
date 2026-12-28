@@ -310,7 +310,9 @@ fn a_press_on_the_toast_does_not_reach_the_photo_under_it() {
     h.settle(SETTLE);
     assert_eq!(toast(&h), "", "the press dismissed the toast");
     assert!(h.app.ui.zoom == zoom, "the photo under the toast did not take the click");
-    // the same point reaches the loupe once the toast is gone
+    // the same point reaches the loupe once the toast is gone (a second later: with the first press, a quicker one is a
+    // double-click, which goes back to the grid)
+    h.time += 1.0;
     let r = h.request("ui.click", at, T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);

@@ -557,13 +557,23 @@ fn activity(st: &State, l: &Mutex<UserLib>, who: &Session) -> Resp {
         last_scan: s.last_scan,
         problems: (s.failed + s.errors.len() + st.ledger.unable(&who.user, crate::ledger::Kind::Previews)) as u64,
     });
-    let previews = proto::Progress { done: s.previews_done as u64, total: s.previews_total as u64, eta_secs: s.previews_eta_secs };
     let (search, text, faces) = crate::vision::progress(st, l, &who.user);
     let video = st.video.progress(st, &who.user);
     // (what the user's other devices say they are working on: kept in memory by presence, gone when they go quiet)
     let devices = st.presence.peers(&who.user, who.device, Instant::now());
     // (which of these counts a device of theirs works off, not this server)
     let moved = st.vision.work.moved_names(&who.user);
+    // (a device builds the previews: this server has no batch of its own to tell of, so what the library lacks is told, or
+    // no other device would know that they wait: HB-1024)
+    let theirs = st.vision.work.previews_moved(&who.user).then(|| crate::counts::tally(st, &who.user, crate::ledger::Kind::Previews)).flatten();
+    let previews = match theirs {
+        Some(t) => {
+            // (a photo waiting to be built again is not done, though it has previews)
+            let done = t.done.saturating_sub(st.vision.work.rebuilds_waiting(&who.user));
+            proto::Progress { done: done as u64, total: (t.done + t.coming()) as u64, eta_secs: None }
+        }
+        None => proto::Progress { done: s.previews_done as u64, total: s.previews_total as u64, eta_secs: s.previews_eta_secs },
+    };
     json(200, &json!(proto::Activity { scan, previews, search, text, faces, video, devices, moved }))
 }
 

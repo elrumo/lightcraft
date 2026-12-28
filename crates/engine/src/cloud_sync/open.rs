@@ -89,7 +89,7 @@ impl Session {
 
     /// The photos beside the open one, as the frontend named them. (One that never says what is open has none: its active
     /// photo may only be the one selected in the grid, and those beside it nobody asked for.)
-    fn near_open(&self, st: &SyncState) -> Vec<PhotoId> {
+    pub(super) fn near_open(&self, st: &SyncState) -> Vec<PhotoId> {
         st.focus.as_ref().filter(|f| f.open.is_some()).map(|f| f.near.iter().copied().take(NEAR_MAX).collect()).unwrap_or_default()
     }
 

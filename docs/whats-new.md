@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### The depth of a selfie from an upright front camera is no longer on its side
+- A HEIC says how to turn its picture and how to turn its depth map, and the two can differ, as they appear to in selfies from an
+  iPhone whose front sensor stands upright (iPhone 17). The map was turned like the picture, so Depth Map, Lens Blur, Relight, Flash and
+  Depth Range masks used it a quarter turn off and stretched. It is now turned as the file says. HDR gain maps in HEIC files are read the
+  same way.
+- A depth map that can't be laid over its photo (one wide, the other tall, and nothing in the file to say which way it goes) isn't
+  used: the photo gets the estimate instead.
+- A thumbnail made with the depth on its side is drawn again the next time the photo is edited.
+
 ### One edit an older sync server can't store no longer stops syncing
 - An edit with something new in it, such as the Realistic grain, made an older sync server refuse everything that was waiting to be
   sent. Such an edit now waits on the device until the server is updated, and everything else syncs. The sync status says so in plain words.

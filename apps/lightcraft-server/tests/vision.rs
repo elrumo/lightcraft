@@ -1637,6 +1637,8 @@ fn rebuild_all_goes_to_the_device_that_builds_the_previews() {
     }
     assert_eq!(keys_of(&offered).len(), 4, "{offered}");
     assert_eq!(offered["progress"]["previews"], json!({"done": 0, "total": 4}), "waiting to be built again: not done");
+    let told = get(&f.ann, "/api/activity").1;
+    assert_eq!((&told["previews"]["done"], &told["previews"]["total"]), (&json!(0), &json!(4)), "and her other devices hear it: {told}");
     let back: Vec<Value> = keys_of(&offered).iter().map(|k| json!({"part": "previews", "key": k})).collect();
     post(&f.ann, "/api/work/release", json!({"items": back}).to_string().as_bytes());
     assert_eq!(mini_time(&blobs), before, "the server built none of them itself");
