@@ -405,6 +405,22 @@ pub(crate) fn merge_settings_for_photo(
     Ok(out)
 }
 
+/// The `faces` of `p`; a box that isn't four numbers is left out.
+fn face_boxes(p: &Value) -> Vec<lightcraft_pipeline::auto_look::FaceBox> {
+    let boxes = p.get("faces").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    boxes.iter().filter_map(|b| numbers(Some(b))?.try_into().ok()).collect()
+}
+
+/// What Auto set on a photo: its tone values, and the white balance they were worked out under.
+fn auto_reply(d: &DevelopSettings) -> Value {
+    let l = &d.light;
+    json!({
+        "exposure": l.exposure, "contrast": l.contrast, "highlights": l.highlights, "shadows": l.shadows,
+        "whites": l.whites, "blacks": l.blacks, "vibrance": d.color.vibrance, "saturation": d.color.saturation,
+        "wb": {"mode": d.wb.mode, "temp": d.wb.temp, "tint": d.wb.tint},
+    })
+}
+
 /// `v` as a list of numbers; `None` unless it is an array of nothing but numbers.
 fn numbers(v: Option<&Value>) -> Option<Vec<f64>> {
     v?.as_array()?.iter().map(Value::as_f64).collect()
@@ -1027,55 +1043,55 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         CommandSpec {
             explicit_targets: true,
-            ..cmd!("develop.auto", "Auto Settings", ["Photo"], Some("Shift+A"), "{ids?}", has_selection, |s, p| {
-                const C: &str = "develop.auto";
-                let ids = s.targets(p)?;
-                if ids.is_empty() {
-                    return Err(bad(C, "`ids` names no photos"));
-                }
-                // a wrong id is a bad request, unlike a photo that can't be read just now
-                if let Some(id) = ids.iter().find(|id| s.catalog.photo(**id).is_none()) {
-                    return Err(bad(C, format!("no such photo: {}", id.0)));
-                }
-                let mut first: Option<Value> = None;
-                let mut ops: Vec<Op> = Vec::new();
-                let mut failed = None;
-                for id in ids {
-                    // a photo that can't be read (offline, no decoder) is left out, not the whole selection
-                    let src = match s.source_now(id, SourceLevel::Thumb) {
-                        Ok(src) => src,
-                        Err(e) => {
-                            failed.get_or_insert(e);
-                            continue;
+            ..cmd!(
+                "develop.auto",
+                "Auto Settings",
+                ["Photo"],
+                Some("Shift+A"),
+                "{ids?, faces?: [[x0,y0,x1,y1],…] (normalized boxes on the uncropped, oriented photo, y down: the faces a detector found, as a native frontend's Vision gets them from `mask.inputImage`; read when one photo is named or selected), run?: number (one photo of many, done one by one, each with its own faces: a number of the caller's, the same for all of them. They are one undo step as long as nothing else is done in between)} — the Light and Vibrance each photo needs, measured on it (`docs/auto.md`), and its white balance when it is As Shot and the photo has a clear colour cast → the first photo's values",
+                has_selection,
+                |s, p| {
+                    const C: &str = "develop.auto";
+                    let ids = s.targets(p)?;
+                    let faces = if ids.len() == 1 { face_boxes(p) } else { Vec::new() };
+                    if ids.is_empty() {
+                        return Err(bad(C, "`ids` names no photos"));
+                    }
+                    // a wrong id is a bad request, unlike a photo that can't be read just now
+                    if let Some(id) = ids.iter().find(|id| s.catalog.photo(**id).is_none()) {
+                        return Err(bad(C, format!("no such photo: {}", id.0)));
+                    }
+                    let mut first: Option<Value> = None;
+                    let mut ops: Vec<Op> = Vec::new();
+                    let mut failed = None;
+                    for id in ids {
+                        // a photo that can't be read (offline, no decoder) is left out, not the whole selection
+                        let src = match s.source_now(id, SourceLevel::Thumb) {
+                            Ok(src) => src,
+                            Err(e) => {
+                                failed.get_or_insert(e);
+                                continue;
+                            }
+                        };
+                        let info = s.source_info(id);
+                        let d = s.develop_of(id).unwrap_or_default();
+                        let nd = lightcraft_pipeline::auto_look::measured(&src, &info, &d, &faces);
+                        if first.is_none() {
+                            first = Some(auto_reply(&nd));
                         }
-                    };
-                    let info = s.source_info(id);
-                    let d = s.develop_of(id).unwrap_or_default();
-                    let a = lightcraft_pipeline::auto::auto_tone(&lightcraft_pipeline::negative::positive(&src, &d), &info, &d);
-                    if first.is_none() {
-                        first = Some(serde_json::to_value(a).unwrap_or_default());
+                        if let Some(op) = s.develop_op(id, nd, "Auto") {
+                            ops.push(op);
+                        }
                     }
-                    let mut nd = (*d).clone();
-                    nd.light.exposure = a.exposure;
-                    nd.light.contrast = a.contrast;
-                    nd.light.highlights = a.highlights;
-                    nd.light.shadows = a.shadows;
-                    nd.light.whites = a.whites;
-                    nd.light.blacks = a.blacks;
-                    nd.color.vibrance = a.vibrance;
-                    nd.color.saturation = a.saturation;
-                    if let Some(op) = s.develop_op(id, nd, "Auto") {
-                        ops.push(op);
+                    if let (None, Some(e)) = (&first, failed) {
+                        return Err(bad(C, e));
                     }
+                    if !ops.is_empty() {
+                        s.auto_commit(Op::Batch { ops }, p.get("run").and_then(Value::as_u64))?;
+                    }
+                    Ok(first.unwrap_or_default())
                 }
-                if let (None, Some(e)) = (&first, failed) {
-                    return Err(bad(C, e));
-                }
-                if !ops.is_empty() {
-                    s.commit("Auto", Op::Batch { ops })?;
-                }
-                Ok(first.unwrap_or_default())
-            })
+            )
         },
         // (a call that names its photos needs no selection: they are checked by the command itself)
         CommandSpec {

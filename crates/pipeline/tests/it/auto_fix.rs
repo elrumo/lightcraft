@@ -1,7 +1,7 @@
 //! Auto Fix: light and colour in one step (#4856).
 
 use lightcraft_develop::{DevelopSettings, WbMode};
-use lightcraft_pipeline::{RenderRequest, SourceInfo, auto, render};
+use lightcraft_pipeline::{RenderRequest, SourceInfo, auto, auto_look, render};
 use lightcraft_raster::Rgb32f;
 
 /// A soft gradient of greys, each multiplied by `cast` (a photo taken under coloured light).
@@ -36,8 +36,7 @@ fn a_neutral_photo_keeps_its_white_balance_and_gets_the_tone() {
     let before = DevelopSettings::default();
     let after = auto::auto_fix(&src, &SourceInfo::default(), &before);
     assert_eq!(after.wb, before.wb, "no cast: the white balance is left alone");
-    let tone = auto::auto_tone(&src, &SourceInfo::default(), &before);
-    assert_eq!(after.light.contrast, tone.contrast, "the tone is the one of Auto Settings");
+    assert_eq!(after, auto_look::measured(&src, &SourceInfo::default(), &before, &[]), "the tone is the one of Auto Settings");
 }
 
 #[test]

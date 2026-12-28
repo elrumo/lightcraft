@@ -1524,13 +1524,13 @@ fn negative_channels_render_finite_everywhere() {
             finite(&s, OutputDepth::F32Linear, &format!("{} = {v}", c.id));
         }
     }
-    let tone = auto::auto_tone(&src, &info, &pushed);
+    let tone = crate::auto_look::measured_tone(&src, &info, &pushed, &[[0.1, 0.1, 0.9, 0.9]]);
     let t = [tone.exposure, tone.contrast, tone.highlights, tone.shadows, tone.whites, tone.blacks, tone.vibrance, tone.saturation];
     assert!(t.iter().all(|v| v.is_finite()), "auto tone {t:?}");
     assert!(auto::auto_bw_mix(&src, &info, &pushed).iter().all(|v| v.is_finite()));
     let (t, k) = auto::auto_wb(&src, &info);
     assert!(t.is_finite() && k.is_finite(), "auto WB {t} {k}");
-    assert!(auto::scene_log_mean(&src, &info, &pushed).is_none_or(f64::is_finite));
+    assert!(crate::auto_look::clear_cast(&src, &info).is_none_or(|(t, k)| t.is_finite() && k.is_finite()));
 }
 
 // Given a cached render with one process, a change to a process with another colour filter (Update

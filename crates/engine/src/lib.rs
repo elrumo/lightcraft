@@ -681,6 +681,9 @@ pub struct Session {
     /// The step the AI work a paste left to be made again joins (`develop.paste` → `ai`): `commits` and the history's
     /// depth right after the paste, moved on by each edit made [`Session::joining`] it.
     paste_step: Option<(u64, usize)>,
+    /// The run the last Auto (`develop.auto {run}`) was part of, with [`Session::commits`] and [`Session::undo_depth`] right
+    /// after it: the run's next photo joins its undo step ([`Session::auto_commit`]).
+    auto_step: Option<(u64, u64, usize)>,
     pub redo: Vec<UndoEntry>,
     /// Exact filesystem repairs from discarded history; catalog inverses stay discarded.
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
@@ -1081,6 +1084,7 @@ impl Session {
             commits: 0,
             repeated: None,
             paste_step: None,
+            auto_step: None,
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             pending_trash_restores: Vec::new(),
@@ -1964,6 +1968,29 @@ impl Session {
             self.paste_step = Some((self.commits, self.undo_depth()));
         }
         Ok(out)
+    }
+
+    /// Commit Auto's `op`. A frontend that finds the faces of many photos runs Auto on one after the other, each as part of
+    /// the same `run` (a number it chose): a step that follows one of its run with nothing else done since (no other step,
+    /// undo or redo) joins it, so one Undo takes back all of them. Otherwise it is a step of its own, which the run's next
+    /// one joins.
+    pub(crate) fn auto_commit(&mut self, op: Op, run: Option<u64>) -> Result<()> {
+        const LABEL: &str = "Auto";
+        let joins = run.is_some_and(|run| self.auto_step == Some((run, self.commits, self.undo_depth())));
+        self.commit(LABEL, op)?;
+        if joins {
+            self.merge_undo(2, LABEL);
+            // (kept flat: a batch in a batch for each of thousands of photos would be as many levels deep)
+            if let Some(Op::Batch { ops }) = self.undo.last_mut().map(|e| &mut e.op) {
+                let nested = std::mem::take(ops);
+                ops.extend(nested.into_iter().flat_map(|op| match op {
+                    Op::Batch { ops } => ops,
+                    one => vec![one],
+                }));
+            }
+        }
+        self.auto_step = run.map(|run| (run, self.commits, self.undo_depth()));
+        Ok(())
     }
 
     /// Fold the last `n` undo steps into one, labelled `label` (commands that commit step by step because each op
