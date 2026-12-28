@@ -360,24 +360,28 @@ pub fn specs() -> Vec<CommandSpec> {
             "Depth Map",
             [],
             None,
-            "{on?: bool (default true)} — draws the photo as its depth (or stops): the tone, colour and effects tools then edit it as any photo. The depth comes as for Relight → depthMap.info",
-            has_active,
+            "{on?: bool (default true), id?: a photo's id (default: the open photo)} — draws the photo as its depth (or stops): the tone, colour and effects tools then edit it as any photo. The depth comes as for Relight → depthMap.info ({id, enabled} for a photo that isn't open)",
+            always,
             |s, p| {
                 const C: &str = "depthMap.apply";
-                if !on(p) {
-                    return edit(s, C, "Depth Map", depth_map_info, |d| {
-                        d.depth_map.enabled = false;
-                        Ok(())
-                    });
+                let named = p.get("id").and_then(Value::as_u64).map(PhotoId);
+                let id = named.or_else(|| s.active()).ok_or_else(|| bad(C, "no active photo"))?;
+                let enable = on(p);
+                // (the photo's own depth, or the model's estimate to store: before the settings change, so a missing model changes nothing)
+                let estimate = match (enable, s.depth_source(id)) {
+                    (true, None) => Some(s.estimate_depth(id).map_err(|e| bad(C, e))?),
+                    _ => None,
+                };
+                let mut d = (*s.develop_of(id).ok_or_else(|| bad(C, "no such photo"))?).clone();
+                d.depth_map.enabled = enable;
+                if estimate.is_some() {
+                    d.lens_blur.depth = estimate;
                 }
-                let estimate = depth_to_store(s, C)?;
-                edit(s, C, "Depth Map", depth_map_info, |d| {
-                    d.depth_map.enabled = true;
-                    if estimate.is_some() {
-                        d.lens_blur.depth = estimate;
-                    }
-                    Ok(())
-                })
+                s.set_develop(id, d, "Depth Map")?;
+                if named.is_some() && named != s.active() {
+                    return Ok(json!({"id": id.0, "enabled": enable}));
+                }
+                depth_map_info(s, C)
             }
         ),
         cmd!(
