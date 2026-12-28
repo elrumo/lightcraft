@@ -350,6 +350,13 @@ pub struct UndoEntry {
     pub(crate) preserve_faces: Option<Arc<ConversionHashes>>,
 }
 
+impl UndoEntry {
+    /// Whether taking the step moves, renames or restores files besides applying its operation, or has yet to finish that.
+    pub(crate) fn changes_files(&self) -> bool {
+        self.folder.is_some() || self.trash.is_some() || !self.retry_inverse.is_empty() || !self.retry_sidecars.is_empty()
+    }
+}
+
 /// An undo or redo step's label, with what could not be done about its files.
 fn noted(label: String, note: Option<String>) -> String {
     match note {

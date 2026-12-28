@@ -380,6 +380,130 @@ fn flag(s: &mut Session, ids: &[lightcraft_catalog::PhotoId], flag: &str) {
     s.execute("photo.flag", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "flag": flag})).unwrap();
 }
 
+fn counts(r: &serde_json::Value) -> (u64, u64, u64, u64) {
+    let n = |k: &str| r[k].as_u64().unwrap_or(u64::MAX);
+    (n("local"), n("forgotten"), n("keptTouched"), n("keptInUse"))
+}
+
+/// A card gone through: its records go at once, marked, shown and selected as they are, and nothing on the disk does.
+#[test]
+fn a_folders_records_are_forgotten_with_their_marks() {
+    let (root, card, mut s, ids) = card("folder");
+    flag(&mut s, &[ids[0]], "pick");
+    flag(&mut s, &[ids[1]], "reject");
+    s.selection = Selection::single(ids[1]);
+    let on_disk = || {
+        let mut v: Vec<_> = std::fs::read_dir(&card).unwrap().flatten().map(|e| (e.file_name(), e.metadata().unwrap().len())).collect();
+        v.sort();
+        v
+    };
+    let files = on_disk();
+    let p = json!({"folder": card.to_string_lossy(), "changed": true, "dryRun": true});
+    let dry = s.execute("library.forgetLocal", &p).unwrap();
+    assert_eq!(counts(&dry), (5, 5, 0, 0), "{dry}");
+    assert_eq!(local_paths(&s).len(), 6, "a dry run changes nothing");
+    assert_eq!((s.undo.len(), s.selection.active), (2, Some(ids[1])));
+
+    // unchanged ones only
+    let r = s.execute("library.forgetLocal", &json!({"folder": card.to_string_lossy()})).unwrap();
+    assert_eq!(counts(&r), (5, 3, 2, 0), "{r}");
+    assert_eq!(local_paths(&s), ["1.png", "2.png", "other.png"]);
+
+    let r = s.execute("library.forgetLocal", &json!({"folder": card.to_string_lossy(), "changed": true})).unwrap();
+    assert_eq!(counts(&r), (2, 2, 0, 0), "{r}");
+    assert_eq!(local_paths(&s), ["other.png"], "the folder beside it is another one");
+    assert!(s.catalog.photo(ids[5]).is_some(), "the library's photo stays");
+    assert_eq!(on_disk(), files, "no file is touched");
+    assert_eq!((s.undo.len(), s.selection.active), (0, None));
+    assert!(s.visible().is_empty());
+    assert!(s.catalog.last_browsed(&card.to_string_lossy()).is_none());
+    // journaled: a session opened after a crash has forgotten them too
+    let lib = root.join("lib");
+    drop(s);
+    let s = open(&lib, &Arc::new(Mutex::new("2026-08-01T11:00:00".to_string())));
+    assert_eq!(local_paths(&s), ["other.png"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Undo goes on working: the steps about the forgotten photos alone are gone, and the photos of a step that is about
+/// others too stay for it.
+#[test]
+fn undo_steps_about_forgotten_photos_go_and_the_others_still_work() {
+    let (root, card, mut s, ids) = card("undo");
+    flag(&mut s, &[ids[5]], "pick"); // the library's photo
+    flag(&mut s, &[ids[0]], "reject"); // the card's alone
+    flag(&mut s, &[ids[1], ids[5]], "reject"); // both
+    flag(&mut s, &[ids[1], ids[2]], "pick"); // the card's, with one the step above keeps
+    flag(&mut s, &[ids[3]], "pick");
+    s.execute("edit.undo", &json!({})).unwrap(); // (a redo step about the card's alone)
+    assert_eq!((s.undo.len(), s.redo.len()), (4, 1));
+    let r = s.execute("library.forgetLocal", &json!({"folder": card.to_string_lossy(), "changed": true})).unwrap();
+    assert_eq!(counts(&r), (5, 3, 0, 2), "{r}");
+    assert_eq!(local_paths(&s), ["2.png", "3.png", "other.png"]);
+    assert_eq!((s.undo.len(), s.redo.len()), (3, 0));
+    let flags = |s: &Session| [ids[1], ids[2], ids[5]].map(|id| s.catalog.photo(id).unwrap().flag);
+    use lightcraft_catalog::Flag::{None, Pick, Reject};
+    assert_eq!(flags(&s), [Pick, Pick, Reject]);
+    for want in [[Reject, None, Reject], [None, None, Pick], [None, None, None]] {
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(flags(&s), want);
+    }
+    for _ in 0..3 {
+        s.execute("edit.redo", &json!({})).unwrap();
+    }
+    assert_eq!(flags(&s), [Pick, Pick, Reject]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What the person put somewhere stays, and what the library took in is no Local record any more.
+#[test]
+fn records_in_albums_stacks_and_with_copies_are_kept() {
+    let (root, card, mut s, ids) = card("kept");
+    let album = s.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    // (albums take library photos only; a catalog can hold one from before that)
+    s.commit("Add to Album", lightcraft_catalog::Op::SetAlbumPhotos { id: lightcraft_catalog::AlbumId(album), photos: vec![ids[0]] }).unwrap();
+    s.execute("photo.virtualCopy", &json!({"ids": [ids[1].0]})).unwrap();
+    s.execute("photo.addToLibrary", &json!({"ids": [ids[2].0]})).unwrap();
+    s.undo.clear();
+    let r = s.execute("library.forgetLocal", &json!({"folder": card.to_string_lossy(), "changed": true})).unwrap();
+    // (the photo in the album, the copied one and its copy)
+    assert_eq!(counts(&r), (5, 2, 0, 3), "{r}");
+    for kept in &ids[..3] {
+        assert!(s.catalog.photo(*kept).is_some());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The card is out: its records can still be forgotten.
+#[test]
+fn a_folder_that_is_gone_can_be_forgotten() {
+    let (root, card, mut s, ids) = card("gone");
+    flag(&mut s, &[ids[0]], "pick");
+    std::fs::remove_dir_all(&card).unwrap();
+    let r = s.execute("library.forgetLocal", &json!({"folder": card.to_string_lossy(), "changed": true})).unwrap();
+    assert_eq!(counts(&r), (5, 5, 0, 0), "{r}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn forgetting_changed_photos_needs_a_folder() {
+    let (root, card, mut s, ids) = card("params");
+    flag(&mut s, &[ids[0]], "pick");
+    for (p, says) in [
+        (json!({"changed": true}), "needs a folder"),
+        (json!({"changed": true, "folder": null}), "needs a folder"),
+        (json!({"changed": true, "folder": ""}), "path of a folder"),
+        (json!({"changed": true, "folder": "/"}), "path of a folder"),
+        (json!({"changed": true, "folder": 7}), "path of a folder"),
+        (json!({"folder": card.to_string_lossy(), "days": 3}), "can't be combined"),
+    ] {
+        let e = s.execute("library.forgetLocal", &p).unwrap_err().to_string();
+        assert!(e.contains(says), "{p}: {e}");
+    }
+    assert_eq!(local_paths(&s).len(), 6);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// `library.marks`: how far going through a folder has got, whatever the filter bar leaves out.
 #[test]
 fn marks_count_the_whole_source_in_its_order() {

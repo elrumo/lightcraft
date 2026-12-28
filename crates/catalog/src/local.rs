@@ -164,7 +164,7 @@ pub struct ForgetPlan {
     pub kept_recent: usize,
     /// Kept: changed by the user since they were browsed.
     pub kept_touched: usize,
-    /// Kept: in an album, a stack, the source of a virtual copy, or in use.
+    /// Kept: in an album, a stack, a virtual copy or the source of one, or in use.
     pub kept_in_use: usize,
     /// Folders with Local records but no last-browsed time: stamped now.
     pub stamp: Vec<String>,
@@ -275,6 +275,34 @@ impl Catalog {
         }
         plan.stamp = stamp.into_iter().collect();
         plan.unstamp = self.browsed.keys().filter(|f| !remaining.contains(*f)).cloned().collect();
+        plan
+    }
+
+    /// Plan forgetting the Local records of the files in `folder` and the folders inside it, whenever they were browsed:
+    /// those nothing was changed on, and with `changed` the others too. Kept whatever is asked: a record in an album or a
+    /// stack or with a virtual copy, one in Recently Deleted, and what `in_use` names. Never a library photo.
+    pub fn forget_folder_plan(&self, folder: &str, changed: bool, in_use: &dyn Fn(&Photo) -> bool) -> ForgetPlan {
+        let mut plan = ForgetPlan::default();
+        let root = crate::query::folder_key(folder);
+        let within = |key: &str| crate::query::key_within(key, &root);
+        let referenced = self.referenced();
+        let local: Vec<(&Photo, String)> =
+            self.photos.values().filter(|p| p.local).filter_map(|p| Some((&**p, folder_of(p).filter(|f| within(f))?))).collect();
+        let untouched = if changed { HashSet::new() } else { untouched_of(&local.iter().map(|(p, _)| *p).collect::<Vec<_>>()) };
+        let mut remaining: HashSet<String> = HashSet::new();
+        for (p, folder) in local {
+            plan.local += 1;
+            if p.deleted || p.copy_of.is_some() || referenced.contains(&p.id) || in_use(p) {
+                plan.kept_in_use += 1;
+            } else if !changed && !untouched.contains(&p.id) {
+                plan.kept_touched += 1;
+            } else {
+                plan.evict.push(p.id);
+                continue;
+            }
+            remaining.insert(folder);
+        }
+        plan.unstamp = self.browsed.keys().filter(|f| within(f) && !remaining.contains(*f)).cloned().collect();
         plan
     }
 
