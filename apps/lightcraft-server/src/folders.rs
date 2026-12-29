@@ -169,6 +169,17 @@ impl Index {
         Some(p)
     }
 
+    /// The library folder file `key` is in.
+    pub(crate) fn root_of(&self, key: &str) -> Option<PathBuf> {
+        self.roots.get(key.split_once('/')?.0).map(PathBuf::from)
+    }
+
+    /// [`Index::path_of`], for writing beside the file: `None` when it isn't really in its library folder ([`within`]).
+    pub(crate) fn path_inside(&self, key: &str) -> Option<PathBuf> {
+        let root = self.root_of(key)?;
+        self.path_of(key).filter(|p| within(&root, p))
+    }
+
     /// The files holding content `hash`, with the size and time they were indexed with.
     pub fn originals(&self, hash: &str) -> Vec<(PathBuf, u64, u64)> {
         let keys = self.by_hash.get(hash).map(Vec::as_slice).unwrap_or(&[]);
@@ -213,6 +224,29 @@ pub(crate) fn mtime_of(m: &std::fs::Metadata) -> u64 {
 /// Is `path` still the file the index saw (same size and time, a file, not a link)?
 pub fn unchanged(path: &Path, size: u64, mtime: u64) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size && mtime_of(&m) == mtime)
+}
+
+/// Is the file at `path` really in the folder `root`? The scan follows no links, but someone who can write in the
+/// folder may have put one in place of a folder since: what it leads to (another person's photos, the server's own
+/// files) is neither sent nor written to.
+pub(crate) fn within(root: &Path, path: &Path) -> bool {
+    match (std::fs::canonicalize(root), std::fs::canonicalize(path)) {
+        (Ok(root), Ok(path)) => path.starts_with(root),
+        _ => false,
+    }
+}
+
+/// The largest XMP sidecar read (one with many masks takes a few MB).
+const SIDECAR_MAX: u64 = 64 << 20;
+
+/// The text of the sidecar at `path`: a file of its own (a link could lead out of the library folder), of a sane size.
+fn read_sidecar(path: &Path) -> Option<String> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    if !m.is_file() || m.len() > SIDECAR_MAX {
+        log::warn!("{}: not read: a sidecar is a file of at most {} MB", path.display(), SIDECAR_MAX >> 20);
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
 }
 
 /// What a scan did, and is doing (the admin page shows it).
@@ -411,9 +445,8 @@ fn describe_info(file: &Found, hash: &str, info: lightcraft_engine::media::Probe
     lightcraft_engine::import::apply_default_crop(&mut p, info.default_crop);
     // the XMP sidecar (or a raw's own XMP): ratings, keywords, Lightroom edits
     let raw = p.kind == MediaKind::Raw;
-    let packet = sidecar::find_sidecar(&file.path.to_string_lossy(), SidecarNaming::Stem)
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .or_else(|| info.xmp.filter(|_| raw));
+    let packet =
+        sidecar::find_sidecar(&file.path.to_string_lossy(), SidecarNaming::Stem).and_then(|f| read_sidecar(&f)).or_else(|| info.xmp.filter(|_| raw));
     let target = lightcraft_engine::crs::Target::for_photo(&p);
     let sc = packet.and_then(|x| sidecar::parse_sidecar(&x, target).map_err(|e| log::warn!("{}: XMP: {e}", file.key)).ok()).map(|mut sc| {
         sc.set_frame(frame);
@@ -720,10 +753,8 @@ fn probe_frame(f: &Found) -> Option<sidecar::StoredFrame> {
 /// [`sidecar::repair_op`] for the photos of `files` (each with a sidecar), as one push; the file's frame is read only for a photo
 /// whose crop is still the one an old import took from its sidecar. Returns how many photos changed.
 fn repair_lightroom(lib: &Mutex<UserLib>, files: &[Found]) -> usize {
-    let packets: Vec<(&Found, String)> = files
-        .iter()
-        .filter_map(|f| Some((f, std::fs::read_to_string(sidecar::find_sidecar(&f.path.to_string_lossy(), SidecarNaming::Stem)?).ok()?)))
-        .collect();
+    let packets: Vec<(&Found, String)> =
+        files.iter().filter_map(|f| Some((f, read_sidecar(&sidecar::find_sidecar(&f.path.to_string_lossy(), SidecarNaming::Stem)?)?))).collect();
     let photo = |l: &UserLib, f: &Found| l.index.files.get(&f.key).and_then(|e| e.photo).and_then(|id| l.core.catalog().photo(PhotoId(id))).cloned();
     let framed: Vec<bool> = {
         let l = lock(lib);
@@ -908,7 +939,7 @@ pub fn scan(
             .iter()
             .map(|f| {
                 let packet = f.sidecar.and_then(|_| sidecar::find_sidecar(&f.path.to_string_lossy(), SidecarNaming::Stem));
-                let packet = packet.and_then(|p| std::fs::read_to_string(p).ok());
+                let packet = packet.and_then(|p| read_sidecar(&p));
                 let frame = packet.as_deref().and_then(|x| stored_frame(f, x));
                 (f.clone(), packet, frame)
             })
@@ -1829,6 +1860,27 @@ pub(crate) fn run_previews(st: &Arc<State>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sidecar_is_a_file_of_its_own_and_a_file_is_in_its_folder() {
+        use std::os::unix::fs::symlink;
+        let d = std::env::temp_dir().join(format!("lc-server-within-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("photos/2026")).unwrap();
+        std::fs::write(d.join("photos/a.xmp"), "<x/>").unwrap();
+        std::fs::write(d.join("secret"), "s").unwrap();
+        symlink(d.join("secret"), d.join("photos/b.xmp")).unwrap();
+        assert_eq!(read_sidecar(&d.join("photos/a.xmp")).as_deref(), Some("<x/>"));
+        assert_eq!(read_sidecar(&d.join("photos/b.xmp")), None);
+        let root = d.join("photos");
+        assert!(within(&root, &root.join("a.xmp")) && within(&root, &root.join("2026")));
+        assert!(!within(&root, &root.join("b.xmp")) && !within(&root, &d.join("secret")) && !within(&root, &root.join("gone")));
+        // the library folder may itself be reached through a link
+        symlink(&root, d.join("by-link")).unwrap();
+        assert!(within(&d.join("by-link"), &d.join("by-link/a.xmp")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn job(user: &str, n: u32) -> Job {
         (user.to_string(), format!("{n:032x}"), PathBuf::from(format!("/photos/{n}.jpg")))

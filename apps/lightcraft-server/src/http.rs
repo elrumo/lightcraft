@@ -298,7 +298,8 @@ struct Shared {
     handler: Arc<Handler>,
 }
 
-/// A place among the open connections, given back on drop.
+/// A place among the open connections, given back on drop. Counted by network ([`crate::throttle::network`]): an IPv6
+/// client has a whole /64 of addresses to connect from.
 struct Seat {
     shared: Arc<Shared>,
     ip: IpAddr,
@@ -306,6 +307,7 @@ struct Seat {
 
 impl Seat {
     fn take(shared: &Arc<Shared>, ip: IpAddr) -> Option<Seat> {
+        let ip = crate::throttle::network(ip);
         if shared.conns.fetch_add(1, Ordering::SeqCst) >= shared.limits.connections {
             shared.conns.fetch_sub(1, Ordering::SeqCst);
             return None;
@@ -337,10 +339,10 @@ impl Drop for Seat {
 }
 
 /// One request being answered, counted against [`Limits::active`].
-struct Slot<'a>(&'a AtomicUsize);
+pub(crate) struct Slot<'a>(&'a AtomicUsize);
 
 impl<'a> Slot<'a> {
-    fn take(active: &'a AtomicUsize, max: usize) -> Option<Slot<'a>> {
+    pub(crate) fn take(active: &'a AtomicUsize, max: usize) -> Option<Slot<'a>> {
         if active.fetch_add(1, Ordering::SeqCst) >= max {
             active.fetch_sub(1, Ordering::SeqCst);
             return None;
@@ -596,7 +598,9 @@ fn read_head(conn: &mut Conn, limits: &Limits) -> Result<Option<Head>, Bad> {
         let Ok(value) = std::str::from_utf8(h.value) else { return Err(Bad(400, "a header isn't text")) };
         let value = value.trim();
         if h.name.eq_ignore_ascii_case("content-length") {
-            let Ok(n) = value.parse::<u64>() else { return Err(Bad(400, "bad Content-Length")) };
+            // (digits only: `parse` also takes `+5`, which a proxy in front may read as something else)
+            let digits = value.bytes().all(|b| b.is_ascii_digit());
+            let Some(n) = value.parse::<u64>().ok().filter(|_| digits) else { return Err(Bad(400, "bad Content-Length")) };
             if length.is_some_and(|old| old != n) {
                 return Err(Bad(400, "two different Content-Length headers"));
             }
@@ -748,7 +752,10 @@ mod tests {
         let a = s.addr();
         let t = Duration::from_secs(5);
         assert!(raw(a, b"\x00\x01garbage\r\n\r\n", t).starts_with("HTTP/1.1 400"));
-        assert!(raw(a, b"GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", t).starts_with("HTTP/1.1 400"));
+        for length in ["-1", "+1", "0x1", "1,1", ""] {
+            let head = format!("POST / HTTP/1.1\r\nContent-Length: {length}\r\n\r\nx");
+            assert!(raw(a, head.as_bytes(), t).starts_with("HTTP/1.1 400"), "{length:?}");
+        }
         assert!(raw(a, b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", t).starts_with("HTTP/1.1 400"));
         assert!(raw(a, b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", t).starts_with("HTTP/1.1 411"));
         // (a long URL is fine up to the size of a request's head, the API cuts what it reads)

@@ -212,7 +212,7 @@ fn write_sidecars(st: &State, user: &str, ids: &[PhotoId]) {
         if !folders.contains_key(&root) {
             continue;
         }
-        let Some(path) = index.path_of(key) else { continue };
+        let Some(path) = index.path_inside(key) else { continue };
         let original = path.to_string_lossy().to_string();
         let preferred = naming.get(id).copied().unwrap_or_default();
         // an existing sidecar is the one to write (whichever of the two names it has)
@@ -305,6 +305,9 @@ fn file_into(folder: &Path, src: &Path, name: &str, date: &str) -> Result<(Strin
     let year = date.get(..4).ok_or("no date")?;
     let dir = folder.join(year).join(date);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !folders::within(folder, &dir) {
+        return Err(format!("{} leads out of the library folder: nothing is filed there", dir.display()));
+    }
     remove_leftovers(&dir);
     let temp = dir.join(format!("{FILING_TEMP}{}", accounts::random_hex(4)?));
     let copied = (|| -> std::io::Result<u64> {

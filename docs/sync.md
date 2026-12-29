@@ -76,7 +76,7 @@ target/release/lightcraft-server serve --data /srv/lightcraft --listen 127.0.0.1
 | `user add NAME [--admin]` / `user passwd NAME` | Add a user / change a password (first line of stdin, or `$LIGHTCRAFT_PASSWORD`; 8 characters at least). Works while the server runs |
 | `user admin NAME on\|off` | Let a user sign in to [the admin page](#the-admin-page), or stop them (the last admin stays) |
 | `user quota NAME SIZE\|off` | The most the server keeps for `NAME` ([storage limits](#storage-limits)): `500M`, `50G`, `1.5T` (powers of 1000, as the admin page shows sizes; `50GiB`: of 1024); `off` = no limit |
-| `user remove NAME` / `user list` | Remove a user (signs out every device; their files stay in `users/NAME/`) |
+| `user remove NAME` / `user list` | Remove a user (signs out every device and ends their album links; their files stay in `users/NAME/`, and a user added under that name later gets them: move the folder away first if it is somebody else) |
 | `device list NAME` / `device revoke NAME ID` | A user's signed-in devices; sign one out (it must sign in again) |
 | `folder add NAME PATH [--name FOLDER]` | Make `PATH` (a folder on the server) one of `NAME`'s [library folders](#library-folders-photos-already-on-the-server), shown on devices as `FOLDER` (default: its own name) |
 | `folder remove NAME FOLDER` / `folder list [NAME]` | Stop reading a library folder (its photos stay in the library) / list them |
@@ -254,7 +254,9 @@ read in place).
   album's owner has no room left. Nothing already on the server is deleted.
 - Devices are told the limit (`GET /api/usage` → `quota`): **Settings ▸ Sync ▸ Storage** shows "x of y used", and
   warns at 90 %.
-- The smallest limit is 16 MB. Without one (the default) a user may fill the disk.
+- Uploads that arrive together count together, and so does the part of one that broke off (kept for the next try).
+- The smallest limit is 16 MB. Without one (the default) a user may use the whole disk but for the last 512 MB: past
+  that every upload is refused (`507`), so there is always room to save the libraries.
 
 ## Search by description
 
@@ -780,7 +782,7 @@ dialog: `dialog.shareLink id=…`). Whoever has it opens the album in any browse
   kept by the server (or filed in your imports folder, if you have one), its previews built there, then indexed for
   search like any other. A file your library has already is that photo, put in the album; a file that isn't a photo
   or video the server can read is left out; the page says how many were added, left out, or in the album already. A visitor's name becomes the photo's
-  Creator when the file names none. Up to 2 GB a file, 8 GB and 500 files at a time, and within your
+  Creator when the file names none. Up to 2 GB a file, 8 GB and 500 files at a time (a form of many more parts is refused, `413`), and within your
   [storage limit](#storage-limits) — set one for a link you post somewhere public.
 - **Link previews:** a chat app shows the album's name, its photo count and its first picture for the link (Open
   Graph). A link with a password shows none of that.
@@ -813,6 +815,8 @@ pipeline and encoder as the apps, and sends the image back, which the device sav
 - **What the server renders:** the edits and options the device sends. The metadata comes from the original's own
   EXIF and XMP; titles, keywords and location edits kept only in the device's library are not on the exported file.
   AI masks (subject, sky, people) travel with the settings, which store their segmentation, so they render the same.
+- **A watermark with a graphic** is drawn on the device only: the graphic is a file there, not on the server, which
+  answers `422`. A text watermark works.
 - The server renders one photo at a time by default and tells a device that waits more than 45 seconds to try again.
 - **A busy server is waited for.** The `503` (or a connection the server dropped) makes the export pause for the
   `Retry-After` seconds (at most 30 at a time, 5 without one) and ask again, for up to 15 minutes. The wait shows as a
@@ -1342,7 +1346,10 @@ Code: `crates/engine/src/cloud_sync/watch.rs` (device), `hold` and `Bell` in `ap
 - Passwords are argon2id hashes; device and admin tokens are 256-bit random, stored as SHA-256 hashes. The account
   files are readable by the server's user only.
 - **Password guessing is throttled** by client address and by user name: five wrong passwords in a row are free
-  (typos), then each further try must wait, doubling from a second up to 15 minutes (`429` with `Retry-After`).
+  (typos), then each further try must wait, doubling from a second up to 15 minutes (`429` with `Retry-After`). A try
+  counts from the moment it arrives, so guesses sent together wait like ones sent in turn; an IPv6 client is its /64
+  network; album passwords and the setup code are throttled the same way. A sign-in takes as long for a name that
+  doesn't exist, and at most two passwords are hashed at a time (each takes memory).
   Behind a reverse proxy on the same machine or a private network, the client's address is taken from
   `X-Forwarded-For`.
 - Requests that need no sign-in (signing in, first-run setup) are capped at 64 KiB; JSON at 64 MiB, photo files at
@@ -1351,12 +1358,18 @@ Code: `crates/engine/src/cloud_sync/watch.rs` (device), `hold` and `Bell` in `ap
   Security Policy. The Caddy configuration adds HSTS.
 - **A client that stalls is cut off.** The server's own HTTP layer closes a connection whose request head doesn't
   arrive within 10 s, whose body pauses for 60 s, or that is idle for 30 s; it caps a request's head at 32 KiB and
-  64 headers, takes at most 512 connections (128 per address) and answers 64 requests at once (`--max-requests`;
+  64 headers, takes at most 512 connections (128 per address, or per /64 of IPv6) and answers 64 requests at once (`--max-requests`;
   `/api/health` never waits for a place; at most half of them may be [held pulls](#held-pulls)). Request bodies must say their length: `Transfer-Encoding: chunked` gets `411`.
 - **Other sites** can call the API from a browser only if listed with `--cors-origin`; nothing is added otherwise. Devices
   authenticate with a bearer token in a header, never a cookie, so a listed site can call the API only as a user who
   signed in to it. `/api/admin/…` never answers cross-origin calls.
-- Library folders are set by admins only, must exist, and can't be (or hold) the server's data folder.
+- **Visitors of album links** get at most three eighths of those places, so a busy link leaves the rest to devices, and
+  are told only that something failed: folders and file names are for the log.
+- Library folders are set by admins only, must exist, and can't be (or hold) the server's data folder. Links inside one
+  that lead out of it are not followed: nothing is read, sent or written through them.
+- **A render opens the photo it is for and nothing else**: a watermark's graphic is a file on the device, so an export
+  with one is made there (`422` from the server). Enlarging past half of the machine's memory is refused.
+- A data folder the server makes is readable by its own user only; one you made keeps your permissions.
 
 ## Limits
 

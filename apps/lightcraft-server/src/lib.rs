@@ -135,7 +135,13 @@ pub struct Config {
     /// nowhere in a build that isn't official or when the owner set `LIGHTCRAFT_TELEMETRY=0`, and a minute). Tests.
     pub telemetry_url: Option<String>,
     pub telemetry_first: Option<std::time::Duration>,
+    /// Bytes to keep free on the disk that holds `data`: an upload that would leave less is refused (`507`), so uploads
+    /// never fill the disk the libraries are written to.
+    pub keep_free: u64,
 }
+
+/// [`Config::keep_free`] unless said otherwise.
+pub const KEEP_FREE: u64 = 512 << 20;
 
 impl Config {
     /// Serve `data` on `listen`: no web build, the limits the admin page set or automatic ones,
@@ -163,6 +169,7 @@ impl Config {
             device_away: None,
             telemetry_url: None,
             telemetry_first: None,
+            keep_free: KEEP_FREE,
         }
     }
 }
@@ -182,6 +189,11 @@ pub struct State {
     pub(crate) libs: Mutex<HashMap<String, Arc<Mutex<api::UserLib>>>>,
     /// Pulls being held open for a change (`GET /api/ops?wait=`), bounded by half of [`limits::Limits::requests`].
     pub(crate) held: AtomicUsize,
+    /// Visitors of album links being answered with something slow (a picture to render, photos they add): at most
+    /// [`shares::visitors_max`], so people without an account never take every place devices need.
+    pub(crate) visitors: AtomicUsize,
+    /// Bytes uploads leave free on the disk ([`Config::keep_free`]).
+    pub(crate) keep_free: u64,
     /// Library folder scans and preview building.
     pub(crate) folders: folders::Scanner,
     /// Search by description: the model and each user's index.
@@ -232,7 +244,7 @@ pub struct Server {
 impl Server {
     /// Listen and serve on a background thread.
     pub fn start(cfg: Config) -> Result<Server, String> {
-        std::fs::create_dir_all(&cfg.data).map_err(|e| format!("{}: {e}", cfg.data.display()))?;
+        accounts::make_data_dir(&cfg.data)?;
         let fixed = limits::Values { threads: cfg.threads, previews: cfg.preview_threads, renders: cfg.render_threads, requests: cfg.max_requests };
         let lim = limits::Limits::new(Some(&cfg.data), limits::Machine::this(), fixed);
         let now = lim.effective();
@@ -270,6 +282,8 @@ impl Server {
             web: cfg.web,
             libs: Mutex::new(HashMap::new()),
             held: AtomicUsize::new(0),
+            visitors: AtomicUsize::new(0),
+            keep_free: cfg.keep_free,
             folders: folders::Scanner::new(cfg.scan_interval),
             render: render::Slots::new(now.renders, cfg.render_wait.unwrap_or(std::time::Duration::from_secs(45))),
             limits: lim,

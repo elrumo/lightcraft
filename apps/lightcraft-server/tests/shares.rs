@@ -749,3 +749,118 @@ fn a_storage_limit_stops_uploads_from_devices_and_visitors_and_devices_are_told(
     fx.server.take();
     let _ = std::fs::remove_dir_all(&fx.root);
 }
+
+/// Removing a user ends their links for good: at once, though the command line doesn't tell the running server, and for
+/// whoever gets the name next.
+#[test]
+fn a_removed_users_links_never_open_again() {
+    let mut fx = fixture("removed");
+    let data = fx.root.join("data");
+    accounts::set_admin(&data, "bob", true).unwrap();
+    let (_, share) = fx.share(json!({"album": fx.trip}));
+    let page = format!("/s/{}", share["token"].as_str().unwrap());
+    let link = |fx: &Fixture| fx.page(&page).0;
+    assert_eq!(link(&fx), 200);
+    let kept = std::fs::read(data.join("users/ann/shares.json")).unwrap();
+    accounts::remove_user(&data, "ann").unwrap();
+    assert_eq!(link(&fx), 404, "removed on the command line");
+    accounts::set_user(&data, "ann", "someone else's", false).unwrap();
+    assert_eq!(link(&fx), 404, "the name used again");
+    let body = json!({"user": "ann", "password": "someone else's", "device": "t"}).to_string();
+    let (_, b, _) = call("POST", &format!("{}/api/login", fx.base), "", Some(body.as_bytes()), &[]);
+    let token = json_of(&b)["token"].as_str().unwrap().to_string();
+    let (_, b, _) = call("GET", &format!("{}/api/shares", fx.base), &token, None, &[]);
+    assert_eq!(json_of(&b)["shares"], json!([]), "nor does the next ann see them");
+    fx.restart();
+    assert_eq!(link(&fx), 404, "and after a restart");
+    // removed by a version that left the file there
+    accounts::remove_user(&data, "ann").unwrap();
+    std::fs::write(data.join("users/ann/shares.json"), kept).unwrap();
+    accounts::set_user(&data, "ann", "someone else's", false).unwrap();
+    fx.restart();
+    assert_eq!(link(&fx), 404);
+    fx.server.take();
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// Guesses at a link's password sent all at once wait like ones sent in turn.
+#[test]
+fn guesses_at_a_links_password_sent_together_wait() {
+    let mut fx = fixture("burst");
+    let (_, share) = fx.share(json!({"album": fx.trip, "password": "open sesame"}));
+    let url = format!("{}/s/{}/unlock", fx.base, share["token"].as_str().unwrap());
+    let statuses: Vec<u16> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..30).map(|_| s.spawn(|| send("POST", &url, &[], Some(b"password=nope")).0)).collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert!(statuses.iter().filter(|s| **s == 401).count() <= 8, "{statuses:?}");
+    assert!(statuses.contains(&429), "{statuses:?}");
+    fx.server.take();
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// A form of a great many empty parts is refused, not read to its end with a file made for each.
+#[test]
+fn a_visitors_form_has_a_bounded_number_of_parts() {
+    let mut fx = fixture("parts");
+    let (_, share) = fx.share(json!({"album": fx.trip, "upload": true}));
+    let url = format!("{}/s/{}/upload", fx.base, share["token"].as_str().unwrap());
+    let ctype = [("Content-Type", "multipart/form-data; boundary=b0undary")];
+    let empty: &[u8] = b"";
+    for part in [("photos", Some("empty.jpg"), empty), ("other", None, empty)] {
+        assert_eq!(send("POST", &url, &ctype, Some(&multipart("b0undary", &vec![part; 1000]))).0, 413, "{part:?}");
+        assert_eq!(send("POST", &url, &ctype, Some(&multipart("b0undary", &vec![part; 500]))).0, 303, "{part:?}");
+    }
+    let left = std::fs::read_dir(fx.root.join("data/users/ann/blobs/tmp")).map_or(0, |d| d.count());
+    assert_eq!(left, 0, "nothing temporary is left");
+    fx.server.take();
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// Visitors waiting for pictures take a part of the server's places, never all of them, and what fails inside is for
+/// the log: a visitor isn't told folders or names of the server.
+#[test]
+fn visitors_leave_places_for_devices_and_learn_nothing_of_the_servers_folders() {
+    let mut fx = fixture("places");
+    let (_, share) = fx.share(json!({"album": fx.trip}));
+    let token = share["token"].as_str().unwrap().to_string();
+    let thumb = |fx: &Fixture, i: usize| format!("{}/s/{token}/{}/thumb", fx.base, fx.photos[i % 2].0);
+    fx.server.take();
+    let config = |fx: &Fixture| {
+        let mut cfg = Config::new(fx.root.join("data"), "127.0.0.1:0");
+        cfg.scan_interval = None;
+        cfg.preview_threads = Some(1);
+        cfg.render_threads = Some(1);
+        cfg.max_requests = Some(8);
+        cfg.render_wait = Some(std::time::Duration::from_secs(5));
+        cfg
+    };
+    let server = Server::start(config(&fx)).unwrap();
+    fx.base = format!("http://{}", server.addr());
+    {
+        let _busy = server.hold_render_slot().unwrap();
+        std::thread::scope(|s| {
+            for i in 0..lightcraft_server::shares::visitors_max(8) {
+                let url = thumb(&fx, i);
+                s.spawn(move || assert_eq!(call("GET", &url, "", None, &[]).0, 503));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let began = std::time::Instant::now();
+            assert_eq!(call("GET", &thumb(&fx, 0), "", None, &[]).0, 503);
+            assert!(began.elapsed() < std::time::Duration::from_secs(2), "turned away at once: {:?}", began.elapsed());
+            assert_eq!(call("GET", &format!("{}/api/me", fx.base), &fx.token, None, &[]).0, 200, "a device is answered");
+        });
+    }
+    assert_eq!(call("GET", &thumb(&fx, 0), "", None, &[]).0, 200, "and the places are free again");
+    drop(server);
+    // a library that can't be opened
+    std::fs::write(fx.root.join("data/users/ann/presets.json"), "not what was here").unwrap();
+    let server = Server::start(config(&fx)).unwrap();
+    fx.base = format!("http://{}", server.addr());
+    let (s, body, _) = fx.page(&format!("/s/{token}"));
+    let body = text(body);
+    assert_eq!(s, 500, "{body}");
+    assert!(!body.contains("ann") && !body.contains("data") && !body.contains('/'), "{body}");
+    drop(server);
+    let _ = std::fs::remove_dir_all(&fx.root);
+}

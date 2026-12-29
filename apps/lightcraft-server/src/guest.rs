@@ -12,8 +12,10 @@
 //! the page says how many were.
 //!
 //! Limits: [`FILE_MAX`] a file and [`FORM_MAX`] a form, [`FILES_MAX`] files a form, and the owner's storage limit
-//! ([`crate::accounts::User::quota`]): an upload that would go over it is refused before a byte is kept. A visitor's
-//! name, if they give one, becomes the photo's Creator when the file doesn't name one.
+//! ([`crate::accounts::User::quota`]) and the disk's free space: an upload that would go over them, with the others
+//! arriving now, is refused before a byte is kept. A form has at most [`PARTS_MAX`] parts of any kind, and visitors
+//! take only some of the server's places ([`crate::shares::visitors_max`]). A visitor's name, if they give one,
+//! becomes the photo's Creator when the file doesn't name one.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -37,6 +39,8 @@ pub const FILE_MAX: u64 = crate::folders::FILE_MAX;
 pub const FORM_MAX: u64 = 8 << 30;
 /// Files in one form at most.
 pub const FILES_MAX: usize = 500;
+/// Parts in one form at most: the files, the name, and what a browser adds of its own.
+const PARTS_MAX: usize = FILES_MAX + 16;
 /// The longest name a visitor may give.
 const NAME_MAX: usize = 64;
 
@@ -99,9 +103,12 @@ pub fn upload(st: &State, req: &mut Request, token: &str, user: &str, link: &Lin
     if len > FORM_MAX {
         return failed(413, token, &format!("That is more than {} GB at once: add fewer photos at a time.", FORM_MAX >> 30));
     }
-    if crate::api::over_quota(st, user, len).is_some() {
+    let Some(_visit) = crate::shares::visit(st) else {
+        return failed(503, token, "The server is busy with other visitors' photos. Try again in a few minutes.");
+    };
+    let Ok(_arriving) = crate::api::make_room(st, user, len) else {
         return failed(507, token, "The album's owner has no room left on their server for these photos.");
-    }
+    };
     let tmp_dir = accounts::user_dir(&st.data, user).join("blobs").join("tmp");
     if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
         log::error!("{user}: {}: {e}", tmp_dir.display());
@@ -110,7 +117,7 @@ pub fn upload(st: &State, req: &mut Request, token: &str, user: &str, link: &Lin
     let mut cleanup = Cleanup(Vec::new());
     let mut files: Vec<Received> = Vec::new();
     let mut who = String::new();
-    let mut skipped = 0usize;
+    let (mut skipped, mut parts) = (0usize, 0usize);
     {
         let reader = req.as_reader();
         let mut form = Multipart::new(reader, &b);
@@ -120,6 +127,10 @@ pub fn upload(st: &State, req: &mut Request, token: &str, user: &str, link: &Lin
                 Ok(None) => break,
                 Err(e) => return failed(400, token, &format!("The upload broke off ({e}). Try again.")),
             };
+            parts += 1;
+            if parts > PARTS_MAX {
+                return failed(413, token, &format!("That is more than {FILES_MAX} files at once: add fewer at a time."));
+            }
             match part.filename {
                 None if part.name == "name" => match form.read_text(NAME_MAX * 4) {
                     Ok(t) => who = t.chars().filter(|c| !c.is_control()).take(NAME_MAX).collect::<String>().trim().to_string(),

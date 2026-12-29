@@ -38,7 +38,7 @@ use serde_json::json;
 use sha2::Digest;
 
 use crate::State;
-use crate::accounts;
+use crate::accounts::{self, LoginError};
 use crate::api::{Resp, bytes, error, header, header_value, json as json_resp, lib};
 use crate::http::{Header, Method, Request, Response, StatusCode};
 
@@ -117,9 +117,11 @@ impl Index {
         l.share.expires.is_none_or(|e| accounts::now() < e).then_some((user.as_str(), l))
     }
 
-    /// A user's links, oldest first.
-    pub fn list(&self, user: &str) -> Vec<Share> {
-        let mut v: Vec<Share> = self.by_token.values().filter(|(u, _)| u == user).map(|(_, l)| l.share.clone()).collect();
+    /// A user's links, oldest first (those in their file: not the ones of a user of this name removed meanwhile).
+    pub fn list(&self, data: &Path, user: &str) -> Vec<Share> {
+        let kept: std::collections::HashSet<String> = read_file(data, user).shares.into_iter().map(|l| l.share.token).collect();
+        let mut v: Vec<Share> =
+            self.by_token.values().filter(|(u, l)| u == user && kept.contains(&l.share.token)).map(|(_, l)| l.share.clone()).collect();
         v.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
         v
     }
@@ -148,10 +150,41 @@ impl Index {
         Ok(true)
     }
 
-    /// A removed user's links stop working at once (their file stays).
+    /// A removed user's links stop working at once ([`end_all`] takes them out of their file).
     pub fn drop_user(&mut self, user: &str) {
         self.by_token.retain(|_, (u, _)| u != user);
     }
+}
+
+/// Take back every link of `user` (their account is removed, or their name is given to someone new): a link that stayed
+/// in the file would open the album again, or the next person's.
+pub(crate) fn end_all(data: &Path, user: &str) -> Result<(), String> {
+    let path = file_of(data, user);
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", path.display())),
+        _ => Ok(()),
+    }
+}
+
+/// Is this link still in its owner's file? The command line removes a user while the server runs, without telling it.
+fn still_there(data: &Path, user: &str, token: &str) -> bool {
+    read_file(data, user).shares.iter().any(|l| l.share.token == token)
+}
+
+/// How many visitors may be waiting for something slow at once, of `requests` answered at once.
+pub fn visitors_max(requests: usize) -> usize {
+    (requests / 8 * 3).max(1)
+}
+
+/// A place among the visitors being answered with something slow, until dropped (`None`: come back later).
+pub(crate) fn visit(st: &State) -> Option<crate::http::Slot<'_>> {
+    crate::http::Slot::take(&st.visitors, visitors_max(st.limits.requests.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// The server failed on a visitor's request: why names folders and people of this server, so it goes to the log.
+fn failed_inside(e: impl std::fmt::Display) -> Resp {
+    log::error!("an album link: {e}");
+    error(500, "the server couldn't open this album")
 }
 
 fn index(st: &State) -> std::sync::MutexGuard<'_, Index> {
@@ -162,7 +195,7 @@ fn index(st: &State) -> std::sync::MutexGuard<'_, Index> {
 
 /// `GET /api/shares`.
 pub fn list(st: &State, user: &str) -> Resp {
-    json_resp(200, &json!({"shares": index(st).list(user)}))
+    json_resp(200, &json!({"shares": index(st).list(&st.data, user)}))
 }
 
 /// `POST /api/shares` ([`proto::NewShare`]).
@@ -413,20 +446,19 @@ fn locked_page(token: &str, wrong: bool) -> Resp {
 fn unlock(st: &State, req: &mut Request, token: &str, link: &Link, keys: &mut Vec<String>) -> Resp {
     let Some(hash) = link.password_hash.as_deref() else { return see_other(&format!("/s/{token}"), None) };
     keys.push(format!("sharepw:{}", link.share.id));
-    if let Some(r) = crate::api::throttled(st, keys) {
-        return r;
-    }
     let body = match crate::api::read_body(req, 4096) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(r) => return r,
     };
     let given = form_field(&body, "password").unwrap_or_default();
-    if !accounts::password_ok(hash, &given) {
-        st.throttle.lock().unwrap_or_else(PoisonError::into_inner).failed(keys);
-        std::thread::sleep(Duration::from_millis(300));
-        return locked_page(token, true);
+    match crate::api::guarded(st, keys, || accounts::password_ok(hash, &given).then_some(()).ok_or(LoginError::Refused)) {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            std::thread::sleep(Duration::from_millis(300));
+            return locked_page(token, true);
+        }
+        Err(wait) => return wait,
     }
-    st.throttle.lock().unwrap_or_else(PoisonError::into_inner).succeeded(keys);
     let max_age = link.share.expires.map_or(UNLOCK_SECS, |e| e.saturating_sub(accounts::now()).min(UNLOCK_SECS));
     let cookie = format!(
         "{COOKIE}={}; Path=/s/{token}; Max-Age={max_age}; HttpOnly; SameSite=Lax{}",
@@ -458,7 +490,7 @@ pub(crate) struct Item {
 /// The album's name and its photos, oldest first (by file name among photos of the same time, as the apps sort them: a
 /// new album keeps the order its photos were shown in, newest first).
 pub(crate) fn album_items(st: &State, user: &str, album: u64) -> Result<(String, Vec<Item>), Resp> {
-    let l = lib(st, user).map_err(|e| error(500, e))?;
+    let l = lib(st, user).map_err(failed_inside)?;
     let l = l.lock().unwrap_or_else(PoisonError::into_inner);
     let c = l.core.catalog();
     let Some(a) = c.album(AlbumId(album)).filter(|a| !a.is_smart() && !a.folder) else {
@@ -706,7 +738,7 @@ fn picture(st: &State, req: &Request, user: &str, share: &Share, photo: u64, kin
     }
     let l = match lib(st, user) {
         Ok(l) => l,
-        Err(e) => return error(500, e),
+        Err(e) => return failed_inside(e),
     };
     // what the photo is, from the catalog (only the album's own photos are reachable)
     let (hash, name, settings) = {
@@ -764,7 +796,9 @@ fn render(st: &State, original: &Path, name: &str, settings: &str, edge: usize, 
     .to_json();
     let settings: serde_json::Value = serde_json::from_str(settings).unwrap_or(serde_json::Value::Null);
     let request = proto::Render { hash: hash.to_string(), name: name.to_string(), settings, export };
-    let Some(_slot) = st.render.acquire(st.render.wait()) else {
+    // (`visit`: a page of pictures nobody has seen yet doesn't take every place the devices' requests need)
+    let visit = visit(st);
+    let Some(_slot) = visit.as_ref().and_then(|_| st.render.acquire(st.render.wait())) else {
         let mut r = error(503, "the server is rendering other pictures: try again in a moment");
         if let Some(h) = header("Retry-After", "30") {
             r.add_header(h);
@@ -826,7 +860,7 @@ fn download(st: &State, user: &str, share: &Share) -> Resp {
     };
     let l = match lib(st, user) {
         Ok(l) => l,
-        Err(e) => return error(500, e),
+        Err(e) => return failed_inside(e),
     };
     let hashes: Vec<Option<String>> = {
         let l = l.lock().unwrap_or_else(PoisonError::into_inner);
@@ -880,7 +914,7 @@ pub fn public(st: &State, req: &mut Request, method: &Method, path: &str, q: &st
     if let Some(r) = crate::api::throttled(st, &keys) {
         return r;
     }
-    let found = index(st).find(&token).map(|(u, l)| (u.to_string(), l.clone()));
+    let found = index(st).find(&token).map(|(u, l)| (u.to_string(), l.clone())).filter(|(u, _)| still_there(&st.data, u, &token));
     let Some((user, link)) = found else {
         st.throttle.lock().unwrap_or_else(PoisonError::into_inner).failed(&keys);
         return error(404, "this link doesn't exist, has ended, or was taken back");
@@ -959,7 +993,7 @@ mod tests {
         ix.add(&dir, "ann", share("a", "t1", None)).unwrap();
         ix.add(&dir, "ann", share("b", "t2", Some(1))).unwrap();
         assert!(ix.find("t1").is_some() && ix.find("t2").is_none() && ix.find("nope").is_none());
-        assert_eq!(ix.list("ann").len(), 2);
+        assert_eq!(ix.list(&dir, "ann").len(), 2);
         assert_eq!(ix.remove(&dir, "ann", "a"), Ok(true));
         assert_eq!(ix.remove(&dir, "ann", "a"), Ok(false));
         assert_eq!(ix.remove(&dir, "bob", "b"), Ok(false), "only the owner revokes");

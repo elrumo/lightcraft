@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -174,6 +175,11 @@ pub fn token_hash(token: &str) -> String {
     sha2::Sha256::digest(token.as_bytes()).iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Are two secrets the same? By their digests, so how long it takes says nothing about where they differ.
+pub(crate) fn same_secret(a: &str, b: &str) -> bool {
+    token_hash(a) == token_hash(b)
+}
+
 fn read_json<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     match std::fs::read(path) {
         Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{} is damaged: {e}", path.display())),
@@ -187,14 +193,8 @@ fn write_json<T: Serialize>(path: &Path, v: &T) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let bytes = serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?;
-    lightcraft_catalog::safe_file::write_atomic(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    // password and token hashes: for the server's eyes only
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    // password and token hashes: for the server's eyes only, from the first byte written
+    lightcraft_catalog::safe_file::write_atomic_private(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Write a JSON file only the server's user may read (it holds secrets).
@@ -202,11 +202,67 @@ pub(crate) fn write_private_json<T: Serialize>(path: &Path, v: &T) -> Result<(),
     write_json(path, v)
 }
 
+/// Make the data folder if it isn't there yet, for the server's user only: it holds everyone's photos and libraries, and
+/// other accounts of the machine have no business in it. A folder that exists keeps the permissions it was given.
+pub(crate) fn make_data_dir(data: &Path) -> Result<(), String> {
+    if data.is_dir() {
+        return Ok(());
+    }
+    let failed = |e: std::io::Error| format!("{}: {e}", data.display());
+    if let Some(parent) = data.parent() {
+        std::fs::create_dir_all(parent).map_err(failed)?;
+    }
+    let mut dir = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+    match dir.create(data) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && data.is_dir() => Ok(()),
+        r => r.map_err(failed),
+    }
+}
+
 pub fn read_users(data: &Path) -> Result<UsersFile, String> {
     read_json(&data.join(USERS))
 }
 
+/// Held while `users.json` is read, changed and written back: two changes at once would lose one of them (and two
+/// admins demoting each other would leave no admin).
+fn changing_users() -> MutexGuard<'static, ()> {
+    static CHANGING: Mutex<()> = Mutex::new(());
+    CHANGING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Passwords hashed or checked at once. Each takes a core and 19 MB for its whole run, and anyone who reaches the
+/// server can ask for one: the others wait their turn, and the rest of the server keeps its cores.
+const HASHES_AT_ONCE: usize = 2;
+
+/// A place among the passwords being hashed, given back on drop.
+struct Hashing;
+
+static HASHES: Mutex<usize> = Mutex::new(0);
+static HASH_DONE: Condvar = Condvar::new();
+
+impl Hashing {
+    fn wait() -> Hashing {
+        let mut n = HASHES.lock().unwrap_or_else(PoisonError::into_inner);
+        while *n >= HASHES_AT_ONCE {
+            n = HASH_DONE.wait(n).unwrap_or_else(PoisonError::into_inner);
+        }
+        *n += 1;
+        Hashing
+    }
+}
+
+impl Drop for Hashing {
+    fn drop(&mut self) {
+        let mut n = HASHES.lock().unwrap_or_else(PoisonError::into_inner);
+        *n = n.saturating_sub(1);
+        HASH_DONE.notify_one();
+    }
+}
+
 pub(crate) fn hash_password(password: &str) -> Result<String, String> {
+    let _place = Hashing::wait();
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt).map_err(|e| format!("no random numbers: {e}"))?;
     let salt = SaltString::encode_b64(&salt).map_err(|e| e.to_string())?;
@@ -214,7 +270,23 @@ pub(crate) fn hash_password(password: &str) -> Result<String, String> {
 }
 
 pub(crate) fn password_ok(stored: &str, password: &str) -> bool {
+    let _place = Hashing::wait();
     PasswordHash::new(stored).is_ok_and(|h| argon2::Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
+}
+
+/// Can a new user have this name? Their folder is named by it, and on macOS and Windows `Ann` and `ann` are one folder,
+/// `ann.` is `ann`, and `nul` isn't a folder at all: such a user would get another one's library, or none.
+fn new_name_ok(f: &UsersFile, name: &str) -> Result<(), String> {
+    if let Some(taken) = f.users.keys().find(|n| n.eq_ignore_ascii_case(name)) {
+        return Err(format!("user `{taken}` exists: a name that differs only in capitals would share their folder"));
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    let device = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || ["com", "lpt"].iter().any(|p| stem.strip_prefix(p).is_some_and(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit())));
+    if name.ends_with('.') || device {
+        return Err(format!("`{name}` isn't a usable user name: it can't be a folder on every system"));
+    }
+    Ok(())
 }
 
 /// Add a user (or, with `replace`, set an existing user's password).
@@ -225,15 +297,24 @@ pub fn set_user(data: &Path, name: &str, password: &str, replace: bool) -> Resul
     if password.chars().count() < 8 {
         return Err("the password needs at least 8 characters".into());
     }
+    // (hashing takes a moment: not while others wait to change the file)
+    let password = hash_password(password)?;
+    let _changing = changing_users();
     let mut f = read_users(data)?;
     let library = match f.users.get(name) {
         Some(_) if !replace => return Err(format!("user `{name}` exists (use `user passwd` to change the password)")),
         Some(u) => u.library.clone(),
         None if replace => return Err(format!("no user `{name}`")),
-        None => random_hex(16)?,
+        None => {
+            new_name_ok(&f, name)?;
+            // (links a user of this name left before removing one took them back)
+            crate::shares::end_all(data, name)?;
+            random_hex(16)?
+        }
     };
     let prev = f.users.get(name).cloned().unwrap_or_default();
-    f.users.insert(name.to_string(), User { password: hash_password(password)?, library, ..prev });
+    f.users.insert(name.to_string(), User { password, library, ..prev });
+    make_data_dir(data)?;
     std::fs::create_dir_all(user_dir(data, name)).map_err(|e| e.to_string())?;
     write_json(&data.join(USERS), &f)
 }
@@ -241,6 +322,7 @@ pub fn set_user(data: &Path, name: &str, password: &str, replace: bool) -> Resul
 /// Let a user manage the server (or not). The last admin can't be taken away while the server
 /// has users (there would be no one left to manage it from the web page).
 pub fn set_admin(data: &Path, name: &str, on: bool) -> Result<(), String> {
+    let _changing = changing_users();
     let mut f = read_users(data)?;
     let others = f.users.iter().any(|(n, u)| n != name && u.admin);
     let u = f.users.get_mut(name).ok_or_else(|| format!("no user `{name}`"))?;
@@ -254,6 +336,7 @@ pub fn set_admin(data: &Path, name: &str, on: bool) -> Result<(), String> {
 /// Let the server find the faces in a user's photos (or stop: what it found stays until the user
 /// deletes it, `DELETE /api/index/faces`).
 pub fn set_faces(data: &Path, name: &str, on: bool) -> Result<(), String> {
+    let _changing = changing_users();
     let mut f = read_users(data)?;
     f.users.get_mut(name).ok_or_else(|| format!("no user `{name}`"))?.faces = on;
     write_json(&data.join(USERS), &f)
@@ -284,6 +367,7 @@ pub fn add_folder(data: &Path, user: &str, path: &str, name: Option<&str>) -> Re
     if !valid_folder_name(&name) {
         return Err(format!("`{name}` isn't a usable folder name (letters, digits, spaces, `.`, `_`, `-`, `(`, `)`; at most 64)"));
     }
+    let _changing = changing_users();
     let mut f = read_users(data)?;
     let u = f.users.get_mut(user).ok_or_else(|| format!("no user `{user}`"))?;
     if u.folders.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
@@ -311,6 +395,13 @@ pub fn check_writable(dir: &Path) -> Result<(), String> {
 /// Change what the server may do in `user`'s library folder `name`: `writable` (XMP sidecars), `imports` (where
 /// devices' uploads are filed). A writable folder is probed; `imports` needs `writable` and is the user's only one.
 pub fn set_folder_mode(data: &Path, user: &str, name: &str, writable: Option<bool>, imports: Option<bool>) -> Result<LibraryFolder, String> {
+    // (looked at before the change is made: a network disk may take its time, and others wait to change the file)
+    if (writable == Some(true) || imports == Some(true))
+        && let Some(x) = read_users(data)?.users.get(user).and_then(|u| u.folders.iter().find(|x| x.name.eq_ignore_ascii_case(name)))
+    {
+        check_writable(Path::new(&x.path))?;
+    }
+    let _changing = changing_users();
     let mut f = read_users(data)?;
     let u = f.users.get_mut(user).ok_or_else(|| format!("no user `{user}`"))?;
     let Some(i) = u.folders.iter().position(|x| x.name.eq_ignore_ascii_case(name)) else {
@@ -329,9 +420,6 @@ pub fn set_folder_mode(data: &Path, user: &str, name: &str, writable: Option<boo
             folder.writable = true;
         }
     }
-    if folder.writable {
-        check_writable(Path::new(&folder.path))?;
-    }
     if folder.imports {
         u.folders.iter_mut().for_each(|x| x.imports = false);
     }
@@ -343,6 +431,7 @@ pub fn set_folder_mode(data: &Path, user: &str, name: &str, writable: Option<boo
 /// Stop reading one of `user`'s library folders (its photos stay in the library; their originals
 /// can't be downloaded any more).
 pub fn remove_folder(data: &Path, user: &str, name: &str) -> Result<(), String> {
+    let _changing = changing_users();
     let mut f = read_users(data)?;
     let u = f.users.get_mut(user).ok_or_else(|| format!("no user `{user}`"))?;
     let before = u.folders.len();
@@ -358,6 +447,7 @@ pub fn remove_folder(data: &Path, user: &str, name: &str) -> Result<(), String> 
 /// show as missing).
 pub fn set_ignore(data: &Path, user: &str, list: &[String]) -> Result<Vec<String>, String> {
     let list = lightcraft_engine::import::clean_ignore(list)?;
+    let _changing = changing_users();
     let mut f = read_users(data)?;
     f.users.get_mut(user).ok_or_else(|| format!("no user `{user}`"))?.ignore = list.clone();
     write_json(&data.join(USERS), &f)?;
@@ -373,6 +463,7 @@ pub fn set_quota(data: &Path, user: &str, quota: Option<u64>) -> Result<(), Stri
     if quota.is_some_and(|q| q < QUOTA_MIN) {
         return Err(format!("a storage limit is at least {} MB", QUOTA_MIN >> 20));
     }
+    let _changing = changing_users();
     let mut f = read_users(data)?;
     f.users.get_mut(user).ok_or_else(|| format!("no user `{user}`"))?.quota = quota;
     write_json(&data.join(USERS), &f)
@@ -416,8 +507,10 @@ pub fn has_admin(data: &Path) -> bool {
     read_users(data).is_ok_and(|f| f.users.values().any(|u| u.admin))
 }
 
-/// Remove a user's account (their files stay in `users/<name>/` until deleted by hand).
+/// Remove a user's account (their files stay in `users/<name>/` until deleted by hand). Their album links end for
+/// good, and so do their devices' sign-ins: neither comes back if the name is used again.
 pub fn remove_user(data: &Path, name: &str) -> Result<(), String> {
+    let _changing = changing_users();
     let mut f = read_users(data)?;
     let others = f.users.iter().any(|(n, u)| n != name && u.admin);
     match f.users.get(name) {
@@ -427,8 +520,10 @@ pub fn remove_user(data: &Path, name: &str) -> Result<(), String> {
     }
     f.users.remove(name);
     write_json(&data.join(USERS), &f)?;
-    // signed-in devices stop working at once
-    write_json(&user_dir(data, name).join(DEVICES), &DevicesFile::default())
+    // signed-in devices stop working at once (the counters go on: the library that stays has ids from these spaces)
+    let old = devices(data, name).unwrap_or_default();
+    write_json(&user_dir(data, name).join(DEVICES), &DevicesFile { devices: Vec::new(), ..old })?;
+    crate::shares::end_all(data, name).map_err(|e| format!("`{name}` is removed, but the file of their album links isn't ({e}): delete it"))
 }
 
 pub fn devices(data: &Path, name: &str) -> Result<DevicesFile, String> {
@@ -466,9 +561,32 @@ pub struct Accounts {
     admins: HashMap<String, AdminSession>,
 }
 
+#[derive(Debug)]
 pub enum LoginError {
     Refused,
     Failed(String),
+}
+
+/// A user whose password was just checked ([`check_password`]), for [`Accounts::login`] or [`Accounts::admin_login`].
+pub struct Checked {
+    user: String,
+    /// The stored hash the password matched.
+    hash: String,
+}
+
+/// Check a user's password (`admin`: of an admin only). Slow on purpose, so it is done without holding [`Accounts`]:
+/// every signed-in device's request goes through that. The work is the same whether the user exists, is an admin, or
+/// neither, so timing tells nothing about which names there are.
+pub fn check_password(data: &Path, user: &str, password: &str, admin: bool) -> Result<Checked, LoginError> {
+    static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let dummy = DUMMY.get_or_init(|| hash_password("not a password").unwrap_or_default());
+    let users = read_users(data).map_err(LoginError::Failed)?;
+    let known = users.users.get(user).filter(|u| valid_name(user) && (u.admin || !admin));
+    let ok = password_ok(known.map_or(dummy.as_str(), |u| &u.password), password);
+    match known.filter(|_| ok) {
+        Some(u) => Ok(Checked { user: user.to_string(), hash: u.password.clone() }),
+        None => Err(LoginError::Refused),
+    }
 }
 
 impl Accounts {
@@ -550,13 +668,16 @@ impl Accounts {
         self.seen.get(&(user.to_string(), device)).copied()
     }
 
+    /// The user as they are now, if they still have the password that was checked.
+    fn still(&self, who: &Checked) -> Result<Option<User>, String> {
+        Ok(read_users(&self.data)?.users.remove(&who.user).filter(|u| u.password == who.hash))
+    }
+
     /// Open an admin session (the user must be an admin). With `remember` it is kept for weeks, and across
     /// restarts of the server ([`ADMIN_REMEMBER_IDLE`]); without, for [`ADMIN_IDLE`], in memory.
-    pub fn admin_login(&mut self, user: &str, password: &str, remember: bool) -> Result<String, LoginError> {
-        let users = read_users(&self.data).map_err(LoginError::Failed)?;
-        let Some(u) = users.users.get(user).filter(|u| u.admin && password_ok(&u.password, password)) else {
-            return Err(LoginError::Refused);
-        };
+    pub fn admin_login(&mut self, who: &Checked, remember: bool) -> Result<String, LoginError> {
+        let user = who.user.as_str();
+        let u = self.still(who).map_err(LoginError::Failed)?.filter(|u| u.admin).ok_or(LoginError::Refused)?;
         let token = random_hex(32).map_err(LoginError::Failed)?;
         let at = now();
         self.admins.retain(|_, s| !admin_expired(s, at));
@@ -630,17 +751,9 @@ impl Accounts {
     }
 
     /// Sign a device in: a new token and id space.
-    pub fn login(&mut self, user: &str, password: &str, device_name: &str) -> Result<(String, Device, String), LoginError> {
-        let users = read_users(&self.data).map_err(LoginError::Failed)?;
-        let Some(u) = users.users.get(user).filter(|_| valid_name(user)) else {
-            // the same work as a real check, so timing doesn't tell which users exist
-            static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            let _ = password_ok(DUMMY.get_or_init(|| hash_password("not a password").unwrap_or_default()), password);
-            return Err(LoginError::Refused);
-        };
-        if !password_ok(&u.password, password) {
-            return Err(LoginError::Refused);
-        }
+    pub fn login(&mut self, who: &Checked, device_name: &str) -> Result<(String, Device, String), LoginError> {
+        let user = who.user.as_str();
+        let u = self.still(who).map_err(LoginError::Failed)?.ok_or(LoginError::Refused)?;
         let path = self.devices_path(user);
         let mut f: DevicesFile = read_json(&path).map_err(LoginError::Failed)?;
         let space = f.next_space.max(1);
@@ -659,7 +772,7 @@ impl Accounts {
         self.loaded.remove(user);
         self.reload(user);
         self.seen.insert((user.to_string(), id), d.created);
-        Ok((token, d, u.library.clone()))
+        Ok((token, d, u.library))
     }
 
     /// Sign a device out by id (the admin page).
@@ -707,10 +820,12 @@ mod tests {
         set_user(&data, "ann", "correct horse", false).unwrap();
         assert!(set_user(&data, "ann", "correct horse", false).is_err(), "no silent overwrite");
         let mut a = Accounts::new(&data);
-        assert!(matches!(a.login("ann", "wrong", "Mac"), Err(LoginError::Refused)));
-        assert!(matches!(a.login("bob", "correct horse", "Mac"), Err(LoginError::Refused)));
-        let (t1, d1, lib) = a.login("ann", "correct horse", "Mac").map_err(|_| ()).unwrap();
-        let (t2, d2, _) = a.login("ann", "correct horse", "iPad").map_err(|_| ()).unwrap();
+        assert!(matches!(check_password(&data, "ann", "wrong", false), Err(LoginError::Refused)));
+        assert!(matches!(check_password(&data, "bob", "correct horse", false), Err(LoginError::Refused)));
+        assert!(matches!(check_password(&data, "ann", "correct horse", true), Err(LoginError::Refused)), "not an admin");
+        let ann = check_password(&data, "ann", "correct horse", false).unwrap();
+        let (t1, d1, lib) = a.login(&ann, "Mac").unwrap();
+        let (t2, d2, _) = a.login(&ann, "iPad").unwrap();
         assert_eq!((d1.space, d2.space), (1, 2), "space 0 is never handed out");
         assert_eq!(lib.len(), 32);
         assert_eq!(a.check(&t1), Some(Session { user: "ann".into(), device: d1.id }));
@@ -728,10 +843,78 @@ mod tests {
         // a new password keeps the library; removing the user signs every device out
         set_user(&data, "ann", "battery staple", true).unwrap();
         assert_eq!(a.library_of("ann").unwrap(), lib);
+        assert!(matches!(a.login(&ann, "Phone"), Err(LoginError::Refused)), "the password changed between the check and the sign-in");
         std::thread::sleep(std::time::Duration::from_millis(20));
         remove_user(&data, "ann").unwrap();
         assert_eq!(a.check(&t2), None);
         assert_eq!(a.check(""), None);
+        // the name used again: the library that stayed has ids from spaces 1 and 2, so this device gets the next
+        set_user(&data, "ann", "correct horse", false).unwrap();
+        let ann = check_password(&data, "ann", "correct horse", false).unwrap();
+        assert_eq!(a.login(&ann, "Mac").unwrap().1.space, 3);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_data_folder_is_for_the_server_alone_and_one_that_is_there_is_left_as_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("lc-server-acc-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let new = d.join("a/data");
+        set_user(&new, "ann", "correct horse", false).unwrap();
+        assert_eq!((mode(&new), mode(&new.join(USERS))), (0o700, 0o600));
+        let theirs = d.join("b");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o750)).unwrap();
+        set_user(&theirs, "ann", "correct horse", false).unwrap();
+        assert_eq!(mode(&theirs), 0o750);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Two users' folders are never the same one, on a file system that ignores case too.
+    #[test]
+    fn a_new_user_never_shares_a_folder_with_another() {
+        let data = temp("names");
+        set_user(&data, "ann", "correct horse", false).unwrap();
+        for name in ["Ann", "ANN", "bob.", "nul", "CON", "com1", "lpt9.old"] {
+            assert!(set_user(&data, name, "correct horse", false).is_err(), "{name}");
+        }
+        for name in ["anna", "a.nn", "console", "com", "com10"] {
+            set_user(&data, name, "correct horse", false).unwrap();
+        }
+        // one made before this rule can still change their password
+        let mut f = read_users(&data).unwrap();
+        let u = f.users.get("ann").cloned().unwrap();
+        f.users.insert("Ann".into(), u);
+        write_json(&data.join(USERS), &f).unwrap();
+        set_user(&data, "Ann", "battery staple", true).unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Changes made at the same moment are all kept, and two admins can't demote each other at once.
+    #[test]
+    fn changes_to_the_users_at_the_same_moment_are_all_kept() {
+        let data = temp("race");
+        let names: Vec<String> = (0..8).map(|i| format!("user{i}")).collect();
+        for n in &names {
+            set_user(&data, n, "correct horse", false).unwrap();
+            set_admin(&data, n, true).unwrap();
+        }
+        std::thread::scope(|s| {
+            for n in &names {
+                s.spawn(|| set_quota(&data, n, Some(1 << 30)).unwrap());
+                s.spawn(|| set_faces(&data, n, true).unwrap());
+            }
+        });
+        assert!(read_users(&data).unwrap().users.values().all(|u| u.quota == Some(1 << 30) && u.faces));
+        std::thread::scope(|s| {
+            for n in &names {
+                s.spawn(|| set_admin(&data, n, false));
+            }
+        });
+        assert_eq!(read_users(&data).unwrap().users.values().filter(|u| u.admin).count(), 1);
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -744,13 +927,13 @@ mod tests {
     }
 
     fn sign_in(a: &mut Accounts, remember: bool) -> String {
-        a.admin_login("ann", "correct horse", remember).map_err(|_| ()).unwrap()
+        sign_in_as(a, "correct horse", remember)
     }
 
     #[test]
     fn a_kept_admin_session_survives_a_restart_and_one_not_kept_does_not() {
         let (data, mut a) = admin("admin-kept");
-        assert!(matches!(a.admin_login("ann", "wrong", true), Err(LoginError::Refused)));
+        assert!(matches!(check_password(&data, "ann", "wrong", true), Err(LoginError::Refused)));
         let (kept, short) = (sign_in(&mut a, true), sign_in(&mut a, false));
         assert_eq!(a.check_admin(&kept).as_deref(), Some("ann"));
         assert_eq!(a.check_admin(&short).as_deref(), Some("ann"));
@@ -828,7 +1011,12 @@ mod tests {
     }
 
     fn sign_in_with(a: &mut Accounts, password: &str) -> String {
-        a.admin_login("ann", password, true).map_err(|_| ()).unwrap()
+        sign_in_as(a, password, true)
+    }
+
+    fn sign_in_as(a: &mut Accounts, password: &str, remember: bool) -> String {
+        let ann = check_password(&a.data, "ann", password, true).unwrap();
+        a.admin_login(&ann, remember).unwrap()
     }
 
     #[test]
@@ -843,7 +1031,7 @@ mod tests {
         std::fs::write(data.join(ADMIN_SESSIONS), b"{ not json").unwrap();
         let mut b = Accounts::new(&data);
         assert_eq!(b.check_admin(&rest[0]), None);
-        assert!(b.admin_login("ann", "correct horse", true).is_ok(), "and they can sign in again");
+        assert!(!sign_in(&mut b, true).is_empty(), "and they can sign in again");
         let _ = std::fs::remove_dir_all(&data);
     }
 }
