@@ -49,7 +49,16 @@ tools/release-server.sh --upload --publish   # also publishes it: the Mac instal
 tools/release-server.sh --docker             # also builds and pushes the Docker image (log in with `docker login` first)
 ```
 
-It builds macOS arm64 and x86_64 with cargo, and Linux x86_64 and aarch64 inside Docker (the image's own cross-build),
+`--docker` pushes through [`tools/push-server-image.sh`](../tools/push-server-image.sh), as `make push-server` does. It
+builds the image with BuildKit, checks on every platform that `/data` belongs to uid 10001 and the system's files to root
+([`tools/check-server-image.py`](../tools/check-server-image.py)) and pushes those same files; a wrong image is neither
+pushed nor tagged. To look at a published image:
+
+```sh
+docker run --rm --entrypoint stat elrumo/lightbites-server:latest -c %u:%g /data      # 10001:0
+```
+
+`release-server.sh` builds macOS arm64 and x86_64 with cargo, and Linux x86_64 and aarch64 inside Docker (the image's own cross-build),
 checks that the Mac build starts and serves, and writes `SHA256SUMS-server.txt`. It has no Windows build: run the
 workflow by hand (Actions > Server > Run workflow, "publish") afterwards to add the Windows zips; the workflow
 merges its checksums with the ones already on the release (and replaces the zips it also builds). A tag push for a
