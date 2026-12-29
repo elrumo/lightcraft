@@ -51,7 +51,23 @@ pub fn original_path(hash: &str, name: &str) -> String {
 /// The server's key for a photo's files: its content hash (without the suffix that keeps converted
 /// copies apart), when it is a 128-bit hex hash.
 pub fn content_key(p: &Photo) -> Option<String> {
-    let h = p.content_hash.as_deref()?.split(':').next()?;
+    hash_key(p.content_hash.as_deref()?)
+}
+
+/// The key of the photo's picture for devices that have its file but share no server: [`content_key`], or, for a photo shown from a
+/// DNG that this device's decoder developed ([`Photo::stand_in_for`]), that of its raw, the file the other devices have (card
+/// #1124). `None` too while only the beginning of the raw's hash is known ([`Photo::original_hash_start`]).
+pub fn picture_key(p: &Photo) -> Option<String> {
+    if p.stand_in_for.is_some() { hash_key(p.raw_hash()?) } else { content_key(p) }
+}
+
+/// Whether `key` is the photo's [`picture_key`], or that of the raw it knows only the beginning of.
+pub fn is_picture(p: &Photo, key: &str) -> bool {
+    if p.stand_in_for.is_some() { p.is_developed_from(key) } else { content_key(p).as_deref() == Some(key) }
+}
+
+fn hash_key(hash: &str) -> Option<String> {
+    let h = hash.split(':').next()?;
     (h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| h.to_ascii_lowercase())
 }
 

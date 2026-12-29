@@ -2,9 +2,9 @@
 //!
 //! Ids are this library's own, so a record names its album or stack by a **uid** this device made the first time it
 //! sent it ([`ICloud`]'s `uids`, kept in `icloud.json`), and its photos by their **content key** (the hash of the
-//! original), the way an `edit` record names a photo. A device resolves the keys against the photos it has, whatever
-//! way they came: a photo opened from the Photos library, one in the iCloud Drive folder, or one both computers
-//! imported from the same file.
+//! original; the raw's, for one shown from a DNG developed here), the way an `edit` record names a photo. A device
+//! resolves the keys against the photos it has, whatever way they came: a photo opened from the Photos library, one in
+//! the iCloud Drive folder, or one both computers imported from the same file.
 //!
 //! - **Albums** carry the name, whether it is a folder, the folder it is in (by uid), its place among its siblings, a
 //!   smart album's rules, the cover and the members. Members this device has no photo for yet are kept (`pending`) and
@@ -19,7 +19,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use lightcraft_catalog::{Album, AlbumId, Op, PhotoId, Stack, StackId};
+use lightcraft_catalog::sync::{content_key, picture_key};
+use lightcraft_catalog::{Album, AlbumId, Op, Photo, PhotoId, Stack, StackId};
 use serde_json::{Value, json};
 
 use super::{ICloud, record_name};
@@ -70,18 +71,52 @@ pub(crate) fn new_uid() -> String {
 }
 
 fn key_of(s: &Session, id: PhotoId) -> Option<String> {
-    s.catalog.photo(id).filter(|p| p.copy_of.is_none() && !p.local).and_then(|p| lightcraft_catalog::sync::content_key(p))
+    s.catalog.photo(id).filter(|p| p.copy_of.is_none() && !p.local).and_then(|p| picture_key(p))
 }
 
-/// The photos this device has by content key (the first of each: copies are not the picture's).
-pub(crate) fn index(s: &Session) -> HashMap<String, PhotoId> {
-    let mut out = HashMap::new();
-    for p in s.catalog.photos().filter(|p| p.copy_of.is_none() && !p.local) {
-        if let Some(k) = lightcraft_catalog::sync::content_key(p) {
-            out.entry(k).or_insert(p.id);
+/// Photos by the content of their picture.
+#[derive(Default)]
+pub(crate) struct Pictures {
+    by_key: HashMap<String, PhotoId>,
+    /// The photos developed from a raw of which only the beginning of the hash is known.
+    by_start: HashMap<String, PhotoId>,
+}
+
+impl Pictures {
+    /// The first photo of each picture. A raw is found by its own content, whether its file or a DNG developed of it is shown,
+    /// and that DNG by its: a trip may name either.
+    pub(crate) fn of(s: &Session, which: impl Fn(&Photo) -> bool) -> Pictures {
+        let photos = || s.catalog.photos().filter(|p| which(p));
+        let mut out = Pictures::default();
+        for p in photos() {
+            if let Some(k) = content_key(p) {
+                out.by_key.entry(k).or_insert(p.id);
+            }
         }
+        // (a photo that is the raw's own file comes first)
+        for p in photos().filter(|p| p.stand_in_for.is_some()) {
+            if let Some(k) = picture_key(p) {
+                out.by_key.entry(k).or_insert(p.id);
+            } else if let Some(start) = p.original_hash_start() {
+                out.by_start.entry(start.to_ascii_lowercase()).or_insert(p.id);
+            }
+        }
+        out
     }
-    out
+
+    /// The photo of the picture `key`.
+    pub(crate) fn get(&self, key: &str) -> Option<PhotoId> {
+        self.by_key.get(key).or_else(|| self.by_start.get(key.get(..16)?)).copied()
+    }
+
+    pub(crate) fn has(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+}
+
+/// The photos this device has by the content of their picture (the first of each: copies are not the picture's).
+pub(crate) fn index(s: &Session) -> Pictures {
+    Pictures::of(s, |p| p.copy_of.is_none() && !p.local)
 }
 
 impl ICloud {
@@ -173,15 +208,15 @@ pub(super) fn refresh(s: &mut Session, ic: &mut ICloud) {
 }
 
 /// Members an album was waiting for that this device has now join it.
-fn join_waiting(s: &mut Session, ic: &mut ICloud, have: &HashMap<String, PhotoId>) {
+fn join_waiting(s: &mut Session, ic: &mut ICloud, have: &Pictures) {
     let waiting: Vec<(String, Vec<String>)> =
-        ic.saved.pending.iter().filter(|(_, keys)| keys.iter().any(|k| have.contains_key(k))).map(|(u, k)| (u.clone(), k.clone())).collect();
+        ic.saved.pending.iter().filter(|(_, keys)| keys.iter().any(|k| have.has(k))).map(|(u, k)| (u.clone(), k.clone())).collect();
     for (uid, keys) in waiting {
         let Some(id) = ic.local_of('a', &uid).map(AlbumId) else { continue };
         let Some(album) = s.catalog.album(id) else { continue };
         let mut photos = album.photos.clone();
-        let (arrived, still): (Vec<String>, Vec<String>) = keys.into_iter().partition(|k| have.contains_key(k));
-        photos.extend(arrived.iter().filter_map(|k| have.get(k).copied()).filter(|p| !album.photos.contains(p)));
+        let (arrived, still): (Vec<String>, Vec<String>) = keys.into_iter().partition(|k| have.has(k));
+        photos.extend(arrived.iter().filter_map(|k| have.get(k)).filter(|p| !album.photos.contains(p)));
         if let Err(e) = s.apply_system(Op::SetAlbumPhotos { id, photos }) {
             log::warn!("iCloud: album {}: {e}", id.0);
             continue;
@@ -306,7 +341,7 @@ fn apply_album(
     ic: &mut ICloud,
     all: &BTreeMap<String, Value>,
     uid: &str,
-    have: &HashMap<String, PhotoId>,
+    have: &Pictures,
     done: &mut HashSet<String>,
     depth: usize,
 ) -> usize {
@@ -328,11 +363,11 @@ fn apply_album(
     let (mut members, mut waiting) = (Vec::new(), Vec::new());
     for k in keys_of(v, "photos") {
         match have.get(&k) {
-            Some(id) => members.push(*id),
+            Some(id) => members.push(id),
             None => waiting.push(k),
         }
     }
-    let cover = v.get("cover").and_then(Value::as_str).and_then(|k| have.get(k).copied());
+    let cover = v.get("cover").and_then(Value::as_str).and_then(|k| have.get(k));
     // (a record from a device before hidden albums says neither: shown)
     let hidden = v.get("hidden").and_then(Value::as_bool).unwrap_or(false);
     let left_out = v.get("leftOut").and_then(Value::as_bool).unwrap_or(false);
@@ -425,8 +460,8 @@ fn remove_album(s: &mut Session, ic: &mut ICloud, uid: &str) -> usize {
     }
 }
 
-fn apply_stack(s: &mut Session, ic: &mut ICloud, uid: &str, v: &Value, have: &HashMap<String, PhotoId>) -> usize {
-    let photos: Vec<PhotoId> = keys_of(v, "photos").iter().filter_map(|k| have.get(k).copied()).collect();
+fn apply_stack(s: &mut Session, ic: &mut ICloud, uid: &str, v: &Value, have: &Pictures) -> usize {
+    let photos: Vec<PhotoId> = keys_of(v, "photos").iter().filter_map(|k| have.get(k)).collect();
     let collapsed = v.get("collapsed").and_then(Value::as_bool).unwrap_or(false);
     let existing = ic.local_of('s', uid).map(StackId).and_then(|id| s.catalog.stack(id).cloned());
     if photos.len() < 2 {

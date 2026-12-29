@@ -25,6 +25,15 @@
 - *Same folder as original photo* put the export of such a raw in a folder inside the library, next to the DNG made for it. It now goes
   next to the raw itself.
 
+### A raw the system developed no longer disappears from your other devices
+- With *Keep Photos in iCloud Drive* on, a raw that one device developed with the system's decoder went from the other devices' libraries,
+  with its edits and its albums there. (The file itself stayed in iCloud Drive.) It now stays, and one that went comes back once the
+  device that developed it has this version. **Update all your devices**: one that still has an older version can remove it again.
+- Edits of such raws from the Photos library travel to the other devices again, and so does what was found in them (faces, text, search).
+- A raw moved into iCloud Drive moves as the raw, not as the DNG made for it.
+- A photo that reached a device after the album it is in joined that album only after a restart. It does at once now.
+- Photos moved into iCloud Drive reach the other devices at once, not after a restart.
+
 ### Smart previews are built a few photos at a time
 - *Build Smart Previews*, and the rebuild that follows an update that changes how raws look, worked on one photo at a time. They now
   work on up to four at once on a computer (half its cores), as Rebuild Previews already did, and on two on an iPad with eight cores or more.

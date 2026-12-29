@@ -123,6 +123,36 @@ pub(crate) fn back_to_the_file(
     }
 }
 
+/// The content hash of the raw at `path`, which begins with `start` (16 digits). `None` when it can't be read or is another file
+/// now.
+pub(crate) fn hash_raw(path: &str, start: &str) -> Option<String> {
+    let bytes = std::fs::read(path).map_err(|e| log::warn!("{path}: {e}")).ok()?;
+    let hash = lightcraft_preview::KnownHashes::new([], false).with_starts([start]).hash(&bytes).to_string();
+    hash.starts_with(start).then_some(hash)
+}
+
+/// Note the raw at `path` that the stand-in `id` was developed from, `hash` and `size`, as [`attach`] does: for a photo developed by
+/// a build that didn't. Journaled, not an undo step.
+pub(crate) fn note_raw(s: &mut Session, id: lightcraft_catalog::PhotoId, path: &str, hash: String, size: u64) -> Result<()> {
+    let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let from = Box::new(lightcraft_catalog::ConvertedFrom { hash, size, name, format: String::new() });
+    let ops = super::convert::file_family(&s.catalog, id)
+        .into_iter()
+        .filter_map(|id| s.catalog.photo(id))
+        .filter(|p| p.stand_in_for.is_some() && p.converted_from.is_none())
+        .map(|p| Op::Relink {
+            id: p.id,
+            file_name: p.file_name.clone(),
+            source: p.source.clone(),
+            // (a format given says what the file is made of)
+            format: Some(p.format.clone()),
+            kind: None,
+            converted_from: Some(from.clone()),
+        })
+        .collect();
+    s.apply_quiet(Op::Batch { ops })
+}
+
 /// The operations that say where the raw of the stand-in `p` is now, `path`: the photo is shown from its DNG as before, under the
 /// raw's name when that is another one.
 pub(crate) fn raw_is_at(p: &lightcraft_catalog::Photo, path: &str) -> Vec<Op> {

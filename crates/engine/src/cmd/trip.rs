@@ -9,6 +9,7 @@ use lightcraft_catalog::{Album, AlbumId, Op, PhotoId};
 use serde_json::{Map, Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
+use crate::icloud::collections::Pictures;
 use crate::trips::{
     self as store, Doc, LIST_MAX, Located, MODES, NAME_MAX, PHOTOS_MAX, TEXT_MAX, capture_ms, id_ok, keys_of, readable, refs_of, str_of,
 };
@@ -193,7 +194,7 @@ fn cover_param(s: &Session, v: &Value, c: &str) -> Result<Option<Value>> {
 }
 
 /// The photo the content key `key` names here.
-fn photo_of_key(index: &HashMap<String, PhotoId>, key: Option<&str>) -> Value {
+fn photo_of_key(index: &Pictures, key: Option<&str>) -> Value {
     json!(key.and_then(|k| index.get(k)).map(|id| id.0))
 }
 
@@ -208,7 +209,7 @@ fn trip_answer(s: &Session, t: &Value) -> Value {
         })
         .collect();
     let cover = t.get("cover").and_then(|c| str_of(c, "key"));
-    let index = if cover.is_some() { crate::icloud::collections::index(s) } else { HashMap::new() };
+    let index = if cover.is_some() { crate::icloud::collections::index(s) } else { Pictures::default() };
     if !readable(t) {
         return json!({
             "trip": t, "linked": linked, "coverPhoto": photo_of_key(&index, cover), "photos": 0, "added": 0,
@@ -495,7 +496,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let peek = bool_or(p, "peek", false);
     let trips = s.trips.items(Doc::Trips);
     let located = Located::with_keys(s, trips.iter().any(|t| !keys_of(t).is_empty()));
-    let index = if trips.iter().any(|t| t.get("cover").is_some()) { crate::icloud::collections::index(s) } else { HashMap::new() };
+    let index = if trips.iter().any(|t| t.get("cover").is_some()) { crate::icloud::collections::index(s) } else { Pictures::default() };
     let mut notes: HashMap<&str, Vec<&Value>> = HashMap::new();
     for n in s.trips.items(Doc::Notes) {
         if let Some(t) = str_of(n, "trip") {
@@ -644,7 +645,7 @@ fn no_note(id: &str) -> EngineError {
 }
 
 /// Note `n` as the commands show it: as stored, with `photoId`, the photo its `photo` names here (or `null`).
-fn note_json(n: &Value, index: &HashMap<String, PhotoId>) -> Value {
+fn note_json(n: &Value, index: &Pictures) -> Value {
     let mut n = n.clone();
     if let Some(o) = n.as_object_mut()
         && o.get("photo").is_some_and(Value::is_string)
@@ -657,7 +658,7 @@ fn note_json(n: &Value, index: &HashMap<String, PhotoId>) -> Value {
 
 fn note_answer(s: &Session, id: &str) -> Result<Value> {
     let n = s.trips.items(Doc::Notes).iter().find(|n| str_of(n, "id") == Some(id)).ok_or_else(|| no_note(id))?;
-    let index = if n.get("photo").is_some_and(Value::is_string) { crate::icloud::collections::index(s) } else { HashMap::new() };
+    let index = if n.get("photo").is_some_and(Value::is_string) { crate::icloud::collections::index(s) } else { Pictures::default() };
     Ok(json!({"note": note_json(n, &index)}))
 }
 
@@ -737,7 +738,8 @@ fn notes(s: &mut Session, p: &Value) -> Result<Value> {
     s.trip_item(trip)?;
     let mut mine: Vec<&Value> = s.trips.items(Doc::Notes).iter().filter(|n| str_of(n, "trip") == Some(trip)).collect();
     mine.sort_by_key(|n| (n.get("tMs").and_then(Value::as_i64), n.get("createdMs").and_then(Value::as_i64), str_of(n, "id")));
-    let index = if mine.iter().any(|n| n.get("photo").is_some_and(Value::is_string)) { crate::icloud::collections::index(s) } else { HashMap::new() };
+    let index =
+        if mine.iter().any(|n| n.get("photo").is_some_and(Value::is_string)) { crate::icloud::collections::index(s) } else { Pictures::default() };
     Ok(json!({"notes": mine.iter().map(|n| note_json(n, &index)).collect::<Vec<_>>()}))
 }
 

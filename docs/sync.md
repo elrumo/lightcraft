@@ -1133,6 +1133,12 @@ both. The plan: a small per-device presence record
 (written when a photo opens or closes and about every minute, never faster, backing off on CloudKit's own limits), and a
 field-by-field merge of same-photo edit records like the server's.
 
+**A raw shown from a DNG that a device's own decoder developed** (`photo.attachDecoded`, [apple-raw9.md](apple-raw9.md)) goes by the
+raw everywhere here, as the other devices have that file and not the DNG (`sync::picture_key`, card #1124): its `edit` and
+`analysis` records, its place in `album` and `stack` records and a trip's `photos` and cover. A photo developed before the catalog noted
+its raw has only the beginning of that raw's hash. The rest comes from the Photos library asset it was opened as or from a record that
+begins the same, else the raw is read once (`Session::icloud_note_raws`, up to 256 MB in a pass). Until then nothing is sent for it.
+
 ### Photos through iCloud Drive
 
 A library without a server can keep its photos in a folder of the person's iCloud Drive, which carries them to their
@@ -1145,7 +1151,7 @@ on each device with `icloud.folder {path}`, its own iCloud Drive container on Ap
 - **Photos already in the library** move there when asked (`icloud.moveIn {limit?}`, up to 64 files a call, each with
   its sidecars; the frontend repeats it while `left` is above zero and a call moved something). Only originals the
   library keeps itself move: photos opened from the Photos library stay (iCloud Photos carries them), and so do files
-  referenced where they are. `icloud.status` says how many could (`movable {photos, bytes}`).
+  referenced where they are. Of a raw shown from a DNG developed here it is the raw that moves; the DNG stays in `Derived/`. `icloud.status` says how many could (`movable {photos, bytes}`).
 - **A photo whose original is in the folder** has an `edit` record like a Photos library picture, which also says where
   its file is (`file`, relative to the folder) and whether it is in Recently Deleted or hidden. Another device that has
   no photo with that picture holds the record and lists the file as wanted (`icloud.wanted {limit?}` → `{files: [{file,

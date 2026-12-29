@@ -436,8 +436,13 @@ pub(super) fn lost_original(p: &lightcraft_catalog::Photo) -> bool {
 /// get the old hash too ([`Session::new_files_get_old_hash`]).
 pub fn known_hashes(c: &lightcraft_catalog::Catalog, prefer_old: bool, keep: impl Fn(u64) -> bool) -> lightcraft_preview::KnownHashes {
     let photos = c.photos().flat_map(|p| p.content_hashes()).filter(|(size, _)| keep(*size));
-    // (a stand-in of a build that didn't note its raw: the size of that one isn't known)
-    lightcraft_preview::KnownHashes::new(photos, prefer_old).with_starts(c.photos().filter_map(|p| p.original_hash_start()))
+    // (a stand-in of a build that didn't note its raw, or whose raw was away when it was noted: the size of that one isn't known)
+    let unsized_raw = |p: &'_ std::sync::Arc<lightcraft_catalog::Photo>| -> Option<String> {
+        let noted = p.converted_from.as_deref().filter(|c| c.size == 0 && p.stand_in_for.is_some()).and_then(|c| c.hash.get(..16));
+        noted.or_else(|| p.original_hash_start()).map(str::to_string)
+    };
+    let starts: Vec<String> = c.photos().filter_map(unsized_raw).collect();
+    lightcraft_preview::KnownHashes::new(photos, prefer_old).with_starts(starts.iter().map(String::as_str))
 }
 
 /// Probe files (headers + content hash) as an import would.
