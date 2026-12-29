@@ -20,6 +20,9 @@ services:
   lightcraft:
     image: ${LIGHTCRAFT_IMAGE:-elrumo/lightbites-server:latest}
     restart: unless-stopped
+    # the server needs no privileges of the system's, and can't gain any
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     environment:
       LIGHTCRAFT_LOG: info
       # Anonymous install, aggregate usage, and sanitized server error events; set to 0 to disable.
