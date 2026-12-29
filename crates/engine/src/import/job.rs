@@ -642,7 +642,7 @@ impl Prepared {
     pub fn revalidate_add(&mut self, s: &Session) {
         let mut paths = HashMap::new();
         let mut hashes = HashMap::new();
-        for photo in s.catalog.photos() {
+        for photo in super::files::library_last(&s.catalog) {
             // (the file the person keeps: a stand-in's DNG in the Derived folder is not what a file of the folder imported again is)
             if let Some(path) = photo.kept_path() {
                 paths.insert(normalize_import_path(path), photo.id);
@@ -1095,7 +1095,12 @@ impl ImportJob {
         // (trashed photos too: a file imported again over one gets its hash, and replaces it as before)
         self.known = super::known_hashes(&library, self.known.prefer_old(), |_| true);
         let mut trashed = std::collections::HashSet::new();
-        for p in library.photos() {
+        // the contents of the photos in Recently Deleted, which come first
+        let mut in_trash = None;
+        for p in super::files::library_last(&library) {
+            if !p.deleted && in_trash.is_none() {
+                in_trash = Some(std::mem::take(&mut self.by_hash));
+            }
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
             if p.deleted && fresh {
                 if !self.cache.is_empty()
@@ -1128,7 +1133,8 @@ impl ImportJob {
                     self.by_hash.entry(start.to_owned()).or_insert(Some(p.id));
                 }
                 // Restoring a deleted master updates its same-source virtual copies too.
-                if !p.copy_of.is_some_and(|id| self.restore_sources.contains_key(&id) && self.by_hash.get(h) == Some(&Some(id))) {
+                let so_far = self.by_hash.get(h).or_else(|| in_trash.as_ref()?.get(h)).copied().flatten();
+                if !p.copy_of.is_some_and(|id| self.restore_sources.contains_key(&id) && so_far == Some(id)) {
                     self.by_hash.insert(h.clone(), Some(p.id));
                 }
                 // (a photo developed through a stand-in has its DNG's hash, and is found by the path of the file the person keeps)
@@ -1141,6 +1147,13 @@ impl ImportJob {
                     // (the file's own hash: a Duplicate's stored hash carries a `:dup<id>` suffix its file doesn't)
                     self.restore_sources.insert(p.id, RestoreSource { path: path.clone(), hash: hash.to_owned(), format: p.format.clone() });
                 }
+            }
+        }
+        // (one of them is what a file is only when the library has no photo of it)
+        for (hash, id) in in_trash.into_iter().flatten() {
+            let start = hash.get(..16).unwrap_or(&hash);
+            if !self.by_hash.contains_key(start) {
+                self.by_hash.entry(hash).or_insert(id);
             }
         }
         // Review matches path components. A replacement of the same size

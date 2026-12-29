@@ -83,8 +83,8 @@ pub(crate) struct Pictures {
 }
 
 impl Pictures {
-    /// The first photo of each picture. A raw is found by its own content, whether its file or a DNG developed of it is shown,
-    /// and that DNG by its: a trip may name either.
+    /// The first photo of each picture. A raw is found by its own content, whether its file or a DNG developed of it is shown, here or
+    /// on another device, and that DNG by its: a trip may name either.
     pub(crate) fn of(s: &Session, which: impl Fn(&Photo) -> bool) -> Pictures {
         let photos = || s.catalog.photos().filter(|p| which(p));
         let mut out = Pictures::default();
@@ -94,12 +94,12 @@ impl Pictures {
             }
         }
         // (a photo that is the raw's own file comes first)
-        for p in photos().filter(|p| p.stand_in_for.is_some()) {
-            if let Some(k) = picture_key(p) {
-                out.by_key.entry(k).or_insert(p.id);
-            } else if let Some(start) = p.original_hash_start() {
-                out.by_start.entry(start.to_ascii_lowercase()).or_insert(p.id);
-            }
+        for p in photos() {
+            match p.raw_hash().or_else(|| p.raw_elsewhere()).map(str::to_ascii_lowercase) {
+                Some(raw) if raw.len() == 32 => out.by_key.entry(raw).or_insert(p.id),
+                Some(start) => out.by_start.entry(start).or_insert(p.id),
+                None => continue,
+            };
         }
         out
     }

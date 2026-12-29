@@ -98,10 +98,14 @@ fn overrides_param(v: &Value, c: &str) -> Result<Value> {
     Ok(Value::Array(out))
 }
 
-/// The content key of photo `id` (a trip's cover, a note's photo).
+/// The content key of photo `id` (a trip's cover, a note's photo): what the other devices know its picture by. Through a server that
+/// is its file's; without one, a raw's for a photo shown from a DNG developed here, which they don't have (card #1127).
 fn photo_key(s: &Session, id: u64, c: &str) -> Result<String> {
     let p = s.catalog.photo(PhotoId(id)).ok_or_else(|| EngineError::Other(format!("no such photo: {id}")))?;
-    lightcraft_catalog::sync::content_key(p).ok_or_else(|| bad(c, format!("photo {id} has no content hash yet: try again once it is read")))
+    let shared = lightcraft_catalog::sync::picture_key(p).filter(|_| !s.server_linked());
+    shared
+        .or_else(|| lightcraft_catalog::sync::content_key(p))
+        .ok_or_else(|| bad(c, format!("photo {id} has no content hash yet: try again once it is read")))
 }
 
 /// `p[key]`: a list of photo ids, as the content hashes a trip keeps (each once, in their order; `null`: none).
@@ -325,10 +329,8 @@ fn to_album(s: &mut Session, p: &Value) -> Result<Value> {
     let photos: Vec<PhotoId> = s.photos_of_trip(t, None).ids.into_iter().filter(|id| s.catalog.photo(*id).is_some_and(|p| !p.local)).collect();
     // (the trip's cover, when the album holds it; else its first photo)
     let key = t.get("cover").and_then(|c| str_of(c, "key"));
-    let cover = photos
-        .iter()
-        .copied()
-        .find(|id| key.is_some() && s.catalog.photo(*id).and_then(|p| lightcraft_catalog::sync::content_key(p)).as_deref() == key);
+    let shown: HashSet<PhotoId> = photos.iter().copied().collect();
+    let cover = key.and_then(|k| Pictures::of(s, |p| shown.contains(&p.id)).get(k));
     let album = s.catalog.alloc_album_id();
     let n = photos.len();
     let a = Album { cover: cover.or_else(|| photos.first().copied()), photos, ..Album::new(album, name) };
@@ -401,9 +403,13 @@ fn change_photos(s: &mut Session, p: &Value, add: bool) -> Result<Value> {
     }
     let given = photo_keys_param(s, p, "photos", c)?;
     let had: Vec<String> = keys_of(s.trip_item(&id)?).into_iter().map(str::to_string).collect();
+    // (a raw may be in the trip by its own content or by that of the DNG it was shown from then: [`photo_key`])
+    let ids: HashSet<u64> = p.get("photos").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+    let pictures = Pictures::of(s, |p| ids.contains(&p.id.0));
     let now: Vec<String> = if add {
+        let named: HashSet<PhotoId> = had.iter().filter_map(|k| pictures.get(k)).collect();
         let mut now = had.clone();
-        now.extend(given.into_iter().filter(|k| !had.contains(k)));
+        now.extend(given.into_iter().filter(|k| !had.contains(k) && !pictures.get(k).is_some_and(|id| named.contains(&id))));
         if now.len() > PHOTOS_MAX {
             return Err(EngineError::Other(format!(
                 "limit: a trip holds at most {PHOTOS_MAX} photos added one by one: put more in an album and link it"
@@ -411,7 +417,7 @@ fn change_photos(s: &mut Session, p: &Value, add: bool) -> Result<Value> {
         }
         now
     } else {
-        had.iter().filter(|k| !given.contains(k)).cloned().collect()
+        had.iter().filter(|k| !given.contains(k) && !pictures.has(k)).cloned().collect()
     };
     if now != had {
         change_trip(s, &id, |o| {

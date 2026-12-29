@@ -158,6 +158,18 @@ fn noted(p: &lightcraft_catalog::Photo, from: &lightcraft_catalog::ConvertedFrom
     }
 }
 
+/// The file of `p` on this device as the raw another photo could have for its original: the raw itself, for one that is shown from a
+/// DNG and says which raw that is.
+pub(crate) fn raw_here(p: &lightcraft_catalog::Photo) -> Option<(&str, lightcraft_catalog::ConvertedFrom)> {
+    let path = p.kept_path().filter(|f| !f.starts_with(lightcraft_catalog::sync::PATH_PREFIX))?;
+    let from = if p.stand_in_for.is_some() {
+        p.converted_from.as_deref().filter(|c| !c.hash.is_empty())?.clone()
+    } else {
+        lightcraft_catalog::ConvertedFrom { hash: p.content_hash.clone()?, size: p.file_size, name: p.file_name.clone(), format: String::new() }
+    };
+    Some((path, from))
+}
+
 /// The operations that make the raw at `path` (`from`: its content, size and name) the original of the photo `id`, which this device
 /// has from another one that developed it ([`lightcraft_catalog::Photo::raw_elsewhere`], card #1126): shown from the DNG as before.
 pub(crate) fn raw_joins(
@@ -849,7 +861,10 @@ pub(crate) mod tests {
     /// The photo of the raw `name` as another device of the library developed it: here without that raw. `old`: by a build that
     /// noted only how the raw's hash begins.
     pub(crate) fn elsewhere(s: &mut crate::Session, name: &str, old: bool) -> PhotoId {
-        let (mut a, dir, files) = library(&format!("stand-in-elsewhere-{name}-{old}"));
+        // (a folder of its own: tests run side by side)
+        static DEVICES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let device = DEVICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (mut a, dir, files) = library(&format!("stand-in-elsewhere-{device}"));
         let on_a = import_preview_only(&mut a, &files, name);
         develop(&mut a, &dir, on_a);
         if old {
@@ -1003,6 +1018,110 @@ pub(crate) mod tests {
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
+    }
+
+    /// A second photo of a raw that another device developed (made before card #1126) is a duplicate of that photo (card #1127), and
+    /// merged into it leaves it the raw. The other way round, the raw's own photo stays as it is.
+    #[test]
+    fn a_second_photo_of_a_developed_raw_is_a_duplicate_of_it() {
+        for old in [false, true] {
+            let (mut s, dir, files) = library(&format!("stand-in-duplicates-{old}"));
+            let raw = on_card(&files, "DSC_0001.cr3");
+            let r = import(&mut s, &dir, &raw, json!({}));
+            let second = PhotoId(r["imported"][0].as_u64().unwrap_or_else(|| panic!("{r}")));
+            let r = import(&mut s, &dir, &on_card(&files, "DSC_0002.cr3"), json!({}));
+            let other = PhotoId(r["imported"][0].as_u64().unwrap_or_else(|| panic!("{r}")));
+            let id = elsewhere(&mut s, "DSC_0001.cr3", old);
+            mark(&mut s, id, "photo.rate", json!({"rating": 3}));
+            let r = s.execute("library.findDuplicates", &json!({})).unwrap();
+            let group = &r["groups"][0];
+            assert_eq!((&r["groupCount"], &group["keep"], group["photos"].as_array().map(Vec::len)), (&json!(1), &json!(id.0), Some(2)), "{r}");
+            assert_eq!(group["hash"], json!(s.catalog.photo(second).unwrap().content_hash), "the raw's");
+
+            assert!(s.execute("library.mergeDuplicates", &json!({"id": id.0, "ids": [other.0]})).is_err(), "another raw");
+            s.execute("library.mergeDuplicates", &json!({"id": id.0, "ids": [second.0]})).unwrap();
+            let at = dir.join("Photos/DSC_0001.cr3").to_string_lossy().to_string();
+            let p = s.catalog.photo(id).unwrap();
+            assert_eq!((p.kept_path(), p.raw_hash().map(str::len)), (Some(at.as_str()), Some(32)), "it has the raw now");
+            assert!(s.catalog.photo(second).unwrap().deleted);
+            let r = import(&mut s, &dir, &raw, json!({}));
+            assert_eq!((&r["imported"], &r["duplicates"][0]["existing"]), (&json!([]), &json!(id.0)), "{r}");
+            // one undo step
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(s.catalog.photo(id).unwrap().stand_in_for.is_none() && !s.catalog.photo(second).unwrap().deleted);
+
+            let before = s.catalog.photo(second).unwrap().clone();
+            s.execute("library.mergeDuplicates", &json!({"id": second.0, "ids": [id.0]})).unwrap();
+            let p = s.catalog.photo(second).unwrap();
+            assert_eq!((&p.source, &p.stand_in_for, p.rating), (&before.source, &None, 3));
+            drop(s);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A camera's file whose raw was developed by a build that noted only how it begins is known by its name and the second it was
+    /// taken (card #1127), never by its name alone.
+    #[test]
+    fn a_cameras_file_developed_before_is_known_by_its_name_and_time() {
+        let (mut s, dir, files) = library("stand-in-camera");
+        let id = import_preview_only(&mut s, &files, "DSC_0001.cr3");
+        develop(&mut s, &dir, id);
+        forget_note(&mut s, id);
+        let taken = |s: &mut crate::Session, at: Option<&str>| s.apply_quiet(Op::SetCaptured { id, captured: at.map(str::to_string) }).unwrap();
+        let on_camera = |s: &crate::Session, name: &str, at: Option<&str>| {
+            let captured = at.map(str::to_string);
+            let file =
+                crate::devices::CameraFile { id: name.into(), name: name.into(), size: 7, exif_dated: at.is_some(), captured, ..Default::default() };
+            crate::devices::review(&s.catalog, vec![file])[0].existing
+        };
+        let at = "2026-12-01T10:00:00";
+        taken(&mut s, Some(at));
+        assert_eq!(on_camera(&s, "DSC_0001.CR3", Some(at)), Some(id.0));
+        assert_eq!(on_camera(&s, "DSC_0001.CR3", Some("2026-12-01T10:00:01")), None, "another one of that name");
+        assert_eq!(on_camera(&s, "DSC_0002.CR3", Some(at)), None);
+        assert_eq!(on_camera(&s, "DSC_0001.CR3", None), None, "the camera doesn't say when");
+        taken(&mut s, None);
+        assert_eq!(on_camera(&s, "DSC_0001.CR3", Some(at)), None);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A trip's cover and a note's photo are still that photo after it was developed, here and on a device that gets the DNG
+    /// through a server, and the album made of the trip has the cover (card #1127).
+    #[test]
+    fn a_trip_keeps_a_photo_that_was_developed() {
+        let (mut s, dir, files) = library("stand-in-trip");
+        let first = import_preview_only(&mut s, &files, "DSC_0002.cr3");
+        let id = import_preview_only(&mut s, &files, "DSC_0001.cr3");
+        let trip = s.execute("trip.create", &json!({"name": "Alps", "photos": [first.0, id.0], "cover": id.0})).unwrap()["trip"]["id"].clone();
+        s.execute("trip.note.add", &json!({"trip": trip, "text": "Summit", "photo": id.0})).unwrap();
+        let shows = |s: &mut crate::Session, id: PhotoId, when: &str| {
+            let t = s.execute("trip.get", &json!({"id": trip})).unwrap();
+            assert_eq!((&t["coverPhoto"], &t["photos"]), (&json!(id.0), &json!(2)), "{when}: {t}");
+            let notes = s.execute("trip.notes", &json!({"trip": trip})).unwrap();
+            assert_eq!(notes["notes"][0]["photoId"], json!(id.0), "{when}: {notes}");
+            let album = s.execute("trip.toAlbum", &json!({"id": trip})).unwrap()["album"].as_u64().unwrap();
+            assert_eq!(s.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().cover, Some(id), "{when}");
+        };
+        shows(&mut s, id, "before");
+        develop(&mut s, &dir, id);
+        shows(&mut s, id, "developed");
+        // chosen after it was developed, it is named by the raw: a device without a server's DNG has that
+        let t = s.execute("trip.update", &json!({"id": trip, "cover": id.0})).unwrap();
+        let raw = s.catalog.photo(id).unwrap().raw_hash().map(str::to_string);
+        assert_eq!(t["trip"]["cover"]["key"], json!(raw), "{t}");
+        // added again it is there once, and taken out it is out, whatever the trip knows it by
+        let r = s.execute("trip.addPhotos", &json!({"id": trip, "photos": [id.0]})).unwrap();
+        assert_eq!(r["photos"], json!(2), "{r}");
+        let r = s.execute("trip.removePhotos", &json!({"id": trip, "photos": [id.0]})).unwrap();
+        assert_eq!(r["photos"], json!(1), "{r}");
+        s.execute("trip.addPhotos", &json!({"id": trip, "photos": [id.0]})).unwrap();
+        // the photo as another device has it
+        let there = elsewhere(&mut s, "DSC_0001.cr3", false);
+        s.apply_quiet(Op::RemovePhoto { id }).unwrap();
+        shows(&mut s, there, "on another device");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The raw a stand-in was developed from is that photo again, as it was before (card #1105: put the card in once more, and it

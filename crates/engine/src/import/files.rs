@@ -424,6 +424,12 @@ pub fn launch_path_until(
     Some(LaunchPath::Import(shown))
 }
 
+/// The photos of `c`, those in Recently Deleted first: in a table where the later one stays, a file that the library has as well is
+/// the library's photo (a merged duplicate came back when its file was imported again, card #1127).
+pub(super) fn library_last(c: &lightcraft_catalog::Catalog) -> impl Iterator<Item = &std::sync::Arc<lightcraft_catalog::Photo>> {
+    c.photos().filter(|p| p.deleted).chain(c.photos().filter(|p| !p.deleted))
+}
+
 /// Whether the original of a deleted photo is gone with it: one an import converted, or a raw a stand-in was developed from. The
 /// deleted photo can't be restored for it, and the original imported again is a new photo. (Convert to DNG keeps its originals,
 /// and restores its DNG for them.) Asks the disk, for such a photo alone.

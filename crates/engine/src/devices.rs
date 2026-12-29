@@ -354,31 +354,42 @@ fn name_keys(name: &str) -> Vec<String> {
 /// (which may be on a camera at USB 2 speed): the same size and the same name (a copy renamed
 /// `IMG_0042-1.CR3` because the name was taken counts as `IMG_0042.CR3`), and the same capture time
 /// to the second when both sides know it (the camera's from the file's EXIF date). A photo converted on the way in
-/// counts as the file it was made from. Photos in
-/// Recently Deleted don't count: importing the
+/// counts as the file it was made from. One developed from a raw by a build that didn't note that raw's size is found by the raw's
+/// name and capture time alone, both known (card #1127). Photos in Recently Deleted don't count: importing the
 /// file again brings them back (the import's `onDeleted`). A miss costs little: the import still
 /// recognises a file whose bytes the library has, and skips it.
 #[derive(Debug, Default)]
 pub struct LibraryIndex {
     by_key: HashMap<(String, u64), Vec<(PhotoId, Option<String>)>>,
+    /// The raws of which only the name and the second they were taken are known.
+    by_second: HashMap<(String, String), PhotoId>,
 }
 
 impl LibraryIndex {
     pub fn new(catalog: &Catalog) -> Self {
         let mut by_key: HashMap<(String, u64), Vec<(PhotoId, Option<String>)>> = HashMap::new();
+        let mut by_second = HashMap::new();
         for p in catalog.photos() {
             if p.deleted || p.local || p.copy_of.is_some() {
                 continue;
             }
             // (a photo converted as it was imported is the card's file by what that file was called and how large it was)
             let original = p.converted_from.as_deref().map(|c| (c.name.as_str(), c.size));
+            let unsized_raw = p.stand_in_for.as_deref().filter(|_| original.is_none_or(|(_, size)| size == 0) && p.raw_hash().is_some());
+            if let Some(name) = unsized_raw.and_then(|raw| std::path::Path::new(raw).file_name())
+                && let Some(second) = capture_second(p.captured.as_deref())
+            {
+                for key in name_keys(&name.to_string_lossy()) {
+                    by_second.entry((key, second.clone())).or_insert(p.id);
+                }
+            }
             for (name, size) in std::iter::once((p.file_name.as_str(), p.file_size)).chain(original).filter(|(_, size)| *size > 0) {
                 for key in name_keys(name) {
                     by_key.entry((key, size)).or_default().push((p.id, capture_second(p.captured.as_deref())));
                 }
             }
         }
-        LibraryIndex { by_key }
+        LibraryIndex { by_key, by_second }
     }
 
     /// The library photo `file` is, if it has it.
@@ -387,7 +398,8 @@ impl LibraryIndex {
         // dates the photo by its copy's file date, which is when it was copied.
         let when = capture_second(file.captured.as_deref().filter(|_| file.exif_dated));
         let key = (file.name.trim().to_lowercase(), file.size);
-        self.by_key.get(&key)?.iter().find(|(_, t)| t.is_none() || when.is_none() || *t == when).map(|(id, _)| *id)
+        let same = self.by_key.get(&key).and_then(|same| same.iter().find(|(_, t)| t.is_none() || when.is_none() || *t == when));
+        same.map(|(id, _)| *id).or_else(|| self.by_second.get(&(key.0, when?)).copied())
     }
 }
 

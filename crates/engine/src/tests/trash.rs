@@ -297,6 +297,51 @@ fn a_file_two_photos_share_stays_until_the_last_of_them_goes() {
     assert!(!exists(&a));
 }
 
+/// A raw that a photo of the library was developed from (it is shown from a DNG in the library's own folder) is that photo's file
+/// too (card #1127): another photo of the raw leaves without it, and a JPEG beside it without the sidecar both have.
+#[test]
+fn the_raw_a_photo_was_developed_from_stays_with_it() {
+    let dir = Scratch::new("raw-kept");
+    let mut s = session(&dir);
+    let (raw, jpeg, xmp) = (dir.file("IMG.nef", "raw"), dir.file("IMG.jpg", "jpeg"), dir.file("IMG.xmp", "xmp"));
+    let dng = dir.file("lib/Derived/0123456789abcdef/IMG.dng", "dng");
+    let (shown, copy, beside) = (add(&mut s, &dng), add(&mut s, &raw), add(&mut s, &jpeg));
+    s.apply_quiet(Op::SetStandIn { id: PhotoId(shown), path: Some(raw.clone()) }).unwrap();
+    let r = trash(&mut s, &[copy, beside]);
+    assert_eq!((r["removed"].as_u64(), r["trashed"].as_u64(), r["shared"].as_u64()), (Some(2), Some(1), Some(1)), "{r}");
+    assert!(exists(&raw) && exists(&xmp) && exists(&dng) && !exists(&jpeg));
+    // on a disk without a Trash nobody is asked whether it may be erased
+    let on_nas = dir.file("nas/IMG_2.nef", "raw");
+    let other = add(&mut s, &on_nas);
+    s.apply_quiet(Op::SetStandIn { id: PhotoId(shown), path: Some(on_nas.clone()) }).unwrap();
+    let r = trash(&mut s, &[other]);
+    assert_eq!((r["removed"].as_u64(), r["shared"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert!(exists(&on_nas));
+    // once no photo has it, the raw goes
+    s.apply_quiet(Op::SetStandIn { id: PhotoId(shown), path: None }).unwrap();
+    let last = add(&mut s, &raw);
+    let r = trash(&mut s, &[last]);
+    assert_eq!((r["trashed"].as_u64(), exists(&raw), exists(&xmp)), (Some(2), false, false), "with its sidecar: {r}");
+}
+
+/// The same when the library changed while the files moved: a photo that has come to be developed from the raw keeps it.
+#[test]
+fn a_raw_that_a_photo_came_to_be_developed_from_meanwhile_is_put_back() {
+    let dir = Scratch::new("raw-kept-late");
+    let mut s = session(&dir);
+    let raw = dir.file("IMG.nef", "raw");
+    let dng = dir.file("lib/Derived/0123456789abcdef/IMG.dng", "dng");
+    let (shown, copy) = (add(&mut s, &dng), add(&mut s, &raw));
+    let plan = TrashPlan::new(&s, &[PhotoId(copy)], "photo.trashFiles").unwrap();
+    let cancel = AtomicBool::new(false);
+    let survey = plan.survey(&cancel, None);
+    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap();
+    assert!(!exists(&raw));
+    s.apply_quiet(Op::SetStandIn { id: PhotoId(shown), path: Some(raw.clone()) }).unwrap();
+    let r = work.finish(&mut s, "photo.trashFiles").result;
+    assert!(exists(&raw), "put back: {r:?}");
+}
+
 #[test]
 fn a_sidecar_shared_by_a_raw_and_a_jpeg_stays_with_the_one_that_stays() {
     let dir = Scratch::new("pair");

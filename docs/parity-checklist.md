@@ -1445,3 +1445,4 @@ LR-PROF-CAMERACOLOR remains partial; summary counts and status are unchanged. Li
 | 2026-12-28 | minor | LR-IMP-DUPES (this fork, card #1105): a raw the host developed into a stand-in DNG is a duplicate when it is imported again; status unchanged (✅) |
 | 2026-12-29 | minor | LR-EXP-LOCATION (this fork, card #1089): "same folder as original" of a raw the host developed into a stand-in DNG is the raw's folder, not the library's `Derived`; status unchanged (✅) |
 | 2026-12-29 | minor | LR-IMP-DUPES (this fork, card #1126): a raw that another device of the library developed joins that photo when it is imported here, instead of being a second one; status unchanged (✅) |
+| 2026-12-29 | minor | LR-IMP-DEVICE (this fork, card #1127): a camera's file whose raw was developed by an older build is marked by its name and capture time; `library.findDuplicates` and `photo.trashFiles` go by the raw of a developed photo as well; status unchanged (✅) |

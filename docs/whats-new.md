@@ -14,6 +14,9 @@
   import review. This includes photos developed before this version.
 - On another device that synced such a photo, which has only the DNG, the raw is copied in and becomes that photo's original there. It
   used to be a second photo. The photo's edits, rating and albums stay as they are, and undoing the import takes the raw off it again.
+- *Find Duplicates* finds the second photos made that way before. Merging one gives the photo that is kept its raw.
+- Photos developed before this version are marked in the list of a camera's files too, when the camera says when each was taken.
+- *Move Files to Trash* leaves a raw that another photo of the library was developed from.
 
 ### A raw opened from the Photos library stays the same photo once the system has developed it
 - Such a raw was no longer taken for the picture it was opened from: opening it again fetched it again and could add it twice, and
@@ -33,6 +36,10 @@
 - A raw moved into iCloud Drive moves as the raw, not as the DNG made for it.
 - A photo that reached a device after the album it is in joined that album only after a restart. It does at once now.
 - Photos moved into iCloud Drive reach the other devices at once, not after a restart.
+
+### A merged duplicate stays merged
+- Importing the file of two merged duplicates again could bring the removed copy back from Recently Deleted. The import now goes by the
+  photo that is in the library, and by one in Recently Deleted only when the library has none.
 
 ### Smart previews are built a few photos at a time
 - *Build Smart Previews*, and the rebuild that follows an update that changes how raws look, worked on one photo at a time. They now

@@ -971,11 +971,11 @@ fn keep_marks(s: &Session, browsed: &Photo, id: PhotoId, ops: &mut Vec<Op>) {
 
 /// What the raw of the browsed photo `p` is, whose file `fresh` says when it changed since: `None` when it isn't known.
 fn browsed_raw(p: &Photo, fresh: Option<&ProbeInfo>) -> Option<ConvertedFrom> {
-    if p.stand_in_for.is_some() {
-        return p.converted_from.as_deref().filter(|c| !c.hash.is_empty()).cloned();
+    let (_, from) = crate::cmd::stand_in::raw_here(p)?;
+    match fresh.filter(|_| p.stand_in_for.is_none()) {
+        Some(info) => Some(ConvertedFrom { hash: info.content_hash.clone()?, size: info.file_size, ..from }),
+        None => Some(from),
     }
-    let (hash, size) = fresh.map_or((&p.content_hash, p.file_size), |info| (&info.content_hash, info.file_size));
-    Some(ConvertedFrom { hash: hash.clone()?, size, name: p.file_name.clone(), format: String::new() })
 }
 
 /// Record hashes a transfer can match, using the new content for browsed files that will be promoted.

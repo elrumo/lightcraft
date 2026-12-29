@@ -178,8 +178,8 @@ are not a concern for it, so the file never has to be re-derived elsewhere. Sync
   the raw in a second time). `Photo::converted_from` holds the raw's hash, size and name, as for a photo converted on import, so an
   import, its review and the list of a camera's files find it. Its `format` is left empty: named, `Photo::camera_format` would have the
   DNG developed as that camera's raw. A stand-in made before has no such note, but its folder in `Derived` is named after the first 16
-  digits of the raw's hash (`Photo::original_hash_start`), and an import and its review go by those (a file on a camera is only
-  recognised once it is fetched). In Recently Deleted, a photo is known by its raw only while the raw it kept is there, and one without
+  digits of the raw's hash (`Photo::original_hash_start`), and an import and its review go by those (a file on a camera is
+  recognised by the raw's name and the second it was taken, both known: `devices::LibraryIndex`). In Recently Deleted, a photo is known by its raw only while the raw it kept is there, and one without
   the note not at all, so the last copy of a raw is never passed over.
 - A picture of the Photos library is known the same way after its raw was developed (card #1125): `photoLibrary.open` finds the photo by
   the raw's hash, closing a picture that was only looked at removes the raw it copied and the DNG it made (from the library's own
@@ -195,6 +195,9 @@ are not a concern for it, so the file never has to be re-derived elsewhere. Sync
   counts it under `imported` and names it in `joined`; undo takes the raw off the photo again. The import review shows the raw as new, as
   it isn't on that device. Not joined: a photo in Recently Deleted (the raw is a new photo), and a raw that was browsed and edited or
   given virtual copies before (it stays a photo of its own). A browsed one's rating, flag and label go to the photo where it has none.
+- `library.findDuplicates` groups photos by that raw too, so a second photo made before is found, and `library.mergeDuplicates` gives a
+  kept photo without its raw here a copy's (card #1127). Both photos then have one file, so `photo.trashFiles` counts the raw a photo was
+  developed from as that photo's file.
 - The host also sends its default rendering as `previewPath`. With it the engine's existing DNG tone fit
   (`fit_dng_tone`, "DNGTONE accepted") gives the raw Apple's starting look; without it the raw renders flat and dark
   (mean luma 108 against 135 on an OM-1 file).
