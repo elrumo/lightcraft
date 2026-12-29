@@ -485,3 +485,170 @@ fn the_library_asks_for_a_kept_photos_original_and_takes_it() {
     assert_eq!(s.selection, Selection::single(id), "what is shown is as it was");
     assert!(s.photo_library_return.is_none(), "not a visit to the photo library");
 }
+
+/// The app fetched asset `asset`'s original, a raw this build shows from its JPEG, into the staging folder.
+fn staged_raw(root: &Path, name: &str) -> String {
+    let p = root.join("staging").join("raw").join(name);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, crate::cmd::stand_in::tests::raw_bytes(name)).unwrap();
+    p.to_string_lossy().to_string()
+}
+
+/// The raw a photo developed by the host's decoder keeps.
+fn raw_of(s: &Session, id: PhotoId) -> PathBuf {
+    let p = s.catalog.photo(id).unwrap();
+    assert!(p.stand_in_for.is_some(), "drawn from its DNG");
+    PathBuf::from(p.kept_path().unwrap())
+}
+
+use crate::cmd::stand_in::tests::{develop, forget_note, walk};
+
+/// A raw the host's decoder developed after it was opened is still that asset's photo (card #1125: it was fetched again and
+/// came in a second time, and lost its "added" mark), with a note of its raw or only its DNG's folder.
+#[test]
+fn a_developed_raw_is_still_the_photo_that_was_opened() {
+    for noted in [true, false] {
+        let root = temp_dir(&format!("developed-{noted}"));
+        let mut s = session(&root);
+        let id = id_of(&open(&mut s, "A1", &staged_raw(&root, "IMG_0001.cr3")));
+        develop(&mut s, &root, id);
+        if !noted {
+            forget_note(&mut s, id);
+        }
+        let again = |s: &mut Session| {
+            let r = s.execute("photoLibrary.open", &json!({"asset": "A1"})).unwrap();
+            assert_eq!((r["id"].as_u64(), r["known"].as_bool()), (Some(id.0), Some(true)), "noted: {noted}: {r}");
+            assert_eq!(s.catalog.photos().count(), 1);
+        };
+        again(&mut s);
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+        assert_eq!(s.execute("photoLibrary.close", &json!({"id": id.0})).unwrap(), json!({"promoted": true, "forgotten": false}));
+        assert_eq!(s.execute("photoLibrary.added", &json!({})).unwrap(), json!({"A1": id.0}), "noted: {noted}");
+        again(&mut s);
+        // and after a restart
+        s.close_library().unwrap();
+        drop(s);
+        let mut s = session(&root);
+        assert_eq!(s.execute("photoLibrary.added", &json!({})).unwrap(), json!({"A1": id.0}));
+        again(&mut s);
+        assert!(raw_of(&s, id).is_file() && Path::new(&file_of(&s, id)).is_file());
+    }
+}
+
+/// Left unchanged, a developed raw goes like any photo only looked at: its record, the raw's copy and its sidecar, the DNG and
+/// the folders they leave empty; so does one left open when the app quit. A file another photo is drawn from or keeps stays.
+#[test]
+fn a_developed_raw_only_looked_at_is_forgotten_with_its_files() {
+    let root = temp_dir("developed-leave");
+    let mut s = session(&root);
+    let files = || [walk(&root.join("lib/Originals")), walk(&root.join("lib/Derived"))].concat();
+    let look = |s: &mut Session, name: &str| {
+        let id = id_of(&open(s, "A1", &staged_raw(&root, name)));
+        develop(s, &root, id);
+        std::fs::write(raw_of(s, id).with_extension("xmp"), "<x/>").unwrap();
+        assert_eq!(files().len(), 3, "the raw, its sidecar and its DNG: {:?}", files());
+        id
+    };
+    let id = look(&mut s, "IMG_0001.cr3");
+    assert_eq!(s.execute("photoLibrary.close", &json!({"id": id.0})).unwrap(), json!({"promoted": false, "forgotten": true}));
+    assert!(s.catalog.photo(id).is_none());
+    assert_eq!(files(), Vec::<PathBuf>::new());
+    assert_eq!(std::fs::read_dir(root.join("lib/Derived")).unwrap().count(), 0, "no empty folder left");
+
+    // the app quit with it open
+    let id = look(&mut s, "IMG_0001.cr3");
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = session(&root);
+    assert!(s.catalog.photo(id).is_none());
+    assert_eq!(files(), Vec::<PathBuf>::new());
+
+    // another photo has the same files
+    let id = look(&mut s, "IMG_0001.cr3");
+    let mut other = (**s.catalog.photo(id).unwrap()).clone();
+    (other.id, other.local) = (PhotoId(id.0 + 100), false);
+    s.apply_quiet(Op::AddPhoto { photo: Box::new(other) }).unwrap();
+    assert_eq!(s.execute("photoLibrary.close", &json!({"id": id.0})).unwrap()["forgotten"], json!(true));
+    assert_eq!(files().len(), 3, "{:?}", files());
+}
+
+/// A raw the person converted to DNG while it was only open here is theirs: leaving it removes nothing.
+#[test]
+fn a_raw_converted_while_open_is_not_forgotten() {
+    let root = temp_dir("converted-leave");
+    let mut s = session(&root);
+    let id = id_of(&open(&mut s, "A1", &staged_raw(&root, "IMG_0001.cr3")));
+    let p = s.catalog.photo(id).unwrap().clone();
+    let raw = file_of(&s, id);
+    let dng = Path::new(&raw).with_extension("dng");
+    std::fs::copy(&raw, &dng).unwrap();
+    let from = lightcraft_catalog::ConvertedFrom {
+        hash: p.content_hash.clone().unwrap(),
+        size: p.file_size,
+        name: p.file_name.clone(),
+        format: p.format.clone(),
+    };
+    s.apply_quiet(Op::Batch {
+        ops: vec![
+            Op::Relink {
+                id,
+                file_name: "IMG_0001.dng".into(),
+                source: Source::File { path: dng.to_string_lossy().into() },
+                format: Some("DNG".into()),
+                kind: None,
+                converted_from: Some(Box::new(from)),
+            },
+            Op::SetContent {
+                id,
+                file_size: 10,
+                width: p.width,
+                height: p.height,
+                content_hash: Some("00112233445566778899aabbccddeeff".into()),
+                preview_only: None,
+                preview_checked: String::new(),
+            },
+        ],
+    })
+    .unwrap();
+    assert_eq!(s.execute("photoLibrary.close", &json!({"id": id.0})).unwrap(), json!({"promoted": false, "forgotten": false}));
+    assert!(s.catalog.photo(id).is_some() && dng.is_file() && Path::new(&raw).is_file());
+}
+
+/// Kept in the photo library, and developed: the raw's copy counts for the cache and goes when over its budget, as the DNG
+/// draws the photo. With the DNG gone too, the raw is wanted again, only that raw is taken, and the photo is shown from it
+/// until the host develops it once more.
+#[test]
+fn a_kept_developed_raw_is_trimmed_and_fetched_again() {
+    let root = temp_dir("kept-developed");
+    let mut s = session(&root);
+    s.execute("library.preferences", &json!({"keepInPlace": true})).unwrap();
+    let id = id_of(&open(&mut s, "A1", &staged_raw(&root, "IMG_0001.cr3")));
+    develop(&mut s, &root, id);
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    let copy = PhotoId(s.execute("photo.virtualCopy", &json!({"ids": [id.0]})).unwrap()["ids"][0].as_u64().unwrap());
+    let (raw, dng) = (raw_of(&s, id), PathBuf::from(file_of(&s, id)));
+    s.execute("photoLibrary.close", &json!({"id": id.0})).unwrap();
+    assert!(!raw.exists(), "trimmed (the test budget is a byte)");
+    assert!(dng.is_file());
+    assert_eq!(s.execute("photoLibrary.wanted", &json!({"id": id.0})).unwrap(), json!({}), "the DNG draws it");
+    assert_eq!(s.execute("photoLibrary.open", &json!({"asset": "A1"})).unwrap()["known"], json!(true));
+    s.execute("photoLibrary.close", &json!({"id": id.0})).unwrap();
+
+    std::fs::remove_file(&dng).unwrap();
+    let undo = s.undo.len();
+    assert_eq!(s.execute("photoLibrary.open", &json!({"asset": "A1"})).unwrap(), json!({"needsFile": true}));
+    assert!(s.execute("photoLibrary.open", &json!({"asset": "A1", "path": staged_raw(&root, "IMG_0002.cr3")})).is_err(), "another raw");
+    assert!(s.catalog.photo(id).unwrap().stand_in_for.is_some(), "which changes nothing");
+    assert_eq!(id_of(&open(&mut s, "A1", &staged_raw(&root, "IMG_0001.cr3"))), id);
+    for id in [id, copy] {
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!((p.file_name.as_str(), p.format.as_str()), ("IMG_0001.cr3", "CR3"));
+        assert!(p.stand_in_for.is_none() && p.converted_from.is_none() && p.preview_only.is_some(), "its own file again");
+        assert_eq!(p.develop.light.exposure, 0.5);
+        assert!(Path::new(&file_of(&s, id)).is_file());
+    }
+    assert_eq!(s.undo.len(), undo, "no step to undo");
+    develop(&mut s, &root, id);
+    assert_eq!(s.catalog.photo(copy).unwrap().source, s.catalog.photo(id).unwrap().source);
+    assert!(raw_of(&s, id).is_file() && Path::new(&file_of(&s, id)).is_file());
+}

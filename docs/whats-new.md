@@ -15,6 +15,12 @@
 - On another device that synced such a photo the raw is still new, as that device and the server have only the DNG. Second copies
   already in a library are left as they are.
 
+### A raw opened from the Photos library stays the same photo once the system has developed it
+- Such a raw was no longer taken for the picture it was opened from: opening it again fetched it again and could add it twice, and
+  a picture only looked at left its raw and its DNG behind. A raw kept in iCloud Photos could not be fetched again either, once it had
+  been removed to save space.
+- Records and files an older version left behind are not cleaned up.
+
 ### Smart previews are built a few photos at a time
 - *Build Smart Previews*, and the rebuild that follows an update that changes how raws look, worked on one photo at a time. They now
   work on up to four at once on a computer (half its cores), as Rebuild Previews already did, and on two on an iPad with eight cores or more.

@@ -877,6 +877,17 @@ impl Photo {
     pub fn is_known_by(&self, hash: &str) -> bool {
         self.content_hashes().any(|(_, own)| own == hash) || self.original_hash_start().is_some_and(|start| hash.starts_with(start))
     }
+    /// The content hash of the raw that this photo's DNG was developed from by a host's decoder ([`Photo::stand_in_for`]), or how it
+    /// begins (16 digits: [`Photo::original_hash_start`]). `None` for a photo that is its own file, one an import or a person
+    /// converted included: its original is not kept as the photo's.
+    pub fn raw_hash(&self) -> Option<&str> {
+        self.stand_in_for.as_ref()?;
+        self.converted_from.as_deref().map(|c| c.hash.as_str()).filter(|h| !h.is_empty()).or_else(|| self.original_hash_start())
+    }
+    /// Whether a file with the content `hash` is the raw this photo's DNG was developed from ([`Photo::raw_hash`]).
+    pub fn is_developed_from(&self, hash: &str) -> bool {
+        self.raw_hash().is_some_and(|raw| hash.starts_with(raw))
+    }
     /// The file that is this photo for the folder it is in: the original a stand-in was developed from, else the photo's own
     /// file. `None` for a demo scene. (Where the pixels are read from, and whether the disk is there, go by [`Photo::source`].)
     pub fn kept_path(&self) -> Option<&str> {

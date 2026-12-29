@@ -890,28 +890,11 @@ impl BrowsedIn {
         }
         if crate::cmd::stand_in::develops(photo, info) {
             // the person's file is the one in the library now, and the photo is shown from the DNG developed of it as before
-            let dng = Path::new(stored).with_extension("dng").file_name().map(|n| n.to_string_lossy().to_string());
-            for p in &family {
-                ops.push(Op::SetStandIn { id: p.id, path: Some(stored.to_string()) });
-                if let Some(file_name) = dng.clone().filter(|n| *n != p.file_name) {
-                    ops.push(Op::Relink { id: p.id, file_name, source: p.source.clone(), format: None, kind: None, converted_from: None });
-                }
-            }
+            ops.extend(family.iter().flat_map(|p| crate::cmd::stand_in::raw_is_at(p, stored)));
         } else {
-            if crate::cmd::convert::file_changed(photo, info) {
-                let ids = family.iter().map(|p| p.id);
-                crate::cmd::convert::reload_ops(&s.catalog, photo.id, info, ops, &mut Vec::new(), ids, |target| target == photo.id);
-            }
             // (a stand-in of the raw that had this name before goes)
-            ops.extend(family.iter().filter(|p| p.stand_in_for.is_some()).map(|p| Op::SetStandIn { id: p.id, path: None }));
-            ops.extend(family.iter().map(|p| match crate::cmd::missing::relink_op(p.id, stored) {
-                // (and what it was developed from with it: a format given says what the new file is made of)
-                Op::Relink { id, file_name, source, .. } if p.stand_in_for.is_some() && !info.format.is_empty() => {
-                    let converted_from = info.converted_from.clone().map(Box::new);
-                    Op::Relink { id, file_name, source, format: Some(info.format.clone()), kind: None, converted_from }
-                }
-                op => op,
-            }));
+            let ids: Vec<PhotoId> = family.iter().map(|p| p.id).collect();
+            crate::cmd::stand_in::back_to_the_file(&s.catalog, photo, &ids, stored, info, ops);
         }
         if moved {
             self.moved.extend(family.iter().map(|p| p.id));

@@ -122,7 +122,14 @@ impl PhotoLibraryMap {
 
 /// The entry's photo, when it is still the one the asset was opened as.
 fn live<'a>(s: &'a Session, e: &Entry) -> Option<&'a Photo> {
-    s.catalog.photo(PhotoId(e.id)).map(|p| &**p).filter(|p| !p.deleted && p.content_hash == e.hash)
+    s.catalog.photo(PhotoId(e.id)).map(|p| &**p).filter(|p| !p.deleted && still_shows(p, e.hash.as_deref()))
+}
+
+/// Whether `p` is still the picture that had the content `hash` when it was opened: it has it now, or is shown from a DNG that the
+/// host's decoder made of it (card #1125), or it is a library photo the person converted. A photo only looked at that they
+/// converted is another file, theirs: forgetting it would remove that file.
+fn still_shows(p: &Photo, hash: Option<&str>) -> bool {
+    p.content_hash.as_deref() == hash || hash.is_some_and(|h| p.is_developed_from(h) || (!p.local && p.is_known_by(h)))
 }
 
 fn asset_param<'a>(p: &'a Value, c: &str) -> Result<&'a str> {
@@ -252,10 +259,13 @@ impl Session {
     /// (only inside the library's `Originals/`).
     fn forget_opened(&mut self, asset: &str, e: &Entry) {
         let id = PhotoId(e.id);
-        let path = match self.catalog.photo(id).map(|p| &p.source) {
-            Some(Source::File { path }) => Some(PathBuf::from(path)),
-            _ => None,
-        };
+        // the file the asset's original was filed as, and the DNG the host's decoder made of it, which is the engine's own
+        let photo = self.catalog.photo(id);
+        let kept = photo.and_then(|p| p.kept_path()).map(PathBuf::from);
+        let dng = photo.filter(|p| p.stand_in_for.is_some()).and_then(|p| match &p.source {
+            Source::File { path } => Some(PathBuf::from(path)),
+            Source::Demo { .. } => None,
+        });
         let op = Op::RemovePhoto { id };
         match self.catalog.apply(op.clone()) {
             Ok(_) => self.pending_log.push(op),
@@ -272,14 +282,35 @@ impl Session {
         self.photo_library.remove(asset);
         // (its Live Photo motion, if the app handed one over)
         self.detach_motion(id);
-        let roots = [self.library.as_ref().filter(|l| l.on_disk).map(|l| l.originals_dir()), self.photos_cache_dir()];
-        let Some(path) = path.filter(|_| e.placed) else { return };
-        let Some(originals) = roots.into_iter().flatten().find(|r| inside(&path, r)) else { return };
+        let library = self.library.as_ref().filter(|l| l.on_disk);
+        let (originals, derived) = (library.map(|l| l.originals_dir()), library.map(|l| l.dir.join(crate::cmd::stand_in::DERIVED)));
+        if let (Some(dng), Some(derived)) = (dng, derived) {
+            self.remove_own_file(&dng, &[derived]);
+        }
+        if let Some(kept) = kept.filter(|_| e.placed) {
+            let roots: Vec<PathBuf> = originals.into_iter().chain(self.photos_cache_dir()).collect();
+            self.remove_own_file(&kept, &roots);
+        }
+    }
+
+    /// Remove `path`, a file the engine made in one of the library's own folders `roots`, with its sidecars and the folders it
+    /// leaves empty. A file outside them, or one another photo is shown from or keeps, stays; so does a sidecar others share.
+    fn remove_own_file(&self, path: &Path, roots: &[PathBuf]) {
+        let Some(root) = roots.iter().find(|r| inside(path, r)) else { return };
+        let used = |by: &dyn Fn(&Path) -> bool| {
+            self.catalog.photos().any(|p| {
+                let source = matches!(&p.source, Source::File { path } if by(Path::new(path)));
+                source || p.stand_in_for.as_deref().is_some_and(|raw| by(Path::new(raw)))
+            })
+        };
+        if used(&|other| other == path) {
+            return;
+        }
         let shared = |sc: &Path| {
             let stem = sc.with_extension("");
-            self.catalog.photos().any(|p| matches!(&p.source, Source::File { path } if Path::new(path).with_extension("") == stem))
+            used(&|other| other.with_extension("") == stem)
         };
-        let mut gone = vec![path.clone()];
+        let mut gone = vec![path.to_path_buf()];
         for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
             let sc = sidecar_path(&path.to_string_lossy(), naming);
             if sc.exists() && (naming == SidecarNaming::Full || !shared(&sc)) {
@@ -295,7 +326,7 @@ impl Session {
         }
         // the day and year folders it leaves empty (remove_dir refuses a folder with anything in it)
         let mut dir = path.parent().map(Path::to_path_buf);
-        while let Some(d) = dir.filter(|d| d.starts_with(&originals) && *d != originals) {
+        while let Some(d) = dir.filter(|d| d.starts_with(root) && d != root) {
             if std::fs::remove_dir(&d).is_err() {
                 break;
             }
@@ -317,7 +348,8 @@ impl Session {
     }
 
     /// Keep the copies in [`CACHE_DIR`] under [`CACHE_BUDGET`]: those of library photos not shown whose smart preview
-    /// can stand in for them go, least recently fetched first. Opening one fetches it again ([`needs_copy`]).
+    /// can stand in for them go, least recently fetched first. Opening one fetches it again ([`needs_copy`]). A raw the host's
+    /// decoder developed needs no preview while its DNG is there.
     // ponytail: a stat per cached copy on every leave; a running total if big caches make leaving slow
     pub(crate) fn trim_photos_cache(&mut self) {
         let (Some(dir), Some(smart)) = (self.photos_cache_dir(), self.media.smart_dir.clone()) else { return };
@@ -325,8 +357,7 @@ impl Session {
         let mut total = 0u64;
         let mut copies = Vec::new();
         for p in self.catalog.photos().filter(|p| kept_in_photos(p)) {
-            let Source::File { path } = &p.source else { continue };
-            let path = Path::new(path);
+            let Some(path) = p.kept_path().map(Path::new) else { continue };
             if !path.starts_with(&dir) {
                 continue;
             }
@@ -334,7 +365,9 @@ impl Session {
             total = total.saturating_add(m.len());
             if !p.local && !p.deleted && Some(p.id) != shown {
                 let fetched = m.modified().unwrap_or(std::time::UNIX_EPOCH);
-                copies.push((fetched, m.len(), p.id, path.to_path_buf(), crate::smart::PreviewPath::new(&smart, p)));
+                let developed = p.stand_in_for.is_some() && matches!(&p.source, Source::File { path } if Path::new(path).is_file());
+                let stand_in = (!developed).then(|| crate::smart::PreviewPath::new(&smart, p));
+                copies.push((fetched, m.len(), p.id, path.to_path_buf(), stand_in));
             }
         }
         if total <= CACHE_BUDGET {
@@ -345,7 +378,7 @@ impl Session {
             if total <= CACHE_BUDGET {
                 break;
             }
-            if !stand_in.has_candidate() {
+            if stand_in.is_some_and(|preview| !preview.has_candidate()) {
                 continue;
             }
             match std::fs::remove_file(&file) {
@@ -498,29 +531,44 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The original of photo `id` kept in the photo library ([`needs_copy`]), fetched again by the app at `src`: checked to
-/// be the same picture, filed in [`CACHE_DIR`], and the photo pointed at it (on this device only; no undo step).
+/// be the same picture, filed in [`CACHE_DIR`], and the photo pointed at it (on this device only; no undo step). A photo whose
+/// DNG of that raw is gone is shown from the raw again, until the host develops it once more.
 fn copy_again(s: &mut Session, id: PhotoId, src: &Path) -> Result<()> {
     const C: &str = "photoLibrary.open";
     let p = s.catalog.photo(id).cloned().ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
     let probe = s.media.file_probe.clone().ok_or_else(|| bad(C, "this build can't read files"))?;
     let src_path = src.to_string_lossy();
     let read = probe(&src_path, &s.known_hashes_for(&src_path)).map_err(|e| bad(C, format!("{}: {e}", src.display())));
-    if read.as_ref().map_or(true, |info| info.content_hash.is_none() || info.content_hash != p.content_hash) {
-        drop_staged(s, src);
-        read?;
-        return Err(bad(C, "the photo library's original is no longer this photo's"));
-    }
+    let developed = |info: &crate::media::ProbeInfo| p.stand_in_for.is_some() && info.content_hash.as_deref().is_some_and(|h| p.is_developed_from(h));
+    let same = |info: &crate::media::ProbeInfo| (info.content_hash.is_some() && info.content_hash == p.content_hash) || developed(info);
+    let info = match read {
+        Ok(info) if same(&info) => info,
+        other => {
+            drop_staged(s, src);
+            other?;
+            return Err(bad(C, "the photo library's original is no longer this photo's"));
+        }
+    };
     let root = s.photos_cache_dir().ok_or_else(|| bad(C, "needs a library saved on disk"))?;
     let dir = Organize::ByDay.folders(&p).into_iter().fold(root, |d, f| d.join(f));
-    let placed = crate::import_move::place(src, &dir, &p.file_name, true).map_err(|e| bad(C, e))?;
+    let raw_name = developed(&info).then(|| p.kept_path().and_then(|k| Path::new(k).file_name())).flatten().map(|n| n.to_string_lossy().to_string());
+    let name = raw_name.unwrap_or_else(|| p.file_name.clone());
+    let placed = crate::import_move::place(src, &dir, &name, true).map_err(|e| bad(C, e))?;
     let path = placed.dst.to_string_lossy().to_string();
-    let op = Op::Relink { id, file_name: p.file_name.clone(), source: Source::File { path }, format: None, kind: None, converted_from: None };
-    if let Err(e) = s.catalog.apply(op.clone()) {
-        crate::import_move::rollback(&placed);
-        return Err(e.into());
+    let family = if developed(&info) { crate::cmd::convert::file_family(&s.catalog, id) } else { vec![id] };
+    let mut ops = Vec::new();
+    if developed(&info) {
+        crate::cmd::stand_in::back_to_the_file(&s.catalog, &p, &family, &path, &info, &mut ops);
+    } else {
+        ops.push(Op::Relink { id, file_name: name, source: Source::File { path }, format: None, kind: None, converted_from: None });
     }
-    s.pending_log.push(op);
-    s.media.forget(id);
+    if let Err(e) = s.apply_system(Op::Batch { ops }) {
+        crate::import_move::rollback(&placed);
+        return Err(e);
+    }
+    for id in family {
+        s.media.forget(id);
+    }
     if inside_staging(s, src) {
         for sc in &placed.sidecars {
             let _ = std::fs::remove_file(&sc.src);

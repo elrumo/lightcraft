@@ -181,6 +181,10 @@ are not a concern for it, so the file never has to be re-derived elsewhere. Sync
   digits of the raw's hash (`Photo::original_hash_start`), and an import and its review go by those (a file on a camera is only
   recognised once it is fetched). In Recently Deleted, a photo is known by its raw only while the raw it kept is there, and one without
   the note not at all, so the last copy of a raw is never passed over.
+- A picture of the Photos library is known the same way after its raw was developed (card #1125): `photoLibrary.open` finds the photo by
+  the raw's hash, closing a picture that was only looked at removes the raw it copied and the DNG it made (from the library's own
+  folders, and never a file another photo uses), and a raw fetched again is put back beside the DNG, or shown itself when that DNG
+  is gone.
 - That note stays on this device (`sync::portable`): the server and the other devices get the DNG and never had the raw, so there
   the raw still comes in as a photo of its own.
 - The host also sends its default rendering as `previewPath`. With it the engine's existing DNG tone fit

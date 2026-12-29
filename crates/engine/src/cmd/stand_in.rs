@@ -81,9 +81,57 @@ fn raw_note(master: &lightcraft_catalog::Photo, original: &str, bytes: &[u8], pr
     lightcraft_catalog::ConvertedFrom { hash, size, name, format: String::new() }
 }
 
-/// The folder of a library's stand-in DNGs.
+/// The folder of a library's stand-in DNGs, in the library's own.
+pub(crate) const DERIVED: &str = "Derived";
+
 fn derived_dir(library: &Path, id_part: &str) -> std::path::PathBuf {
-    library.join("Derived").join(id_part)
+    library.join(DERIVED).join(id_part)
+}
+
+/// The operations that show `family` (`photo` and its virtual copies) from the file at `path` itself, which holds what `info` says:
+/// what the photo was developed from before, if anything, goes with its stand-in.
+pub(crate) fn back_to_the_file(
+    cat: &lightcraft_catalog::Catalog,
+    photo: &lightcraft_catalog::Photo,
+    family: &[lightcraft_catalog::PhotoId],
+    path: &str,
+    info: &crate::media::ProbeInfo,
+    ops: &mut Vec<Op>,
+) {
+    if super::convert::file_changed(photo, info) {
+        super::convert::reload_ops(cat, photo.id, info, ops, &mut Vec::new(), family.iter().copied(), |target| target == photo.id);
+    }
+    for p in family.iter().filter_map(|id| cat.photo(*id)) {
+        let relink = super::missing::relink_op(p.id, path);
+        if p.stand_in_for.is_none() {
+            ops.push(relink);
+            continue;
+        }
+        ops.push(Op::SetStandIn { id: p.id, path: None });
+        ops.push(match relink {
+            // (a format given says what the new file is made of, and so replaces what is noted of the stand-in's raw)
+            Op::Relink { id, file_name, source, .. } if !info.format.is_empty() => Op::Relink {
+                id,
+                file_name,
+                source,
+                format: Some(info.format.clone()),
+                kind: None,
+                converted_from: info.converted_from.clone().map(Box::new),
+            },
+            op => op,
+        });
+    }
+}
+
+/// The operations that say where the raw of the stand-in `p` is now, `path`: the photo is shown from its DNG as before, under the
+/// raw's name when that is another one.
+pub(crate) fn raw_is_at(p: &lightcraft_catalog::Photo, path: &str) -> Vec<Op> {
+    let mut ops = vec![Op::SetStandIn { id: p.id, path: Some(path.to_string()) }];
+    let dng = Path::new(path).with_extension("dng").file_name().map(|n| n.to_string_lossy().to_string());
+    if let Some(file_name) = dng.filter(|n| *n != p.file_name) {
+        ops.push(Op::Relink { id: p.id, file_name, source: p.source.clone(), format: None, kind: None, converted_from: None });
+    }
+    ops
 }
 
 /// Whether the file `info` was read from holds the raw that the stand-in `photo` is shown from was developed from: its DNG is in
@@ -123,7 +171,7 @@ fn read_homes(s: &mut Session) -> Homes {
 /// undo step). A photo since linked elsewhere is not in the file's list (it has another DNG, or none), and so is left as it is.
 /// Once moved, nothing more is done: the file is read again at each opening, and finds nothing missing.
 pub(crate) fn note_stand_ins(s: &mut Session) {
-    let Some(derived) = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Derived")) else { return };
+    let Some(derived) = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(DERIVED)) else { return };
     let homes = read_homes(s).homes;
     if homes.is_empty() {
         return;
@@ -321,7 +369,7 @@ fn drop_second_lens_corrections_with(s: &mut Session, db: &lightcraft_lensdb::Le
 /// hold a lens database profile: id, camera make and model (the catalog keeps them joined, make first, as the file named
 /// them: the lens lookup takes them apart, and a model that starts with the maker's own word, "OM-5", reads wrong joined).
 fn stand_ins_with_a_profile(s: &Session) -> Vec<(lightcraft_catalog::PhotoId, String, String)> {
-    let Some(derived) = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Derived")) else { return Vec::new() };
+    let Some(derived) = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(DERIVED)) else { return Vec::new() };
     s.catalog
         .photos()
         .filter(|p| p.embedded_lens.as_ref().is_some_and(|l| matches!(l.origin, lightcraft_develop::LensOrigin::Database { .. })))
@@ -353,7 +401,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use lightcraft_catalog::{Op, PhotoId, Source};
     use lightcraft_codecs::{EncodeImage, EncodeMeta, Samples, TiffCompression, encode_tiff};
     use serde_json::{Value, json};
@@ -387,7 +435,7 @@ mod tests {
     }
 
     /// A raw this build shows from its JPEG, with content of its own for each `name` (names of one length: files of one size).
-    fn raw_bytes(name: &str) -> Vec<u8> {
+    pub(crate) fn raw_bytes(name: &str) -> Vec<u8> {
         let mut raw = cr3_with_preview(96, 64);
         raw.extend_from_slice(&(8 + name.len() as u32).to_be_bytes());
         raw.extend_from_slice(b"free");
@@ -413,14 +461,23 @@ mod tests {
     }
 
     /// What the host does for the photo: its own decoder's picture becomes its stand-in.
-    fn develop(s: &mut crate::Session, dir: &std::path::Path, id: PhotoId) {
+    pub(crate) fn develop(s: &mut crate::Session, dir: &std::path::Path, id: PhotoId) {
         let tiff = dir.join("host.tif");
         std::fs::write(&tiff, linear_tiff(64, 48, 1.0 + id.0 as f32 / 16.0)).unwrap();
-        s.execute("photo.attachDecoded", &json!({"id": id.0, "path": tiff.to_string_lossy()})).unwrap();
+        s.execute("photo.attachDecoded", &json!({"id": id.0, "path": tiff.to_string_lossy(), "force": true})).unwrap();
+    }
+
+    /// The files below `dir`.
+    pub(crate) fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if e.path().is_dir() { out.extend(walk(&e.path())) } else { out.push(e.path()) }
+        }
+        out
     }
 
     /// The photo as a build before the raw's note left it.
-    fn forget_note(s: &mut crate::Session, id: PhotoId) {
+    pub(crate) fn forget_note(s: &mut crate::Session, id: PhotoId) {
         let p = s.catalog.photo(id).unwrap().clone();
         let (file_name, source, format) = (p.file_name.clone(), p.source.clone(), Some(p.format.clone()));
         s.apply_quiet(Op::Relink { id, file_name, source, format, kind: None, converted_from: None }).unwrap();
