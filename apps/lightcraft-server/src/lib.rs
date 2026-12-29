@@ -48,6 +48,7 @@ pub mod colors;
 pub mod companions;
 pub mod cors;
 mod counts;
+pub mod data_dir;
 pub mod discovery;
 pub mod docs;
 pub mod folders;
@@ -170,6 +171,8 @@ impl Config {
 /// What every request thread shares.
 pub struct State {
     pub(crate) data: PathBuf,
+    /// Whether files can be written there ([`data_dir`]).
+    pub(crate) data_dir: data_dir::Watch,
     pub(crate) web: Option<PathBuf>,
     /// The address served (shown on the admin page).
     pub(crate) listen: String,
@@ -233,6 +236,9 @@ impl Server {
     /// Listen and serve on a background thread.
     pub fn start(cfg: Config) -> Result<Server, String> {
         std::fs::create_dir_all(&cfg.data).map_err(|e| format!("{}: {e}", cfg.data.display()))?;
+        // (said before anything else: whatever fails after this fails for this reason. It still serves what it has.)
+        let data_watch = data_dir::Watch::new(&cfg.data);
+        data_watch.writable();
         let fixed = limits::Values { threads: cfg.threads, previews: cfg.preview_threads, renders: cfg.render_threads, requests: cfg.max_requests };
         let lim = limits::Limits::new(Some(&cfg.data), limits::Machine::this(), fixed);
         let now = lim.effective();
@@ -267,6 +273,7 @@ impl Server {
             setup: Mutex::new(setup),
             setup_tries: AtomicU32::new(0),
             data: cfg.data,
+            data_dir: data_watch,
             web: cfg.web,
             libs: Mutex::new(HashMap::new()),
             held: AtomicUsize::new(0),

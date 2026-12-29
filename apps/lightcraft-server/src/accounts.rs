@@ -234,7 +234,8 @@ pub fn set_user(data: &Path, name: &str, password: &str, replace: bool) -> Resul
     };
     let prev = f.users.get(name).cloned().unwrap_or_default();
     f.users.insert(name.to_string(), User { password: hash_password(password)?, library, ..prev });
-    std::fs::create_dir_all(user_dir(data, name)).map_err(|e| e.to_string())?;
+    let dir = user_dir(data, name);
+    std::fs::create_dir_all(&dir).map_err(|e| crate::data_dir::problem(data).unwrap_or_else(|| format!("{}: {e}", dir.display())))?;
     write_json(&data.join(USERS), &f)
 }
 
@@ -301,11 +302,17 @@ pub fn add_folder(data: &Path, user: &str, path: &str, name: Option<&str>) -> Re
 
 /// Can the server create files in `dir`? (A file made and removed: `readonly` mounts and permissions say no.)
 pub fn check_writable(dir: &Path) -> Result<(), String> {
-    let probe = dir.join(format!(".lightcraft-write-test-{}", random_hex(4)?));
-    std::fs::write(&probe, b"x")
-        .map_err(|e| format!("the server can't write in {}: {e} (mount it read-write and let the server's user write there)", dir.display()))?;
+    probe_write(dir)
+        .map_err(|e| format!("the server can't write in {}: {e} (mount it read-write and let the server's user write there)", dir.display()))
+}
+
+/// Make a file in `dir` and remove it.
+pub(crate) fn probe_write(dir: &Path) -> std::io::Result<()> {
+    let probe = dir.join(format!(".lightcraft-write-test-{}", random_hex(4).map_err(std::io::Error::other)?));
+    let written = std::fs::write(&probe, b"x");
+    // (also after a failure: a full disk makes the file and then can't fill it)
     let _ = std::fs::remove_file(&probe);
-    Ok(())
+    written
 }
 
 /// Change what the server may do in `user`'s library folder `name`: `writable` (XMP sidecars), `imports` (where

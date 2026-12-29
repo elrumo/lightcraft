@@ -65,7 +65,7 @@ const USAGE: &str = "usage:
   {cmd} model enable|disable [--text|--sensitive]   (search by description, or with --text reading the text in photos, or with --sensitive checking photos for sensitive content, for every device that signs in; on once the models are installed, off keeps the files)
   {cmd} model status|download [--accept-licences] [--text] [--faces] [--sensitive] [--sensitive-large] [--vision-dir DIR]   (the search model: about 1.5 GB, Google's Apache License 2.0; --text adds the models that read the text in photos: about 31 MB, Baidu's Apache License 2.0; --faces adds the models that find and tell apart faces: about 39 MB, MIT and Apache 2.0; --sensitive adds the model that flags photos that might be sensitive: about 87 MB, Falcons.ai's Apache License 2.0; --sensitive-large adds a larger, more accurate one that replaces it once installed: about 89 MB, AdamCodd's Apache License 2.0, but several times slower)
   {cmd} gc [--dry-run]
-  {cmd} health                     (is the server answering? exit status)
+  {cmd} health                     (is the server answering, and can it save? exit status)
   {cmd} version
   {cmd} install [--data DIR] [--listen HOST:PORT] [--web DIR]   (macOS: run the server at every login, as a launchd agent)
   {cmd} uninstall                  (macOS, Linux: stop it and remove the agent; the data stays)
@@ -589,7 +589,7 @@ fn scan(data: &Path, user: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `health`: does the server at `listen` answer (the Docker health check)?
+/// `health`: does the server at `listen` answer, and can it write in its data folder (the Docker health check)?
 fn health(listen: &str) -> Result<(), String> {
     use std::net::ToSocketAddrs;
     let local = listen.replacen("0.0.0.0:", "127.0.0.1:", 1).replacen("[::]:", "[::1]:", 1);
@@ -600,7 +600,13 @@ fn health(listen: &str) -> Result<(), String> {
     let mut answer = String::new();
     c.take(4096).read_to_string(&mut answer).map_err(|e| e.to_string())?;
     let status = answer.split_whitespace().nth(1).unwrap_or("");
-    if status == "200" { Ok(()) } else { Err(format!("{addr}: unhealthy ({})", answer.lines().next().unwrap_or("no answer"))) }
+    if status == "200" {
+        return Ok(());
+    }
+    // what the server says is wrong, else its status line
+    let body = answer.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str::<serde_json::Value>(b.trim()).ok());
+    let why = body.as_ref().and_then(|b| b.get("error")?.as_str()).or_else(|| answer.lines().next()).unwrap_or("no answer");
+    Err(format!("{addr}: unhealthy ({why})"))
 }
 
 fn main() -> ExitCode {

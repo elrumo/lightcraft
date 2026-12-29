@@ -7034,6 +7034,7 @@ dependencies = [
  "lightcraft-preview",
  "lightcraft-raster",
  "lightcraft-sysmem",
+ "lightcraft-testkit",
  "lightcraft-video",
  "lightcraft-vision",
  "log",

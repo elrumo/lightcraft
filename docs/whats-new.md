@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### A sync server that can't save says so
+- A server that can't write in its data folder says so in its log when it starts, with whose folder it is, and its health check
+  fails until the folder is repaired (Docker shows the container as `unhealthy`). It used to look healthy while every new user, photo and edit was refused.
+- The Docker images 0.21.1 to 0.23.0 made new volumes the server couldn't write in. An image is now checked for that before it is
+  pushed. A volume made by one of them can be repaired: see [Self-hosting](self-hosting.md#the-server-cant-write-in-its-data-folder).
+
 ### Smart previews are built a few photos at a time
 - *Build Smart Previews*, and the rebuild that follows an update that changes how raws look, worked on one photo at a time. They now
   work on up to four at once on a computer (half its cores), as Rebuild Previews already did, and on two on an iPad with eight cores or more.

@@ -304,6 +304,12 @@ fn api(st: &State, req: &mut Request, method: &Method, path: &str, q: &str) -> R
         return login(st, req);
     }
     if path == "/api/health" {
+        if !st.data_dir.writable() {
+            // (anyone may ask: which folder, whose it is and what to do are in the log. Not through `error`, which
+            // reports each one to telemetry: Docker asks every half minute.)
+            let why = "the server can't write in its data folder (its log says why)";
+            return json(503, &json!({"ok": false, "version": env!("CARGO_PKG_VERSION"), "error": why}));
+        }
         return json(200, &json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}));
     }
     let token = header_value(req, "Authorization").and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("").trim().to_string();

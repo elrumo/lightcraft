@@ -43,6 +43,7 @@ mdns-sd = { workspace = true }
 lightcraft-video = { workspace = true }
 
 [dev-dependencies]
+lightcraft-testkit = { workspace = true }
 lightcraft-video = { workspace = true, features = ["testdata"] }
 lightcraft-codecs = { workspace = true }
 # synthetic Olympus files (tests/folders.rs, tests/shares.rs)
