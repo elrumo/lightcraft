@@ -957,6 +957,9 @@ pub struct Session {
     pub(crate) external_tasks: std::collections::BTreeMap<u64, activity::TaskGuard>,
     /// The device's own work the person paused or stopped (`activity.pause`, `activity.stop`; saved with the library).
     pub(crate) holds: work::Holds,
+    /// Ends the refresh of the smart previews started last ([`work::SMART_PREVIEWS`]), if it still goes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) smart_refresh: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The last (or running) slideshow export (`slideshow.export`).
     pub slideshow_export: Option<std::sync::Arc<slideshow_export::ExportRun>>,
     /// The video export running or last run (`video.export`).
@@ -1205,6 +1208,8 @@ impl Session {
             detector_region_edits: Default::default(),
             activity: Default::default(),
             holds: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            smart_refresh: None,
             external_tasks: Default::default(),
             preview_build: None,
             prep: Default::default(),

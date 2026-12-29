@@ -4884,7 +4884,7 @@ fn the_look_refresh_shows_a_row_and_can_be_stopped() {
     case.session.execute("library.smartPreviews", &json!({})).unwrap();
     edit_smart_header(&case.file, |h| h["look_version"] = json!(0));
     std::fs::write(case.dir.join("look-version"), b"0\n").unwrap();
-    let row = |s: &Session| s.activity.list().into_iter().find(|t| t.kind == "smartPreviews");
+    let row = |s: &Session| s.activity.list().into_iter().find(|t| t.kind == "smartPreviews" && t.total > 0);
     let hold = crate::prep::TestHold::new();
     let worker = crate::cmd::previews::refresh_stale_smart_previews(&mut case.session).unwrap();
     let start = std::time::Instant::now();
@@ -4905,6 +4905,73 @@ fn the_look_refresh_shows_a_row_and_can_be_stopped() {
     assert!(crate::smart::is_stale(&case.file) && !crate::smart::look_checked(&case.dir), "stopped: left for the next opening");
     crate::cmd::previews::refresh_stale_smart_previews(&mut case.session).unwrap().join().unwrap();
     assert!(!crate::smart::is_stale(&case.file) && crate::smart::look_checked(&case.dir));
+    let _ = std::fs::remove_dir_all(&case.src);
+    let _ = std::fs::remove_dir_all(&case.lib);
+}
+
+/// It is paused and resumed as the device's other work is: held it doesn't start at the next opening either, and resumed its
+/// bar goes on. Stopped, choosing Build Smart Previews lets the next opening do the rest; one photo's kept by itself doesn't.
+#[test]
+fn the_look_refresh_is_paused_kept_and_resumed() {
+    use crate::cmd::previews::refresh_stale_smart_previews;
+    use crate::work::{HeldState, SMART_PREVIEWS};
+    let mut case = SmartLookCase::new("ARW", "pause-");
+    case.session.media.file_loader = Some(case.plain_loader.clone());
+    case.session.execute("library.smartPreviews", &json!({})).unwrap();
+    edit_smart_header(&case.file, |h| h["look_version"] = json!(0));
+    std::fs::write(case.dir.join("look-version"), b"0\n").unwrap();
+    let row = |s: &Session| {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(t) = s.activity.list().into_iter().find(|t| t.kind == "smartPreviews" && !t.cancelling && t.total > 0) {
+                break t;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(30), "no row");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let state = |s: &Session| s.held_work().into_iter().find(|h| h.work == SMART_PREVIEWS).map(|h| (h.label, h.state, h.done, h.total));
+    let hold = crate::prep::TestHold::new();
+    let worker = refresh_stale_smart_previews(&mut case.session).unwrap();
+    let task = row(&case.session);
+    assert_eq!(task.work, Some(SMART_PREVIEWS));
+    case.session.execute("activity.pause", &json!({"id": task.id})).unwrap();
+    worker.join().unwrap();
+    assert!(crate::smart::is_stale(&case.file) && !crate::smart::look_checked(&case.dir), "nothing is built and the folder isn't done");
+    assert_eq!(state(&case.session), Some(("Building smart previews", HeldState::Paused, 0, 1)));
+    assert!(refresh_stale_smart_previews(&mut case.session).is_none(), "held");
+
+    // still paused after a restart (as if two of three were done: the refresh finds the one that is left)
+    case.session = Session::new();
+    let prefs = case.lib.join("prefs.json");
+    let mut kept: Value = serde_json::from_slice(&std::fs::read(&prefs).unwrap()).unwrap();
+    kept["workHeld"][SMART_PREVIEWS] = json!({"stopped": false, "done": 2, "total": 3});
+    std::fs::write(&prefs, kept.to_string()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&case.lib, false).unwrap();
+    s.media.file_loader = Some(case.plain_loader.clone());
+    assert!(refresh_stale_smart_previews(&mut s).is_none() && s.activity.list().is_empty());
+    assert_eq!(state(&s), Some(("Building smart previews", HeldState::Paused, 2, 3)));
+    s.execute("activity.resume", &json!({"work": SMART_PREVIEWS})).unwrap();
+    assert_eq!(state(&s), None);
+    let task = row(&s);
+    assert_eq!((task.done, task.total), (2, 3), "the bar goes on");
+
+    s.execute("activity.stop", &json!({"id": task.id})).unwrap();
+    assert_eq!(state(&s).map(|h| h.1), Some(HeldState::Stopped));
+    s.execute("library.smartPreviews", &json!({"ids": [case.id.0], "discard": true})).unwrap();
+    assert!(s.work_held(SMART_PREVIEWS));
+    s.execute("library.smartPreviews", &json!({"ids": []})).unwrap();
+    assert!(s.work_held(SMART_PREVIEWS), "not what the person chose from the menu");
+    drop(hold);
+    s.execute("library.smartPreviews", &json!({})).unwrap();
+    assert!(!s.work_held(SMART_PREVIEWS));
+
+    // with nothing left to build, a hold is dropped when the library opens
+    s.execute("activity.pause", &json!({"work": SMART_PREVIEWS})).unwrap();
+    crate::smart::mark_look_checked(&case.dir).unwrap();
+    crate::smart::mark_source_checked(&case.dir).unwrap();
+    assert!(refresh_stale_smart_previews(&mut s).is_none() && state(&s).is_none());
     let _ = std::fs::remove_dir_all(&case.src);
     let _ = std::fs::remove_dir_all(&case.lib);
 }

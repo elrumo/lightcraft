@@ -297,6 +297,8 @@ impl Session {
         if let Err(e) = self.persist() {
             log::error!("sync: {e}");
         }
+        // (a paused Rebuild Previews names the account's photos)
+        self.work_asked_for(crate::work::REBUILD_PREVIEWS);
         // last: only now is the library one that never synced
         let lib = self.library.as_mut().ok_or_else(|| other("sync needs a library that is saved (open or create one first)"))?;
         empty(lib.files_mut(), CONFIG, b"{}")

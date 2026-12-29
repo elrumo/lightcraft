@@ -15,6 +15,19 @@
 - On another device that synced such a photo the raw is still new, as that device and the server have only the DNG. Second copies
   already in a library are left as they are.
 
+### Smart previews are built a few photos at a time
+- *Build Smart Previews*, and the rebuild that follows an update that changes how raws look, worked on one photo at a time. They now
+  work on up to four at once on a computer (half its cores), as Rebuild Previews already did, and on two on an iPad with eight cores or more.
+  An iPhone keeps to one.
+- The rebuild after an update still runs at the lowest priority and still waits while a photo is being opened or edited.
+- A photo that crashes its decoder now fails alone. It used to end the build for the photos after it.
+
+### Pause a preview rebuild
+- *Rebuilding previews*, and *Building smart previews* after an update that changes how raws look, have a pause button in the activity
+  stack. They finish the photos in hand and wait until you resume, also after LightCraft is closed, and go on from where they were.
+- ✕ on *Building smart previews* now stops it for good. It used to start again the next time the library was opened. *Build Smart Previews*
+  lets it go on.
+
 ### Auto looks at each photo
 - *Auto* used to set the same Highlights, Shadows, Contrast and Vibrance on every photo. It now measures the photo and moves only
   the sliders it needs, as far as it needs them: a photo that is fine is left nearly as it is, an underexposed one gets brighter,

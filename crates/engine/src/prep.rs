@@ -550,6 +550,13 @@ pub fn background_lanes() -> usize {
     if cores >= 8 { 2 } else { 1 }
 }
 
+/// Photos whose smart previews this device builds from their originals at once (Rebuild Previews, Build Smart Previews): each
+/// takes a core and a few hundred megabytes for a moment, and may first wait on the network for its original.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn proxy_lanes() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 4)
+}
+
 /// One worker while the user is busy, half the machine at rest. The lanes and sessions share
 /// each pool. Only hold the lock while getting the pool, and retry a failed start on a later build.
 #[cfg(all(not(test), not(target_arch = "wasm32")))]
