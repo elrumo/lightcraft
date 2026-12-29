@@ -251,3 +251,25 @@ fn links_planted_in_a_library_folder_lead_nowhere() {
     drop(server);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A server that can't write in its data folder says so and doesn't start: it used to report itself healthy and fail
+/// at everything it was asked to keep (a new Docker volume that belongs to another user).
+#[cfg(unix)]
+#[test]
+fn a_data_folder_the_server_may_not_write_in_stops_it_from_starting() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp("unwritable");
+    let mut data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::write(data.join("x"), "x").is_ok() {
+        // (root may write anywhere, but not in here)
+        data = PathBuf::from("/sys");
+    }
+    let e = Server::start(config(&data)).err().expect("it must not start");
+    assert!(e.contains("can't write in its data folder") && e.contains(&*data.to_string_lossy()), "{e}");
+    let e = accounts::set_user(&data, "ann", "correct horse", false).unwrap_err();
+    assert!(e.contains(&*data.join("users").to_string_lossy()), "says which folder: {e}");
+    let _ = std::fs::set_permissions(root.join("data"), std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::remove_dir_all(&root);
+}

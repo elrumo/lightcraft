@@ -221,6 +221,45 @@ pub(crate) fn make_data_dir(data: &Path) -> Result<(), String> {
     }
 }
 
+/// Refuse a data folder the server's user may not write in: it would start and answer, and lose everything it is told
+/// (a Docker volume or a folder made by somebody else). Any other failure (a full disk) is only logged: the admin page
+/// is where room is made.
+pub(crate) fn check_data_dir(data: &Path) -> Result<(), String> {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    let probe = data.join(format!(".write-test-{}", random_hex(4)?));
+    let r = std::fs::write(&probe, b"x");
+    let _ = std::fs::remove_file(&probe);
+    match r {
+        Err(e) if matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => Err(format!(
+            "the server can't write in its data folder {}: {e}{}. See \"When something goes wrong\" in docs/self-hosting.md",
+            data.display(),
+            owners(data)
+        )),
+        Err(e) => {
+            log::warn!("writing in the data folder {}: {e}", data.display());
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
+/// Whose folder it is and who we are, for a message about permissions (empty where that isn't known).
+#[cfg(unix)]
+fn owners(dir: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let uid = |p: &Path| std::fs::metadata(p).map(|m| m.uid()).ok();
+    match (uid(dir), uid(Path::new("/proc/self"))) {
+        (Some(theirs), Some(ours)) => format!(" (it belongs to user {theirs}, the server runs as user {ours})"),
+        (Some(theirs), None) => format!(" (it belongs to user {theirs})"),
+        _ => String::new(),
+    }
+}
+
+#[cfg(not(unix))]
+fn owners(_: &Path) -> String {
+    String::new()
+}
+
 pub fn read_users(data: &Path) -> Result<UsersFile, String> {
     read_json(&data.join(USERS))
 }
@@ -315,7 +354,8 @@ pub fn set_user(data: &Path, name: &str, password: &str, replace: bool) -> Resul
     let prev = f.users.get(name).cloned().unwrap_or_default();
     f.users.insert(name.to_string(), User { password, library, ..prev });
     make_data_dir(data)?;
-    std::fs::create_dir_all(user_dir(data, name)).map_err(|e| e.to_string())?;
+    let dir = user_dir(data, name);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}{}", dir.display(), owners(data)))?;
     write_json(&data.join(USERS), &f)
 }
 

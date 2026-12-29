@@ -245,6 +245,7 @@ impl Server {
     /// Listen and serve on a background thread.
     pub fn start(cfg: Config) -> Result<Server, String> {
         accounts::make_data_dir(&cfg.data)?;
+        accounts::check_data_dir(&cfg.data)?;
         let fixed = limits::Values { threads: cfg.threads, previews: cfg.preview_threads, renders: cfg.render_threads, requests: cfg.max_requests };
         let lim = limits::Limits::new(Some(&cfg.data), limits::Machine::this(), fixed);
         let now = lim.effective();

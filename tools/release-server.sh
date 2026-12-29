@@ -212,13 +212,17 @@ if [ "$docker_push" = 1 ]; then
   echo "== Docker Hub: $image"
   guard_local_bases
   minor=${version%.*}
+  # BuildKit, not Forge: images Forge pushed (0.21.1 to 0.23.0) had every file it wrote owned by this Mac's user, /data
+  # too, so the server (uid 10001) couldn't write in a new volume
   common="--platform linux/amd64,linux/arm64 -f apps/lightcraft-server/Dockerfile --build-arg LIGHTCRAFT_VERSION=$version --build-arg LIGHTCRAFT_COMMIT=$commit --label org.opencontainers.image.version=$version --label org.opencontainers.image.source=https://github.com/elrumo/lightcraft"
-  case "$version" in
-    *-*) lite_tags="-t $image:$version" ;; # a prerelease: its own version only
-    *) lite_tags="-t $image:$version -t $image:$minor -t $image:latest" ;;
-  esac
   # shellcheck disable=SC2086
-  kfg build $common --build-arg SERVER_BRAND=packaging/lightbites-server/brand.env --target lite $lite_tags --push "$src"
+  docker buildx build $common --build-arg SERVER_BRAND=packaging/lightbites-server/brand.env --target lite -t "$image:$version" --push "$src"
+  # tried as a new install before anybody gets it by default (run this again to replace a version that fails)
+  "$root/tools/check-server-image.sh" "$image:$version"
+  case "$version" in
+    *-*) ;; # a prerelease: its own version only
+    *) docker buildx imagetools create -t "$image:$minor" -t "$image:latest" "$image:$version" ;;
+  esac
 fi
 
 if [ "$upload" = 1 ]; then

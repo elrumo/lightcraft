@@ -12,13 +12,15 @@
 # is never below the workspace version in Cargo.toml, so the image follows the app's releases, and an
 # existing version is never overwritten.
 #
-# Needs `docker login registry.eliasruiz.com` once. The build and push are Kiri Forge's (`kfg build --push`, which
-# reads docker's credentials; tested 2026-11-30); the version lookup still reads the registry with `docker buildx
-# imagetools`. Forge, like BuildKit, uses a base image that is in Kiri's local store for every platform, so the
-# target refuses to start while rust:1-bookworm or debian:bookworm-slim is there (`docker rmi` them).
+# Needs `docker login registry.eliasruiz.com` once. The build and push are BuildKit's (`docker buildx build`): images
+# pushed by Kiri Forge had the wrong file owners, so a new install couldn't write its data. `latest` moves to a version
+# only once tools/check-server-image.sh has tried it as a new install; one that fails stays under its version, and the
+# next push takes another (`VERSION=`). BuildKit on Kiri uses a base image that is in Kiri's local store for every
+# platform, so the target refuses to start while rust:1-bookworm or debian:bookworm-slim is there (`docker rmi` them).
 
 IMAGE     ?= registry.eliasruiz.com/library/lightcraft
 PLATFORMS ?= linux/amd64,linux/arm64
+comma     := ,
 REF       ?=
 BUMP      ?= patch
 VERSION   ?=
@@ -73,9 +75,11 @@ push-server push-server-lite:
 	for b in rust:1-bookworm debian:bookworm-slim; do \
 	  if docker image inspect $$b >/dev/null 2>&1; then echo "$$b is in Kiri's local store: a multi-platform build would use it for every platform. Run: docker rmi $$b" >&2; exit 1; fi; \
 	done; \
-	kfg build --platform $(PLATFORMS) -f apps/lightcraft-server/Dockerfile $(if $(STAGE),--target $(STAGE)) \
+	docker buildx build --platform $(PLATFORMS) -f apps/lightcraft-server/Dockerfile $(if $(STAGE),--target $(STAGE)) \
 	  --build-arg "LIGHTCRAFT_VERSION=$$v" --build-arg "LIGHTCRAFT_COMMIT=$$c" \
-	  --label "org.opencontainers.image.version=$$v" -t "$(IMAGE):$$v" -t "$(IMAGE):latest" --push "$$ctx"; \
+	  --label "org.opencontainers.image.version=$$v" -t "$(IMAGE):$$v" --push "$$ctx"; \
+	tools/check-server-image.sh "$(IMAGE):$$v" $(subst $(comma), ,$(PLATFORMS)); \
+	docker buildx imagetools create -t "$(IMAGE):latest" "$(IMAGE):$$v"; \
 	echo "pushed $(IMAGE):$$v (also :latest)"
 	@docker buildx imagetools inspect $(IMAGE):latest | grep -E 'Name:|Digest:|Platform:' | head -4
 

@@ -49,6 +49,11 @@ tools/release-server.sh --upload --publish   # also publishes it: the Mac instal
 tools/release-server.sh --docker             # also builds and pushes the Docker image (log in with `docker login` first)
 ```
 
+The Docker image is pushed under its version first and tried as a new install on both platforms
+([`tools/check-server-image.sh`](../tools/check-server-image.sh): an empty volume, the first user, the owners of its
+files); `:<major.minor>` and `:latest` move to it only if that works. If it doesn't, the script stops before the GitHub
+release: fix it and run it again.
+
 It builds macOS arm64 and x86_64 with cargo, and Linux x86_64 and aarch64 inside Docker (the image's own cross-build),
 checks that the Mac build starts and serves, and writes `SHA256SUMS-server.txt`. It has no Windows build: run the
 workflow by hand (Actions > Server > Run workflow, "publish") afterwards to add the Windows zips; the workflow

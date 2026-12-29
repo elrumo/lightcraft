@@ -303,10 +303,12 @@ of it.
   linux/arm64, one-file edit: Forge 43-47 s vs BuildKit 60-76 s; unchanged rebuild ~0.1 s vs 2-6 s; a cold build is
   a tie, since cargo dominates). `make build-server` (or `make build-server-lite`; or `kiri build` / `kfg build`)
   builds the server image natively and loads it into Kiri. `docker build` and `docker buildx build` still run
-  BuildKit here (Kiri's `kiri-build` builder), so don't use them for a build. Pushes and multi-platform release
-  builds (`make push-server`, `tools/release-server.sh`) use `kfg build --platform linux/amd64,linux/arm64 --push` /
-  `-o type=local` (`kiri build` itself hands those outputs to BuildKit; tested 2026-11-30 against a local registry and
-  a throwaway tag: correct manifest list, per-platform base layers, same `linux_<arch>/` output layout). Forge has the
+  BuildKit here (Kiri's `kiri-build` builder), so don't use them for a local build. **Images that are pushed are built
+  by BuildKit** (`docker buildx build --push` in `make push-server` and `tools/release-server.sh`): the ones Forge
+  pushed (0.21.1 to 0.23.0) had every file it wrote owned by the Mac's own user (501), `/data` too, so a new install
+  couldn't save anything. Both run `tools/check-server-image.sh`, which tries the pushed image as a new install, before
+  `latest` moves to it; never move `latest` past a failed check. Forge still exports the release's Linux programs
+  (`kfg build -o type=local`), where owners don't matter. Expect the same wrong owners in a local Forge image. Forge has the
   same multi-platform base-image bug as BuildKit (`docker-on-kiri` memory note): a base tag in Kiri's local store is
   used for every platform, and Forge's single-platform builds leave `rust:1-bookworm` / `debian:bookworm-slim` there.
   The Makefile and `tools/release-server.sh` refuse to build while they are there: `docker rmi` them first.
