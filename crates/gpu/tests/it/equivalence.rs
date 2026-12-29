@@ -2237,6 +2237,36 @@ fn check_hdr(name: &str, src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettin
     assert!(mean < MEAN_LSB && max <= MAX_LSB, "{name}: 8-bit image mean {mean:.4}, max {max}");
 }
 
+/// HB-1113: a crop past the photo with nothing generated there, and one past a lens-corrected photo, with a Glow: the same
+/// picture, the same transparent canvas and the same histogram on both renderers, and the canvas in the HDR picture.
+#[test]
+fn an_expanded_crop_without_a_fill_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    for (name, warped) in [("expanded, no fill", false), ("expanded past a warp, no fill", true)] {
+        let mut s = DevelopSettings::default();
+        typical(&mut s);
+        s.crop.expand = true;
+        s.crop.geometry.rect = Rect::new(-0.2, -0.1, 1.0, 1.0);
+        s.optics.distortion = if warped { -40.0 } else { 0.0 };
+        (s.glow.amount, s.glow.style, s.glow.range) = (100.0, lightcraft_develop::GlowStyle::Streak, 60.0);
+        let req = RenderRequest::fit(720, 720);
+        check(name, &src, &info, &s, &req);
+        let cpu = render(&src, &info, &s, &req);
+        let gpu = lightcraft_gpu::render(&src, &info, &s, &req, None).expect("gpu render");
+        assert!(cpu.image.data.iter().any(|p| p[3] == 0), "{name}: the canvas shows");
+        assert!(cpu.image.data.iter().zip(&gpu.image.data).all(|(a, b)| a[3] == b[3]), "{name}: the same pixels are transparent");
+        assert_eq!(cpu.histogram.total, gpu.histogram.total, "{name}: histogram");
+        s.hdr.enabled = true;
+        s.hdr.max_ev = 3.0;
+        s.light.exposure += 1.0;
+        check_hdr(name, &src, &info, &s, &req, true);
+    }
+}
+
 /// Uneven band heights must leave photo-wide statistics, detail planes,
 /// vignette, grain and dither registered, including the final partial band.
 #[test]

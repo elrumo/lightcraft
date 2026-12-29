@@ -207,8 +207,12 @@ The web and desktop apps do not have this painter.
   HB-904). A fill made before is drawn as it is.
 - **Where it goes back.** At the resample (`lightcraft_pipeline::expand`): output pixels whose
   source is past the photo take the stored fill, fading in over one fill pixel at the edge. The
-  GPU renderer resamples such frames on the CPU. Area past the photo with no fill renders as an
-  empty canvas's light neutral and is transparent in the preview (the checkerboard).
+  GPU renderer resamples such frames on the CPU. Area past the photo with no fill (nothing painted
+  yet, a crop moved past what was, the slivers a lens correction leaves) is developed as the photo's
+  nearest edge and cleared when the picture is finished (`expand::mark_missing`): transparent in the
+  preview (the checkerboard) and in a file with 8 bits and an alpha channel, else an empty canvas's light neutral.
+  Before HB-1113 the neutral was put in at the resample, and every stage that spreads or measures
+  light took it for a bright part of the photo: a Streak glow drew hard-edged bright bands.
 - **What reads where a pixel sits in the photo** takes the photo's nearest edge in the new area, in a
   frame with a lens or perspective warp as in one without (`Warp::source_pos`): the camera's local
   tone map (an Apple ProRAW's gain table; the new area gets the gain of the photo beside it, so it is
