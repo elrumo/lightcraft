@@ -418,7 +418,7 @@ impl Frame {
             (SampleMode::Affine(xf), _) => corners(xf),
             (SampleMode::Warp(o2t), None) => corners(&(Affine::scale(plan.sx, plan.sy) * *o2t)),
             (SampleMode::Warp(o2t), Some(wp)) => {
-                wp.source_bounds(o2t, w, h).map(|[x0, y0, x1, y1]| [x0 * plan.sx, y0 * plan.sy, x1 * plan.sx, y1 * plan.sy])
+                wp.source_bounds(o2t, w, h, self.expands()).map(|[x0, y0, x1, y1]| [x0 * plan.sx, y0 * plan.sy, x1 * plan.sx, y1 * plan.sy])
             }
         }?;
         if !b.iter().all(|v| v.is_finite()) || w == 0 || h == 0 {
@@ -537,7 +537,7 @@ impl Frame {
         let mut out = match (plan.mode, self.warp.as_ref()) {
             // (a copy is the whole photo: nothing past it)
             (SampleMode::Copy, _) => return base.into_owned(),
-            (SampleMode::Warp(o2t), Some(warp)) => sample_warped(&base, off, plan.sx, plan.sy, warp, o2t, w, h),
+            (SampleMode::Warp(o2t), Some(warp)) => sample_warped(&base, off, plan.sx, plan.sy, warp, o2t, w, h, self.expands()),
             // `sample_plan` plans a warp only when there is one; without it the same mapping is affine
             (SampleMode::Warp(o2t), None) => affine(Affine::scale(plan.sx, plan.sy) * o2t),
             (SampleMode::Affine(xf), _) => affine(xf),
@@ -765,20 +765,27 @@ pub fn perspective(s: &DevelopSettings, ow: f64, oh: f64) -> Homography {
 }
 
 /// One resample through the warp: `o2t` maps output px → transformed px, the warp maps those to source px
-/// (scaled by `sx, sy` into the base, of which `base` holds the part from `off` on).
+/// (scaled by `sx, sy` into the base, of which `base` holds the part from `off` on). Past the image is the blank canvas,
+/// or with `held` (Generative Expand on) the image's nearest edge: every stage after this reads the pixels round a
+/// pixel, and a glow or a local tone took the canvas for light of the photo's (HB-1113). What shows nothing is cleared
+/// at the end ([`crate::expand::mark_missing`]).
 #[allow(clippy::too_many_arguments)]
-fn sample_warped(base: &Rgb32f, off: [f32; 2], sx: f64, sy: f64, wp: &Warp, o2t: Affine, w: usize, h: usize) -> Rgb32f {
+fn sample_warped(base: &Rgb32f, off: [f32; 2], sx: f64, sy: f64, wp: &Warp, o2t: Affine, w: usize, h: usize, held: bool) -> Rgb32f {
     let per_channel = wp.per_channel();
     let gain = wp.has_gain();
     let mut out = Rgb32f::new(w, h);
     par_rows(&mut out.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
-            let Some((c, g)) = wp.frame(&o2t, x, y) else {
-                *px = BLANK;
-                continue;
+            let (c, g) = match wp.frame(&o2t, x, y) {
+                Some((c, g)) => (Some(c), g),
+                None if held => (None, wp.edge_pos(&o2t, x, y)),
+                None => {
+                    *px = BLANK;
+                    continue;
+                }
             };
             let mut v = base.sample_bilinear((g.x * sx) as f32 - off[0], (g.y * sy) as f32 - off[1]);
-            if per_channel {
+            if let Some(c) = c.filter(|_| per_channel) {
                 for ch in [0usize, 2] {
                     let q = wp.corrected_to_source(c, ch);
                     v[ch] = base.sample_bilinear((q.x * sx) as f32 - off[0], (q.y * sy) as f32 - off[1])[ch];
@@ -940,7 +947,7 @@ mod tests {
             })
         };
         match (plan.mode, f.warp.as_ref()) {
-            (SampleMode::Warp(o2t), Some(wp)) => sample_warped(&base, [0.0; 2], plan.sx, plan.sy, wp, o2t, w, h),
+            (SampleMode::Warp(o2t), Some(wp)) => sample_warped(&base, [0.0; 2], plan.sx, plan.sy, wp, o2t, w, h, false),
             (SampleMode::Warp(o2t), None) => affine(Affine::scale(plan.sx, plan.sy) * o2t),
             (SampleMode::Affine(xf), _) => affine(xf),
             (SampleMode::Copy, _) => base,
