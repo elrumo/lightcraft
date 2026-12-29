@@ -21,6 +21,10 @@
   been removed to save space.
 - Records and files an older version left behind are not cleaned up.
 
+### Exporting next to the original works for raws the system developed
+- *Same folder as original photo* put the export of such a raw in a folder inside the library, next to the DNG made for it. It now goes
+  next to the raw itself.
+
 ### Smart previews are built a few photos at a time
 - *Build Smart Previews*, and the rebuild that follows an update that changes how raws look, worked on one photo at a time. They now
   work on up to four at once on a computer (half its cores), as Rebuild Previews already did, and on two on an iPad with eight cores or more.

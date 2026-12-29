@@ -538,6 +538,32 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Export to the original's folder (card #1089): that of the raw the person keeps, not the library's own Derived folder its DNG
+    /// is in, with and without a subfolder. A raw whose folder is gone is an error, never a file written somewhere else.
+    #[test]
+    fn a_stand_in_is_exported_beside_its_raw() {
+        use crate::export::{Destination, DestinationMode, Disk, ExportOptions, export_batch, write_file};
+        let (mut s, dir, files) = library("stand-in-export");
+        let raw = import_preview_only(&mut s, &files, "DSC_0008.cr3");
+        develop(&mut s, &dir, raw);
+        let to = Destination { dir: String::new(), exact: None };
+        for (subfolder, at) in [("", files.clone()), ("Exports", files.join("Exports"))] {
+            let o = ExportOptions { destination_mode: DestinationMode::SameAsOriginal, subfolder: subfolder.into(), ..Default::default() };
+            export_batch(&mut s, &[raw], &o, &to, &mut write_file, Disk::native()).unwrap();
+            assert!(at.join("DSC_0008.jpg").is_file(), "{subfolder:?}: beside the raw");
+        }
+        let derived = dir.join("lib/Derived");
+        let exported = |d: &std::path::Path| walk(d).into_iter().filter(|p| p.extension().is_some_and(|e| e == "jpg")).count();
+        assert_eq!(exported(&derived), 0, "nothing in the library's own folder");
+        std::fs::rename(&files, dir.join("elsewhere")).unwrap();
+        let o = ExportOptions { destination_mode: DestinationMode::SameAsOriginal, ..Default::default() };
+        let e = export_batch(&mut s, &[raw], &o, &to, &mut write_file, Disk::native()).unwrap_err();
+        assert!(e.contains("the original's folder is missing"), "{e}");
+        assert_eq!(exported(&derived), 0);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A host whose decoder corrected the lens says so (`lensCorrected`): the DNG carries it (`lc:LensCorrected`), which keeps a lens
     /// profile from correcting that lens again (card #538). A host that doesn't say: no mark.
     #[test]
