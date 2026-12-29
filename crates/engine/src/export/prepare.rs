@@ -172,10 +172,12 @@ impl HostPixels {
         if quads.len().saturating_mul(4) != len {
             return Ok(None);
         }
-        // a photo has no transparency: whatever alpha the host wrote, the file is opaque
+        // a photo has no transparency: whatever alpha the host wrote, the file is opaque, but for what an expanded crop
+        // shows nothing of, which the host leaves empty (all zeros) and this device's own render makes the empty canvas
         let (data, deep) = if self.depth == 8 {
             let mut data = quads;
-            data.iter_mut().for_each(|p| p[3] = 255);
+            let canvas = lightcraft_pipeline::expand::canvas(self.space);
+            data.iter_mut().for_each(|p| if *p == [0; 4] { *p = canvas } else { p[3] = 255 });
             (data, None)
         } else {
             let words: Vec<[u16; 4]> = quads

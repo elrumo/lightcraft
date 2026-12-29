@@ -1048,10 +1048,21 @@ pub fn render(
     if let Some((cache, entry)) = entry {
         cache.put(entry);
     }
-    let mut image = image;
-    // Generative Expand: area past the photo with nothing generated yet is transparent (after the
+    let (mut image, mut halves, mut histogram) = (image, halves, histogram);
+    // Generative Expand: area past the photo with nothing generated yet is the empty canvas, transparent (after the
     // check above, which reads alpha)
-    lightcraft_pipeline::expand::mark_missing(&mut image, &plan.frame);
+    if let Some(gone) = lightcraft_pipeline::expand::mark_missing(&mut image, &plan.frame, req.space) {
+        match &mut halves {
+            // (the HDR picture's alpha is left: it shows the canvas's neutral, as the CPU's float render does. Its
+            // histogram counted the photo's edge there.)
+            Some(v) => {
+                for (p, _) in v.as_chunks_mut::<4>().0.iter_mut().zip(&gone).filter(|(_, gone)| **gone) {
+                    (p[0], p[1], p[2]) = (CANVAS_HALF, CANVAS_HALF, CANVAS_HALF);
+                }
+            }
+            None => histogram = Histogram::of_srgb8(&image.crop(kx, ky, kw, kh)),
+        }
+    }
     // film effects, drawn on the CPU over the read-back picture (ponytail: a kernel of their own if profiles ask for it)
     if let Some(f) = plan.film.as_ref().filter(|_| !hdr_out) {
         f.apply_rgba8(&mut image, plan.origin, plan.full, req.space.trc());
@@ -1073,7 +1084,6 @@ pub fn render(
     });
     lightcraft_pipeline::visualize::apply(&mut image, req.overlay, &plan, overlay_mask.as_ref(), all_overlay_alphas.as_deref());
     // spots grew the window the render worked on: cut it back to the request
-    let mut halves = halves;
     if let Some(k) = plan.keep {
         image = image.crop(k.x, k.y, k.w, k.h);
         // (four halves a pixel; a short result fails the caller's size check)
@@ -1375,7 +1385,7 @@ fn banded(
     let mut image = Rgba8 { width: w, height: h, data: pixels };
     nonblank(&Histogram::of_srgb8(&image), w * h)?;
     // what follows the per-pixel stage on the CPU, as in `render`
-    lightcraft_pipeline::expand::mark_missing(&mut image, &plan.frame);
+    lightcraft_pipeline::expand::mark_missing(&mut image, &plan.frame, req.space);
     if let Some(f) = &plan.film {
         f.apply_rgba8(&mut image, plan.origin, plan.full, req.space.trc());
     }
@@ -1385,6 +1395,10 @@ fn banded(
     let histogram = Histogram::of_srgb8(&image);
     Some(Rendered { image, histogram, deep: None })
 }
+
+/// The empty canvas's neutral ([`BLANK`](lightcraft_pipeline::geometry::BLANK), 0.55 of linear light) as the HDR
+/// picture holds it: 0.7674 on the sRGB curve, as a half float.
+const CANVAS_HALF: u16 = 0x3a24;
 
 /// The counts of the histogram kernels: the four histograms, then `hist8`'s unwritten pixels, or `hdr_hist`'s pixels
 /// above SDR white in any channel.

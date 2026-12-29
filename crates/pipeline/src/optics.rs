@@ -293,11 +293,16 @@ impl Warp {
 
     /// The vignetting gain ([`gain`](Self::gain)) at the source position of output pixel `(x, y)` held on the image: a
     /// pixel on the photo gets its own, one past it the photo's nearest edge's (Generative Expand's new area, whose
-    /// fill is stored without it). The image's centre for a position that isn't finite.
+    /// fill is stored without it).
     pub fn edge_gain(&self, o2t: &Affine, x: usize, y: usize) -> f32 {
+        self.gain(self.edge_pos(o2t, x, y))
+    }
+
+    /// [`source_pos`](Self::source_pos) held on the image: the photo's nearest edge for a pixel past it. The image's
+    /// centre for a position that isn't finite.
+    pub fn edge_pos(&self, o2t: &Affine, x: usize, y: usize) -> Point {
         let s = self.source_pos(o2t, x, y);
-        let s = if s.x.is_finite() && s.y.is_finite() { Point::new(s.x.clamp(0.0, self.w), s.y.clamp(0.0, self.h)) } else { self.centre() };
-        self.gain(s)
+        if s.x.is_finite() && s.y.is_finite() { Point::new(s.x.clamp(0.0, self.w), s.y.clamp(0.0, self.h)) } else { self.centre() }
     }
 
     /// [`covers`](Self::covers) for every pixel of the output block `x0..x1 × y0..y1` at once, when that is
@@ -332,8 +337,9 @@ impl Warp {
     /// Bounds `[x0, y0, x1, y1]` (source px) on the source positions every colour plane reads for the output
     /// pixels of `w × h` (`o2t`: output px → transformed px) that show the image: the `f64` positions
     /// [`frame`](Self::frame) and [`corrected_to_source`](Self::corrected_to_source) give, bounded with
-    /// [`Interval`]s over blocks of pixels. `None` when a block can't be bounded.
-    pub fn source_bounds(&self, o2t: &Affine, w: usize, h: usize) -> Option<[f64; 4]> {
+    /// [`Interval`]s over blocks of pixels. `None` when a block can't be bounded. `held`: the pixels past the image
+    /// read it too, at its nearest edge ([`edge_pos`](Self::edge_pos)).
+    pub fn source_bounds(&self, o2t: &Affine, w: usize, h: usize, held: bool) -> Option<[f64; 4]> {
         const BLOCK: usize = 32;
         let planes: &[usize] = if self.per_channel() { &[0, 1, 2] } else { &[1] };
         let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
@@ -341,7 +347,7 @@ impl Warp {
             for x0 in (0..w).step_by(BLOCK) {
                 let (x1, y1) = ((x0 + BLOCK).min(w), (y0 + BLOCK).min(h));
                 // (blank canvas reads nothing)
-                if self.block_coverage(o2t, x0, x1, y0, y1) == Some(false) {
+                if !held && self.block_coverage(o2t, x0, x1, y0, y1) == Some(false) {
                     continue;
                 }
                 let px = Interval::new(x0 as f64 + 0.5, (x1 - 1) as f64 + 0.5);
@@ -352,7 +358,9 @@ impl Warp {
                     if !(sx.is_decided() && sy.is_decided()) {
                         return None;
                     }
-                    b = [b[0].min(sx.lo()), b[1].min(sy.lo()), b[2].max(sx.hi()), b[3].max(sy.hi())];
+                    // (what lies past the image reads its edge: the samples are clamped to the picture anyway)
+                    let on = |v: f64, n: f64| if held { v.clamp(0.0, n) } else { v };
+                    b = [b[0].min(on(sx.lo(), self.w)), b[1].min(on(sy.lo(), self.h)), b[2].max(on(sx.hi(), self.w)), b[3].max(on(sy.hi(), self.h))];
                 }
             }
         }

@@ -19,9 +19,11 @@
 //!   bilinear lookup at the edge reads the photo; without a lens or perspective warp, the last
 //!   fill pixel outside the edge fades from the photo's edge pixels into the fill.
 //! - **Nothing there yet.** Area past the photo with no fill (Expand on, Generate not run, or the
-//!   crop moved past the fill) renders as the light neutral of an empty canvas ([`BLANK`]) and
-//!   is transparent in the 8-bit result ([`mark_missing`]), which the crop tool shows as a
-//!   checkerboard.
+//!   crop moved past the fill) is developed as the photo's nearest edge, and is made the light
+//!   neutral of an empty canvas ([`BLANK`]) when the development is done, transparent in the 8-bit
+//!   result ([`mark_missing`]), which the crop tool shows as a checkerboard. Until HB-1113 the
+//!   neutral was put in at the resample: every stage that reads a pixel's surroundings (Glow, local
+//!   tone, Dehaze) took it for a bright part of the photo.
 //! - **What the model sees** ([`expand_input`]): the crop's bounding box (and a little more) at up
 //!   to 1024 pixels a side, resampled like any render and display-encoded as AI Remove does; its
 //!   answer is kept over the new area and a thin ring of the photo ([`ExpandInput::finish`]).
@@ -36,6 +38,7 @@ use lightcraft_geom::{Affine, CropGeometry, EXPAND_MAX, Point, Rect};
 use lightcraft_raster::{PixelView, Plane, Rgb32f, Rgba8, par_rows};
 
 use crate::geometry::{BLANK, Frame};
+use crate::{DeepImage, DeepSamples, OutputSpace};
 
 /// Longest side of the canvas the models are given, and of the stored fill
 /// ([`lightcraft_develop::segmask::MAX_FILL_SIDE`]).
@@ -210,8 +213,8 @@ fn classify(frame: &Frame, o2t: &Affine, x: usize, y: usize) -> Px {
     }
 }
 
-/// Put the stored fill into `out` (a `Frame::sample` result of `frame`) wherever it shows no photo;
-/// [`BLANK`] where there is no fill.
+/// Put the stored fill into `out` (a `Frame::sample` result of `frame`) wherever it shows no photo. Where there is no
+/// fill the photo's nearest edge stays, as the resample carried it there ([`mark_missing`] clears it at the end).
 pub(crate) fn composite(frame: &Frame, ex: &Expansion, out: &mut Rgb32f) {
     let (w, h) = (out.width, out.height);
     let o2t = frame.out_to_oriented(w, h);
@@ -222,17 +225,13 @@ pub(crate) fn composite(frame: &Frame, ex: &Expansion, out: &mut Rgb32f) {
     par_rows(&mut out.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
             let Px::Past { n, d } = classify(frame, &o2t, x, y) else { continue };
-            *px = match fill.and_then(|f| f.at(n)) {
-                Some(f) => {
-                    let k = gained.map_or(1.0, |wp| wp.edge_gain(&o2t, x, y));
-                    let f = f.map(|c| c * k);
-                    // the photo's edge pixels (edge-clamped by the resample) fade into the fill
-                    let t = d.map_or(1.0, |d| (d / band).clamp(0.0, 1.0)) as f32;
-                    let t = t * t * (3.0 - 2.0 * t);
-                    std::array::from_fn(|c| px[c] + (f[c].max(0.0) - px[c]) * t)
-                }
-                None => BLANK,
-            };
+            let Some(f) = fill.and_then(|f| f.at(n)) else { continue };
+            let k = gained.map_or(1.0, |wp| wp.edge_gain(&o2t, x, y));
+            let f = f.map(|c| c * k);
+            // the photo's edge pixels (edge-clamped by the resample) fade into the fill
+            let t = d.map_or(1.0, |d| (d / band).clamp(0.0, 1.0)) as f32;
+            let t = t * t * (3.0 - 2.0 * t);
+            *px = std::array::from_fn(|c| px[c] + (f[c].max(0.0) - px[c]) * t);
         }
     });
 }
@@ -254,14 +253,38 @@ pub fn missing(frame: &Frame, w: usize, h: usize) -> Option<Vec<bool>> {
     m.contains(&true).then_some(m)
 }
 
-/// Make the pixels of `img` (a render of `frame`) that show nothing transparent.
-pub fn mark_missing(img: &mut Rgba8, frame: &Frame) {
-    if let Some(m) = missing(frame, img.width, img.height) {
-        for (p, &gone) in img.data.iter_mut().zip(&m) {
-            if gone {
-                p[3] = 0;
-            }
-        }
+/// The empty canvas in an 8-bit picture in `space`: its neutral, transparent.
+pub fn canvas(space: OutputSpace) -> [u8; 4] {
+    let trc = space.trc();
+    let [r, g, b] = BLANK.map(|v| (trc.encode(v) * 255.0).round() as u8);
+    [r, g, b, 0]
+}
+
+/// Make the pixels of `img` (a render of `frame` in `space`) that show nothing the empty canvas: its neutral
+/// ([`BLANK`], which a file with no transparency keeps), transparent. Returns which they are, if any.
+pub fn mark_missing(img: &mut Rgba8, frame: &Frame, space: OutputSpace) -> Option<Vec<bool>> {
+    let m = missing(frame, img.width, img.height)?;
+    let canvas = canvas(space);
+    for (p, _) in img.data.iter_mut().zip(&m).filter(|(_, gone)| **gone) {
+        *p = canvas;
+    }
+    Some(m)
+}
+
+/// [`mark_missing`] for a 16-bit or float render, which has no transparency: the empty canvas's neutral.
+pub fn mark_missing_deep(img: &mut DeepImage, frame: &Frame) {
+    let Some(m) = missing(frame, img.width, img.height) else { return };
+    let trc = img.space.trc();
+    match &mut img.samples {
+        DeepSamples::U16(v) => clear(v, &m, BLANK.map(|c| (trc.encode(c) * 65535.0).round() as u16)),
+        DeepSamples::F32(v) => clear(v, &m, BLANK),
+    }
+}
+
+/// Set the RGB samples of the pixels `gone` to `canvas`.
+fn clear<T: Copy>(samples: &mut [T], gone: &[bool], canvas: [T; 3]) {
+    for (p, _) in samples.as_chunks_mut::<3>().0.iter_mut().zip(gone).filter(|(_, gone)| **gone) {
+        *p = canvas;
     }
 }
 
@@ -777,7 +800,8 @@ mod tests {
         let frame = Frame::new(120, 80, &s, true);
         assert!(frame.expand.is_some());
         let out = frame.sample(&src, 150, 80);
-        assert_eq!(out.get(5, 40), BLANK);
+        // (developed as the photo's edge: the empty canvas is put in at the end)
+        assert_eq!(out.get(5, 40), src.get(0, 40));
         assert!((out.get(100, 40)[0] - src.get(70, 40)[0]).abs() < 0.02);
         let gone = missing(&frame, 150, 80).unwrap();
         assert!(gone[40 * 150 + 5] && !gone[40 * 150 + 100]);
@@ -785,12 +809,100 @@ mod tests {
         assert_eq!((img.width, img.height), (150, 80));
         assert_eq!(img.get(5, 40)[3], 0);
         assert_eq!(img.get(100, 40)[3], 255);
-        mark_missing(&mut img, &frame);
+        let before = img.data.clone();
+        assert_eq!(mark_missing(&mut img, &frame, OutputSpace::Srgb), Some(gone));
+        assert_eq!(img.data, before, "marked once");
         // Expand off: the same crop smears the photo's edge as before, and nothing is transparent
         let mut off = s.clone();
         off.crop.expand = false;
         let f = Frame::new(120, 80, &off, true);
         assert!(f.expand.is_none() && missing(&f, 150, 80).is_none());
+    }
+
+    /// HB-1113: the empty canvas never enters the development. A photo of one flat dark colour stays that colour up to its
+    /// edge under every stage that reads a pixel's surroundings, next to a new area with no fill, with and without a warp.
+    /// The canvas's bright neutral was developed with the photo and only made transparent at the end: Streak spread each
+    /// row's light along the row, so the rows of a lens-corrected photo that had a sliver of canvas at the side came out as
+    /// bright bands with hard edges beside rows that had none.
+    #[test]
+    fn an_empty_new_area_puts_no_light_on_the_photo() {
+        use lightcraft_develop::GlowStyle;
+        let src = Rgb32f::filled(120, 80, [0.02, 0.02, 0.02]);
+        let mut cases: Vec<(String, DevelopSettings)> = Vec::new();
+        for warped in [false, true] {
+            let mut base = expanded(if warped { Rect::new(0.0, 0.0, 1.0, 1.0) } else { Rect::new(-0.25, -0.1, 1.0, 1.0) });
+            base.geometry.vertical = if warped { 30.0 } else { 0.0 };
+            for style in GlowStyle::ALL {
+                let mut s = base.clone();
+                (s.glow.amount, s.glow.style, s.glow.range, s.glow.spread) = (100.0, style, 80.0, 60.0);
+                cases.push((format!("{style:?}, warped: {warped}"), s));
+            }
+            let mut s = base.clone();
+            (s.effects.clarity, s.effects.texture, s.light.shadows, s.light.highlights) = (80.0, 60.0, 60.0, -60.0);
+            cases.push((format!("local tone, warped: {warped}"), s));
+            let mut s = base.clone();
+            s.effects.dehaze = 60.0;
+            cases.push((format!("dehaze, warped: {warped}"), s));
+        }
+        for (what, s) in cases {
+            let img = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(300, 300)).image;
+            let photo: Vec<[u8; 4]> = img.data.iter().copied().filter(|p| p[3] == 255).collect();
+            assert!(photo.len() > 1000 && photo.len() < img.data.len(), "{what}: photo and empty canvas in the frame");
+            for c in 0..3 {
+                let (lo, hi) = photo.iter().fold((255, 0), |(lo, hi), p| (p[c].min(lo), p[c].max(hi)));
+                assert!(hi - lo <= 2, "{what}: a flat photo runs from {lo} to {hi} (channel {c})");
+            }
+        }
+    }
+
+    /// The empty canvas is the same neutral in a picture of any depth, whatever the settings, and not the photo's edge
+    /// carried outward (which the development sees there).
+    #[test]
+    fn an_empty_new_area_is_the_same_canvas_at_every_depth() {
+        use crate::{DeepSamples, OutputDepth};
+        let src = photo(120, 80);
+        for warped in [false, true] {
+            let mut s = expanded(Rect::new(-0.25, 0.0, 1.0, 1.0));
+            s.geometry.vertical = if warped { 20.0 } else { 0.0 };
+            s.light.exposure = 1.0;
+            let at = |depth| render(&src, &SourceInfo::default(), &s, &RenderRequest { depth, ..RenderRequest::fit(150, 150) });
+            let img = at(OutputDepth::U8).image;
+            let i = (img.height / 2) * img.width + 3;
+            assert_eq!(img.data[i], [196, 196, 196, 0], "warped: {warped}");
+            match at(OutputDepth::U16).deep.unwrap().samples {
+                DeepSamples::U16(v) => assert!(v[i * 3].abs_diff((196.0 / 255.0 * 65535.0) as u16) < 200, "{}", v[i * 3]),
+                DeepSamples::F32(_) => panic!("16-bit asked for"),
+            }
+            for depth in [OutputDepth::F32Linear, OutputDepth::F32Hdr] {
+                match at(depth).deep.unwrap().samples {
+                    DeepSamples::F32(v) => assert_eq!(v[i * 3..i * 3 + 3], BLANK),
+                    DeepSamples::U16(_) => panic!("floats asked for"),
+                }
+            }
+        }
+    }
+
+    /// A window of a warped frame with an empty new area reads only its part of the source, and shows there what the whole
+    /// frame shows, the photo's edge carried into the new area included.
+    #[test]
+    fn a_window_past_the_edge_reads_what_the_whole_frame_does() {
+        let src = Rgb32f::from_fn(600, 400, |x, y| [0.1 + 0.6 * x as f32 / 600.0, 0.3, 0.2 + 0.5 * y as f32 / 400.0]);
+        let mut s = expanded(Rect::new(-0.5, -0.4, 1.2, 1.3));
+        s.geometry.vertical = 35.0;
+        let frame = Frame::new(600, 400, &s, true);
+        let (w, h) = frame.fit(300, 300);
+        let whole = frame.sample(&src, w, h);
+        let mut cuts = 0;
+        for [x, y, ww, wh] in [[0, 0, 40, 40], [0, h / 2, 60, 30], [w - 50, h - 40, 50, 40], [w / 2, h / 2, 48, 48], [w / 4, 0, 64, h / 3]] {
+            let win = frame.window(w, h, crate::PixelWindow { x, y, w: ww, h: wh });
+            cuts += usize::from(win.source_cut(&win.sample_plan(600, 400, ww, wh), ww, wh).is_some());
+            let part = win.sample(&src, ww, wh);
+            for (i, p) in part.data.iter().enumerate() {
+                let q = whole.get(x + i % ww, y + i / ww);
+                assert!((0..3).all(|c| (p[c] - q[c]).abs() < 2e-3), "window at {x}, {y}, pixel {i}: {p:?}, whole {q:?}");
+            }
+        }
+        assert!(cuts >= 4, "{cuts} of the windows read a part of the source");
     }
 
     #[test]
@@ -1244,7 +1356,8 @@ mod tests {
         f.fill.data = "!!".into();
         s.expand_fill = Some(f.clone());
         let out = Frame::new(60, 40, &s, true).sample(&src, 90, 40);
-        assert_eq!(out.get(2, 20), BLANK);
+        assert_eq!(out.get(2, 20), src.get(0, 20), "no fill: the photo's edge, which the render then clears");
+        assert_eq!(render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(90, 40)).image.get(2, 20)[3], 0);
         f.fill.w = 100_000;
         f.fill.rect = [f64::NAN, 0.0, 1.0, 1.0];
         s.expand_fill = Some(f);

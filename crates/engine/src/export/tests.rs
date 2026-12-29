@@ -2058,6 +2058,34 @@ fn promised(
     (items, keys, sizes)
 }
 
+// HB-1113: what an expanded crop shows nothing of comes empty in a frontend's picture (every byte 0), and is the empty canvas
+// this device's own render writes; a pixel of the photo is opaque, whatever alpha came with it
+#[test]
+fn an_empty_canvas_in_a_frontends_picture_stays_transparent() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(1).collect();
+    for (format, alpha) in [("png", 0), ("jpeg", 255)] {
+        let o = ExportOptions::from_json(&json!({"format": format, "width": 40, "quality": 100}));
+        let key = format!("empty-canvas-test-{}-{format}/", std::process::id());
+        let (items, keys, sizes) = promised(&mut s, &ids, &o, &key);
+        let (w, h) = sizes[0];
+        let picture = (0..w * h).map(|i| if i % w < w / 2 { [0; 4] } else { [9, 60, 90, 254] }).collect();
+        host_pictures::put(&keys[0], host_pictures::HostPicture::Pixels(picture));
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut write = |_: &str, b: &[u8]| {
+            written.push(b.to_vec());
+            Ok(())
+        };
+        run_batch_with(items, &mut Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), true), &mut |_, _, _| true, 1).unwrap();
+        let picture = lightcraft_codecs::decode(&written[0], Default::default()).unwrap().to_srgb8();
+        let (empty, photo) = (picture.get(0, 0), picture.get(w - 1, 0));
+        assert!(empty[..3].iter().all(|v| v.abs_diff(196) <= 2) && empty[3] == alpha, "{format}: {empty:?}");
+        assert!([9, 60, 90].iter().zip(photo).all(|(want, got)| got.abs_diff(*want) <= 3) && photo[3] == 255, "{format}: {photo:?}");
+        host_pictures::forget(&key);
+    }
+}
+
 // HB-1083: a frontend with little memory draws one picture at a time, in any order, and the next only once the last was taken. One
 // lane that waited for the first photo's picture while the second's lay there kept both waiting for each other ("Exporting 1 of 31")
 #[test]

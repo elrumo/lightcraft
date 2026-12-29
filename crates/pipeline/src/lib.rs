@@ -1385,6 +1385,7 @@ fn render_impl(
     }
     if req.depth != OutputDepth::U8 {
         let mut deep = finish::finish_deep(&prep, &plan, info, req);
+        expand::mark_missing_deep(&mut deep, &plan.frame);
         if let Some(f) = &plan.film {
             f.apply_deep(&mut deep, plan.origin, plan.full);
         }
@@ -1399,7 +1400,7 @@ fn render_impl(
     }
     let mut image = finish::finish(&prep, &plan, info, req);
     // Generative Expand: area past the photo with nothing generated yet is transparent
-    expand::mark_missing(&mut image, &plan.frame);
+    expand::mark_missing(&mut image, &plan.frame, req.space);
     lap("finish", &mut t);
     if let Some(f) = &plan.film {
         f.apply_rgba8(&mut image, plan.origin, plan.full, req.space.trc());
