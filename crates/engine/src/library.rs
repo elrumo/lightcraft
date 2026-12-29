@@ -1623,6 +1623,10 @@ impl Session {
         }
         // the photos developed by the host's decoder stay in the folders of their originals (their files are in Derived)
         crate::cmd::stand_in::note_stand_ins(self);
+        // (and the other devices know which raws those are: a library of a build before card #1126)
+        if on_disk {
+            crate::cmd::stand_in::tell_raws(self, None);
+        }
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);

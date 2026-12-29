@@ -185,8 +185,16 @@ are not a concern for it, so the file never has to be re-derived elsewhere. Sync
   the raw's hash, closing a picture that was only looked at removes the raw it copied and the DNG it made (from the library's own
   folders, and never a file another photo uses), and a raw fetched again is put back beside the DNG, or shown itself when that DNG
   is gone.
-- That note stays on this device (`sync::portable`): the server and the other devices get the DNG and never had the raw, so there
-  the raw still comes in as a photo of its own.
+- That note stays on this device (`sync::portable`): the server and the other devices get the DNG and never had the raw. What they are
+  told is whose DNG it is (card #1126), in a field that syncs already: `Photo::dng_origin` is (the raw's hash, `stand-in:` + the DNG's
+  hash), set by `photo.attachDecoded` and, for the photos developed before, once when the library opens (`stand_in::tell_raws`: from the
+  catalog alone, so with the 16 digits when it has no more). A build from before that doesn't read this form and imports the raw as a
+  new photo, as it always did; it never passes one over.
+- There, `Photo::raw_elsewhere` is the raw the photo is waiting for. An import of that raw (copied, moved or added, `import/commit.rs`)
+  makes it the photo's original on that device, as if it had been developed there: `stand_in_for` and the note, nothing else. The report
+  counts it under `imported` and names it in `joined`; undo takes the raw off the photo again. The import review shows the raw as new, as
+  it isn't on that device. Not joined: a photo in Recently Deleted (the raw is a new photo), and a raw that was browsed and edited or
+  given virtual copies before (it stays a photo of its own). A browsed one's rating, flag and label go to the photo where it has none.
 - The host also sends its default rendering as `previewPath`. With it the engine's existing DNG tone fit
   (`fit_dng_tone`, "DNGTONE accepted") gives the raw Apple's starting look; without it the raw renders flat and dark
   (mean luma 108 against 135 on an OM-1 file).

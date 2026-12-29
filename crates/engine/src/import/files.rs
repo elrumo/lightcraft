@@ -428,7 +428,7 @@ pub fn launch_path_until(
 /// deleted photo can't be restored for it, and the original imported again is a new photo. (Convert to DNG keeps its originals,
 /// and restores its DNG for them.) Asks the disk, for such a photo alone.
 pub(super) fn lost_original(p: &lightcraft_catalog::Photo) -> bool {
-    p.deleted && p.dng_origin.is_none() && p.converted_from.is_some() && p.kept_path().is_some_and(|f| !Path::new(f).exists())
+    p.deleted && !p.is_dng_of_a_raw() && p.converted_from.is_some() && p.kept_path().is_some_and(|f| !Path::new(f).exists())
 }
 
 /// The content hashes of `c`'s photos whose file size `keep` takes ([`lightcraft_preview::KnownHashes`]): what a file
@@ -436,10 +436,11 @@ pub(super) fn lost_original(p: &lightcraft_catalog::Photo) -> bool {
 /// get the old hash too ([`Session::new_files_get_old_hash`]).
 pub fn known_hashes(c: &lightcraft_catalog::Catalog, prefer_old: bool, keep: impl Fn(u64) -> bool) -> lightcraft_preview::KnownHashes {
     let photos = c.photos().flat_map(|p| p.content_hashes()).filter(|(size, _)| keep(*size));
-    // (a stand-in of a build that didn't note its raw, or whose raw was away when it was noted: the size of that one isn't known)
+    // (a stand-in of a build that didn't note its raw, or whose raw was away when it was noted, or one of another device: the size of
+    // that raw isn't known)
     let unsized_raw = |p: &'_ std::sync::Arc<lightcraft_catalog::Photo>| -> Option<String> {
         let noted = p.converted_from.as_deref().filter(|c| c.size == 0 && p.stand_in_for.is_some()).and_then(|c| c.hash.get(..16));
-        noted.or_else(|| p.original_hash_start()).map(str::to_string)
+        noted.or_else(|| p.original_hash_start()).or_else(|| p.raw_elsewhere()?.get(..16)).map(str::to_string)
     };
     let starts: Vec<String> = c.photos().filter_map(unsized_raw).collect();
     lightcraft_preview::KnownHashes::new(photos, prefer_old).with_starts(starts.iter().map(String::as_str))

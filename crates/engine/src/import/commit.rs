@@ -923,6 +923,61 @@ impl BrowsedIn {
     }
 }
 
+/// The library's photos that other devices developed from raws this one doesn't have
+/// ([`lightcraft_catalog::Photo::raw_elsewhere`]), by how the raw's hash begins: such a raw imported here is no new photo, but
+/// that one's original (card #1126).
+struct Awaited(HashMap<String, Vec<PhotoId>>);
+
+impl Awaited {
+    fn of(s: &Session, opts: &ImportOptions) -> Self {
+        let mut raws: HashMap<String, Vec<PhotoId>> = HashMap::new();
+        // (browsing only looks, and a photo in Recently Deleted is left there: the raw is a new one)
+        for p in s.catalog.photos().filter(|p| !opts.local && !p.local && !p.deleted) {
+            if let Some(start) = p.raw_elsewhere().and_then(|raw| raw.get(..16)) {
+                raws.entry(start.to_string()).or_default().push(p.id);
+            }
+        }
+        Self(raws)
+    }
+
+    /// The photo that the raw with the content `hash` joins, once; `browsed`: the photo that raw was here until now.
+    fn take(&mut self, s: &Session, hash: &str, browsed: Option<&Photo>) -> Option<PhotoId> {
+        let ids = self.0.get_mut(hash.get(..16)?)?;
+        let is_its_raw = |id: &PhotoId| s.catalog.photo(*id).and_then(|p| p.raw_elsewhere()).is_some_and(|raw| hash.starts_with(raw));
+        let at = ids.iter().position(is_its_raw).filter(|_| browsed.is_none_or(|p| can_join(s, p)))?;
+        Some(ids.remove(at))
+    }
+}
+
+/// Whether a raw that was only browsed here (`p`) can join the photo another device made of it: with edits or virtual copies of
+/// its own it stays a photo of its own, as they would be lost; so does one opened from the photo library, whose file that manages.
+fn can_join(s: &Session, p: &Photo) -> bool {
+    !p.is_edited() && p.versions.is_empty() && !s.opened_from_photo_library(p.id) && !s.catalog.photos().any(|c| c.copy_of == Some(p.id))
+}
+
+/// What was decided about `browsed` while it was only that, for the photo `id` it is from now on: kept where that one says nothing.
+fn keep_marks(s: &Session, browsed: &Photo, id: PhotoId, ops: &mut Vec<Op>) {
+    let Some(photo) = s.catalog.photo(id) else { return };
+    if photo.rating == 0 && browsed.rating > 0 {
+        ops.push(Op::SetRating { id, rating: browsed.rating });
+    }
+    if photo.flag == lightcraft_catalog::Flag::None && browsed.flag != photo.flag {
+        ops.push(Op::SetFlag { id, flag: browsed.flag });
+    }
+    if photo.label.is_none() && browsed.label.is_some() {
+        ops.push(Op::SetLabel { id, label: browsed.label });
+    }
+}
+
+/// What the raw of the browsed photo `p` is, whose file `fresh` says when it changed since: `None` when it isn't known.
+fn browsed_raw(p: &Photo, fresh: Option<&ProbeInfo>) -> Option<ConvertedFrom> {
+    if p.stand_in_for.is_some() {
+        return p.converted_from.as_deref().filter(|c| !c.hash.is_empty()).cloned();
+    }
+    let (hash, size) = fresh.map_or((&p.content_hash, p.file_size), |info| (&info.content_hash, info.file_size));
+    Some(ConvertedFrom { hash: hash.clone()?, size, name: p.file_name.clone(), format: String::new() })
+}
+
 /// Record hashes a transfer can match, using the new content for browsed files that will be promoted.
 fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) -> HashMap<String, PhotoId> {
     let converted = items.iter().filter_map(|it| match it {
@@ -1193,10 +1248,29 @@ pub fn commit_batch(
         paths.include_changes(s);
     }
     let mut browsed_in = BrowsedIn::default();
+    let mut awaited = Awaited::of(s, opts);
+    // the browsed records that went, and the photos they are now
+    let mut joined_as: HashMap<u64, u64> = HashMap::new();
     for item in prepared.items {
         let Some(it) = batch.reconcile(s, opts, item, &mut ops, &mut report) else { continue };
         match it {
             PreparedItem::Promote(id, fresh) => {
+                // the raw of a photo another device developed: that photo's original, where it is
+                let browsed = s.catalog.photo(id).filter(|p| p.local && !p.deleted);
+                if let Some((p, path)) = browsed.and_then(|p| Some((p, p.kept_path()?)))
+                    && let Some(from) = browsed_raw(p, fresh.as_deref())
+                    && let Some(of) = awaited.take(s, &from.hash, Some(p))
+                {
+                    ops.extend(crate::cmd::stand_in::raw_joins(&s.catalog, of, path, &from));
+                    keep_marks(s, p, of, &mut ops);
+                    purge.push(id);
+                    note_no_backup_in_place(s, opts, id, &mut report);
+                    batch.owners.insert(from.hash, of);
+                    joined_as.insert(id.0, of.0);
+                    report.joined.push(of.0);
+                    report.imported.push(of.0);
+                    continue;
+                }
                 promote_photo(s, id, fresh.as_deref(), &mut ops);
                 note_no_backup_in_place(s, opts, id, &mut report);
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file
@@ -1270,6 +1344,12 @@ pub fn commit_batch(
                     report.duplicates.push(Duplicate { path: r.path, existing, reason: "path", existing_deleted, file: None });
                     continue;
                 }
+                // the raw of a photo another device developed: that photo's original from now on
+                let as_it_was = !r.generated_dng && !matches!(r.made, Made::From(..));
+                let joins = match &r.info.content_hash {
+                    Some(hash) if as_it_was => awaited.take(s, hash, browsed.as_deref()),
+                    _ => None,
+                };
                 let hashes: Vec<String> = r.hashes().cloned().collect();
                 let ReadyFile { path, stored, info, input_hash, sidecar, sidecar_file, placed: pl, backup, auto_read, scan, made, .. } = *r;
                 let motion = opts.motions.get(&path).cloned();
@@ -1283,12 +1363,29 @@ pub fn commit_batch(
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
                 let moved = pl.is_some();
                 placed.extend(pl.map(|p| (p, backed_up)));
-                let id = browsed.as_ref().map(|p| p.id).unwrap_or_else(|| s.catalog.alloc_photo_id());
+                let id = joins.or(browsed.as_ref().map(|p| p.id)).unwrap_or_else(|| s.catalog.alloc_photo_id());
                 batch.owners.extend(hashes.iter().map(|h| (h.clone(), id)));
                 for old in hashes.iter().filter_map(|h| trash_hash.get(h)).chain(trash_path.get(&stored)) {
                     if purged.insert(*old) {
                         purge.push(*old);
                     }
+                }
+                if joins.is_some() {
+                    let name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    let from = ConvertedFrom { hash: info.content_hash.unwrap_or_default(), size: info.file_size, name, format: String::new() };
+                    ops.extend(crate::cmd::stand_in::raw_joins(&s.catalog, id, &stored, &from));
+                    // (the record it was browsed with goes, its file being this photo's now)
+                    if let Some(p) = &browsed {
+                        keep_marks(s, p, id, &mut ops);
+                        purge.push(p.id);
+                        joined_as.insert(p.id.0, id.0);
+                        browsed_in.moved.extend(moved.then_some(p.id));
+                    }
+                    let live = s.catalog.photo(id).is_some_and(|p| s.live_photos.is_live(p));
+                    motions.extend(motion.filter(|_| !live).map(|clip| (id, clip)));
+                    report.joined.push(id.0);
+                    report.imported.push(id.0);
+                    continue;
                 }
                 if let Some(photo) = browsed {
                     browsed_in.join(s, &photo, &stored, &info, moved, &mut ops);
@@ -1411,6 +1508,9 @@ pub fn commit_batch(
                 ops.push(Op::AddPhoto { photo: Box::new(p) });
             }
         }
+    }
+    for d in &mut report.duplicates {
+        d.existing = d.existing.map(|id| joined_as.get(&id).copied().unwrap_or(id));
     }
     // (built against the catalog as it is: one op list for all of them, ahead of the additions)
     if !purge.is_empty() {

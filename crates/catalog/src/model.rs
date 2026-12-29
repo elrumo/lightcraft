@@ -779,6 +779,9 @@ pub fn preview_stamp_for(format: &str, preview_only: &Option<String>) -> String 
     if format.eq_ignore_ascii_case("orf") { preview_check_version(format).to_string() } else { preview_stamp(preview_only) }
 }
 
+/// How the second half of [`Photo::dng_origin`] begins for a stand-in ([`Photo::developed_mark`]): its DNG's hash follows.
+const DEVELOPED: &str = "stand-in:";
+
 impl Photo {
     /// An alias for finding the converted photo: the hash of the raw its DNG was made of ([`Photo::dng_origin`]), or of the original an
     /// import converted ([`Photo::converted_from`]). Restore must still verify the photo's own file itself.
@@ -883,6 +886,25 @@ impl Photo {
     pub fn raw_hash(&self) -> Option<&str> {
         self.stand_in_for.as_ref()?;
         self.converted_from.as_deref().map(|c| c.hash.as_str()).filter(|h| !h.is_empty()).or_else(|| self.original_hash_start())
+    }
+    /// The raw that this photo's DNG was developed from by a decoder of another device (its content hash, or how it begins): the
+    /// photo is here without that raw, which joins it when it is imported (card #1126). `None` for one that has it
+    /// ([`Photo::raw_hash`]), for a virtual copy, and once the photo has another file than that DNG.
+    pub fn raw_elsewhere(&self) -> Option<&str> {
+        let (raw, made) = self.dng_origin.as_deref().filter(|_| self.stand_in_for.is_none() && self.copy_of.is_none())?;
+        (made.strip_prefix(DEVELOPED) == self.content_hash.as_deref() && self.content_hash.is_some() && !raw.is_empty()).then_some(raw)
+    }
+    /// What [`Photo::dng_origin`] says of a stand-in, for the library's other devices: the raw, and the DNG developed from it in a
+    /// form that a build without [`Photo::raw_elsewhere`] doesn't take for the photo's own raw ([`Photo::imported_raw_hash`]): it would
+    /// pass over a raw this library doesn't have. `None` when it says so already, and for every other photo.
+    pub fn developed_mark(&self) -> Option<Box<(String, String)>> {
+        let made = format!("{DEVELOPED}{}", self.content_hash.as_deref()?);
+        let told = self.dng_origin.as_deref().is_some_and(|(_, m)| *m == made);
+        self.raw_hash().filter(|_| !told && self.copy_of.is_none()).map(|raw| Box::new((raw.to_string(), made)))
+    }
+    /// Whether this photo's DNG was made of a raw by an import or by Convert to DNG, which keep that raw's hash ([`Photo::dng_origin`]).
+    pub fn is_dng_of_a_raw(&self) -> bool {
+        self.dng_origin.as_deref().is_some_and(|(_, made)| !made.starts_with(DEVELOPED))
     }
     /// Whether a file with the content `hash` is the raw this photo's DNG was developed from ([`Photo::raw_hash`]).
     pub fn is_developed_from(&self, hash: &str) -> bool {

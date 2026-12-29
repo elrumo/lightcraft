@@ -593,6 +593,10 @@ control channel) and part of `sync.status`; `ui.inspect` and `ui.widgets` list t
 
 Each device keeps the **whole catalog** (it's small) and **downloads pixels as needed**, by content hash:
 
+**A raw one device shows from a DNG its own decoder developed** (`photo.attachDecoded`): the server and the other devices get the DNG;
+the raw stays on the device that has it. The photo's `dng_origin` says which raw it was, so the same raw imported on another device
+joins that photo instead of being a second one ([apple-raw9.md](apple-raw9.md), card #1126).
+
 **Two content hashes (HB-532).** A file hashed from HB-532 on gets XXH3-128 (`lightcraft_preview::content_hash`, the
 reference function: `xxh128sum` prints the same 32 hex digits); every photo hashed before keeps its SipHash-1-3 hash
 forever, so nothing is hashed again, renamed or rebuilt. Both are 32 hex digits, and every check of a file against a

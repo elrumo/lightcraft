@@ -1649,7 +1649,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     // distinct originals with identical bytes, and virtual copies.
     let mut imported = files.imported.len();
     // The originals this run just added, with their file's settings and XMP sidecar: `updateExisting` doesn't reset them.
-    let just_imported: HashSet<PhotoId> = files.imported.iter().copied().map(PhotoId).collect();
+    // (not a photo of the library that a file joined as its original: that one has settings already)
+    let just_imported: HashSet<PhotoId> = files.imported.iter().filter(|id| !files.joined.contains(id)).copied().map(PhotoId).collect();
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
     let mut preserved = 0;

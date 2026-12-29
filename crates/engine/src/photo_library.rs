@@ -129,7 +129,12 @@ fn live<'a>(s: &'a Session, e: &Entry) -> Option<&'a Photo> {
 /// host's decoder made of it (card #1125), or it is a library photo the person converted. A photo only looked at that they
 /// converted is another file, theirs: forgetting it would remove that file.
 fn still_shows(p: &Photo, hash: Option<&str>) -> bool {
-    p.content_hash.as_deref() == hash || hash.is_some_and(|h| p.is_developed_from(h) || (!p.local && p.is_known_by(h)))
+    p.content_hash.as_deref() == hash || hash.is_some_and(|h| p.is_developed_from(h) || (!p.local && is_the_photo_of(p, h)))
+}
+
+/// Whether the library photo `p` is the one of a picture with the content `hash`: another device may have developed it.
+fn is_the_photo_of(p: &Photo, hash: &str) -> bool {
+    p.is_known_by(hash) || p.raw_elsewhere().is_some_and(|raw| hash.starts_with(raw))
 }
 
 fn asset_param<'a>(p: &'a Value, c: &str) -> Result<&'a str> {
@@ -460,7 +465,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let info = probe(path, &s.known_hashes_for(path)).map_err(|e| bad(C, format!("{path}: {e}")))?;
     // a photo the library already has (imported before through the picker, or on another device)
     let hash = info.content_hash.clone();
-    let existing = hash.as_deref().and_then(|h| s.catalog.photos().find(|p| !p.local && !p.deleted && p.is_known_by(h)).map(|p| p.id));
+    let existing = hash.as_deref().and_then(|h| s.catalog.photos().find(|p| !p.local && !p.deleted && is_the_photo_of(p, h)).map(|p| p.id));
     if let Some(id) = existing {
         s.photo_library.insert(asset, Entry { id: id.0, hash, placed: false, cloud });
         s.save_photo_library();

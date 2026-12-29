@@ -12,8 +12,8 @@
 - Raws only the system can decode (Nikon's high-efficiency ones on a Mac, for example) are shown from a DNG made for them. After that,
   putting the same card in again added those photos a second time. They are now reported as already in the library, and marked in the
   import review. This includes photos developed before this version.
-- On another device that synced such a photo the raw is still new, as that device and the server have only the DNG. Second copies
-  already in a library are left as they are.
+- On another device that synced such a photo, which has only the DNG, the raw is copied in and becomes that photo's original there. It
+  used to be a second photo. The photo's edits, rating and albums stay as they are, and undoing the import takes the raw off it again.
 
 ### A raw opened from the Photos library stays the same photo once the system has developed it
 - Such a raw was no longer taken for the picture it was opened from: opening it again fetched it again and could add it twice, and
