@@ -677,7 +677,9 @@ web app keeps giving new files the old hash (its browser storage is keyed by it)
   there are places only it may take, and with those taken a running download of another photo is stopped for it (an original goes on
   later from where it stopped). The photos beside it come next, then the rest. A frontend says what is on screen with
   `sync.opened {id, near: [ids]}`, and `{id: null}` when it closes; without it, the active photo is the open one,
-  with none beside it.
+  with none beside it. While one is open the view also holds its photos, in a library that isn't synced too: a photo flagged,
+  rated or edited out of the filter, Picks or the smart album shown keeps its place until the screen closes, so the next
+  photo doesn't take its page while the edits still go to it.
   While there is nothing to show of it, the sync summary's `preview` (`Session::sync_preview_status`) says whether it
   is `coming` or `building`, or why nothing comes: `notUploaded`, `cantPreview`, `offline`, `error`, `paused`,
   `signedOut`, `noSpace`, `failed`.
