@@ -75,6 +75,7 @@ fn default_groups() -> Vec<SettingsGroup> {
         Relight,
         Flash,
         DepthMap,
+        GradientMap,
         Film,
         ConvertNegative,
         NegativeMeasurement,
