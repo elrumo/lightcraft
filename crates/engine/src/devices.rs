@@ -259,6 +259,17 @@ pub fn devices_in(parents: &[std::path::PathBuf], extra: Vec<std::path::PathBuf>
     out
 }
 
+/// Whether `folder` is in the `DCIM` folder of one of the mounted `devices` (asked for only when the folder is in one of that name).
+pub(crate) fn on_card(folder: &std::path::Path, devices: impl FnOnce() -> Vec<Device>) -> bool {
+    let real = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let in_dcim = |path: &std::path::Path| path.components().any(|c| c.as_os_str().eq_ignore_ascii_case("DCIM"));
+    (in_dcim(folder) || in_dcim(&real))
+        && devices().iter().any(|d| {
+            let dcim = std::path::Path::new(&d.path);
+            folder.starts_with(dcim) || std::fs::canonicalize(dcim).is_ok_and(|dcim| real.starts_with(dcim))
+        })
+}
+
 /// The storages of a GVfs camera or phone that have a `DCIM` folder: (storage name, its `DCIM`).
 fn gvfs_storages(root: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
     let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
@@ -480,6 +491,30 @@ mod tests {
         for x in &d {
             let p = std::path::Path::new(&x.path);
             assert!(p.is_dir() && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("DCIM")), "{x:?}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A folder below a mounted card's DCIM is on the card, also reached through a link; the same folders copied to a disk, and other
+    /// folders of the card's volume, are not. The devices are asked for only when there is a DCIM folder on the way.
+    #[test]
+    fn a_folder_is_on_a_card_below_its_dcim() {
+        let base = std::env::temp_dir().join(format!("lightcraft-on-card-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (mounts, disk) = (base.join("Volumes"), base.join("Pictures"));
+        for d in [mounts.join("EOS/DCIM/100CANON"), mounts.join("EOS/Exports"), disk.join("DCIM/100CANON"), disk.join("2026")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let devices = || super::devices_in(std::slice::from_ref(&mounts), Vec::new());
+        assert!(super::on_card(&mounts.join("EOS/DCIM/100CANON"), devices));
+        assert!(super::on_card(&mounts.join("EOS/DCIM"), devices));
+        assert!(!super::on_card(&mounts.join("EOS/Exports"), devices));
+        assert!(!super::on_card(&disk.join("DCIM/100CANON"), devices), "a copy of the card");
+        assert!(!super::on_card(&disk.join("2026"), || panic!("nothing to ask")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(mounts.join("EOS/DCIM/100CANON"), base.join("shoot")).unwrap();
+            assert!(super::on_card(&base.join("shoot"), devices));
         }
         let _ = std::fs::remove_dir_all(&base);
     }

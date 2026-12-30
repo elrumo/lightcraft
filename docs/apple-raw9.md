@@ -201,6 +201,9 @@ are not a concern for it, so the file never has to be re-derived elsewhere. Sync
 - `library.findDuplicates` groups photos by that raw too, so a second photo made before is found, and `library.mergeDuplicates` gives a
   kept photo without its raw here a copy's (card #1127). Both photos then have one file, so `photo.trashFiles` counts the raw a photo was
   developed from as that photo's file.
+- `photo.trashFiles` moves the raw and its sidecar (card #1132), after asking about the raw's own disk when that has no Trash. The DNG
+  stays for undo, until the library opens the next time. The photo stays when its raw can't be reached or is gone. No file in the `DCIM`
+  folder of a mounted card or camera is moved or erased (`Bin::on_card`), a developed raw or not. (No frontend offers the command yet.)
 - Deleting such a photo for good leaves its raw on disk, like every original, and the DNG until the library opens the next time, as undo
   brings the photo back (card #1131, `stand_in::tidy_stand_ins`). Then the DNGs in a folder of `Derived` go once no photo is shown from
   that folder, one in Recently Deleted, a virtual copy or a browsed one included; nothing else in `Derived` is touched. A library that was

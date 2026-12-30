@@ -106,7 +106,7 @@ fn under(path: &Path, part: &str) -> bool {
 
 /// A Trash that is a folder: files moved to it get a numbered name. Paths through a `nas` folder
 /// are on a disk without a Trash (which the disk says before anything moves); paths through a
-/// `locked` folder or naming a `locked` file can't be moved.
+/// `locked` folder or naming a `locked` file can't be moved; paths through a `DCIM` folder are on a card.
 #[derive(Default)]
 struct FolderBin {
     dir: PathBuf,
@@ -138,6 +138,10 @@ impl Bin for FolderBin {
 
     fn trash_here(&self, folder: &Path) -> TrashHere {
         if under(folder, "nas") { TrashHere::No } else { TrashHere::Unknown }
+    }
+
+    fn on_card(&self, folder: &Path) -> bool {
+        under(folder, "DCIM")
     }
 }
 
@@ -340,6 +344,125 @@ fn a_raw_that_a_photo_came_to_be_developed_from_meanwhile_is_put_back() {
     s.apply_quiet(Op::SetStandIn { id: PhotoId(shown), path: Some(raw.clone()) }).unwrap();
     let r = work.finish(&mut s, "photo.trashFiles").result;
     assert!(exists(&raw), "put back: {r:?}");
+}
+
+/// A photo shown from a DNG developed from `raw`, in the folder its raw's `hash` names.
+fn add_developed(s: &mut Session, dir: &Scratch, hash: &str, raw: &str) -> (u64, String) {
+    let stem = Path::new(raw).file_stem().unwrap().to_string_lossy().to_string();
+    let dng = dir.file(&format!("lib/Derived/{hash}/{stem}.dng"), "dng");
+    let id = add(s, &dng);
+    s.apply_quiet(Op::SetStandIn { id: PhotoId(id), path: Some(raw.into()) }).unwrap();
+    (id, dng)
+}
+
+/// Card #1132: the file of a photo shown from a DNG the library made is the raw that was developed. That goes to the Trash with its
+/// sidecar, and undo puts both back. The DNG is the library's own: it stays, for undo, until the library opens the next time.
+#[test]
+fn a_developed_photo_s_raw_and_sidecar_go_to_the_trash_and_come_back() {
+    let dir = Scratch::new("developed");
+    let mut s = session(&dir);
+    let (raw, xmp) = (dir.file("IMG.nef", "raw"), dir.file("IMG.xmp", "<xmp/>"));
+    let (id, dng) = add_developed(&mut s, &dir, "0123456789abcdef", &raw);
+    let steps = s.undo.len();
+    let r = trash(&mut s, &[id]);
+    assert_eq!((r["removed"].as_u64(), r["trashed"].as_u64(), r["sidecarsLeft"].as_u64()), (Some(1), Some(2), Some(0)), "{r}");
+    assert!(!has(&s, id) && !exists(&raw) && !exists(&xmp) && exists(&dng));
+    assert_eq!(in_bin(&dir), ["1-IMG.nef", "2-IMG.xmp"]);
+    assert_eq!(s.undo.len(), steps + 1, "one step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(has(&s, id) && exists(&dng) && in_bin(&dir).is_empty());
+    assert_eq!((std::fs::read_to_string(&raw).unwrap(), std::fs::read_to_string(&xmp).unwrap()), ("raw".into(), "<xmp/>".into()));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(!has(&s, id) && !exists(&raw) && !exists(&xmp) && exists(&dng));
+}
+
+/// Whether a file may be erased is asked about the raw, on the raw's own disk.
+#[test]
+fn a_developed_photo_s_raw_on_a_disk_without_a_trash_is_asked_about() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("developed-nas");
+    let mut s = session(&dir);
+    let raw = dir.file("nas/IMG.nef", "raw");
+    let (id, dng) = add_developed(&mut s, &dir, "0123456789abcdef", &raw);
+    let plan = TrashPlan::new(&s, &[PhotoId(id)], C).unwrap();
+    assert_eq!(plan.survey(&AtomicBool::new(false), None).no_trash_ids().collect::<Vec<_>>(), [PhotoId(id)]);
+    let r = trash(&mut s, &[id]);
+    assert_eq!((&r["noTrash"], r["removed"].as_u64()), (&json!([id]), Some(0)), "{r}");
+    assert!(has(&s, id) && exists(&raw) && exists(&dng), "nobody was asked yet");
+    let r = try_erasing(&mut s, &[id]).unwrap();
+    assert_eq!((r["removed"].as_u64(), r["erased"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert!(!has(&s, id) && !exists(&raw) && exists(&dng));
+}
+
+/// The photo stays when its raw can't go: its drive is away, or the raw itself is gone and the library's DNG is all there is of it.
+#[test]
+fn a_developed_photo_whose_raw_isn_t_there_stays() {
+    let dir = Scratch::new("developed-away");
+    let mut s = session(&dir);
+    let (away, _) = add_developed(&mut s, &dir, "0123456789abcdef", &dir.at("usb/IMG_1.nef"));
+    let (gone, dng) = add_developed(&mut s, &dir, "fedcba9876543210", &dir.at("IMG_2.nef"));
+    let other = add(&mut s, &dir.file("a.jpg", "A"));
+    let r = trash(&mut s, &[away, gone, other]);
+    assert_eq!((r["removed"].as_u64(), r["missing"].as_u64()), (Some(1), Some(0)), "{r}");
+    let why = |id: u64| r["failed"].as_array().unwrap().iter().find(|f| f["id"] == id).unwrap()["why"].as_str().unwrap().to_string();
+    assert!(why(away).contains("is the disk connected?"), "{r}");
+    assert!(why(gone).contains("developed"), "{r}");
+    assert!(has(&s, away) && has(&s, gone) && exists(&dng) && !has(&s, other));
+}
+
+/// A raw that another photo has stays with it; photos of one raw that all leave take it along once.
+#[test]
+fn a_developed_photo_s_raw_stays_with_another_photo_that_has_it() {
+    let dir = Scratch::new("developed-shared");
+    let mut s = session(&dir);
+    let (raw, two) = (dir.file("IMG.nef", "raw"), dir.file("IMG_2.nef", "raw 2"));
+    let (shown, _) = add_developed(&mut s, &dir, "0123456789abcdef", &raw);
+    let own = add(&mut s, &raw);
+    let r = trash(&mut s, &[shown]);
+    assert_eq!((r["removed"].as_u64(), r["trashed"].as_u64(), r["shared"].as_u64()), (Some(1), Some(0), Some(1)), "{r}");
+    assert!(exists(&raw) && has(&s, own) && !has(&s, shown));
+    // two photos developed from one raw: with one staying it stays, with both it goes
+    let (a, _) = add_developed(&mut s, &dir, "fedcba9876543210", &two);
+    let (b, _) = add_developed(&mut s, &dir, "fedcba9876543210", &two);
+    let r = trash(&mut s, &[a]);
+    assert_eq!((r["trashed"].as_u64(), r["shared"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert!(exists(&two));
+    s.execute("edit.undo", &json!({})).unwrap();
+    let r = trash(&mut s, &[a, b]);
+    assert_eq!((r["removed"].as_u64(), r["trashed"].as_u64()), (Some(2), Some(1)), "{r}");
+    assert!(!exists(&two));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(has(&s, a) && has(&s, b) && exists(&two));
+}
+
+/// Nothing on a memory card or a camera is ever moved or erased: a photo whose file is there stays, and nobody is asked about it.
+#[test]
+fn a_file_on_a_card_is_never_moved_or_erased() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("card");
+    let mut s = session(&dir);
+    let (raw, jpeg) = (dir.file("EOS/DCIM/100CANON/IMG_1.cr3", "raw"), dir.file("nas/DCIM/100CANON/IMG_2.jpg", "jpeg"));
+    let xmp = dir.file("EOS/DCIM/100CANON/IMG_1.xmp", "<xmp/>");
+    let (developed, _) = add_developed(&mut s, &dir, "0123456789abcdef", &raw);
+    let plain = add(&mut s, &jpeg);
+    let other = add(&mut s, &dir.file("a.jpg", "A"));
+    let ids = [developed, plain, other];
+    let plan = TrashPlan::new(&s, &ids.map(PhotoId), C).unwrap();
+    assert_eq!(plan.survey(&AtomicBool::new(false), None).no_trash_ids().count(), 0, "nothing to ask");
+    let r = trash(&mut s, &ids);
+    assert_eq!((r["removed"].as_u64(), &r["noTrash"]), (Some(1), &json!([])), "{r}");
+    for id in [developed, plain] {
+        let why = r["failed"].as_array().unwrap().iter().find(|f| f["id"] == id).unwrap()["why"].as_str().unwrap().to_string();
+        assert!(why.contains("memory card"), "{why}");
+        assert!(has(&s, id));
+    }
+    assert!(try_erasing(&mut s, &[developed, plain]).is_err());
+    // one the survey didn't reach (it was stopped) is looked at before anything moves
+    let plan = TrashPlan::new(&s, &[PhotoId(developed)], C).unwrap();
+    let survey = plan.survey(&AtomicBool::new(true), None);
+    assert!(plan.work(&s, survey, &HashSet::new(), &AtomicBool::new(false), None).unwrap().finish(&mut s, C).result.is_err());
+    assert!(exists(&raw) && exists(&xmp) && exists(&jpeg));
+    assert_eq!(in_bin(&dir), ["1-a.jpg"]);
 }
 
 #[test]

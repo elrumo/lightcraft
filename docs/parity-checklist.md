@@ -1448,3 +1448,4 @@ LR-PROF-CAMERACOLOR remains partial; summary counts and status are unchanged. Li
 | 2026-12-29 | minor | LR-IMP-DEVICE (this fork, card #1127): a camera's file whose raw was developed by an older build is marked by its name and capture time; `library.findDuplicates` and `photo.trashFiles` go by the raw of a developed photo as well; status unchanged (✅) |
 | 2026-12-30 | minor | LRC-LIB-MISSING (this fork, card #1135): a library that moved finds the raws of its stand-in DNGs again, not only the photos' own files; status unchanged (✅) |
 | 2026-12-30 | minor | LR-LIB-DELETE (this fork, card #1131): the stand-in DNG of a photo deleted for good is removed when the library opens the next time, and `library.emptyRecentlyDeleted` lists its raw; status unchanged (✅) |
+| 2026-12-30 | minor | LR-LIB-DELETE (this fork, card #1132): `photo.trashFiles` moves the raw of a stand-in DNG, and never a file on a mounted card or camera; status unchanged (✅) |
