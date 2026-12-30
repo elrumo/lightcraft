@@ -16,7 +16,6 @@
   used to be a second photo. The photo's edits, rating and albums stay as they are, and undoing the import takes the raw off it again.
 - *Find Duplicates* finds the second photos made that way before. Merging one gives the photo that is kept its raw.
 - Photos developed before this version are marked in the list of a camera's files too, when the camera says when each was taken.
-- *Move Files to Trash* leaves a raw that another photo of the library was developed from.
 
 ### A raw opened from the Photos library stays the same photo once the system has developed it
 - Such a raw was no longer taken for the picture it was opened from: opening it again fetched it again and could add it twice, and
