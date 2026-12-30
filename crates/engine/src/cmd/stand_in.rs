@@ -302,6 +302,58 @@ pub(crate) fn find_moved_raws(s: &mut Session) {
     }
 }
 
+/// Whether a folder of the library's `Derived` is one [`attach`] made: 16 digits of the raw's hash, or `photo-<id>`.
+fn is_stand_in_folder(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())) || name.strip_prefix("photo-").is_some_and(digits)
+}
+
+/// Called when a library opens: the DNGs [`attach`] wrote for photos that are gone for good are removed (card #1131). A folder of
+/// `Derived` is looked at as a whole, and by its name alone (the library may have another path in the catalog): its DNGs stay while any
+/// photo is shown from one of them, one in Recently Deleted or only browsed included. So do those a safety copy of the catalog may
+/// name ([`SAFETY_COPY`]): it opens as the library that was. The caller knows that the catalog has all of its photos.
+///
+/// [`SAFETY_COPY`]: crate::cloud_sync::SAFETY_COPY
+pub(crate) fn tidy_stand_ins(s: &Session) {
+    let Some(library) = s.library.as_ref().map(|l| l.dir.clone()) else { return };
+    let derived = library.join(DERIVED);
+    // (a linked folder is not the library's own)
+    let folders = std::fs::read_dir(&derived).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+    let mut unused: std::collections::HashMap<String, std::path::PathBuf> =
+        folders.filter_map(|e| Some((e.file_name().to_str().filter(|n| is_stand_in_folder(n))?.to_ascii_lowercase(), e.path()))).collect();
+    for p in s.catalog.photos() {
+        if unused.is_empty() {
+            return;
+        }
+        // (a path of another system has its own separators)
+        if let Source::File { path } = &p.source
+            && let Some(folder) = path.rsplit(['/', '\\']).nth(1)
+        {
+            unused.remove(&folder.to_ascii_lowercase());
+        }
+    }
+    let modified = |path: &Path| path.symlink_metadata().ok().filter(|m| m.is_file()).and_then(|m| Some((m.modified().ok()?, m.len())));
+    let entries = std::fs::read_dir(&library).into_iter().flatten().flatten();
+    let copies = entries.filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(crate::cloud_sync::SAFETY_COPY)));
+    // (one whose time can't be read may name them all)
+    let Some(copies) = copies.map(|e| Some(modified(&e.path())?.0)).collect::<Option<Vec<_>>>() else { return };
+    let copied = copies.into_iter().max();
+    let (mut files, mut bytes) = (0u64, 0u64);
+    for folder in unused.values() {
+        for dng in std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()) {
+            let is_dng = dng.extension().is_some_and(|x| x.eq_ignore_ascii_case("dng"));
+            let Some((_, size)) = modified(&dng).filter(|(made, _)| is_dng && copied.is_none_or(|at| *made > at)) else { continue };
+            crate::photo_library::remove_with_sidecars(&dng, &derived, |_| false);
+            if !dng.exists() {
+                (files, bytes) = (files + 1, bytes.saturating_add(size));
+            }
+        }
+    }
+    if files > 0 {
+        log::info!("library: removed {files} DNG(s) of photos deleted for good ({} MB)", bytes / 1_000_000);
+    }
+}
+
 /// `photo.attachDecoded {id, path, previewPath?, whiteXY?, baselineExposure?, force?}`: `path` is the host's linear development of
 /// the photo's original (a float TIFF in linear light of any primaries, white = 1, values above it are highlights);
 /// `previewPath` the same picture rendered the host's default way (a JPEG, any size, sRGB), which gives the raw its

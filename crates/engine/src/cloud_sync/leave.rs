@@ -227,7 +227,7 @@ impl Session {
     /// The copy kept before what was not sent is removed: the catalog (in the format of `catalog.snap`: put it in an
     /// empty folder under that name and open the folder as a library) and the settings files beside it.
     fn keep_signout_copy(&mut self) -> Result<()> {
-        let name = self.keep_library_copy("catalog-before-signout")?;
+        let name = self.keep_library_copy("signout")?;
         let stamp = name.strip_prefix("catalog-before-signout-").and_then(|n| n.strip_suffix(".snap")).unwrap_or_default().to_string();
         let lib = self.library.as_mut().ok_or_else(|| other("sync needs a library that is saved (open or create one first)"))?;
         for (file, stem) in [("presets.json", "presets"), ("prefs.json", "prefs")] {

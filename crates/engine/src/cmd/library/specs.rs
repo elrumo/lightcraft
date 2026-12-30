@@ -216,15 +216,18 @@ pub fn recently_deleted_files(catalog: &lightcraft_catalog::Catalog) -> (Vec<Pho
     let mut files = std::collections::HashMap::new();
     // Browser storage uses opaque keys, not native paths.
     #[cfg(target_arch = "wasm32")]
-    let key = String::as_str;
+    fn key(path: &str) -> &str {
+        path
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn key(path: &str) -> std::borrow::Cow<'_, std::path::Path> {
         source_path_key(path, cfg!(any(windows, target_os = "macos")))
     }
+    // (the file the person keeps: a raw a host's decoder developed, not the library's DNG of it)
     for p in catalog.photos().filter(|p| p.deleted) {
         ids.push(p.id);
-        if let lightcraft_catalog::Source::File { path } = &p.source {
-            files.entry(key(path)).or_insert(path.as_str());
+        if let Some(path) = p.kept_path() {
+            files.entry(key(path)).or_insert(path);
         }
     }
     // A surviving original, virtual copy or independently imported record can
@@ -232,11 +235,15 @@ pub fn recently_deleted_files(catalog: &lightcraft_catalog::Catalog) -> (Vec<Pho
     // only trash candidates in memory, regardless of the size of the library.
     if !files.is_empty() {
         for p in catalog.photos().filter(|p| !p.deleted) {
-            if let lightcraft_catalog::Source::File { path } = &p.source {
+            let source = match &p.source {
+                lightcraft_catalog::Source::File { path } => Some(path.as_str()),
+                lightcraft_catalog::Source::Demo { .. } => None,
+            };
+            for path in source.into_iter().chain(p.stand_in_for.as_deref().map(String::as_str)) {
                 files.remove(&key(path));
-                if files.is_empty() {
-                    break;
-                }
+            }
+            if files.is_empty() {
+                break;
             }
         }
     }
@@ -1255,7 +1262,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Empty Recently Deleted",
             ["Photo"],
             None,
-            "{} → {deleted, filesKept, keptPaths} — removes every photo in Recently Deleted from the library. All files stay on disk. keptPaths lists, sorted, the distinct recorded source paths no remaining photo uses, including unavailable paths. filesKept counts them.",
+            "{} → {deleted, filesKept, keptPaths} — removes every photo in Recently Deleted from the library. All files stay on disk. keptPaths lists, sorted, the distinct recorded paths of the files no remaining photo uses (of a photo shown from a DNG a host's decoder made, its raw), including unavailable paths. filesKept counts them.",
             always,
             |s, _| {
                 let (ids, files_kept) = recently_deleted_files(&s.catalog);

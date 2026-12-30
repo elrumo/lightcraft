@@ -21,7 +21,7 @@
 - Such a raw was no longer taken for the picture it was opened from: opening it again fetched it again and could add it twice, and
   a picture only looked at left its raw and its DNG behind. A raw kept in iCloud Photos could not be fetched again either, once it had
   been removed to save space.
-- Records and files an older version left behind are not cleaned up.
+- Records and copied raws an older version left behind are not cleaned up.
 
 ### Exporting next to the original works for raws the system developed
 - *Same folder as original photo* put the export of such a raw in a folder inside the library, next to the DNG made for it. It now goes
@@ -40,6 +40,11 @@
 - After a library's folder had moved, which an app update can do on an iPhone or iPad, such a raw was looked for at its old place: it was
   missing from its folder in the library, and its sidecar and its exports had no place to go. It is now found at the new place, also in a
   library that moved before this version. No file was lost.
+
+### Deleting a raw the system developed frees its space
+- The DNG made for such a raw, often 100 MB or more, stayed in the library after the photo was deleted permanently. It is now removed when the
+  library is opened the next time, and so are those left behind before. The raw itself stays on disk, like every original.
+- *Empty Recently Deleted* names that raw in its list of files that stay, not the DNG.
 
 ### A merged duplicate stays merged
 - Importing the file of two merged duplicates again could bring the removed copy back from Recently Deleted. The import now goes by the

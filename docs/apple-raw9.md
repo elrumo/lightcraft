@@ -201,6 +201,11 @@ are not a concern for it, so the file never has to be re-derived elsewhere. Sync
 - `library.findDuplicates` groups photos by that raw too, so a second photo made before is found, and `library.mergeDuplicates` gives a
   kept photo without its raw here a copy's (card #1127). Both photos then have one file, so `photo.trashFiles` counts the raw a photo was
   developed from as that photo's file.
+- Deleting such a photo for good leaves its raw on disk, like every original, and the DNG until the library opens the next time, as undo
+  brings the photo back (card #1131, `stand_in::tidy_stand_ins`). Then the DNGs in a folder of `Derived` go once no photo is shown from
+  that folder, one in Recently Deleted, a virtual copy or a browsed one included; nothing else in `Derived` is touched. A library that was
+  found damaged, has no photo or isn't locked against a second program removes nothing, and DNGs older than the newest safety copy of the
+  catalog (`catalog-before-….snap`) stay, as it may name them. `library.emptyRecentlyDeleted` lists the raw among the files that stay.
 - The host also sends its default rendering as `previewPath`. With it the engine's existing DNG tone fit
   (`fit_dng_tone`, "DNGTONE accepted") gives the raw Apple's starting look; without it the raw renders flat and dark
   (mean luma 108 against 135 on an OM-1 file).

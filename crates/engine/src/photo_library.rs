@@ -177,6 +177,33 @@ fn needs_copy(p: &Photo) -> bool {
         }
 }
 
+/// Remove `path`, a file the engine made below its folder `root`, with its sidecars (not one named after its stem that is `shared`
+/// with another photo's file) and the folders it leaves empty.
+pub(crate) fn remove_with_sidecars(path: &Path, root: &Path, shared: impl Fn(&Path) -> bool) {
+    let mut gone = vec![path.to_path_buf()];
+    for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
+        let sc = sidecar_path(&path.to_string_lossy(), naming);
+        if sc.exists() && (naming == SidecarNaming::Full || !shared(&sc)) {
+            gone.push(sc);
+        }
+    }
+    for f in gone {
+        if let Err(err) = std::fs::remove_file(&f)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("library: remove {}: {err}", f.display());
+        }
+    }
+    // the day and year folders it leaves empty (remove_dir refuses a folder with anything in it)
+    let mut dir = path.parent().map(Path::to_path_buf);
+    while let Some(d) = dir.filter(|d| d.starts_with(root) && d != root) {
+        if std::fs::remove_dir(&d).is_err() {
+            break;
+        }
+        dir = d.parent().map(Path::to_path_buf);
+    }
+}
+
 impl Session {
     /// [`CACHE_DIR`] of a library on disk.
     fn photos_cache_dir(&self) -> Option<PathBuf> {
@@ -311,32 +338,10 @@ impl Session {
         if used(&|other| other == path) {
             return;
         }
-        let shared = |sc: &Path| {
+        remove_with_sidecars(path, root, |sc| {
             let stem = sc.with_extension("");
             used(&|other| other.with_extension("") == stem)
-        };
-        let mut gone = vec![path.to_path_buf()];
-        for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
-            let sc = sidecar_path(&path.to_string_lossy(), naming);
-            if sc.exists() && (naming == SidecarNaming::Full || !shared(&sc)) {
-                gone.push(sc);
-            }
-        }
-        for f in gone {
-            if let Err(err) = std::fs::remove_file(&f)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                log::warn!("photo library: remove {}: {err}", f.display());
-            }
-        }
-        // the day and year folders it leaves empty (remove_dir refuses a folder with anything in it)
-        let mut dir = path.parent().map(Path::to_path_buf);
-        while let Some(d) = dir.filter(|d| d.starts_with(root) && d != root) {
-            if std::fs::remove_dir(&d).is_err() {
-                break;
-            }
-            dir = d.parent().map(Path::to_path_buf);
-        }
+        });
     }
 
     /// Build the smart preview of photo `id` kept in the photo library when it has none, so that it can stand in for

@@ -1648,6 +1648,10 @@ impl Session {
         self.tidy_photo_library();
         // motion clips of photos deleted for good (or forgotten) since
         self.tidy_live_photos();
+        // and the DNGs a host's decoder made for them: undo could bring such a photo back until the library closed
+        if on_disk && self.knows_its_photos() {
+            crate::cmd::stand_in::tidy_stand_ins(self);
+        }
         // stand-ins made before their DNG said the host's decoder corrected the lens lose a lens profile that corrected it twice
         if on_disk {
             crate::cmd::stand_in::drop_second_lens_corrections(self);
@@ -1684,6 +1688,16 @@ impl Session {
             self.save_preview_sizes();
         }
         Ok(())
+    }
+
+    /// Whether a file that no photo of the library just opened uses is one that none needs: its catalog was read whole, has photos, and
+    /// no other program can have it open.
+    fn knows_its_photos(&self) -> bool {
+        self.library.as_ref().is_some_and(|l| {
+            let r = &l.report;
+            let whole = !r.created && r.damaged.is_none() && r.repaired.is_empty() && r.failed == 0;
+            whole && l.lock.as_ref().is_some_and(LibraryLock::held)
+        }) && self.catalog.photos().next().is_some()
     }
 
     /// A library opened from another folder than last time: point the photos stored under the
