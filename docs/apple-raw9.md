@@ -174,6 +174,9 @@ are not a concern for it, so the file never has to be re-derived elsewhere. Sync
   `photo.attachDecoded`; this device's, like the source path, so never synced). Libraries of older builds kept it in the
   library's `stand-ins.json` (DNG path below `Derived` → original): `stand_in::note_stand_ins` moves what it lists into the
   catalog when such a library opens, for the photos whose source is still that DNG and that don't say yet.
+- A library that opens from another folder than last time (`location.json`; on iOS an app update can move it) finds the raws as it finds
+  the photos' own files (card #1135, `Session::follow_moved_library`). One that moved while an older build followed only the photos' own
+  files finds the raws of its `Originals` when it opens (`stand_in::find_moved_raws`): at the same place there, with the size on record.
 - The photo is known by its raw too (card #1105: with the DNG's size and content in the catalog, the same card put in again brought
   the raw in a second time). `Photo::converted_from` holds the raw's hash, size and name, as for a photo converted on import, so an
   import, its review and the list of a camera's files find it. Its `format` is left empty: named, `Photo::camera_format` would have the

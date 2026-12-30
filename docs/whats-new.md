@@ -36,6 +36,11 @@
 - A photo that reached a device after the album it is in joined that album only after a restart. It does at once now.
 - Photos moved into iCloud Drive reach the other devices at once, not after a restart.
 
+### A library that moved finds the raws the system developed
+- After a library's folder had moved, which an app update can do on an iPhone or iPad, such a raw was looked for at its old place: it was
+  missing from its folder in the library, and its sidecar and its exports had no place to go. It is now found at the new place, also in a
+  library that moved before this version. No file was lost.
+
 ### A merged duplicate stays merged
 - Importing the file of two merged duplicates again could bring the removed copy back from Recently Deleted. The import now goes by the
   photo that is in the library, and by one in Recently Deleted only when the library has none.

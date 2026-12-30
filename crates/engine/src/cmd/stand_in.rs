@@ -273,6 +273,35 @@ pub(crate) fn note_stand_ins(s: &mut Session) {
     }
 }
 
+/// Called when a library opens: a stand-in's raw that is recorded in the `Originals` of another folder, and isn't there, is looked up
+/// at the same place in this library's. A build before card #1135 followed the photos' own files when the library had moved, and not
+/// their raws. Taken with the size on record, or without one from a library folder of the same name. Journaled, not an undo step.
+pub(crate) fn find_moved_raws(s: &mut Session) {
+    let Some(lib) = s.library.as_ref() else { return };
+    let (originals, name) = (lib.originals_dir(), lib.dir.file_name());
+    let here = |p: &lightcraft_catalog::Photo| -> Option<String> {
+        let raw = Path::new(p.stand_in_for.as_deref()?);
+        if raw.starts_with(&originals) {
+            return None;
+        }
+        let theirs = raw.ancestors().find(|a| a.file_name() == originals.file_name())?;
+        let to = originals.join(raw.strip_prefix(theirs).ok()?);
+        let size = to.metadata().ok().filter(|m| m.is_file())?.len();
+        let same = match p.converted_from.as_deref().map_or(0, |c| c.size) {
+            0 => name.is_some() && theirs.parent().and_then(Path::file_name) == name,
+            noted => noted == size,
+        };
+        (same && !raw.exists()).then(|| to.to_string_lossy().to_string())
+    };
+    let ops: Vec<Op> = s.catalog.photos().filter_map(|p| Some(Op::SetStandIn { id: p.id, path: Some(here(p)?) })).collect();
+    let n = ops.len();
+    if n > 0
+        && let Err(e) = s.apply_system(Op::Batch { ops })
+    {
+        log::warn!("stand-ins: can't note where {n} raw(s) are since the library moved: {e}");
+    }
+}
+
 /// `photo.attachDecoded {id, path, previewPath?, whiteXY?, baselineExposure?, force?}`: `path` is the host's linear development of
 /// the photo's original (a float TIFF in linear light of any primaries, white = 1, values above it are highlights);
 /// `previewPath` the same picture rendered the host's default way (a JPEG, any size, sRGB), which gives the raw its

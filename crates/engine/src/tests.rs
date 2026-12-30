@@ -90,6 +90,7 @@ mod slow_drive;
 #[cfg(not(target_arch = "wasm32"))]
 mod smart_interpretation;
 mod spots;
+mod stand_in_files;
 mod sync;
 mod task_queue;
 mod tracklog;
