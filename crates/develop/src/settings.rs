@@ -283,6 +283,11 @@ pub struct DevelopSettings {
     /// so settings without one keep their JSON and `hash64`. A native frontend draws it (this core keeps it and draws the photo plain).
     #[serde(skip_serializing_if = "Border::is_default")]
     pub border: Border,
+    /// Gradient Map (Effects panel; card #1134): the photo's tones, black to white, drawn in the colours of a gradient. Not
+    /// written while it is the default, so settings without one keep their JSON and `hash64`. A native frontend draws it (this
+    /// core keeps it and draws the photo plain).
+    #[serde(skip_serializing_if = "GradientMap::is_default")]
+    pub gradient_map: GradientMap,
     /// Double exposure: other photos of the library drawn over the finished picture, bottom to top, at most
     /// [`MAX_EXPOSURE_LAYERS`]. They belong to this photo (no copyable group carries them: Copy Settings, presets,
     /// sync-settings and Auto Sync leave them). Not written while there are none.
@@ -364,6 +369,7 @@ impl Default for DevelopSettings {
             smooth: Smooth::default(),
             film: Film::default(),
             border: Border::default(),
+            gradient_map: GradientMap::default(),
             exposure_layers: Vec::new(),
             detail: Detail::default(),
             optics: Optics::default(),
@@ -1521,6 +1527,76 @@ impl Border {
             self.style = "none".into();
         }
         self.color = self.color.map(|c| c.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }));
+    }
+}
+
+/// The most colours a [`GradientMap`] holds (a frontend reads them all for every pixel, so the work stays bounded).
+pub const MAX_GRADIENT_STOPS: usize = 8;
+/// The longest blend mode id a [`GradientMap`] keeps.
+pub const GRADIENT_BLEND_MAX: usize = 32;
+
+/// One colour of a [`GradientMap`], at the tone it is drawn at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GradientStop {
+    /// The tone, 0 (black) .. 1 (white): the photo's lightness as a screen shows it (sRGB encoded).
+    pub at: f64,
+    /// sRGB, 0..1 each.
+    pub color: [f64; 3],
+}
+
+/// Gradient Map (Effects panel; card #1134): each pixel takes the colour the gradient has at its lightness, so shadows,
+/// midtones and highlights each get a colour of their own. A native frontend draws it over the finished picture; this core
+/// keeps it (so it syncs, copies and goes in presets and sidecars) and renders the photo plain, as it does a [`Border`].
+/// The blend mode ids are the frontend's, kept as they come (as a border's style is), so a newer frontend's modes survive a
+/// round trip through an older one. Between two stops the colours are mixed as sRGB values; before the first and after the
+/// last they stay that stop's.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GradientMap {
+    /// Whether it is drawn. Off, it keeps its gradient.
+    pub enabled: bool,
+    /// How much of it is laid over the photo, 0..100.
+    pub amount: f64,
+    /// How it is laid over the photo: `normal`, else an id the frontend draws.
+    pub blend: String,
+    /// Two to [`MAX_GRADIENT_STOPS`] colours, in the order of their tones.
+    pub stops: Vec<GradientStop>,
+}
+
+impl Default for GradientMap {
+    fn default() -> Self {
+        let stop = |v: f64| GradientStop { at: v, color: [v; 3] };
+        Self { enabled: false, amount: 100.0, blend: "normal".into(), stops: vec![stop(0.0), stop(1.0)] }
+    }
+}
+
+impl GradientMap {
+    /// Whether these are a fresh photo's settings (off, nothing changed).
+    pub fn is_default(&self) -> bool {
+        *self == GradientMap::default()
+    }
+
+    /// Brought back to what a file or another device may hold: stops of finite numbers in 0..1, in the order of their tones
+    /// (two at one tone keep theirs: a hard edge), at most [`MAX_GRADIENT_STOPS`]; fewer than two are no gradient, which
+    /// takes the default one. A blend mode id of letters, digits, `-` and `_`, else `normal`. The slider is bounded by its
+    /// control.
+    pub fn sane(&mut self) {
+        let unit = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        self.stops.truncate(MAX_GRADIENT_STOPS);
+        for s in &mut self.stops {
+            *s = GradientStop { at: unit(s.at), color: s.color.map(unit) };
+        }
+        self.stops.sort_by(|a, b| a.at.total_cmp(&b.at));
+        if self.stops.len() < 2 {
+            self.stops = GradientMap::default().stops;
+        }
+        let ok = !self.blend.is_empty()
+            && self.blend.len() <= GRADIENT_BLEND_MAX
+            && self.blend.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !ok {
+            self.blend = "normal".into();
+        }
     }
 }
 

@@ -296,6 +296,24 @@ default.
 Moving a border slider with no border on turns the `plain` style on. `reset_section(Border)` starts the group over. Test: `lightcraft_develop`
 `a_border_is_kept_copied_and_bounded_and_leaves_no_trace_when_off`.
 
+## Gradient map
+
+The photo's tones in a gradient's colours (`gradient_map`, a group of `develop` settings of its own): the photo's shadows take the gradient's
+first colours, its highlights the last. A native (non-Rust) frontend draws it; this core keeps it (it syncs, copies, goes in presets and
+sidecars) and renders the photo plain, as it does a border. It is a group of its own in Copy Settings and presets (`gradientMap`, copied by
+default; no gradient map is a choice too), and is left out of the JSON and the hash while it is the default.
+
+| Setting | Values | Default | |
+|---|---|---|---|
+| `gradient_map.enabled` | on or off | off | the gradient and how it is laid over the photo are kept while it is off |
+| `gradient_map.stops` | 2 to 8 of `{at, color}` | black to white | `at`: the tone, 0 (black) to 1 (white), as a screen shows it; `color`: sRGB, 0..1 each. Kept in the order of their tones; a merge gives the whole list |
+| `gradient_map.amount` (`ctl:gradientMap.amount`) | 0..100 | 100 | the opacity |
+| `gradient_map.blend` | an id of 1 to 32 letters, digits, `-` and `_` | `normal` | the frontend's own ids, as `border.style`: the core keeps what it is given; anything else reads as `normal` |
+
+`develop.sectionEnabled {section: "gradientMap"}` switches it off and on, `reset_section(GradientMap)` starts it over. A server from before
+catalog format 29 would drop it, so a device holds it back from one ([`sync.md`](sync.md)). Test: `lightcraft_develop`
+`a_gradient_map_is_kept_copied_and_bounded_and_leaves_no_trace_when_off`.
+
 ## Open
 
 - No egui panel (the core renders the settings any frontend makes).
@@ -305,6 +323,7 @@ Moving a border slider with no border on turns the `plain` style on. `reset_sect
 
 | Date | Change |
 |---|---|
+| 2026-12-30 | The Gradient map group (`gradient_map`): the photo's tones in a gradient's colours, kept by the core and drawn by a native frontend. |
 | 2026-12-25 | Grain style `realistic`: film simulated crystal by crystal by a native frontend's own renderer; the core draws it as its crystal grain. |
 | 2026-12-21 | The Border group (`border.*`): a border, mat or frame round the photo, kept by the core and drawn by a native frontend. |
 | 2026-12-09 | The core draws a clip's own film kinds on its pictures (`SourceInfo::clip_time`), like the app; `film.add` keeps them off photos. |

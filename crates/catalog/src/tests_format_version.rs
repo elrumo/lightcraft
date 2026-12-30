@@ -1141,6 +1141,7 @@ fn op_variants_are_versioned() {
             | Op::SetAlbumPhotoOrder { .. } => 28,
         }
     }
+    /// v29 carries `DevelopSettings.gradient_map`, a field.
     /// v28 merged upstream's formats 14 to 27 into this fork. Their fields (upstream's numbers): `Analysis.rank` (14),
     /// `Enhance.denoise_model` (15), `Photo.lens_checked` (16), `EmbeddedLens.source = chosen` (17), `Op::Relink.kind` and
     /// `Photo.source_relative_wb` (18), `FilmNegative.measure_border` (19), `EmbeddedVignette.k` attenuation (20),
@@ -1153,7 +1154,7 @@ fn op_variants_are_versioned() {
     /// (`crate::compact`), v14 carried `Photo.origin`, v16 `ExposureLayer.text` / `behind` and v17 `ExposureLayer.shape` /
     /// `drawing`, v18 `LayerText`'s type options, v19 `ExposureLayer.style`, v20 `ExposureLayer.subject` and `name`, v21 `ExposureLayer.group` and `parent` and v23 `ExposureLayer.edits`, v25 `Photo.converted_from`, v26 `Op::Relink.converted_from`: none has an op of its own
     /// (v9 was upstream's `Photo.preview_checked`).
-    const NEWEST_FIELDS: u32 = 28;
+    const NEWEST_FIELDS: u32 = 29;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
     // (v24's `SetStandIn` is this device's, like `Relink`: never synced, so it doesn't count for the sync protocol)
@@ -1164,9 +1165,9 @@ fn op_variants_are_versioned() {
     let order = Op::SetAlbumPhotoOrder { id: AlbumId(1), order: vec![] };
     assert!(crate::sync::key_of(&order).is_some());
     let newest_synced = since(&order);
-    /// The newest version whose ops or fields go over the sync protocol (v28's are listed above, v25's originals of converted photos, v23's layer edits, v21's layer groups, v20's layer subjects and names, v19's layer styles, v18's type options, v17's shape and drawing layers, v16's text and behind-the-subject layers; v13
+    /// The newest version whose ops or fields go over the sync protocol (v29's gradient map, v28's are listed above, v25's originals of converted photos, v23's layer edits, v21's layer groups, v20's layer subjects and names, v19's layer styles, v18's type options, v17's shape and drawing layers, v16's text and behind-the-subject layers; v13
     /// is only how `catalog.snap` is written, and so is v15's shared grid table).
-    const NEWEST_SYNCED_FIELDS: u32 = 28;
+    const NEWEST_SYNCED_FIELDS: u32 = 29;
     assert_eq!(newest_synced.max(NEWEST_SYNCED_FIELDS), crate::journal::SYNC_VERSION, "a new op or synced field raises SYNC_VERSION");
 }
 
@@ -1214,6 +1215,33 @@ fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse()
     drop(journal);
     let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
     assert_eq!((reopened.photo(id).unwrap().kind, reopened.photo(id).unwrap().format.as_str()), (MediaKind::Image, "PNG"));
+}
+
+/// A library of format 28 (before Gradient Map) opens as it was, is upgraded with its files kept, and keeps the gradient
+/// map a later edit gives a photo.
+#[test]
+fn a_format_28_library_is_upgraded_and_keeps_a_gradient_map() {
+    let (catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(28, &catalog, ""));
+    let (mut journal, opened, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!((report.upgraded_from, report.kept.is_empty()), (Some(28), false));
+    assert!(opened.photos().all(|p| p.develop.gradient_map.is_default()));
+    let mut settings = (*opened.photo(id).unwrap().develop).clone();
+    let map = &mut settings.gradient_map;
+    (map.enabled, map.amount, map.blend) = (true, 70.0, "softLight".into());
+    map.stops.insert(1, lightcraft_develop::GradientStop { at: 0.4, color: [0.9, 0.3, 0.2] });
+    let expected = map.clone();
+    journal.append(&[Op::SetDevelop { id, settings: Arc::new(settings), label: "Gradient Map".into(), edited: None }]).unwrap();
+    drop(journal);
+    for _ in 0..2 {
+        let (mut journal, again, _) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!(again.photo(id).unwrap().develop.gradient_map, expected);
+        // (then from the compact snapshot, not the log)
+        journal.snapshot(&again).unwrap();
+        assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    }
 }
 
 /// A film note is a field an older build would drop without saying so, so a library from before it is upgraded (and

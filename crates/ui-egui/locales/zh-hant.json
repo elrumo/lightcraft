@@ -2939,5 +2939,6 @@
   "Paused": "已暫停",
   "Your server finds the people in your photos, so this computer doesn't look for them itself.": "您的伺服器會尋找照片中的人物，因此這部電腦不會自行尋找。",
   "Look on this computer instead": "改在這部電腦上尋找",
-  "Leave it to the server": "交給伺服器"
+  "Leave it to the server": "交給伺服器",
+  "Gradient Map": "漸層對應"
 }
