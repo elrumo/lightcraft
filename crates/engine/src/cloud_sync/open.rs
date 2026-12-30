@@ -50,7 +50,9 @@ impl SyncState {
 
 impl Session {
     /// The frontend shows `open` on its photo screen, with `near` beside it (the next page first), or no photo.
+    /// The view holds its photos meanwhile ([`Session::hold_for_open_photo`]).
     pub fn sync_show(&mut self, open: Option<PhotoId>, near: Vec<PhotoId>) {
+        self.hold_for_open_photo(open.is_some());
         if let Some(st) = self.sync.as_mut() {
             st.focus = Some(Focus { open, near });
         }
