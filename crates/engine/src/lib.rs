@@ -626,6 +626,11 @@ pub struct Session {
     /// A view holds the photos it shows until it is refreshed (`library.holdView`): an edit that makes a photo stop
     /// matching a smart album's rules, Picks or the filter bar leaves it where it is. Off: the photo goes at once.
     pub hold_view: bool,
+    /// A frontend's photo screen is open (`sync.opened`), and the catalog's revision as it opened. Until it closes the
+    /// view holds its photos as [`Session::hold_view`] does: its pages are the view's photos, and one that stopped
+    /// matching while it was edited (flagged with Unflagged shown, its first edit with Unedited) left its page to the
+    /// next photo, with the edits still going to the one no longer there.
+    photo_open: Option<u64>,
     /// The Hidden album's lock and Show Hidden ([`hidden`]): never saved.
     pub hidden: hidden::HiddenLock,
     /// Blur the photos the sensitive-content model flagged in the grid (`library.setBlurSensitive`; synced).
@@ -1063,6 +1068,7 @@ impl Session {
             visible_key: None,
             visible_clock_minute: None,
             hold_view: false,
+            photo_open: None,
             hidden: Default::default(),
             blur_sensitive: true,
             process_pins: Default::default(),
@@ -3449,8 +3455,7 @@ impl Session {
         // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
         // changed ask something else). Not the checks of Missing Photos below: they fill the view in, they are
         // no other view.
-        let asks = matches!(self.source, LibrarySource::Picks)
-            || matches!(self.source, LibrarySource::Album(a) if self.catalog.album(a).is_some_and(|al| al.is_smart()));
+        let asks = self.source_asks();
         let rules = match self.source {
             LibrarySource::Album(a) if asks => self.catalog.album(a).map(|al| format!("{:?}", al.smart)).unwrap_or_default(),
             _ => String::new(),
@@ -3501,7 +3506,8 @@ impl Session {
             // or the library takes it out of the view at once, held or not.
             // (only a view that asks something can lose a photo to an edit: the others are queried as ever, at no
             // cost for the hold)
-            let holds = self.hold_view && (asks || self.filter != Filter::default());
+            let narrowed = asks || self.filter != Filter::default();
+            let holds = narrowed && (self.hold_view || self.photo_open.is_some());
             let within = holds.then(|| {
                 if asks {
                     self.view_filter(LibrarySource::All, &Filter::default())
@@ -3542,7 +3548,8 @@ impl Session {
             };
             // what the view shows now is what the next edit is followed from, and what it holds until it is
             // refreshed (taken before stacks are arranged, so a photo folded into a stack is held with it)
-            self.base = (!whole || holds).then(|| (view, self.catalog.revision, visible.clone()));
+            // (kept for every view that can lose a photo to an edit: a photo screen may open over it, and hold it from then on)
+            self.base = (!whole || narrowed).then(|| (view, self.catalog.revision, visible.clone()));
             if visible.is_empty() && self.source == LibrarySource::LibraryFolder && !self.folder_holds_photos() {
                 // the shown folder lost its last photo (deleted, moved, removed): everything, not
                 // an empty grid under the name of a folder that is gone from the sidebar
@@ -3739,6 +3746,39 @@ impl Session {
         !matches!(self.source, LibrarySource::All | LibrarySource::Missing | LibrarySource::RecentlyDeleted)
     }
 
+    /// Whether the source is a question an edit can change the answer to (Picks, a smart album), not a place.
+    fn source_asks(&self) -> bool {
+        match self.source {
+            LibrarySource::Picks => true,
+            LibrarySource::Album(a) => self.catalog.album(a).is_some_and(|al| al.is_smart()),
+            _ => false,
+        }
+    }
+
+    /// A frontend's photo screen opened, went on to another photo, or closed: the view holds its photos while it is open
+    /// ([`Session::photo_open`]), and shows what matches once it has closed.
+    pub(crate) fn hold_for_open_photo(&mut self, open: bool) {
+        if open {
+            self.photo_open.get_or_insert(self.catalog.revision);
+        } else if let Some(since) = self.photo_open.take()
+            && !self.hold_view
+            && since != self.catalog.revision
+            && (self.source_asks() || self.filter != Filter::default())
+        {
+            self.refresh_view();
+        }
+    }
+
+    /// Run `edit` with the view following it, a photo screen open or not (the photos held before it are held on): the
+    /// commands that go on to the next photo when theirs leaves the view.
+    pub(crate) fn following_view<T>(&mut self, edit: impl FnOnce(&mut Session) -> T) -> T {
+        let open = self.photo_open.take();
+        let done = edit(self);
+        self.visible();
+        self.photo_open = open;
+        done
+    }
+
     /// Let go of what a held view kept: the view shows what matches now ([`Session::hold_view`]).
     pub fn refresh_view(&mut self) {
         self.base = None;
@@ -3782,7 +3822,7 @@ impl Session {
         if self.source == LibrarySource::Missing {
             return None;
         }
-        if self.filter == Filter::default() && !self.hold_view {
+        if self.filter == Filter::default() && !self.hold_view && self.photo_open.is_none() {
             // nothing narrows the source: what the view lists is all of it, and is counted already (not a view
             // that holds photos that stopped matching: those are not of the source any more)
             let _ = self.visible();

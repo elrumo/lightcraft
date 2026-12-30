@@ -1180,6 +1180,7 @@ impl Session {
         self.active_spot = None;
         self.active_deblur = None;
         self.previous_active = None;
+        self.photo_open = None;
         self.photo_library_return = None;
         self.before.clear();
         self.signatures.clear();
