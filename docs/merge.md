@@ -111,6 +111,17 @@ largest rectangle of image data (set as the develop crop, so it stays adjustable
 content-aware, texture synthesized from the panorama (the Remove tool's fill,
 `lightcraft_pipeline::inpaint`); push–pull diffusion where nothing can be copied. Output: 16-bit integer DNG (16-bit float for HDR panoramas).
 
+**Photos a frontend developed** (`crates/engine/src/merge/developed.rs`, `MergeJob::with_developed`): a native frontend
+with a raw decoder of its own may hand over a panorama's photos as it developed them, full size, upright, in linear
+light, all balanced and exposed alike (float TIFFs; `host.merge.start`'s `developed`). Their pixels are stitched; the
+colour tags, the white balance and the starting look are still the raws'. Both decoders are linear in the camera's RGB,
+so one 3 × 3 matrix brings the developed pixels into the camera colour the tags describe: fitted for the whole panorama
+from the mean colours of a 24 × 16 grid of cells of every photo (this library's small decode against the developed
+picture, saturated cells left out, the worst fifth dropped twice), and held to the tags' own colour where the photos
+show little colour. A median error over 12 %, a picture of another shape (3 %) or one that can't be read, and the merge
+decodes the raws itself; the result's `developed` says which it was. HDR merges don't take them: they read the sensor's
+own values, to know where each exposure is clipped.
+
 **DNG output** (`output.rs`): LinearRaw, 3 samples; Deflate tiles for float samples, lossless JPEG
 tiles for 16-bit integer; values scaled below 1.0 with the scale in `BaselineExposure`; raw sources
 keep their DNG colour tags (camera RGB), other sources get `ColorMatrix1`/`ForwardMatrix1` of their
@@ -132,10 +143,11 @@ RGB space.
 - Pair verification can reject genuine overlaps in moving scenes (#1765). Omitted photos are
   reported, but a safer acceptance policy still needs validation on real inputs.
 
-- No lens-distortion model in the panorama bundle adjustment (rectilinear lenses assumed); no
-  360° wrap-around; flat (translating-camera) scans are fitted with the rotation model. Panoramas and HDR
-  panoramas carry no lens corrections, nor does an HDR whose frames don't share an orientation (they are turned
-  before merging).
+- No lens-distortion model in the panorama bundle adjustment (rectilinear lenses assumed); no 360° wrap-around; flat
+  (translating-camera) scans are fitted with the rotation model. Panoramas and HDR panoramas carry no lens
+  corrections, and get no lens profile when they are opened (`lc:LensCorrected` in their XMP: the first photo's lens
+  is in the metadata, but its profile would bend the whole canvas), nor does an HDR whose frames don't share an
+  orientation (they are turned before merging).
 - JPEG brackets without EXIF exposure times, and those whose curve can't be recovered (exposures all within 0.1 EV,
   fewer than 1,000 samples, too few distinct levels as in a bracket of flat patches, or a fit that leaves half or
   more of the linear assumption's residual, even when that is better than linear), are taken as linear light once
@@ -149,17 +161,20 @@ RGB space.
   caption also lists them.
 - Panorama output keeps the photos' resolution, up to `maxMegapixels` (default and most 512: a larger one, or 0 or
   less, is taken as 512), a longest edge of 65,000 px, and what fits in the merge's memory (three-quarters of the RAM,
-  less the cache budget): the blend peaks at ~68 bytes per output pixel, and projecting needs ~36 beside the photos'
-  12. When the result comes out smaller than the photos' resolution, `limit` says why: `"memory"` when what fits in
-  memory is below both the `maxMegapixels` asked for and the photos' resolution; otherwise `"asked"` when a
-  `maxMegapixels` below 512 is below the photos' resolution (so `maxMegapixels: 20` with 50 MP fitting in memory and
-  100 MP of photos says `"asked"`); otherwise `"size"`, the 512 MP or 65,000 px cap. It is made no smaller than its floor: 40 MP, or the smaller `maxMegapixels` asked
-  for (a positive `maxMegapixels` below 0.1 is refused: the stitch keeps no smaller size limit), or the panorama's own
-  size when that is less (its canvas at the photos' resolution, known once the stitch has laid it out: overlapping photos
-  make it smaller than the sum of their pixels), even under 0.1 MP (the stitch never scales photos up). A merge whose memory can't hold the floor is
-  refused with the memory it needs and the merge's budget (that share of the RAM: closing other apps doesn't raise
-  it), and, when a smaller `maxMegapixels` would fit, the largest that does (issue #3708; until then the 40 MP floor was
-  kept whatever the memory, and could run out of it).
+  less the cache budget; on iOS three-quarters of what the system still gives the app): the photos and their tiles are
+  held in half floats, the blend peaks at ~52 bytes per output pixel, and projecting needs ~20 beside the photos' 8
+  (measured with `crates/merge/examples/pano_memory.rs`). Ten 24 MP photos make up to 93 MP on an 8 GB computer (54 MP
+  until 2026-12-31, with everything in 32-bit floats). When the result comes out smaller than the photos' resolution,
+  `limit` says why: `"memory"` when what fits in memory is below both the `maxMegapixels` asked for and the photos'
+  resolution; otherwise `"asked"` when a `maxMegapixels` below 512 is below the photos' resolution (so `maxMegapixels:
+  20` with 50 MP fitting in memory and 100 MP of photos says `"asked"`); otherwise `"size"`, the 512 MP or 65,000 px
+  cap. It is made no smaller than its floor: 40 MP, or the smaller `maxMegapixels` asked for (a positive
+  `maxMegapixels` below 0.1 is refused: the stitch keeps no smaller size limit), or the panorama's own size when that
+  is less (its canvas at the photos' resolution, known once the stitch has laid it out: overlapping photos make it
+  smaller than the sum of their pixels), even under 0.1 MP (the stitch never scales photos up). A merge whose memory
+  can't hold the floor is refused with the memory it needs and the merge's budget (that share of the RAM: closing
+  other apps doesn't raise it), and, when a smaller `maxMegapixels` would fit, the largest that does (issue #3708;
+  until then the 40 MP floor was kept whatever the memory, and could run out of it).
 - HDR memory: every frame is held as 32-bit float RGB (~0.86 GB per 67 MP frame at the peak, plus ~1.2 GB); full-size
   photos are decoded one at a time. Measured on 67 MP raws: 3 frames 3.8 GB, 4 frames 4.7 GB, 5 frames 5.5 GB (was
   4.8 / 6.3 GB for 3 / 4). Half-float frames would halve the per-frame share.

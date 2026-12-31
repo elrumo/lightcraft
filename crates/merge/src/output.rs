@@ -65,7 +65,8 @@ pub fn color_data(color: &FrameColor) -> ColorData {
 }
 
 /// Encode `img` (scene-linear, 1.0 = source white) as a LinearRaw DNG, with `lens` (lens corrections for `img`, not
-/// yet turned by `orientation`) as its `OpcodeList3`.
+/// yet turned by `orientation`) as its `OpcodeList3`. A picture whose metadata says its lens is corrected
+/// ([`Metadata::lens_corrected`]) is marked so in its XMP, and gets no lens profile when it is opened.
 pub fn write_linear_dng(
     img: &Rgb32f,
     color: &FrameColor,
@@ -125,7 +126,8 @@ pub fn write_linear_dng(
         DngSamples::Half => DngCompression::Deflate { tile: 256, half: true },
         DngSamples::Float => DngCompression::Deflate { tile: 256, half: false },
     };
-    lightcraft_raw::write_dng(&raw, &DngWriteOptions { compression, ..Default::default() }).map_err(|e| MergeError::Output(e.to_string()))
+    let xmp = raw.metadata.lens_corrected.then(|| lightcraft_meta::write_xmp_lc(&raw.metadata, &[("LensCorrected", "True")]));
+    lightcraft_raw::write_dng(&raw, &DngWriteOptions { compression, xmp, ..Default::default() }).map_err(|e| MergeError::Output(e.to_string()))
 }
 
 #[cfg(test)]

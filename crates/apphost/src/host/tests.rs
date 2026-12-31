@@ -979,6 +979,38 @@ fn merges_preview_and_run_in_the_background() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// A panorama held to the device's memory, or to the largest size, says so when it is added
+#[test]
+fn a_smaller_panorama_says_why() {
+    let added = |info: Value| super::merge_added("Panorama", &info);
+    assert_eq!(
+        added(json!({"limit": "memory", "megapixels": 54.2, "nativeMegapixels": 93.0})),
+        "Panorama merge added at 54 MP: its full size, 93 MP, needs more memory than this device has"
+    );
+    assert_eq!(
+        added(json!({"limit": "size", "megapixels": 512.0, "nativeMegapixels": 700.4})),
+        "Panorama merge added at 512 MP, the largest a panorama can be (its full size is 700 MP)"
+    );
+    // its own size, a size asked for, an HDR merge (which has none)
+    for info in [json!({"limit": null, "megapixels": 90.0, "nativeMegapixels": 90.0}), json!({"limit": "asked", "megapixels": 20.0}), json!({})] {
+        assert_eq!(added(info), "Panorama merge added");
+    }
+}
+
+// The photos a frontend developed go with the merge: what isn't one is said at once, before anything runs
+#[test]
+fn a_merge_checks_the_photos_a_frontend_developed() {
+    let h = demo();
+    let start = |id: u64, developed: Value| {
+        let r = h
+            .call(&req(id, "host.merge.start", json!({"command": "merge.panorama", "ids": [1, 2], "developed": developed})), Duration::from_secs(30));
+        r["error"].clone()
+    };
+    let bad = start(1, json!({"id": 1}));
+    assert!(bad["code"] == "badParams" && bad["message"].as_str().unwrap().contains("developed"), "{bad}");
+    assert!(start(2, json!([{"id": 1, "path": "/nowhere.tif"}])).is_object());
+}
+
 // The UI commands' table, for a native frontend's menu bar and keys: egui's own, shortcuts included
 #[test]
 fn the_ui_commands_are_listed_with_their_keys() {

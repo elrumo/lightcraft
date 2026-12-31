@@ -6875,6 +6875,7 @@ dependencies = [
 name = "lightcraft-merge"
 version = "0.23.0"
 dependencies = [
+ "half",
  "lightcraft-codecs",
  "lightcraft-color",
  "lightcraft-geom",

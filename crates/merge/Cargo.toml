@@ -20,4 +20,5 @@ lightcraft-pipeline = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 rayon = { workspace = true }
+half = { workspace = true }
 log = { workspace = true }

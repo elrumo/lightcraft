@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Panoramas keep more of their photos' resolution
+- *Photo Merge ▸ Panorama* takes about half the memory it did, so a computer with little of it makes a larger panorama: ten 24 MP photos
+  on an 8 GB computer come out at up to 93 MP instead of 54, and ten 45 MP photos, which were refused, at more than 60.
+- A panorama no longer gets the lens profile of the lens its photos were taken with, which bent the whole picture. Merge the
+  photos of an older one again, or turn *Enable Lens Corrections* off on it.
+
 ### Smart previews are built a few photos at a time
 - *Build Smart Previews*, and the rebuild that follows an update that changes how raws look, worked on one photo at a time. They now
   work on up to four at once on a computer (half its cores), as Rebuild Previews already did, and on two on an iPad with eight cores or more.

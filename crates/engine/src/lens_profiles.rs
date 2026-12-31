@@ -787,6 +787,41 @@ mod tests {
         }
     }
 
+    /// A panorama keeps its first photo's camera and lens in its metadata, but no single lens drew it: a profile for that
+    /// lens would bend the whole canvas. An HDR merge is one lens's picture still, and keeps its profile.
+    #[test]
+    fn a_panorama_gets_no_profile_of_its_photos_lens() {
+        use crate::merge::{MergeFinish, MergeJob, MergeKind};
+        let db = LensDb::parse(DB).unwrap();
+        let srgb = lightcraft_color::bradford(lightcraft_color::D65, lightcraft_color::D50).mul(&lightcraft_color::SRGB.to_xyz());
+        let views = lightcraft_merge::synth::pano_views(400, 300, 350.0, &[-15.0, 15.0]).unwrap();
+        let files: Vec<Vec<u8>> = views
+            .iter()
+            .map(|v| {
+                let color = lightcraft_merge::FrameColor::Linear { to_xyz_d50: srgb };
+                lightcraft_merge::write_linear_dng(v, &color, Orientation::Normal, &meta(), 0.0, lightcraft_merge::DngSamples::U16, &[]).unwrap()
+            })
+            .collect();
+        let hdr = MergeKind::Hdr { hdr: lightcraft_merge::HdrOptions { align: false, ..Default::default() } };
+        let pano = MergeKind::Panorama { pano: Default::default() };
+        for (kind, profiled) in [(hdr, true), (pano, false)] {
+            let files = files.clone();
+            let job = MergeJob {
+                kind,
+                finish: MergeFinish::default(),
+                sources: (0..files.len()).map(|i| (lightcraft_catalog::PhotoId(i as u64 + 1), i.to_string())).collect(),
+                preview: None,
+                read: Arc::new(move |i: &str| Ok(files[i.parse::<usize>().unwrap()].clone())),
+                developed: Vec::new(),
+            };
+            let dng = job.run(&|_, _| true).unwrap().dng;
+            let read = lightcraft_meta::extract(&dng);
+            assert_eq!(read.lens_model, meta().lens_model, "the metadata still names the lens");
+            let lens = from_database(&db, &lightcraft_raw::probe_info(&dng).unwrap(), read);
+            assert_eq!(lens.is_some(), profiled, "{:?}", job.kind);
+        }
+    }
+
     /// A Nikon DSLR raw names no lens, only its specification (maker note `0x0084`): it is looked up by the name
     /// built from it, and only a profile named exactly that is used, never another maker's lens that merely shares
     /// the focal range and aperture.

@@ -335,6 +335,18 @@ fn panorama_size_is_held_to_memory() {
     assert_eq!(mp(fit_in_memory(&asked, photos, gb(10.5))), 20.0, "a size asked for is kept when it fits");
 }
 
+/// Ten 24 MP photos make a panorama over 90 MP on a computer with 8 GB (54 MP while a stitch held them all in floats beside
+/// their tiles), and ten 45 MP ones one over 60 MP, which was refused.
+#[test]
+fn many_photos_leave_room_for_a_large_panorama() {
+    use crate::merge::fit_in_memory;
+    let full = lightcraft_merge::PanoOptions::default();
+    let room = 4.5 * (1u64 << 30) as f64; // three quarters of 8 GiB, less 1.5 GiB of caches
+    let mp = |photos: f64| fit_in_memory(&full, photos, room).map(|o| o.max_megapixels);
+    assert!(mp(10.0 * 24e6).is_ok_and(|mp| mp > 90.0), "{:?}", mp(10.0 * 24e6));
+    assert!(mp(10.0 * 45e6).is_ok_and(|mp| mp > 60.0), "{:?}", mp(10.0 * 45e6));
+}
+
 /// Issue #3708: a panorama is made smaller to fit its memory down to its floor (40 MP, or a
 /// smaller size asked for, or its photos' own resolution when that is less), and says memory held
 /// it; a merge whose memory can't hold the floor is refused, naming the floor and the memory it
@@ -344,7 +356,7 @@ fn a_panorama_is_made_no_smaller_than_its_floor() {
     use crate::merge::{MIN_PANORAMA_MEGAPIXELS, check_floor, fit_in_memory, panorama_floor, size_limit};
     assert_eq!(MIN_PANORAMA_MEGAPIXELS, 40.0);
     let full = lightcraft_merge::PanoOptions::default();
-    let photos = 5.0 * 12e6; // five 12 MP photos: the blend (68 B/px) decides
+    let photos = 5.0 * 12e6; // five 12 MP photos: the blend (52 B/px) decides
     // photos that don't overlap: the panorama's own pixels are theirs
     let fit = |pano: &lightcraft_merge::PanoOptions, photos: f64, room: f64| {
         let o = fit_in_memory(pano, photos, room)?;
@@ -352,30 +364,30 @@ fn a_panorama_is_made_no_smaller_than_its_floor() {
     };
     let mp = |room: f64| fit(&full, photos, room);
     // the floor and a little more fit: the size memory allows, between the floor and the full size
-    assert_eq!(mp(40e6 * 68.0), Ok(40.0));
-    assert_eq!(mp(50e6 * 68.0), Ok(50.0));
+    assert_eq!(mp(40e6 * 52.0), Ok(40.0));
+    assert_eq!(mp(50e6 * 52.0), Ok(50.0));
     assert_eq!(size_limit(lightcraft_merge::pano::MAX_MEGAPIXELS, 50.0, 55.0, 50.0), Some("memory"), "the result says memory held it");
-    // 2 GB (a 4 GB computer, or a small memory limit): about 29 MP, under the floor: refused
+    // 2 GB (a 4 GB computer, or a small memory limit): about 38 MP, under the floor: refused
     let e = mp(2e9).unwrap_err();
     assert!(e.starts_with("not enough memory for this panorama: at 40 MP, the smallest it is made,"), "{e}");
-    assert!(e.contains("needs about 2594 MB") && e.contains("the merge's budget is 1907 MB (three quarters of this computer's memory"), "{e}");
+    assert!(e.contains("needs about 1984 MB") && e.contains("the merge's budget is 1907 MB (three quarters of this computer's memory"), "{e}");
     assert!(
-        e.ends_with("merge fewer or smaller photos, or set maxMegapixels to 29.4 or less (command line or MCP)"),
+        e.ends_with("merge fewer or smaller photos, or set maxMegapixels to 38.4 or less (command line or MCP)"),
         "the largest size that fits: {e}"
     );
     assert!(!e.contains("close other apps"), "the budget doesn't grow when other apps close: {e}");
-    let asked = lightcraft_merge::PanoOptions { max_megapixels: 29.4, ..full.clone() };
-    assert_eq!(fit(&asked, photos, 2e9), Ok(29.4), "the size the refusal names fits");
+    let asked = lightcraft_merge::PanoOptions { max_megapixels: 38.4, ..full.clone() };
+    assert_eq!(fit(&asked, photos, 2e9), Ok(38.4), "the size the refusal names fits");
     // three 1 MP photos: their own resolution is the floor
     assert_eq!(panorama_floor(full.max_megapixels, 3e6), 3.0);
-    assert_eq!(fit(&full, 3e6, 3.5e6 * 68.0), Ok(3.5));
-    let e = fit(&full, 3e6, 2e6 * 68.0).unwrap_err();
-    assert!(e.contains("at 3 MP") && e.contains("budget is 129 MB"), "{e}");
+    assert_eq!(fit(&full, 3e6, 3.5e6 * 52.0), Ok(3.5));
+    let e = fit(&full, 3e6, 2e6 * 52.0).unwrap_err();
+    assert!(e.contains("at 3 MP") && e.contains("budget is 99 MB"), "{e}");
     assert!(e.ends_with("set maxMegapixels to 2 or less (command line or MCP)"), "a floor of the photos' own pixels: {e}");
     let asked = lightcraft_merge::PanoOptions { max_megapixels: 2.0, ..full.clone() };
-    assert_eq!(fit(&asked, 3e6, 2e6 * 68.0), Ok(2.0), "the size the refusal names fits");
+    assert_eq!(fit(&asked, 3e6, 2e6 * 52.0), Ok(2.0), "the size the refusal names fits");
     // a size asked for below 40 MP is the floor: room for 0.6 MP beside the photos holds 0.5 MP
-    let room = photos * 12.0 + 0.6e6 * 36.0;
+    let room = photos * 8.0 + 0.6e6 * 20.0;
     let asked = lightcraft_merge::PanoOptions { max_megapixels: 0.5, ..full.clone() };
     assert_eq!(fit(&asked, photos, room), Ok(0.5));
     assert!(fit(&lightcraft_merge::PanoOptions { max_megapixels: 0.7, ..full.clone() }, photos, room).unwrap_err().contains("at 0.7 MP"));
@@ -383,16 +395,16 @@ fn a_panorama_is_made_no_smaller_than_its_floor() {
     assert_eq!(panorama_floor(f64::NAN, 1e9), 40.0, "a NaN size asked for is ignored");
     assert_eq!(panorama_floor(0.01, 1e9), 0.1, "a size asked for under the stitch's least cap is held to it");
     // overlapping photos make a canvas under their pixel sum, and that is the floor: three 12 MP
-    // photos with a 26 MP canvas fit 2 GiB (31.6 MP of blend) though their 36 MP sum doesn't
+    // photos with a 26 MP canvas fit 1.5 GiB (30.9 MP of blend) though their 36 MP sum doesn't
     let photos = 3.0 * 12e6;
-    let room = 2.0 * (1u64 << 30) as f64; // a 4 GB computer: 3 GiB less 1 GiB of caches
-    assert!(fit(&full, photos, room).is_err(), "no overlap: a 36 MP floor over the 31.6 MP that fit");
-    assert_eq!(fit_in_memory(&full, photos, room).map(|o| o.max_megapixels.floor()), Ok(31.0));
+    let room = 1.5 * (1u64 << 30) as f64; // a 3 GB limit: 2.25 GiB less 0.75 GiB of caches
+    assert!(fit(&full, photos, room).is_err(), "no overlap: a 36 MP floor over the 30.9 MP that fit");
+    assert_eq!(fit_in_memory(&full, photos, room).map(|o| o.max_megapixels.floor()), Ok(30.0));
     assert_eq!(check_floor(&full, photos, room, 26.0), Ok(()), "the canvas is 26 MP: it fits");
     let e = check_floor(&full, photos, room, 33.0).unwrap_err();
     assert!(e.contains("at 33 MP"), "a canvas over what fits is refused: {e}");
-    assert!(e.ends_with("set maxMegapixels to 31.5 or less (command line or MCP)"), "{e}");
-    let asked = lightcraft_merge::PanoOptions { max_megapixels: 31.5, ..full.clone() };
+    assert!(e.ends_with("set maxMegapixels to 30.9 or less (command line or MCP)"), "{e}");
+    let asked = lightcraft_merge::PanoOptions { max_megapixels: 30.9, ..full.clone() };
     assert_eq!(check_floor(&asked, photos, room, 33.0), Ok(()), "the size the refusal names fits");
     for room in [0.0, -1.0, f64::NAN] {
         let e = mp(room).unwrap_err();
@@ -410,13 +422,13 @@ fn a_panorama_of_photos_under_the_least_cap_is_floored_at_their_size() {
     let photos = 5e4; // two 250×100 photos, 0.05 MP
     assert_eq!(panorama_floor(full.max_megapixels, photos), 0.05);
     assert_eq!(panorama_floor(0.1, photos), 0.05, "a 0.1 MP cap too");
-    // 5 MB holds a 0.07 MP blend (68 B/px) but not 0.1 MP: made at what fits, not refused
+    // 5 MB holds a 0.096 MP blend (52 B/px) but not 0.1 MP: made at what fits, not refused
     let fit = fit_in_memory(&full, photos, 5e6).map(|o| o.max_megapixels);
     assert_eq!(crate::merge::check_floor(&full, photos, 5e6, photos / 1e6), Ok(()));
-    assert!(fit.as_ref().is_ok_and(|mp| (*mp - 5e6 / 68.0 / 1e6).abs() < 1e-9), "{fit:?}");
-    // 3 MB holds less than the photos: refused, naming their size as the smallest it is made
-    let e = crate::merge::check_floor(&full, photos, 3e6, photos / 1e6).unwrap_err();
-    assert!(e.contains("at 0.05 MP, the smallest it is made") && e.contains("needs about 4 MB"), "{e}");
+    assert!(fit.as_ref().is_ok_and(|mp| (*mp - 5e6 / 52.0 / 1e6).abs() < 1e-9), "{fit:?}");
+    // 2.5 MB holds less than the photos: refused, naming their size as the smallest it is made
+    let e = crate::merge::check_floor(&full, photos, 2.5e6, photos / 1e6).unwrap_err();
+    assert!(e.contains("at 0.05 MP, the smallest it is made") && e.contains("needs about 3 MB"), "{e}");
 }
 
 /// A photo named twice is merged once (issue #1947): `[a, a, a]` is one photo, too few to merge, and `[a, b, a, b]`
@@ -471,5 +483,103 @@ fn a_cancelled_merge_reads_no_photos() {
     let r = job.run(&|_, _| calls.fetch_add(1, Ordering::Relaxed) == 0);
     assert_eq!(r.err().as_deref(), Some("cancelled"));
     assert_eq!(reads.load(Ordering::Relaxed), 0, "nothing is read once cancelled");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A panorama takes its photos as a native frontend's own raw decoder developed them: every photo or none, only a
+/// panorama and never its preview. Their pixels are stitched, in the camera colour the raws have, so the result opens as
+/// the engine's own does, and the files may go once the merge is planned.
+#[test]
+fn a_panorama_takes_photos_a_frontend_developed() {
+    use crate::merge::{Developed, MergeFinish, MergeKind};
+    use lightcraft_codecs::{EncodeImage, EncodeMeta, Samples, TiffCompression};
+    use lightcraft_color::Mat3;
+    use lightcraft_raster::Rgb32f;
+    let dir = temp_dir("pano-developed");
+    let views = lightcraft_merge::synth::pano_views(480, 360, 420.0, &[-20.0, 0.0, 20.0]).unwrap();
+    // a camera whose red, green and blue are not the scene's, under a warm light
+    let xyz_to_camera = Mat3([[0.9, -0.2, -0.1], [-0.4, 1.3, 0.1], [0.0, 0.2, 0.6]]);
+    let to_camera = xyz_to_camera.mul(&lightcraft_color::REC2020.to_xyz());
+    let white = to_camera.apply([1.0; 3]);
+    let neutral = white.map(|v| v / white[1]);
+    let color = lightcraft_raw::ColorData {
+        illuminant: [21, 0],
+        color_matrix: [Some(xyz_to_camera), None],
+        as_shot_neutral: Some(neutral),
+        ..Default::default()
+    };
+    let meta = lightcraft_meta::Metadata { make: Some("Maker".into()), model: Some("Model".into()), ..Default::default() };
+    // the other decoder's idea of the colours, and its brightness
+    let theirs = Mat3([[1.06, -0.04, 0.0], [0.02, 0.97, 0.03], [0.0, 0.05, 0.92]]);
+    let write = |name: String, image: &Rgb32f| {
+        let image = EncodeImage::new(image.width as u32, image.height as u32, 3, Samples::F32(image.data.as_flattened()));
+        let path = dir.join(name).to_string_lossy().to_string();
+        std::fs::write(&path, lightcraft_codecs::encode_tiff(&image, TiffCompression::None, &EncodeMeta::default()).unwrap()).unwrap();
+        path
+    };
+    let (mut raws, mut pictures, mut strangers) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, v) in views.iter().enumerate() {
+        // the raws are half the size of what the frontend developed: the result says which were stitched
+        let small = lightcraft_raster::resample::fit(v, 240, 180, lightcraft_raster::resample::Filter::Box);
+        let small = small.map(|p| to_camera.apply_f32(p).map(|v| (v * 0.5).max(0.0)));
+        let camera = lightcraft_merge::FrameColor::Camera(Box::new(color.clone()));
+        let normal = lightcraft_geom::Orientation::Normal;
+        let dng = lightcraft_merge::write_linear_dng(&small, &camera, normal, &meta, 0.0, lightcraft_merge::DngSamples::U16, &[]);
+        let raw = dir.join(format!("R_{i}.dng"));
+        std::fs::write(&raw, dng.unwrap()).unwrap();
+        raws.push(raw.to_string_lossy().to_string());
+        pictures.push(write(format!("D_{i}.tif"), &v.map(|p| theirs.apply_f32(p).map(|v| v * 1.4))));
+        strangers
+            .push(write(format!("S_{i}.tif"), &Rgb32f::from_fn(480, 360, |x, y| [((x / 9 + y / 7) % 3) as f32 * 0.4, 0.3, (y / 30 % 2) as f32])));
+    }
+    let mut s = Session::new().with_fs();
+    let ids: Vec<lightcraft_catalog::PhotoId> = import(&mut s, raws).into_iter().map(lightcraft_catalog::PhotoId).collect();
+    let files = |paths: &[String]| -> Vec<Developed> { ids.iter().zip(paths).map(|(id, p)| Developed { id: id.0, path: p.clone() }).collect() };
+    let developed = files(&pictures);
+    let pano = || MergeKind::Panorama { pano: Default::default() };
+    let plan = |kind, preview| s.plan_merge(kind, MergeFinish::default(), &ids, preview).unwrap();
+
+    // some of them, another merge, a preview, a file that isn't there: refused
+    assert!(plan(pano(), false).with_developed(&developed[..2]).is_err());
+    assert!(plan(MergeKind::Hdr { hdr: Default::default() }, false).with_developed(&developed).is_err());
+    assert!(plan(pano(), true).with_developed(&developed).is_err());
+    assert!(plan(pano(), false).with_developed(&files(&vec!["/nowhere.tif".to_string(); 3])).is_err());
+
+    let own = plan(pano(), false).with_developed(&[]).unwrap().run(&|_, _| true).unwrap();
+    assert_eq!(own.info["developed"], false, "{}", own.info);
+    let job = plan(pano(), false).with_developed(&developed).unwrap();
+    pictures.iter().for_each(|p| std::fs::remove_file(p).unwrap());
+    let out = job.run(&|_, _| true).unwrap();
+    assert_eq!(out.info["developed"], true, "{}", out.info);
+    let mp = |v: &serde_json::Value| v["megapixels"].as_f64().unwrap();
+    assert!(mp(&out.info) > 3.0 * mp(&own.info), "{} {}", out.info, own.info);
+    // the same camera colour in both files, and the same colours under it
+    let (a, b) = (lightcraft_raw::decode(&own.dng).unwrap(), lightcraft_raw::decode(&out.dng).unwrap());
+    assert_eq!(lightcraft_meta::extract(&out.dng).model.as_deref(), Some("Model"));
+    assert_eq!((a.color.color_matrix, a.color.as_shot_neutral), (b.color.color_matrix, b.color.as_shot_neutral));
+    let middle = |raw: &lightcraft_raw::RawImage| {
+        let i = raw.develop(lightcraft_raw::Method::Bilinear).unwrap();
+        let k = raw.color.baseline_exposure.exp2() as f32;
+        lightcraft_raster::resample::resize(&i, 24, 12, lightcraft_raster::resample::Filter::Box).map(|p| p.map(|v| v * k))
+    };
+    let (a, b) = (middle(&a), middle(&b));
+    let mut off: Vec<f32> = Vec::new();
+    for y in 3..9 {
+        for (p, q) in a.row(y)[4..20].iter().zip(&b.row(y)[4..20]) {
+            off.extend(p.iter().zip(q).map(|(p, q)| (p - q).abs() / p.max(0.02)));
+        }
+    }
+    off.sort_by(f32::total_cmp);
+    assert!(off[off.len() / 2] < 0.02 && off[off.len() * 9 / 10] < 0.08, "median {} 90 % {}", off[off.len() / 2], off[off.len() * 9 / 10]);
+    // a run again (the files are read from their start)
+    assert_eq!(job.run(&|_, _| true).unwrap().dng.len(), out.dng.len());
+
+    // pictures of something else, and a file that is no picture: the engine decodes the raws itself
+    let broken = dir.join("broken.tif").to_string_lossy().to_string();
+    std::fs::write(&broken, b"II*\0 not a picture").unwrap();
+    for other in [&strangers, &vec![broken; 3]] {
+        let out = plan(pano(), false).with_developed(&files(other)).unwrap().run(&|_, _| true).unwrap();
+        assert_eq!((&out.info["developed"], out.dng.len()), (&serde_json::json!(false), own.dng.len()), "{}", out.info);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
