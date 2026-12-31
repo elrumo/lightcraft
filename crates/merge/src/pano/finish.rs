@@ -10,6 +10,7 @@
 //!   panorama ([`lightcraft_pipeline::inpaint`]); push–pull diffusion of the surrounding pixels in
 //!   log space where nothing can be copied.
 
+use half::f16;
 use lightcraft_raster::{Plane, Rgb32f};
 use rayon::prelude::*;
 
@@ -177,7 +178,7 @@ fn diffused(img: &Rgb32f, alpha: &Plane) -> Rgb32f {
             b.data[i * 3 + c] = (p[c].max(1e-6)).ln();
         }
     }
-    let wgt: Vec<f32> = alpha.data.iter().map(|a| if *a >= 0.999 { 1.0 } else { 0.0 }).collect();
+    let wgt: Vec<f16> = alpha.data.iter().map(|a| if *a >= 0.999 { f16::ONE } else { f16::ZERO }).collect();
     push_pull(&mut b, &wgt);
     Rgb32f::from_fn(w, h, |x, y| {
         let i = y * w + x;

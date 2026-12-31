@@ -964,13 +964,18 @@ impl Engine {
             }
             "host.merge.start" | "host.merge.last" => {
                 let ids = merge_ids(&self.session, p);
-                let r = if method == "host.merge.last" {
+                let options = if method == "host.merge.last" {
                     let command = p.get("command").and_then(Value::as_str).ok_or_else(|| bad("missing `command`"))?;
-                    self.merge.start_last(&mut self.session, command, &ids)
+                    crate::merge::last_options(&self.session, command)
                 } else {
-                    self.merge.start(&mut self.session, &merge_options(p), &ids)
+                    merge_options(p)
                 };
-                r.map_err(|e| ErrorBody::new("other", e))?;
+                // the photos as the frontend's own raw decoder developed them (none: the engine decodes them)
+                let developed: Vec<crate::merge::Developed> = match p.get("developed") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(v) => serde_json::from_value(v.clone()).map_err(|e| bad(&format!("`developed`: {e}")))?,
+                };
+                self.merge.start_developed(&mut self.session, &options, &ids, &developed).map_err(|e| ErrorBody::new("other", e))?;
                 self.busy = true;
                 Ok(json!({"started": true, "photos": ids.len()}))
             }
@@ -1844,7 +1849,7 @@ impl Engine {
                 crate::merge::Done::Merged { options, result, cancelled } => {
                     let what = crate::merge::what(&options.command);
                     let (text, level) = match result {
-                        Ok(_) => (format!("{what} merge added"), "info"),
+                        Ok(info) => (merge_added(what, &info), "info"),
                         Err(_) if cancelled => (format!("{what} merge cancelled"), "info"),
                         Err(e) => (format!("{what} merge failed: {e}"), "error"),
                     };
@@ -2111,6 +2116,21 @@ fn merge_ids(s: &Session, p: &Value) -> Vec<PhotoId> {
     match p.get("ids").and_then(Value::as_array) {
         Some(a) => a.iter().filter_map(Value::as_u64).map(PhotoId).collect(),
         None => s.selected(),
+    }
+}
+
+/// The message of a merge that was added (`what`: "Panorama", …; `info`: its result): one smaller than its photos' own
+/// resolution says so, and why.
+fn merge_added(what: &str, info: &Value) -> String {
+    use crate::merge::Smaller;
+    match crate::merge::smaller(info) {
+        Some((Smaller::Memory, mp, full)) => {
+            format!("{what} merge added at {mp:.0} MP: its full size, {full:.0} MP, needs more memory than this device has")
+        }
+        Some((Smaller::Largest, mp, full)) => {
+            format!("{what} merge added at {mp:.0} MP, the largest a panorama can be (its full size is {full:.0} MP)")
+        }
+        None => format!("{what} merge added"),
     }
 }
 
