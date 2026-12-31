@@ -856,6 +856,9 @@ is still the older one, it is put together with what other devices changed in th
 nobody can tell what it dropped from what another device took out, so a photo changed there since stays as it is there.
 So open the updated app once on every device before updating the server.
 
+**A server from before format 29** can't keep a gradient map ([`film-effects.md`](film-effects.md#gradient-map)): a device
+signed in to one holds back the edits that have one in the same way, and sends them once the server is updated.
+
 **A change the server refuses for another reason** doesn't stop the rest either. A server that can't read a push answers
 `400` for all of it, without saying which change it was (`413`: too large; `426`: below). The device sends half as many
 until the refused one is alone, leaves that one in its queue and goes on with the others. It is tried again when it

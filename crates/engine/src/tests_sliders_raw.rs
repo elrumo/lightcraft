@@ -12,8 +12,9 @@ fn preview_cannot_show(id: &str, has_lens: bool, scale: f64) -> Option<&'static 
     if id == "enhance.denoise" || id == "optics.aiDefringe" || id.starts_with("lensBlur.") || id.starts_with("hdr.") {
         return Some("needs a model, a depth map or an HDR display");
     }
-    // (a native frontend draws the border; the core keeps its sliders and renders the photo plain, card #1008)
-    if id.starts_with("border.") {
+    // (a native frontend draws the border and the gradient map; the core keeps their sliders and renders the photo plain,
+    // cards #1008 and #1134)
+    if id.starts_with("border.") || id.starts_with("gradientMap.") {
         return Some("drawn by a native frontend, not by this renderer");
     }
     if id.starts_with("optics.profile") && !has_lens {

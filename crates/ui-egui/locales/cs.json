@@ -2714,5 +2714,6 @@
   "Paused": "Pozastaveno",
   "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Osoby na vašich fotkách hledá server, takže je tento počítač sám nehledá.",
   "Look on this computer instead": "Hledat raději v tomto počítači",
-  "Leave it to the server": "Nechat to na serveru"
+  "Leave it to the server": "Nechat to na serveru",
+  "Gradient Map": "Mapa přechodu"
 }

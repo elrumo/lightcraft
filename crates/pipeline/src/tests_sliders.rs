@@ -32,6 +32,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("border.frame", "as border.width"),
     ("border.corners", "as border.width"),
     ("border.shadow", "as border.width"),
+    ("gradientMap.amount", "as border.width: a native frontend draws the gradient map (card #1134)"),
 ];
 
 /// Known dead stretches of a slider (`id`, end, fraction of the way to it), each with its reason. A stretch fixed
