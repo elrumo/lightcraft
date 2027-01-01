@@ -3455,6 +3455,10 @@ impl Session {
             // (new scores change what it shows, edits or not)
             key.1.push_str(&format!("|{}", self.vision.sensitive_rev()));
         }
+        if !self.filter.objects.is_empty() {
+            // (so does what is found in the photos meanwhile)
+            key.1.push_str(&format!("|things {}", self.things_rev()));
+        }
         // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
         // changed ask something else). Not the checks of Missing Photos below: they fill the view in, they are
         // no other view.
@@ -3501,6 +3505,7 @@ impl Session {
             if self.source == LibrarySource::Sensitive {
                 // the flagged photos, most likely first (an empty list: none, not all of them)
                 f.only = self.sensitive_photos().iter().map(|(id, _)| *id).collect();
+                f.only = self.photos_showing(std::mem::take(&mut f.only), &self.filter.objects);
                 f.semantic = Some("sensitive".into());
             }
             // A held view keeps the photos it shows that stopped matching what is asked of them (a smart album's
@@ -3704,7 +3709,7 @@ impl Session {
             // no folder chosen: nothing (`.` names no folder)
             f.library_folder = Some(self.library_folder.clone().unwrap_or_else(|| ".".into()));
         }
-        f
+        self.only_showing(f)
     }
 
     /// Whether photo `id` matches what the view asks (its source, folder, filter bar and [`Session::narrow`]),
@@ -3725,7 +3730,7 @@ impl Session {
     /// filter bar), the person filter aside. Where the People view lists everyone ([`Session::people_follow_source`]),
     /// the filter bar alone.
     pub fn people_filter(&self) -> Filter {
-        let f = if self.people_follow_source() { self.view_filter(self.source, &self.filter) } else { self.filter.clone() };
+        let f = if self.people_follow_source() { self.view_filter(self.source, &self.filter) } else { self.only_showing(self.filter.clone()) };
         Filter { person: None, ..f }
     }
 

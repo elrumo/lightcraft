@@ -11,18 +11,20 @@ use crate::Session;
 use crate::cloud_sync::Body;
 
 /// The processing a device or the server does, by the names `vision.setHelper` and the server's admin use.
-const PARTS: [&str; 5] = ["search", "text", "faces", "sensitive", "colors"];
+const PARTS: [&str; 6] = ["search", "text", "faces", "sensitive", "objects", "colors"];
 
 impl Session {
-    /// Forget what `part` (`search`, `text`, `faces`, `sensitive` or `colors`) found: `scope` `device` (this library's results),
+    /// Forget what `part` (`search`, `text`, `faces`, `sensitive`, `objects` or `colors`) found: `scope` `device` (this library's results),
     /// `server` (this user's results on the sync server, which then does every photo again, or has a device that does it
     /// for it do so) or `both`. → what was done; a run of indexing starts for this device when it can.
     pub fn vision_reprocess(&mut self, part: &str, scope: &str) -> Result<Value, String> {
-        let part = PARTS.iter().copied().find(|p| *p == part).ok_or("`part` is search, text, faces, sensitive or colors")?;
+        let part = PARTS.iter().copied().find(|p| *p == part).ok_or("`part` is search, text, faces, sensitive, objects or colors")?;
         let (device, server) = match scope {
             "device" => (true, false),
+            // (a server doesn't look for things in photos: what they show is known on the device that did)
+            "server" if part == "objects" => return Err("a server doesn't look for things in photos: use scope `device`".into()),
             "server" => (false, true),
-            "both" => (true, self.vision_signed_in()),
+            "both" => (true, part != "objects" && self.vision_signed_in()),
             _ => return Err("`scope` is device, server or both".into()),
         };
         if server && !self.vision_signed_in() {
@@ -66,6 +68,7 @@ impl Session {
                 "text" => Some("text-"),
                 "faces" => Some("faces-"),
                 "sensitive" => Some("sensitive-"),
+                "objects" => Some("objects-"),
                 "colors" => Some("colors-"),
                 _ => None,
             };
@@ -103,6 +106,11 @@ impl Session {
                 *s.colors.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 s.colors_len.store(0, Ordering::Relaxed);
                 s.colors_opened.store(false, Ordering::Relaxed);
+            }
+            "objects" => {
+                *s.objects.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                s.objects_rev.fetch_add(1, Ordering::Relaxed);
+                self.vision.things = Default::default();
             }
             _ => {
                 *s.sensitive_ix.lock().unwrap_or_else(PoisonError::into_inner) = None;

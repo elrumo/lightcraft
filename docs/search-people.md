@@ -175,6 +175,34 @@ background pass, so they can be reviewed and hidden. It hides nothing by itself.
 `library.hideSensitive`, `library.setBlurSensitive`; server `GET /api/sensitive`, admin page ▸ Processing ▸ Sensitive
 content, `model download --sensitive`).
 
+## Filter by what photos show
+
+A fifth opt-in model, its own 36 MB download: Megvii's YOLOX-S finds everyday things in photos and counts them, in the same
+background pass, after the other models. It knows the 80 kinds of COCO: people, ten animals, cars, buses and other vehicles,
+furniture, kitchen things, food, sports gear. `library.filter {objects: [...]}` then keeps the photos that show every one of:
+
+- `{thing: "dog"}`: at least one; `{thing: "person", min: 2}`: two or more; `{thing: "person", min: 2, max: 2}`: two exactly;
+- `{thing: "car", max: 0}`: none. A photo that may show one (the detector is at least 15 % sure of something it doesn't count) is
+  left out of these, so a doubtful car is in neither list.
+
+This is what a search by description can't do: that one ranks photos by how well a sentence fits them, and neither counts nor leaves
+out. The rules go with the rest of the filter, have a chip each, and are saved in a filter preset. A smart album can't have them, as
+its rules are answered on every device and the server, which don't all know what photos show.
+
+- **Commands:** `vision.setObjects {on}`, `vision.objects.download {acknowledged}`, `vision.objects.cancel`; `vision.objects` lists
+  what the library's photos show with how many photos and the most in one, how many photos were looked at, and every name the filter
+  takes. `vision.model.status` → `objects`. `vision.reprocess {part: objects}` forgets and redoes it on this device.
+- **A photo nobody has looked at is in no list**, not even one without a thing: it isn't known. `looked` and `photos` of
+  `vision.objects` say how far it is.
+- **What is kept:** per photo its surest 16 kinds, how many of each and how sure the best one is; no boxes, no pixels, in the library's
+  `search/objects-<engine>.bin` (never in the catalog). It stays usable with the detector deleted.
+- **How good it is**, on 235 labelled photos (COCO's validation set, at the cut-off used, 35 %): of the kinds it names 84 % are
+  there, and it finds 76 % of the kinds that are, mostly missing small and half-hidden ones. Its count of a kind is right for 68 %
+  and within one for 87 %. "Two people or more": 96 % of its photos do, and it finds 87 % of them. Of the photos that show a thing,
+  15 % are still listed as being without it. Crowds are counted short.
+- **Not yet:** the sync server doesn't look for things itself, and neither it nor iCloud carries what a device found, so each device
+  looks at its own photos.
+
 ## Search by colour
 
 Colour words in a search find the photos that are mostly that colour: `red`, `blue sky`, `black and white`, `rojo`, `grün`

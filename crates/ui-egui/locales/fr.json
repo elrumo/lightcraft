@@ -2533,6 +2533,8 @@
   "Download Sensitive-Content Model": "Télécharger le modèle de contenu sensible",
   "Cancel Sensitive-Content Model Download": "Annuler le téléchargement du modèle de contenu sensible",
   "List Possibly Sensitive Photos": "Lister les photos potentiellement sensibles",
+  "Find everyday things in photos and count them (people, animals, vehicles, food: 80 kinds), to filter the library by what photos show (opt-in)": "Repérer et compter les éléments du quotidien dans les photos (personnes, animaux, véhicules, aliments : 80 sortes), pour filtrer la photothèque selon ce que montrent les photos (facultatif)",
+  "Without": "Sans",
   "Flag photos that might be sensitive, to review and hide (opt-in)": "Signalez les photos qui pourraient être sensibles, pour les vérifier et les masquer (facultatif)",
   "Import Lightroom Albums": "Importer des albums Lightroom",
   "Import Lightroom Albums…": "Importer des albums Lightroom…",
