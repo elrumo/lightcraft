@@ -25,6 +25,7 @@ pub mod index;
 pub mod models;
 #[cfg(all(feature = "onnx", not(target_arch = "wasm32")))]
 pub mod nsfw;
+pub mod objects;
 #[cfg(all(feature = "onnx", not(target_arch = "wasm32")))]
 pub mod ocr;
 // protobuf bytes only (no runtime), so it builds everywhere: the web eraser uses it too

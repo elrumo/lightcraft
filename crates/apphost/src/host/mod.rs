@@ -447,6 +447,8 @@ struct Engine {
     export: Option<PendingExport>,
     /// `enhance.superRes` running on its worker: answered when it ends.
     super_res: Option<PendingSuperRes>,
+    /// Find Similar Photos under way, answered when it ends.
+    similar: Option<PendingSimilar>,
     /// Photo Merge: its previews and full merges (`host.merge.*`), the preview request waiting for
     /// its picture, and a counter for the pictures' keys.
     merge: crate::merge::Runner,
@@ -554,6 +556,13 @@ struct PendingSuperRes {
     id: u64,
     reply: Option<Sender<Event>>,
     running: crate::superres::Running,
+}
+
+/// Find Similar Photos under way, answered when it ends.
+struct PendingSimilar {
+    id: u64,
+    reply: Option<Sender<Event>>,
+    running: crate::similar::Running,
 }
 
 impl Engine {
@@ -670,6 +679,7 @@ impl Engine {
             lightroom_reply: None,
             admin: Default::default(),
             super_res: None,
+            similar: None,
             merge: crate::merge::Runner::default(),
             merge_preview: None,
             merge_shown: 0,
@@ -835,6 +845,14 @@ impl Engine {
             return lightcraft_engine::guard::catch("`enhance.superRes`", || self.start_super_res(id, call, &params))
                 .unwrap_or_else(|e| Some(Event::err(id, ErrorBody::new("panic", e))));
         }
+        // Find Similar Photos likewise: it asks the library's server, or reads every photo the first time
+        if matches!(req.method.as_str(), "engine.execute" | "ui.menu.invoke" | "command")
+            && req.params.get("command").or(req.params.get("id")).and_then(Value::as_str) == Some("library.findSimilar")
+        {
+            let params = req.params.get("params").cloned().filter(|v| !v.is_null()).unwrap_or_else(|| json!({}));
+            return lightcraft_engine::guard::catch("`library.findSimilar`", || self.start_similar(id, call, &params))
+                .unwrap_or_else(|e| Some(Event::err(id, ErrorBody::new("panic", e))));
+        }
         // Export with Previous: the last export's options, for the photos chosen now; on a worker like Export Now
         if req.method == "host.exportPrevious" {
             let Some(prev) = self.session.last_export.clone() else {
@@ -964,13 +982,18 @@ impl Engine {
             }
             "host.merge.start" | "host.merge.last" => {
                 let ids = merge_ids(&self.session, p);
-                let r = if method == "host.merge.last" {
+                let options = if method == "host.merge.last" {
                     let command = p.get("command").and_then(Value::as_str).ok_or_else(|| bad("missing `command`"))?;
-                    self.merge.start_last(&mut self.session, command, &ids)
+                    crate::merge::last_options(&self.session, command)
                 } else {
-                    self.merge.start(&mut self.session, &merge_options(p), &ids)
+                    merge_options(p)
                 };
-                r.map_err(|e| ErrorBody::new("other", e))?;
+                // the photos as the frontend's own raw decoder developed them (none: the engine decodes them)
+                let developed: Vec<crate::merge::Developed> = match p.get("developed") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(v) => serde_json::from_value(v.clone()).map_err(|e| bad(&format!("`developed`: {e}")))?,
+                };
+                self.merge.start_developed(&mut self.session, &options, &ids, &developed).map_err(|e| ErrorBody::new("other", e))?;
                 self.busy = true;
                 Ok(json!({"started": true, "photos": ids.len()}))
             }
@@ -1364,6 +1387,7 @@ impl Engine {
         self.pump_focus();
         self.poll_export();
         self.poll_super_res();
+        self.poll_similar();
         self.poll_expand();
         self.poll_erase();
         self.poll_deblur();
@@ -1735,6 +1759,33 @@ impl Engine {
         }
     }
 
+    /// Start looking for photos like one (`library.findSimilar`'s parameters); `None` (answered when it ends) or the error now.
+    fn start_similar(&mut self, id: u64, call: Option<&Sender<Event>>, p: &Value) -> Option<Event> {
+        match crate::similar::Running::start(&mut self.session, p) {
+            Ok(running) => {
+                self.similar = Some(PendingSimilar { id, reply: call.cloned(), running });
+                self.busy = true;
+                None
+            }
+            Err(e) => Some(Event::err(id, ErrorBody::new("other", e))),
+        }
+    }
+
+    fn poll_similar(&mut self) {
+        let Some(pending) = self.similar.as_mut() else { return };
+        let Some(end) = pending.running.poll(&mut self.session) else {
+            self.busy = true;
+            return;
+        };
+        let Some(p) = self.similar.take() else { return };
+        let event = match end {
+            crate::similar::End::Found(v) => Event::ok(p.id, v),
+            crate::similar::End::Dropped(why) => Event::err(p.id, ErrorBody::new("cancelled", why)),
+            crate::similar::End::Failed(e) => Event::err(p.id, ErrorBody::new("other", e)),
+        };
+        Self::reply(&self.events, p.reply, event);
+    }
+
     /// A Generative Expand started with `crop.generate {wait: false}`: store its fill when it ends
     /// (one undo step) and say how it went, as egui's `expand::poll`.
     fn poll_expand(&mut self) {
@@ -1844,7 +1895,7 @@ impl Engine {
                 crate::merge::Done::Merged { options, result, cancelled } => {
                     let what = crate::merge::what(&options.command);
                     let (text, level) = match result {
-                        Ok(_) => (format!("{what} merge added"), "info"),
+                        Ok(info) => (merge_added(what, &info), "info"),
                         Err(_) if cancelled => (format!("{what} merge cancelled"), "info"),
                         Err(e) => (format!("{what} merge failed: {e}"), "error"),
                     };
@@ -1953,6 +2004,7 @@ impl Engine {
                 .session
                 .icloud_rev()
                 .map(|rev| serde_json::json!({"rev": rev, "epoch": self.session.icloud_epoch(), "folder": self.session.icloud_folder().is_some()})),
+            photo_library: self.session.photo_library_home,
         }
     }
 
@@ -2111,6 +2163,21 @@ fn merge_ids(s: &Session, p: &Value) -> Vec<PhotoId> {
     match p.get("ids").and_then(Value::as_array) {
         Some(a) => a.iter().filter_map(Value::as_u64).map(PhotoId).collect(),
         None => s.selected(),
+    }
+}
+
+/// The message of a merge that was added (`what`: "Panorama", …; `info`: its result): one smaller than its photos' own
+/// resolution says so, and why.
+fn merge_added(what: &str, info: &Value) -> String {
+    use crate::merge::Smaller;
+    match crate::merge::smaller(info) {
+        Some((Smaller::Memory, mp, full)) => {
+            format!("{what} merge added at {mp:.0} MP: its full size, {full:.0} MP, needs more memory than this device has")
+        }
+        Some((Smaller::Largest, mp, full)) => {
+            format!("{what} merge added at {mp:.0} MP, the largest a panorama can be (its full size is {full:.0} MP)")
+        }
+        None => format!("{what} merge added"),
     }
 }
 

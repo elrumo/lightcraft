@@ -133,6 +133,17 @@ pub fn is_library(dir: &Path) -> bool {
     dir.join(lightcraft_catalog::journal::SNAPSHOT).is_file() || dir.join(lightcraft_catalog::journal::LOG).is_file()
 }
 
+/// Whether the photos of the library in `dir`, which isn't open, live in the system photo library
+/// (`library.preferences {photoLibrary}`, from its `prefs.json`; `false` when that can't be read).
+pub fn photos_in_photo_library(dir: &Path) -> bool {
+    #[derive(Default, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Home {
+        photo_library: bool,
+    }
+    std::fs::read(dir.join("prefs.json")).ok().and_then(|b| serde_json::from_slice::<Home>(&b).ok()).is_some_and(|h| h.photo_library)
+}
+
 /// Whether `path` names one of a library's catalog files (`catalog.snap`, `catalog.log`, `catalog.lock`),
 /// in any letter case. Such a path only names a library when the folder that holds it already is one.
 fn is_catalog_file(path: &Path) -> bool {
@@ -555,6 +566,9 @@ struct PrefsFile {
     /// Keep Originals Where They Are (`library.preferences {keepInPlace}`).
     #[serde(default)]
     keep_in_place: bool,
+    /// The photos live in the system photo library (`library.preferences {photoLibrary}`).
+    #[serde(default)]
+    photo_library: bool,
     /// Send the search vectors to the sync server (`vision.setShare`).
     search_share: bool,
     /// Search on this device only, never through the sync server (`vision.setLocalOnly`).
@@ -568,6 +582,8 @@ struct PrefsFile {
     hidden_password: Option<String>,
     /// Check photos for sensitive content (`vision.setSensitive`).
     search_sensitive: bool,
+    /// Look for things in photos (`vision.setObjects`).
+    search_objects: bool,
     /// Which weights check photos: `auto`, `cpu` or `gpu` (`vision.setSensitiveBackend`; missing = auto).
     search_sensitive_backend: Option<String>,
     /// Which model checks photos: `auto`, `compact` or `large` (`vision.setSensitiveModel`; missing = auto).
@@ -1180,9 +1196,11 @@ impl Session {
         self.active_spot = None;
         self.active_deblur = None;
         self.previous_active = None;
+        self.photo_open = None;
         self.photo_library_return = None;
         self.before.clear();
         self.signatures.clear();
+        self.best_first.clear();
         // positions and capture times set in the last library say nothing about this one's photos
         self.gps_edited.clear();
         self.gps_unconfirmed.clear();
@@ -1376,6 +1394,7 @@ impl Session {
         self.slide_titles = prefs.slide_titles.sanitized();
         self.forget_local_days = prefs.forget_local_days.unwrap_or(lightcraft_catalog::DEFAULT_FORGET_DAYS);
         self.keep_in_place = prefs.keep_in_place;
+        self.photo_library_home = prefs.photo_library;
         self.vision.share_with_server = prefs.search_share;
         self.vision.local_only = prefs.search_local_only;
         self.vision.text = prefs.search_text;
@@ -1388,6 +1407,7 @@ impl Session {
         self.vision.people_place = prefs.people_place.as_deref().and_then(crate::people_place::PeoplePlace::from_key);
         self.vision.server_people = prefs.server_people;
         self.vision.sensitive = prefs.search_sensitive;
+        self.vision.objects = prefs.search_objects;
         self.vision.sensitive_backend =
             prefs.search_sensitive_backend.filter(|b| matches!(b.as_str(), "auto" | "cpu" | "gpu")).unwrap_or_else(|| "auto".into());
         self.vision.sensitive_model =
@@ -2366,12 +2386,14 @@ impl Session {
             thumbs_dir: self.thumbs_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             forget_local_days: Some(self.forget_local_days),
             keep_in_place: self.keep_in_place,
+            photo_library: self.photo_library_home,
             search_share: self.vision.share_with_server,
             search_local_only: self.vision.local_only,
             search_text: self.vision.text,
             search_faces: self.vision.faces,
             hidden_password: self.hidden.password.clone(),
             search_sensitive: self.vision.sensitive,
+            search_objects: self.vision.objects,
             search_sensitive_backend: Some(self.vision.sensitive_backend.clone()),
             search_sensitive_model: Some(self.vision.sensitive_model.clone()),
             depth_backend: Some(self.depth_backend()),

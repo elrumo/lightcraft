@@ -171,6 +171,9 @@ impl Session {
         if on && linked {
             return Err(EngineError::Other("this library syncs its photos with your server".into()));
         }
+        if on && self.photo_library_home {
+            return Err(EngineError::Other("this library's photos live in the photo library, which syncs them itself".into()));
+        }
         if on && ic.folder.is_none() {
             return Err(EngineError::Other("iCloud Drive isn't available on this device: turn it on in the system's iCloud settings".into()));
         }

@@ -2482,6 +2482,8 @@
   "Download Sensitive-Content Model": "下載敏感內容模型",
   "Cancel Sensitive-Content Model Download": "取消下載敏感內容模型",
   "List Possibly Sensitive Photos": "列出可能敏感的照片",
+  "Find everyday things in photos and count them (people, animals, vehicles, food: 80 kinds), to filter the library by what photos show (opt-in)": "在照片中找出日常事物並計數（人物、動物、車輛、食物等 80 種），以便依照片內容篩選圖庫（選用）",
+  "Without": "不含",
   "Flag photos that might be sensitive, to review and hide (opt-in)": "標示可能敏感的照片，供您檢視和隱藏（需手動啟用）。",
   "Import Lightroom Albums": "匯入 Lightroom 相簿",
   "Import Lightroom Albums…": "匯入 Lightroom 相簿…",
@@ -2939,5 +2941,6 @@
   "Paused": "已暫停",
   "Your server finds the people in your photos, so this computer doesn't look for them itself.": "您的伺服器會尋找照片中的人物，因此這部電腦不會自行尋找。",
   "Look on this computer instead": "改在這部電腦上尋找",
-  "Leave it to the server": "交給伺服器"
+  "Leave it to the server": "交給伺服器",
+  "Gradient Map": "漸層對應"
 }

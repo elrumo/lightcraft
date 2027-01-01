@@ -19,7 +19,9 @@ pub mod camera;
 pub mod finish;
 pub mod project;
 
-use lightcraft_raster::{Plane, Rgb32f};
+use half::f16;
+use lightcraft_raster::compact::{narrow, widen};
+use lightcraft_raster::{PixelView, Plane, Rgb16f, Rgb32f};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -102,7 +104,7 @@ pub struct PanoResult {
 }
 
 /// Field of view (degrees) of the cameras' union, measured in the spherical projection.
-fn fov(frames: &[Frame], cams: &[Option<Camera>]) -> (f64, f64) {
+fn fov(frames: &[Photo], cams: &[Option<Camera>]) -> (f64, f64) {
     let (mut tmin, mut tmax, mut pmin, mut pmax) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
     for (f, c) in frames.iter().zip(cams) {
         let Some(c) = c else { continue };
@@ -130,7 +132,7 @@ fn border(w: usize, h: usize, per_edge: usize) -> Vec<(f64, f64)> {
 }
 
 /// Surface bounding box of every used image in `proj` (output focal `f`).
-fn bounds(frames: &[Frame], cams: &[Option<Camera>], proj: Projection, f: f64) -> Option<(f64, f64, f64, f64)> {
+fn bounds(frames: &[Photo], cams: &[Option<Camera>], proj: Projection, f: f64) -> Option<(f64, f64, f64, f64)> {
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     for (fr, c) in frames.iter().zip(cams) {
         let Some(c) = c else { continue };
@@ -147,7 +149,7 @@ fn bounds(frames: &[Frame], cams: &[Option<Camera>], proj: Projection, f: f64) -
 
 /// Auto projection: perspective when the field of view is moderate and the rectilinear canvas
 /// stays compact; cylindrical for wide but not tall panoramas; spherical otherwise.
-pub fn choose_projection(frames: &[Frame], cams: &[Option<Camera>]) -> Projection {
+pub fn choose_projection(frames: &[Photo], cams: &[Option<Camera>]) -> Projection {
     let (h, v) = fov(frames, cams);
     let area: f64 = frames.iter().zip(cams).filter(|(_, c)| c.is_some()).map(|(f, _)| (f.width() * f.height()) as f64).sum();
     let fmed = median(cams.iter().flatten().map(|c| c.f).collect());
@@ -169,30 +171,69 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// One image resampled onto its canvas tile.
+/// A photo as a stitch holds it: its pixels in half floats, 6 bytes each instead of a [`Frame`]'s 12. A stitch holds
+/// all its photos at once, and what they take is what the panorama's own size has to give way to on a small computer.
+/// (A photo's noise is far above a half float's step, 1/2048 of the value.)
+#[derive(Clone, Debug)]
+pub struct Photo {
+    pixels: Rgb16f,
+    /// Everything else about the photo: its image is empty.
+    about: Frame,
+}
+
+impl Photo {
+    pub fn width(&self) -> usize {
+        self.pixels.width
+    }
+    pub fn height(&self) -> usize {
+        self.pixels.height
+    }
+    /// Every pixel through `m`, for a photo whose pixels are not in the camera colour its tags describe yet (one another
+    /// decoder developed). What falls below zero is black.
+    pub fn recolour(&mut self, m: &lightcraft_color::Mat3) {
+        let m = *m;
+        self.pixels.data.par_iter_mut().for_each(|p| *p = narrow(m.apply_f32(widen(*p)).map(|v| v.clamp(0.0, HALF_MAX))));
+    }
+}
+
+impl From<Frame> for Photo {
+    fn from(mut frame: Frame) -> Photo {
+        let image = std::mem::replace(&mut frame.image, Rgb32f::new(0, 0));
+        // (past a half float's largest value it would become infinite)
+        let pixels = image.map(|p| narrow(p.map(|v| v.min(HALF_MAX))));
+        Photo { pixels, about: frame }
+    }
+}
+
+/// The largest half float.
+const HALF_MAX: f32 = 65504.0;
+
+/// One image resampled onto its canvas tile, in half floats (8 bytes a pixel).
 struct Tile {
     x0: usize,
     y0: usize,
     w: usize,
     h: usize,
-    rgb: Vec<[f32; 3]>,
+    rgb: Vec<[f16; 3]>,
     /// Feather weight (0 = outside the image).
-    wgt: Vec<f32>,
+    wgt: Vec<f16>,
 }
 
 /// Register the frames: cameras for the connected set.
 pub fn register(frames: &[Frame], progress: &Progress) -> Result<(Vec<Option<Camera>>, f64, f64)> {
-    let (cameras, before, after, _) = register_impl(frames, progress, false)?;
+    let photos: Vec<Photo> = frames.iter().map(|f| Photo::from(f.clone())).collect();
+    let (cameras, before, after, _) = register_impl(&photos, progress, false)?;
     Ok((cameras, before, after))
 }
 
-fn register_impl(frames: &[Frame], progress: &Progress, report_pairs: bool) -> Result<(Vec<Option<Camera>>, f64, f64, Vec<camera::PairDiagnostic>)> {
+fn register_impl(frames: &[Photo], progress: &Progress, report_pairs: bool) -> Result<(Vec<Option<Camera>>, f64, f64, Vec<camera::PairDiagnostic>)> {
     let n = frames.len();
     let work: Vec<(crate::features::Features, f64)> = frames
         .par_iter()
         .map(|f| {
-            let med = crate::align::median_luma(&f.image, f.clip);
-            let (p, s) = crate::align::work_image(&f.image, 0.18 / med.max(1e-6), 1000);
+            let pixels = PixelView::from(&f.pixels);
+            let med = crate::align::median_luma(pixels, f.about.clip);
+            let (p, s) = crate::align::work_image(pixels, 0.18 / med.max(1e-6), 1000);
             (crate::features::detect(&p, 1200), s)
         })
         .collect();
@@ -236,9 +277,9 @@ fn register_impl(frames: &[Frame], progress: &Progress, report_pairs: bool) -> R
 }
 
 /// A frame's focal length in pixels, from EXIF's 35 mm equivalent.
-fn exif_focal(frame: &Frame) -> Option<f64> {
+fn exif_focal(frame: &Photo) -> Option<f64> {
     let long = frame.width().max(frame.height()) as f64;
-    frame.metadata.focal_length_35mm.filter(|v| *v > 1.0).map(|f35| f35 / 36.0 * long)
+    frame.about.metadata.focal_length_35mm.filter(|v| *v > 1.0).map(|f35| f35 / 36.0 * long)
 }
 
 /// Stitch `frames` (oriented, linear) into a panorama.
@@ -252,7 +293,7 @@ pub fn stitch(frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -> Re
 /// make it smaller than the sum of their pixels). An `Err` from it is returned as
 /// [`MergeError::Refused`], and nothing is projected.
 pub fn stitch_with(
-    mut frames: Vec<Frame>,
+    frames: Vec<impl Into<Photo>>,
     opts: &PanoOptions,
     progress: &Progress,
     canvas: &dyn Fn(f64) -> std::result::Result<(), String>,
@@ -264,6 +305,8 @@ pub fn stitch_with(
     if n > MAX_FRAMES {
         return Err(MergeError::TooMany(n, MAX_FRAMES));
     }
+    // (one by one: each photo's floats go as it is taken in)
+    let mut frames: Vec<Photo> = frames.into_iter().map(Into::into).collect();
     check(progress, 0.01, "Finding features")?;
     let (cams, rms_before, rms, pairs) = register_impl(&frames, progress, true)?;
     let used: Vec<usize> = (0..n).filter(|&i| cams[i].is_some()).collect();
@@ -301,85 +344,29 @@ pub fn stitch_with(
     check(progress, 0.45, "Projecting")?;
 
     // exposure from EXIF relative to the first used frame
-    let ev0 = frames[used[0]].exposure;
+    let ev0 = frames[used[0]].about.exposure;
     let mut gains: Vec<f64> = (0..n)
-        .map(|i| match (frames[i].exposure, ev0) {
+        .map(|i| match (frames[i].about.exposure, ev0) {
             (Some(e), Some(e0)) => 2f64.powf(e0 - e),
             _ => 1.0,
         })
         .collect();
 
-    // resample every used frame onto its tile
-    let mut tiles: Vec<Option<Tile>> = (0..n)
-        .into_par_iter()
-        .map(|i| {
-            let c = cams[i]?;
-            let fr = &frames[i];
-            let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-            for (x, y) in border(fr.width(), fr.height(), 32) {
-                let (u, v) = projection.forward(c.ray(x, y), f_out)?;
-                x0 = x0.min(u - ox);
-                y0 = y0.min(v - oy);
-                x1 = x1.max(u - ox);
-                y1 = y1.max(v - oy);
-            }
-            let pad = 2.0 * unit as f64;
-            let tx0 = (((x0 - pad).max(0.0) as usize) / unit) * unit;
-            let ty0 = (((y0 - pad).max(0.0) as usize) / unit) * unit;
-            let tx1 = (((x1 + pad).max(0.0) as usize).min(pw)).div_ceil(unit) * unit;
-            let ty1 = (((y1 + pad).max(0.0) as usize).min(ph)).div_ceil(unit) * unit;
-            let (tw, th) = (tx1.min(pw).saturating_sub(tx0), ty1.min(ph).saturating_sub(ty0));
-            if tw == 0 || th == 0 {
-                return None;
-            }
-            let (fw, fh) = (fr.width() as f64, fr.height() as f64);
-            let mut rgb = vec![[0f32; 3]; tw * th];
-            let mut wgt = vec![0f32; tw * th];
-            rgb.par_chunks_mut(tw).zip(wgt.par_chunks_mut(tw)).enumerate().for_each(|(ty, (row, wrow))| {
-                let v = (ty0 + ty) as f64 + 0.5 + oy;
-                for tx in 0..tw {
-                    let u = (tx0 + tx) as f64 + 0.5 + ox;
-                    let d = projection.inverse(u, v, f_out);
-                    let Some((px, py)) = c.project(d) else { continue };
-                    if px < 0.0 || py < 0.0 || px > fw || py > fh {
-                        continue;
-                    }
-                    let wx = 1.0 - (2.0 * px / fw - 1.0).abs();
-                    let wy = 1.0 - (2.0 * py / fh - 1.0).abs();
-                    let w = (wx * wy).max(1e-6) as f32;
-                    row[tx] = fr.image.sample_lanczos3(px as f32, py as f32);
-                    wrow[tx] = w;
-                }
-            });
-            Some(Tile { x0: tx0, y0: ty0, w: tw, h: th, rgb, wgt })
-        })
-        .collect();
-    check(progress, 0.6, "Exposure compensation")?;
-    compensate_gains(&tiles, &mut gains, &frames);
-    // the tiles hold every pixel the blend needs: the frames' own go now, before the blend
-    // takes its memory (12 bytes a pixel of every photo: 3 GB for five 51 MP frames)
-    for f in &mut frames {
-        f.image = Rgb32f::new(0, 0);
-    }
-
-    // seams: label = max feather weight
+    // Resample every used frame onto its tile, one at a time, each photo's pixels going once its tile has them: the
+    // photos and the tiles are then never held together. Seams on the way: label = max feather weight.
+    let lay = Layout { projection, focal: f_out, ox, oy, pw, ph, unit };
     let mut best = vec![0f32; pw * ph];
     let mut label = vec![u16::MAX; pw * ph];
-    for (i, t) in tiles.iter().enumerate() {
-        let Some(t) = t else { continue };
-        let rows = t.y0 * pw..(t.y0 + t.h) * pw;
-        best[rows.clone()].par_chunks_mut(pw).zip(label[rows].par_chunks_mut(pw)).enumerate().for_each(|(ty, (best, label))| {
-            for tx in 0..t.w {
-                let x = t.x0 + tx;
-                let weight = t.wgt[ty * t.w + tx];
-                if weight > best[x] {
-                    best[x] = weight;
-                    label[x] = i as u16;
-                }
-            }
-        });
+    let mut tiles: Vec<Option<Tile>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let pixels = std::mem::replace(&mut frames[i].pixels, Rgb16f::new(0, 0));
+        tiles.push(cams[i].and_then(|c| lay.tile(&c, pixels, i as u16, &mut best, &mut label)));
+        check(progress, 0.45 + 0.15 * (i + 1) as f32 / n as f32, "Projecting")?;
     }
     drop(best); // only the labels are read from here on
+    check(progress, 0.6, "Exposure compensation")?;
+    let clips: Vec<f32> = frames.iter().map(|f| f.about.clip).collect();
+    compensate_gains(&tiles, &mut gains, &clips);
     check(progress, 0.7, "Blending")?;
     let mut blender = Blender::new(pw, ph, levels);
     for i in 0..tiles.len() {
@@ -397,7 +384,7 @@ pub fn stitch_with(
                     // outside its frame, a tile takes the seam owner's value rather than its own push-pull
                     // fill: near a seam both pyramids then hold the same picture and their bands cancel
                     // instead of overshooting brighter than every input
-                    let src = if wgt[tx] > 0.0 {
+                    let src = if wgt[tx] > f16::ZERO {
                         Some((t.rgb[ty * t.w + tx], g))
                     } else if let Some(Some(o)) = tiles.get(l as usize)
                         && x >= o.x0
@@ -405,12 +392,13 @@ pub fn stitch_with(
                         && x < o.x0 + o.w
                         && y < o.y0 + o.h
                     {
-                        wgt[tx] = 1.0;
+                        wgt[tx] = f16::ONE;
                         Some((o.rgb[(y - o.y0) * o.w + x - o.x0], gains[l as usize] as f32))
                     } else {
                         None
                     };
                     if let Some((p, g)) = src {
+                        let p = widen(p);
                         for c in 0..3 {
                             values[tx * 3 + c] = (p[c] * g).max(1e-6).ln();
                         }
@@ -426,18 +414,23 @@ pub fn stitch_with(
         check(progress, 0.7 + 0.2 * (i + 1) as f32 / n as f32, "Blending")?;
     }
     drop(tiles);
-    let out = blender.finish();
     let mut image = Rgb32f::new(cw, ch);
     let mut alpha = Plane::new(cw, ch);
-    image.data.par_chunks_mut(cw).zip(alpha.data.par_chunks_mut(cw)).enumerate().for_each(|(y, (row, alpha))| {
-        for x in 0..cw {
-            let k = y * pw + x;
-            if label[k] != u16::MAX {
-                row[x] = [0, 1, 2].map(|c| out.data[k * 3 + c].exp());
-                alpha[x] = 1.0;
+    let blended = blender.finish();
+    image.data.par_chunks_mut(cw).zip(alpha.data.par_chunks_mut(cw)).enumerate().for_each_init(
+        || vec![0f32; pw * 3],
+        |out, (y, (row, alpha))| {
+            blended.row(y, out);
+            for x in 0..cw {
+                if label[y * pw + x] != u16::MAX {
+                    row[x] = [0, 1, 2].map(|c| out[x * 3 + c].exp());
+                    alpha[x] = 1.0;
+                }
             }
-        }
-    });
+        },
+    );
+    drop(blended);
+    drop(label);
     check(progress, 0.92, "Finishing")?;
     let (mut image, alpha) = finish::boundary_warp(image, alpha, opts.boundary_warp / 100.0);
     let crop = if opts.auto_crop {
@@ -448,10 +441,10 @@ pub fn stitch_with(
     if opts.fill_edges {
         image = finish::fill_edges(&image, &alpha);
     }
-    let r = &frames[used[0]];
+    let r = &frames[used[0]].about;
     // the panorama's white balance is the median of the frames that are in it, not whichever frame came first
     let mut color = r.color.clone();
-    if let Some(multipliers) = consensus_multipliers(used.iter().filter_map(|&i| frames.get(i))) {
+    if let Some(multipliers) = consensus_multipliers(used.iter().filter_map(|&i| frames.get(i).map(|f| &f.about))) {
         color.set_as_shot_multipliers(multipliers);
     }
     Ok(PanoResult {
@@ -476,11 +469,77 @@ pub fn stitch_with(
     })
 }
 
+/// The canvas the photos are projected onto (`pw` x `ph`, padded to a multiple of `unit`) and how.
+struct Layout {
+    projection: Projection,
+    focal: f64,
+    /// The surface coordinates of the canvas's top-left corner.
+    ox: f64,
+    oy: f64,
+    pw: usize,
+    ph: usize,
+    unit: usize,
+}
+
+impl Layout {
+    /// Photo `i`, taken by `c`, resampled onto its tile. Its pixels of the highest feather weight so far (`best`) become its
+    /// own (`label`). `None`: it isn't on the canvas.
+    fn tile(&self, c: &Camera, pixels: Rgb16f, i: u16, best: &mut [f32], label: &mut [u16]) -> Option<Tile> {
+        let Layout { projection, focal, ox, oy, pw, ph, unit } = *self;
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for (x, y) in border(pixels.width, pixels.height, 32) {
+            let (u, v) = projection.forward(c.ray(x, y), focal)?;
+            x0 = x0.min(u - ox);
+            y0 = y0.min(v - oy);
+            x1 = x1.max(u - ox);
+            y1 = y1.max(v - oy);
+        }
+        let pad = 2.0 * unit as f64;
+        let tx0 = (((x0 - pad).max(0.0) as usize) / unit) * unit;
+        let ty0 = (((y0 - pad).max(0.0) as usize) / unit) * unit;
+        let tx1 = (((x1 + pad).max(0.0) as usize).min(pw)).div_ceil(unit) * unit;
+        let ty1 = (((y1 + pad).max(0.0) as usize).min(ph)).div_ceil(unit) * unit;
+        let (tw, th) = (tx1.min(pw).saturating_sub(tx0), ty1.min(ph).saturating_sub(ty0));
+        if tw == 0 || th == 0 {
+            return None;
+        }
+        let (fw, fh) = (pixels.width as f64, pixels.height as f64);
+        // (floats while it is sampled: 36 pixels are read for each one made)
+        let image = pixels.widen();
+        drop(pixels);
+        let mut rgb = vec![[f16::ZERO; 3]; tw * th];
+        let mut wgt = vec![f16::ZERO; tw * th];
+        let rows = ty0 * pw..(ty0 + th) * pw;
+        let seams = best.get_mut(rows.clone())?.par_chunks_mut(pw).zip(label.get_mut(rows)?.par_chunks_mut(pw));
+        rgb.par_chunks_mut(tw).zip(wgt.par_chunks_mut(tw)).zip(seams).enumerate().for_each(|(ty, ((row, wrow), (best, label)))| {
+            let v = (ty0 + ty) as f64 + 0.5 + oy;
+            for tx in 0..tw {
+                let u = (tx0 + tx) as f64 + 0.5 + ox;
+                let d = projection.inverse(u, v, focal);
+                let Some((px, py)) = c.project(d) else { continue };
+                if px < 0.0 || py < 0.0 || px > fw || py > fh {
+                    continue;
+                }
+                let wx = 1.0 - (2.0 * px / fw - 1.0).abs();
+                let wy = 1.0 - (2.0 * py / fh - 1.0).abs();
+                let w = (wx * wy).max(1e-6) as f32;
+                row[tx] = narrow(image.sample_lanczos3(px as f32, py as f32));
+                wrow[tx] = f16::from_f32(w);
+                if w > best[tx0 + tx] {
+                    best[tx0 + tx] = w;
+                    label[tx0 + tx] = i;
+                }
+            }
+        });
+        Some(Tile { x0: tx0, y0: ty0, w: tw, h: th, rgb, wgt })
+    }
+}
+
 /// Gain compensation (Brown & Lowe §6): minimise
 /// Σᵢⱼ Nᵢⱼ [ (gᵢ Īᵢⱼ − gⱼ Īⱼᵢ)² / σN² + (1 − gᵢ/g⁰ᵢ)² / σg² ] over the overlaps, with intensities
 /// relative to the mean overlap level (σN = 0.1; σg = 1, a weak prior that only fixes the overall
 /// level) and `g⁰` the EXIF-based gains.
-fn compensate_gains(tiles: &[Option<Tile>], gains: &mut [f64], frames: &[Frame]) {
+fn compensate_gains(tiles: &[Option<Tile>], gains: &mut [f64], clips: &[f32]) {
     let n = tiles.len();
     let lum = |p: [f32; 3]| 0.25 * p[0] as f64 + 0.6 * p[1] as f64 + 0.15 * p[2] as f64;
     let mut nij = vec![0f64; n * n];
@@ -496,9 +555,9 @@ fn compensate_gains(tiles: &[Option<Tile>], gains: &mut [f64], frames: &[Frame])
                 for x in (x0..x1).step_by(2) {
                     let ka = (y - a.y0) * a.w + x - a.x0;
                     let kb = (y - b.y0) * b.w + x - b.x0;
-                    if a.wgt[ka] > 0.0 && b.wgt[kb] > 0.0 {
-                        let pa = a.rgb[ka];
-                        if pa.iter().any(|v| *v >= frames[i].clip * 0.95) || b.rgb[kb].iter().any(|v| *v >= frames[j].clip * 0.95) {
+                    if a.wgt[ka] > f16::ZERO && b.wgt[kb] > f16::ZERO {
+                        let pa = widen(a.rgb[ka]);
+                        if pa.iter().any(|v| *v >= clips[i] * 0.95) || widen(b.rgb[kb]).iter().any(|v| *v >= clips[j] * 0.95) {
                             continue;
                         }
                         cnt += 1;

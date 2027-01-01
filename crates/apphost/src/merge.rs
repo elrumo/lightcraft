@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use lightcraft_engine::Session;
 use lightcraft_engine::activity::{Cancel, TaskGuard, Unit};
 use lightcraft_engine::catalog::PhotoId;
+pub use lightcraft_engine::merge::Developed;
 pub use lightcraft_engine::merge::MergeOptions;
 use lightcraft_engine::merge::{MergeJob, MergeOutput};
 use lightcraft_raster::Rgba8;
@@ -71,8 +72,12 @@ pub fn last_options(session: &Session, command: &str) -> MergeOptions {
 
 /// Start `options`' merge of `ids` (a preview: small frames and a picture, no file).
 pub fn spawn(session: &Session, options: &MergeOptions, ids: &[PhotoId], preview: bool) -> Result<Task, String> {
+    spawn_developed(session, options, ids, preview, &[])
+}
+
+fn spawn_developed(session: &Session, options: &MergeOptions, ids: &[PhotoId], preview: bool, developed: &[Developed]) -> Result<Task, String> {
     let (kind, finish) = lightcraft_engine::merge::parse(&options.command, &options.params()).map_err(|e| e.to_string())?;
-    let job = session.plan_merge(kind, finish, ids, preview).map_err(|e| e.to_string())?;
+    let job = session.plan_merge(kind, finish, ids, preview).and_then(|job| job.with_developed(developed)).map_err(|e| e.to_string())?;
     let progress = Arc::new(Mutex::new((0.0, "Starting".to_string())));
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
@@ -141,6 +146,12 @@ impl Runner {
 
     /// Start the full merge (one at a time), in the activity stack.
     pub fn start(&mut self, session: &mut Session, options: &MergeOptions, ids: &[PhotoId]) -> Result<(), String> {
+        self.start_developed(session, options, ids, &[])
+    }
+
+    /// [`Runner::start`] with the photos as the frontend's own raw decoder `developed` them
+    /// ([`MergeJob::with_developed`]; none: the engine decodes them). Their files are open once this returns.
+    pub fn start_developed(&mut self, session: &mut Session, options: &MergeOptions, ids: &[PhotoId], developed: &[Developed]) -> Result<(), String> {
         if self.merging.is_some() {
             return Err("a merge is already running".into());
         }
@@ -148,7 +159,7 @@ impl Runner {
             return Err("select at least 2 photos to merge".into());
         }
         self.cancel_preview();
-        let mut task = spawn(session, options, ids, false)?;
+        let mut task = spawn_developed(session, options, ids, false, developed)?;
         let guard = session.activity.start("merge", "Merging", Cancel::Flag(task.cancel.clone()));
         guard.set_unit(Unit::Percent);
         guard.progress(0, 1000);
@@ -233,6 +244,26 @@ impl Runner {
         }
         done
     }
+}
+
+/// Why a panorama came out smaller than its photos' own resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Smaller {
+    /// The memory the merge may use holds no more.
+    Memory,
+    /// The largest a panorama is made.
+    Largest,
+}
+
+/// A finished merge's `info`: when the panorama was made smaller than its photos' own resolution and nobody asked for
+/// that, why, the megapixels it has and the megapixels it would have had. Each frontend words it.
+pub fn smaller(info: &Value) -> Option<(Smaller, f64, f64)> {
+    let why = match info["limit"].as_str()? {
+        "memory" => Smaller::Memory,
+        "size" => Smaller::Largest,
+        _ => return None,
+    };
+    Some((why, info["megapixels"].as_f64()?, info["nativeMegapixels"].as_f64()?))
 }
 
 /// What a merge is called in a message: "HDR", "Panorama", "HDR panorama".

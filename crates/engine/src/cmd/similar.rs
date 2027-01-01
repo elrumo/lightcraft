@@ -1,9 +1,15 @@
-//! Find Similar (`library.findSimilar`), split so the app can read the photos on a worker thread: the
-//! first search reads a thumbnail-level source of every photo in the library, and in a large
-//! library that froze the window for as long as it took (issue #3468). [`plan`] lists what is to be
-//! read (no file-system calls), [`measure`] reads it without the session (cancellable, with
-//! progress), [`keep`] adds what it found to the session's signatures and [`apply`] answers from
-//! those. The command itself (the CLI, MCP without an app) does all of them at once.
+//! Find Similar (`library.findSimilar`): the photos like one, best first.
+//!
+//! What the photos show says it best: where search by description has described them, their vectors are compared
+//! (this device's, or the library's server's: [`crate::vision`]), which reads no photo and runs no model. Elsewhere
+//! their look is compared: an 8x8 picture of each photo's tones, which has to be read from every photo of the library
+//! the first time.
+//!
+//! It is split so a frontend can do the slow part on a worker thread: in a large library reading the photos froze the
+//! window for as long as it took (issue #3468), and a server takes its time to answer. [`plan`] lists what is to be
+//! asked and read (no file-system calls for the photos), [`measure`] does it without the session (cancellable, with
+//! progress), [`keep`] adds the looks it read to the session's signatures and [`apply`] answers. The command itself
+//! (the CLI, MCP without an app) does all of them at once.
 //!
 //! A search keeps no decoded source and learns nothing from one: it only looks, and in a large library
 //! it would push out of memory what the grid and the loupe are showing.
@@ -16,12 +22,21 @@ use serde_json::{Value, json};
 
 use super::bad;
 use crate::media::{SourceLevel, SourceRef, content_key};
-use crate::{Result, Session};
+use crate::vision::{Alike, DEFAULT_LIMIT, MAX_LIMIT, Near};
+use crate::{EngineError, Result, Session};
 
 const C: &str = "library.findSimilar";
 
 /// The kind of the row in the activity stack that a search on a worker thread holds.
 pub const KIND: &str = "similar";
+
+/// How alike two photos' looks must be when the caller doesn't say.
+const LOOKS_MIN: f32 = 0.8;
+
+/// How alike two photos' description vectors must be when the caller doesn't say. Measured on 287 labelled photos of
+/// everyday scenes (`docs/search-people.md`, Find Similar): two unrelated ones are at 0.53 (the median), and of those at
+/// this or more, 86 in 100 share a subject.
+const CONTENT_MIN: f32 = 0.7;
 
 /// A content key and that content's look-alike signature.
 pub type Signature = (String, [f32; 64]);
@@ -32,12 +47,26 @@ pub fn no_search_running(s: &Session) -> std::result::Result<(), String> {
     if s.activity.list().iter().any(|r| r.kind == KIND) { Err("a search for similar photos is already running".to_string()) } else { Ok(()) }
 }
 
+/// What photos are compared by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum By {
+    /// What they show where that is known, else their look.
+    Auto,
+    /// What they show: their description vectors.
+    Content,
+    /// Composition and tones: their signatures.
+    Looks,
+}
+
 /// What a search asks.
 #[derive(Debug)]
 pub struct Search {
     id: PhotoId,
-    min: f32,
+    min: Option<f32>,
+    limit: Option<usize>,
     filter: bool,
+    /// In the whole library, with no other filter, and only when another photo is like it.
+    everywhere: bool,
 }
 
 /// A content whose signature isn't known yet, and how to read it: from the first of its photos that
@@ -47,14 +76,18 @@ struct Content {
     sources: Vec<SourceRef>,
 }
 
-/// What a search has to read: the searched photo first, as nothing can be compared without it.
+/// What a search has to ask and to read: the places that know what the photos show, in the order to try them, and
+/// the photos themselves when none of them answers, the searched one first, as nothing can be compared without it.
 pub struct Reads {
+    near: Vec<Near>,
+    /// Compare the photos' looks when nobody can say what they show.
+    looks: bool,
     me: Option<Content>,
     rest: Vec<Content>,
 }
 
 impl Reads {
-    /// How many contents are to be read.
+    /// How many contents are read at most (none when a place in `near` answers).
     pub fn len(&self) -> usize {
         self.rest.len().saturating_add(usize::from(self.me.is_some()))
     }
@@ -64,12 +97,46 @@ impl Reads {
     }
 }
 
-/// The search `p` asks for and what it has to read, once for each content not known yet. No
-/// file-system calls.
+/// What [`measure`] found.
+#[derive(Default)]
+pub struct Found {
+    signatures: Vec<Signature>,
+    /// The photos like the searched one by what they show, when that could be told.
+    alike: Option<Alike>,
+    /// Why it couldn't (nothing was asked: `None`).
+    failed: Option<String>,
+    looks: bool,
+}
+
+/// The search `p` asks for and what it has to ask and read, once for each content not known yet. No
+/// file-system calls for the photos.
 pub fn plan(s: &mut Session, p: &Value) -> Result<(Search, Reads)> {
     let id = super::photo_id(p, C)?.or(s.active()).ok_or_else(|| bad(C, "no photo"))?;
-    let min = p.get("similarity").and_then(Value::as_f64).unwrap_or(0.8) as f32;
+    let min = p.get("similarity").and_then(Value::as_f64).map(|v| v as f32);
+    let limit = p.get("limit").and_then(Value::as_u64).map(|n| usize::try_from(n).unwrap_or(MAX_LIMIT).clamp(1, MAX_LIMIT));
     let filter = p.get("filter").and_then(Value::as_bool).unwrap_or(true);
+    let everywhere = p.get("everywhere").and_then(Value::as_bool).unwrap_or(false);
+    let by = match p.get("by").filter(|v| !v.is_null()).map(|v| v.as_str()) {
+        None | Some(Some("auto")) => By::Auto,
+        Some(Some("content")) => By::Content,
+        Some(Some("looks")) => By::Looks,
+        Some(_) => return Err(bad(C, "`by` is auto, content or looks")),
+    };
+    if s.catalog.photo(id).is_none() {
+        return Err(bad(C, "can't read the photo"));
+    }
+    let near = if by == By::Looks { Vec::new() } else { s.vision_near(id, limit.unwrap_or(DEFAULT_LIMIT), by == By::Content) };
+    if by == By::Content && near.is_empty() {
+        return Err(EngineError::Other(format!("{C}: this photo hasn't been described for search yet (`vision.index`)")));
+    }
+    // (this device's own vectors always answer: the looks are needed only when a server may not)
+    let looks = by != By::Content && !near.last().is_some_and(Near::is_here);
+    let (me, rest) = if looks { unread(s, id)? } else { (None, Vec::new()) };
+    Ok((Search { id, min, limit, filter, everywhere }, Reads { near, looks, me, rest }))
+}
+
+/// The contents whose signature isn't known: `id`'s, and the library's others.
+fn unread(s: &mut Session, id: PhotoId) -> Result<(Option<Content>, Vec<Content>)> {
     let photo = s.catalog.photo(id).ok_or_else(|| bad(C, "can't read the photo"))?;
     let my_key = content_key(photo);
     let me =
@@ -91,7 +158,7 @@ pub fn plan(s: &mut Session, p: &Value) -> Result<(Search, Reads)> {
             }
         }
     }
-    Ok((Search { id, min, filter }, Reads { me, rest }))
+    Ok((me, rest))
 }
 
 /// `content`'s signature, or `None` when none of its photos can be read or `cancel` is set first. A
@@ -109,21 +176,44 @@ fn signature_of(content: &Content, cancel: &AtomicBool) -> Option<[f32; 64]> {
     })
 }
 
-/// Read what [`plan`] listed, several photos at once. Doesn't touch the session. `progress(done)` is
-/// called from the threads doing the reading; once `cancel` is set no further file is started, and
-/// what was read until then comes back. A searched photo that can't be read ends it there.
-pub fn measure(reads: Reads, cancel: &AtomicBool, progress: &(dyn Fn(usize) + Sync)) -> Vec<Signature> {
-    let found = Mutex::new(Vec::with_capacity(reads.len().min(4096)));
+/// Ask and read what [`plan`] listed: the places that know what the photos show, then, when none of them can say,
+/// the photos, several at once. Doesn't touch the session. `progress(done, total)` counts the photos read, and is
+/// called from the threads doing the reading; once `cancel` is set no further file is started, and what was read until
+/// then comes back. A searched photo that can't be read ends it there.
+pub fn measure(reads: Reads, cancel: &AtomicBool, progress: &(dyn Fn(usize, usize) + Sync)) -> Found {
+    let Reads { near, looks, me, rest } = reads;
+    let mut failed = None;
+    for place in near {
+        if cancel.load(Ordering::Relaxed) {
+            return Found { looks, ..Found::default() };
+        }
+        match crate::guard::catch("Find Similar", || place.ask()).and_then(|answer| answer) {
+            Ok(alike) => return Found { alike: Some(alike), ..Found::default() },
+            Err(e) => {
+                log::info!("find similar: {e}");
+                failed = Some(e);
+            }
+        }
+    }
+    let signatures = if looks { look(me, rest, cancel, progress) } else { Vec::new() };
+    Found { signatures, alike: None, failed, looks }
+}
+
+/// The signatures of `me`, then of `rest`.
+fn look(me: Option<Content>, rest: Vec<Content>, cancel: &AtomicBool, progress: &(dyn Fn(usize, usize) + Sync)) -> Vec<Signature> {
+    let total = rest.len().saturating_add(usize::from(me.is_some()));
+    let found = Mutex::new(Vec::with_capacity(total.min(4096)));
     let done = AtomicUsize::new(0);
     let keep = |key: String, v: [f32; 64]| found.lock().unwrap_or_else(PoisonError::into_inner).push((key, v));
-    if let Some(me) = reads.me {
+    progress(0, total);
+    if let Some(me) = me {
         let Some(v) = signature_of(&me, cancel) else { return Vec::new() };
         keep(me.key, v);
         done.store(1, Ordering::Relaxed);
-        progress(1);
+        progress(1, total);
     }
-    let lanes = crate::export::export_parallelism(reads.rest.len());
-    let queue = Mutex::new(reads.rest.into_iter());
+    let lanes = crate::export::export_parallelism(rest.len());
+    let queue = Mutex::new(rest.into_iter());
     let work = || {
         while !cancel.load(Ordering::Relaxed) {
             let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
@@ -131,7 +221,7 @@ pub fn measure(reads: Reads, cancel: &AtomicBool, progress: &(dyn Fn(usize) + Sy
             if let Some(v) = signature_of(&content, cancel) {
                 keep(content.key, v);
             }
-            progress(done.fetch_add(1, Ordering::Relaxed).saturating_add(1));
+            progress(done.fetch_add(1, Ordering::Relaxed).saturating_add(1), total);
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -152,43 +242,85 @@ pub fn measure(reads: Reads, cancel: &AtomicBool, progress: &(dyn Fn(usize) + Sy
     found.into_inner().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Add what [`measure`] found to the signatures, also when the search was stopped: they hold for the
+/// Add the looks [`measure`] read to the signatures, also when the search was stopped: they hold for the
 /// contents they were read from, and the next search doesn't read those again.
-pub fn keep(s: &mut Session, found: Vec<Signature>) {
-    s.signatures.extend(found);
+pub fn keep(s: &mut Session, found: &mut Found) {
+    s.signatures.extend(std::mem::take(&mut found.signatures));
 }
 
-/// Answer `search` from the signatures known now, most similar first, and filter the view to the
-/// photos found. A photo with none (it can't be read, or came after the [`plan`]) isn't compared.
-pub fn apply(s: &mut Session, search: &Search) -> Result<Value> {
-    let known = s.catalog.photo(search.id).and_then(|photo| s.signatures.get(&content_key(photo)));
-    let me = *known.ok_or_else(|| bad(C, "can't read the photo"))?;
-    let mut hits: Vec<(PhotoId, f32)> = Vec::new();
-    for q in s.catalog.photos().filter(|q| q.in_library()) {
-        if let Some(v) = s.signatures.get(&content_key(q)) {
-            let sim = lightcraft_pipeline::cull::similarity(&me, v);
-            if sim >= search.min {
-                hits.push((q.id, sim.clamp(0.0, 1.0)));
-            }
+/// Answer `search`, most similar first (the searched photo itself leads), and show the photos found in that order. A
+/// photo nothing is known of (it can't be read, hasn't been described, or came after the [`plan`]) isn't compared:
+/// the answer says how many were.
+pub fn apply(s: &mut Session, search: &Search, found: &Found) -> Result<Value> {
+    let (mut hits, by, source, compared) = match &found.alike {
+        Some(alike) => {
+            let (hits, compared) = s.vision_alike(alike);
+            (hits, "content", Some(alike.source), compared)
         }
-    }
-    hits.sort_by(|a, b| b.1.total_cmp(&a.1));
-    if search.filter {
+        None if !found.looks => {
+            let why = found.failed.as_deref().unwrap_or("nobody could say what the photos show");
+            return Err(EngineError::Other(format!("{C}: {why}")));
+        }
+        None => {
+            let (hits, compared) = alike_by_looks(s, search.id)?;
+            (hits, "looks", None, compared)
+        }
+    };
+    let min = search.min.unwrap_or(if by == "content" { CONTENT_MIN } else { LOOKS_MIN });
+    hits.retain(|(_, sim)| *sim >= min);
+    hits.sort_by(|a, b| b.1.total_cmp(&a.1).then((b.0 == search.id).cmp(&(a.0 == search.id))));
+    hits.truncate(search.limit.unwrap_or(if by == "content" { DEFAULT_LIMIT } else { usize::MAX }));
+    // (from an album or under a filter, `everywhere` leaves what is on screen as it is when there is nothing else to show)
+    let shows = search.filter && (!search.everywhere || hits.iter().any(|(id, _)| *id != search.id));
+    if shows {
         s.shelved_filter = None;
+        if search.everywhere {
+            s.source = crate::LibrarySource::All;
+            s.filter = lightcraft_catalog::Filter::default();
+            s.relock_hidden_when_left();
+        }
         s.filter.only = hits.iter().map(|h| h.0).collect();
         // an empty `only` means "no constraint": no hits is its own state that shows no photos
         s.filter.only_none = s.filter.only.is_empty();
+        // (a description searched for before is answered no more: these photos are like one, not like it)
+        s.filter.semantic = None;
+        s.vision_drop_searches();
+        s.best_first = s.filter.only.clone();
+        if search.everywhere {
+            s.keep_active_in_view();
+        }
     }
-    Ok(json!({"photos": hits.iter().map(|(i, v)| json!({"id": i.0, "similarity": (v * 1000.0).round() / 1000.0})).collect::<Vec<_>>()}))
+    let photos: Vec<Value> = hits.iter().map(|(i, v)| json!({"id": i.0, "similarity": (v.clamp(0.0, 1.0) * 1000.0).round() / 1000.0})).collect();
+    let mut answer = json!({"photos": photos, "by": by, "compared": compared, "libraryPhotos": s.vision_photo_count()});
+    if let (Some(source), Some(o)) = (source, answer.as_object_mut()) {
+        o.insert("source".into(), json!(source));
+    }
+    Ok(answer)
 }
 
-/// Find Similar: photos that look like `id` (signatures from thumbnail-level sources, cached by
-/// content), most similar first; the view is filtered to them.
+/// Every photo whose signature is known and how alike it looks to `id`, and how many contents that is.
+fn alike_by_looks(s: &Session, id: PhotoId) -> Result<(Vec<(PhotoId, f32)>, usize)> {
+    let known = s.catalog.photo(id).and_then(|photo| s.signatures.get(&content_key(photo)));
+    let me = known.ok_or_else(|| bad(C, "can't read the photo"))?;
+    let showing = s.hidden.showing();
+    let mut contents = std::collections::HashSet::new();
+    let mut hits = Vec::new();
+    for q in s.catalog.photos().filter(|q| q.in_library() && (showing || q.id == id || !s.catalog.is_hidden(q))) {
+        let key = content_key(q);
+        if let Some(v) = s.signatures.get(&key) {
+            hits.push((q.id, lightcraft_pipeline::cull::similarity(me, v)));
+            contents.insert(key);
+        }
+    }
+    Ok((hits, contents.len()))
+}
+
+/// Find Similar, all at once.
 pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let (search, reads) = plan(s, p)?;
-    let found = measure(reads, &AtomicBool::new(false), &|_| {});
-    keep(s, found);
-    apply(s, &search)
+    let mut found = measure(reads, &AtomicBool::new(false), &|_, _| {});
+    keep(s, &mut found);
+    apply(s, &search, &found)
 }
 
 #[cfg(test)]
@@ -350,10 +482,10 @@ mod tests {
         let photos: Vec<(&str, Option<&str>)> = names.iter().map(|n| (n.as_str(), None)).collect();
         let (mut s, _) = session(&photos, files);
         let (_, reads) = plan(&mut s, &json!({"id": 1})).unwrap();
-        let found = measure(reads, &cancel, &|_| {});
-        let read = found.len();
+        let mut found = measure(reads, &cancel, &|_, _| {});
+        let read = found.signatures.len();
         assert!((1..64).contains(&read), "stopped along the way: {read}");
-        keep(&mut s, found);
+        keep(&mut s, &mut found);
         assert_eq!(s.filter, Default::default());
         let (_, rest) = plan(&mut s, &json!({"id": 1})).unwrap();
         assert_eq!(rest.len(), 64 - read);
@@ -363,7 +495,7 @@ mod tests {
     fn a_stopped_search_reads_nothing_more() {
         let (mut s, files) = session(&[("a1", None), ("b2", None), ("c1", None)], Files::default());
         let (_, reads) = plan(&mut s, &json!({"id": 1})).unwrap();
-        assert!(measure(reads, &AtomicBool::new(true), &|_| {}).is_empty());
+        assert!(measure(reads, &AtomicBool::new(true), &|_, _| {}).signatures.is_empty());
         assert_eq!(files.reads(), 0);
     }
 
@@ -373,12 +505,12 @@ mod tests {
     fn photos_that_changed_during_the_search_are_answered_as_they_are_now() {
         let (mut s, _) = session(&[("a1", None), ("b1", None), ("c1", None)], Files::default());
         let (search, reads) = plan(&mut s, &json!({"id": 1, "similarity": -1.0})).unwrap();
-        let found = measure(reads, &AtomicBool::new(false), &|_| {});
+        let mut found = measure(reads, &AtomicBool::new(false), &|_, _| {});
         s.catalog.apply(Op::RemovePhoto { id: PhotoId(2) }).unwrap();
         let added = Photo::new(PhotoId(9), Source::File { path: "/p/new1.jpg".into() }, "new1.jpg", "JPEG", 64, 64, "2026-01-01T00:00:00");
         s.catalog.apply(Op::AddPhoto { photo: Box::new(added) }).unwrap();
-        keep(&mut s, found);
-        let mut answer = ids(&apply(&mut s, &search).unwrap());
+        keep(&mut s, &mut found);
+        let mut answer = ids(&apply(&mut s, &search, &found).unwrap());
         answer.sort_unstable();
         assert_eq!(answer, [1, 3]);
     }
@@ -390,10 +522,11 @@ mod tests {
         let (mut s, _) = session(&[("a1", None), ("b2", None), ("c1", None), ("d2", None)], files);
         let (_, reads) = plan(&mut s, &json!({"id": 1})).unwrap();
         let top = AtomicUsize::new(0);
-        let found = measure(reads, &AtomicBool::new(false), &|done| {
+        let found = measure(reads, &AtomicBool::new(false), &|done, total| {
+            assert_eq!(total, 4);
             top.fetch_max(done, Ordering::SeqCst);
         });
         assert_eq!(top.load(Ordering::SeqCst), 4);
-        assert_eq!(found.len(), 3);
+        assert_eq!(found.signatures.len(), 3);
     }
 }

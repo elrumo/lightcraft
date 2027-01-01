@@ -175,6 +175,34 @@ background pass, so they can be reviewed and hidden. It hides nothing by itself.
 `library.hideSensitive`, `library.setBlurSensitive`; server `GET /api/sensitive`, admin page ▸ Processing ▸ Sensitive
 content, `model download --sensitive`).
 
+## Filter by what photos show
+
+A fifth opt-in model, its own 36 MB download: Megvii's YOLOX-S finds everyday things in photos and counts them, in the same
+background pass, after the other models. It knows the 80 kinds of COCO: people, ten animals, cars, buses and other vehicles,
+furniture, kitchen things, food, sports gear. `library.filter {objects: [...]}` then keeps the photos that show every one of:
+
+- `{thing: "dog"}`: at least one; `{thing: "person", min: 2}`: two or more; `{thing: "person", min: 2, max: 2}`: two exactly;
+- `{thing: "car", max: 0}`: none. A photo that may show one (the detector is at least 15 % sure of something it doesn't count) is
+  left out of these, so a doubtful car is in neither list.
+
+This is what a search by description can't do: that one ranks photos by how well a sentence fits them, and neither counts nor leaves
+out. The rules go with the rest of the filter, have a chip each, and are saved in a filter preset. A smart album can't have them, as
+its rules are answered on every device and the server, which don't all know what photos show.
+
+- **Commands:** `vision.setObjects {on}`, `vision.objects.download {acknowledged}`, `vision.objects.cancel`; `vision.objects` lists
+  what the library's photos show with how many photos and the most in one, how many photos were looked at, and every name the filter
+  takes. `vision.model.status` → `objects`. `vision.reprocess {part: objects}` forgets and redoes it on this device.
+- **A photo nobody has looked at is in no list**, not even one without a thing: it isn't known. `looked` and `photos` of
+  `vision.objects` say how far it is.
+- **What is kept:** per photo its surest 16 kinds, how many of each and how sure the best one is; no boxes, no pixels, in the library's
+  `search/objects-<engine>.bin` (never in the catalog). It stays usable with the detector deleted.
+- **How good it is**, on 235 labelled photos (COCO's validation set, at the cut-off used, 35 %): of the kinds it names 84 % are
+  there, and it finds 76 % of the kinds that are, mostly missing small and half-hidden ones. Its count of a kind is right for 68 %
+  and within one for 87 %. "Two people or more": 96 % of its photos do, and it finds 87 % of them. Of the photos that show a thing,
+  15 % are still listed as being without it. Crowds are counted short.
+- **Not yet:** the sync server doesn't look for things itself, and neither it nor iCloud carries what a device found, so each device
+  looks at its own photos.
+
 ## Search by colour
 
 Colour words in a search find the photos that are mostly that colour: `red`, `blue sky`, `black and white`, `rojo`, `grün`
@@ -209,6 +237,27 @@ colours; one with other words still needs the model (or the server's), and says 
   The thresholds are not calibrated on a large real library. A device that searches locally while the server holds the
   colours (a phone with no pass of its own) uses `source: server`.
 
+## Find similar photos
+
+*Photo ▸ Find Similar Photos* (`library.findSimilar {id?, by?, everywhere?, similarity?, limit?}`) lists the photos like
+one, most similar first, and the view keeps that order. It looks among the photos in view; with `everywhere` in the whole
+library, which it then shows with no other filter (the view stays as it is when nothing is like the photo). The vectors above say what each photo shows, so when they are there the
+search is one comparison per photo: it runs no model and reads no photo.
+
+- **Which vectors:** this device's when they cover the library (or the library is kept to this device), else the sync
+  server's (`GET /api/search/similar`), else this device's when at least half of the library is described. So a phone
+  that can't run the model has Find Similar by content too, from the vectors a computer sent it or from its server.
+- **Without them** (the model isn't installed, or the photo hasn't been described) the photos' *looks* are compared, as
+  before: an 8 x 8 picture of each photo's tones, for which every photo is read once. `by: content` or `by: looks` asks
+  for one or the other; the answer's `by`, `source`, `compared` and `libraryPhotos` say what was done, and on how much
+  of the library.
+- **The cut-off** is a cosine of 0.7 by content (`similarity` changes it) and 0.8 by looks. Measured on 287 photos of
+  COCO's validation set, whose subjects are labelled: a photo's best match shares a subject with it in 91 of 100 by
+  content and in 37 of 100 by looks, where two photos taken at random do in 35. At 0.7 a photo has 5.4 others on
+  average, 86 in 100 of which share a subject, and 14 in 100 photos have none.
+- **Limits:** "like" is the scene and its subjects, not who is in it (that is People) nor the same place from another
+  angle. Those photos are single snapshots; in a library of series the nearest are the shots of the same series.
+
 ## On the server
 
 The server indexes each user's photos from the previews it already keeps (a worker wakes when a preview arrives, a folder
@@ -217,6 +266,7 @@ scan builds one, and every 30 s) and answers searches:
 ```text
 GET  /api/search/status            {available, installed, enabled, installing, model, dim, indexed, total, text: {installed, engine, indexed}}
 GET  /api/search?q=…&limit=…       {query, ids: [photo id], scores: [f32], indexed, total}
+GET  /api/search/similar?id=…&limit=…   {id, described, ids, scores, indexed, total}   photos like one (status has similar: true)
 GET  /api/index/embeddings/keys    {model, dim, keys: [content hash]}      what the server already has
 POST /api/index/embeddings         vectors a device computed (checked whole; see below)
 ```

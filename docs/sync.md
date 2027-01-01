@@ -259,7 +259,7 @@ read in place).
 ## Search by description
 
 The server can also search each user's photos by what is in them, so the web build, iOS and other
-computers need no model: `GET /api/search?q=…`, an index of vectors per user that devices may add to, and the admin
+computers need no model: `GET /api/search?q=…` (and `GET /api/search/similar?id=…` for the photos like one), an index of vectors per user that devices may add to, and the admin
 page's **Processing** search switch (or `lightcraft-server model download --accept-licences`) to install the model (about 1.5 GB,
 loaded on first use, ~1.9 GB of memory while loaded). `lightcraft-server model disable|enable [--text]` are the switches from a shell. It can also read the text in photos (`model download --text`) and, for a user an admin allows
 (`lightcraft-server user faces NAME on`, after `model download --faces`), find the people in their photos for devices to
@@ -673,7 +673,9 @@ web app keeps giving new files the old hash (its browser storage is keyed by it)
   there are places only it may take, and with those taken a running download of another photo is stopped for it (an original goes on
   later from where it stopped). The photos beside it come next, then the rest. A frontend says what is on screen with
   `sync.opened {id, near: [ids]}`, and `{id: null}` when it closes; without it, the active photo is the open one,
-  with none beside it.
+  with none beside it. While one is open the view also holds its photos, in a library that isn't synced too: a photo flagged,
+  rated or edited out of the filter, Picks or the smart album shown keeps its place until the screen closes, so the next
+  photo doesn't take its page while the edits still go to it.
   While there is nothing to show of it, the sync summary's `preview` (`Session::sync_preview_status`) says whether it
   is `coming` or `building`, or why nothing comes: `notUploaded`, `cantPreview`, `offline`, `error`, `paused`,
   `signedOut`, `noSpace`, `failed`.
@@ -712,6 +714,47 @@ copy of its own:
 - **An older server** (catalog format below 14) would drop the origin: while signed in to one, photos are added as
   before (copied, uploaded).
 - Photos added before it was turned on, and photos copied into the library, are the library's as before.
+
+### A library whose photos live in the photo library
+
+`library.preferences {photoLibrary: true}` (saved with the library, for a native frontend that can read and write the
+system photo library) makes the person's Apple Photos the home of every photo: its originals, albums, favourites,
+ratings, captions and keywords. The library keeps the edits, and with them only the records of photos that have one or
+say something Photos has no place for. Nothing is stored twice. It needs a saved library that is neither signed in to a sync
+server nor keeps its photos in iCloud Drive (each of those is another home for the photos); asking for both is refused
+with the reason.
+
+The engine never touches the photo library. It decides what has to move and keeps what both sides last agreed on; the
+frontend reads and writes (PhotoKit) and says what came of it. The commands:
+
+| Command | What it does |
+|---|---|
+| `photoLibrary.state {limit?}` | What there is to do: photos to add, details to write there, edits to save there, assets never read, each with its `total`; and the frontend's own `token` (its place in Photos' history of changes, kept with the library) |
+| `photoLibrary.outbox {limit?, after?}` | Photos added here (an import, a merge, a tethered shot) that have no asset yet, with what the frontend needs to make one: file, name, motion clip, favourite, rating, caption, keywords, albums |
+| `photoLibrary.filed {id, asset, …}` | The asset was made: the photo is that asset from now on, and the library's own copy goes |
+| `photoLibrary.pull {photos?, gone?, token?}` | What Photos says of these assets, and which its history says were deleted. Answers which photos changed, how many went, and what changed here instead (`push`) |
+| `photoLibrary.pushed {photos}` | Those details were written there |
+| `photoLibrary.wrote {id, look?}` | The edit with this `look` was saved in Photos (none: its edit there was taken off) |
+| `photoLibrary.adopt {id, settings}` | An edit found in the asset's own adjustment data, newer than what this library has |
+
+- **Favourite, rating, caption and keywords** go both ways. A favourite is a photo flagged as a pick. What changed on
+  one side since the last agreement goes to the other, with no undo step; changed on both, Photos' wins, and keywords are
+  merged. Keywords inside keywords go by their own name, as Photos has no hierarchy. A field the frontend can't read (an
+  older system has no rating, caption or keywords) is left out, and stays this library's own.
+- **Edits** are saved in the asset, rendered, with the develop settings in its adjustment data, so Photos shows the
+  edited picture, *Revert* takes it back and another device (or an extension) opens the same edit. `look` names the
+  settings that were written: one changed again since is listed again. An edit another app made in Photos is the
+  frontend's to ask about, never replaced by itself.
+- **Deleted in Photos:** an asset its history says is gone takes its record here with it. An edited photo's goes to
+  Recently Deleted and is kept 30 days, as long as Photos keeps the asset in its own, and comes back with the asset, edit
+  and all. Assets that are only out of sight (the person chose a few photos for the app) are never taken for deleted.
+- **Added here:** the photo is the library's own, in `Originals/`, until Photos has it. One that Photos refuses stays
+  there and is listed again, so nothing is lost in between.
+- **iCloud** ([below](#icloud-apple-devices-without-a-server)) carries the edits and what Photos has no place for (a reject
+  flag, a colour label, a title); everything else reaches the other devices with iCloud Photos. Turned off, the edits are
+  this device's, but for those saved in Photos.
+
+Tests: `crates/engine/src/tests_photo_library_home.rs`.
 
 ### How much space it takes
 
@@ -853,6 +896,9 @@ server dropped is still on the device: it is looked for once (`droppedSent` in `
 is still the older one, it is put together with what other devices changed in the same photo since; once it is updated,
 nobody can tell what it dropped from what another device took out, so a photo changed there since stays as it is there.
 So open the updated app once on every device before updating the server.
+
+**A server from before format 29** can't keep a gradient map ([`film-effects.md`](film-effects.md#gradient-map)): a device
+signed in to one holds back the edits that have one in the same way, and sends them once the server is updated.
 
 **A change the server refuses for another reason** doesn't stop the rest either. A server that can't read a push answers
 `400` for all of it, without saying which change it was (`413`: too large; `426`: below). The device sends half as many

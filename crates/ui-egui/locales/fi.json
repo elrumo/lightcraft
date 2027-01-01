@@ -2563,5 +2563,6 @@
   "Paused": "Keskeytetty",
   "Your server finds the people in your photos, so this computer doesn't look for them itself.": "Palvelimesi etsii henkilöt kuvistasi, joten tämä tietokone ei etsi niitä itse.",
   "Look on this computer instead": "Etsi sen sijaan tällä tietokoneella",
-  "Leave it to the server": "Jätä palvelimelle"
+  "Leave it to the server": "Jätä palvelimelle",
+  "Gradient Map": "Liukuvärikartta"
 }

@@ -29,6 +29,8 @@ pub enum Section {
     FilmLayer,
     /// A border round the photo (`border.*`).
     Border,
+    /// The photo's tones in a gradient's colours (`gradientMap.*`).
+    GradientMap,
     /// A double exposure's layer (`exposureLayer.<i>.*`).
     ExposureLayer,
     Detail,
@@ -67,6 +69,7 @@ impl Section {
             Section::Film => "Film",
             Section::FilmLayer => "Film Effect",
             Section::Border => "Border",
+            Section::GradientMap => "Gradient Map",
             Section::ExposureLayer => "Layer",
             Section::Detail => "Detail",
             Section::Optics => "Optics",
@@ -595,6 +598,7 @@ controls! {
     "border.frame" => border.frame, "Frame", Border, 0, 100, 50, 1, 0, Plain;
     "border.corners" => border.corners, "Corners", Border, 0, 100, 0, 1, 0, Plain;
     "border.shadow" => border.shadow, "Shadow", Border, 0, 100, 0, 1, 0, Plain;
+    "gradientMap.amount" => gradient_map.amount, "Opacity", GradientMap, 0, 100, 100, 1, 0, Plain;
     "enhance.denoise" => enhance.denoise, "Amount", Detail, 0, 100, 0, 1, 0, Plain;
     "detail.sharpenAmount" => detail.sharpen_amount, "Sharpening", Detail, 0, 150, 0, 1, 0, Plain;
     "detail.sharpenRadius" => detail.sharpen_radius, "Radius", Detail, 0.5, 3, 1, 0.1, 1, Plain;
@@ -1205,6 +1209,7 @@ pub fn prepare_to_show(s: &mut DevelopSettings, id: &str) {
                 s.border.style = "plain".into();
             }
         }
+        "gradientMap.amount" => s.gradient_map.enabled = true,
         "glow.range" | "glow.spread" | "glow.warmth" | "glow.opacity" => put(s, "glow.amount", 60.0),
         // (the angle turns only the styles that spread along a line; Motion's light trails one way, so the whole turn shows)
         "glow.angle" => {

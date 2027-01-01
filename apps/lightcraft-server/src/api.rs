@@ -368,6 +368,7 @@ fn api(st: &State, req: &mut Request, method: &Method, path: &str, q: &str) -> R
         // search by description (see `vision`)
         (Method::Get, ["search", "status"]) => crate::vision::status(st, &l, &who.user),
         (Method::Get, ["search"]) => crate::vision::search(st, &l, &who.user, q),
+        (Method::Get, ["search", "similar"]) => crate::vision::similar(st, &l, &who.user, q),
         (Method::Get, ["index", "embeddings", "keys"]) => crate::vision::keys(st, &who.user),
         (Method::Post, ["index", "embeddings"]) => crate::vision::upload(st, req, &l, &who.user),
         (Method::Get, ["index", "text", "keys"]) => crate::vision::text_keys(st, &who.user),

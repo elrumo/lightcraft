@@ -214,7 +214,8 @@ pub(super) fn cull(s: &mut Session, p: &Value, edit: impl FnOnce(&mut Session) -
         s.end_interaction()?;
     }
     let active = s.selection.active;
-    let v = edit(s)?;
+    // (the photo may leave the view though a photo screen shows it: the selection moves on, and the screen with it)
+    let v = if named { edit(s)? } else { s.following_view(edit)? };
     if let Some(before) = before
         && active.is_some_and(|a| before.contains(&a) && !s.visible().contains(&a))
     {

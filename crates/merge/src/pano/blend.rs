@@ -7,6 +7,7 @@
 //! Images arrive as tiles placed on a canvas padded to a multiple of 2^levels; tile origins are
 //! multiples of 2^levels so every pyramid level of a tile lines up with the canvas pyramid.
 
+use half::f16;
 use rayon::prelude::*;
 
 /// A planar-interleaved float buffer with `c` channels.
@@ -34,29 +35,35 @@ const K: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0]
 
 /// Binomial 5-tap blur then decimate by 2 (output `⌈w/2⌉ × ⌈h/2⌉`).
 pub fn down(b: &Buf) -> Buf {
-    let (w2, h2) = (b.w.div_ceil(2), b.h.div_ceil(2));
+    down_of(b.w, b.h, b.c, |i, ch| b.data[i * b.c + ch])
+}
+
+/// [`down`] of the `w × h` pixels of `c` channels that `value(pixel, channel)` gives: a picture made on the way isn't held.
+fn down_of(w: usize, h: usize, c: usize, value: impl Fn(usize, usize) -> f32 + Sync) -> Buf {
+    let (w2, h2) = (w.div_ceil(2), h.div_ceil(2));
     // horizontal pass at decimated x
-    let mut tmp = Buf::new(w2, b.h, b.c);
-    tmp.data.par_chunks_mut(w2 * b.c).enumerate().for_each(|(y, row)| {
+    let mut tmp = Buf::new(w2, h, c);
+    tmp.data.par_chunks_mut(w2 * c).enumerate().for_each(|(y, row)| {
         for x in 0..w2 {
-            for ch in 0..b.c {
+            for ch in 0..c {
                 let mut s = 0.0;
                 for (k, wk) in K.iter().enumerate() {
-                    s += wk * b.at(2 * x as isize + k as isize - 2, y as isize, ch);
+                    let at = (2 * x as isize + k as isize - 2).clamp(0, w as isize - 1) as usize;
+                    s += wk * value(y * w + at, ch);
                 }
-                row[x * b.c + ch] = s;
+                row[x * c + ch] = s;
             }
         }
     });
-    let mut out = Buf::new(w2, h2, b.c);
-    out.data.par_chunks_mut(w2 * b.c).enumerate().for_each(|(y, row)| {
+    let mut out = Buf::new(w2, h2, c);
+    out.data.par_chunks_mut(w2 * c).enumerate().for_each(|(y, row)| {
         for x in 0..w2 {
-            for ch in 0..b.c {
+            for ch in 0..c {
                 let mut s = 0.0;
                 for (k, wk) in K.iter().enumerate() {
                     s += wk * tmp.at(x as isize, 2 * y as isize + k as isize - 2, ch);
                 }
-                row[x * b.c + ch] = s;
+                row[x * c + ch] = s;
             }
         }
     });
@@ -66,48 +73,57 @@ pub fn down(b: &Buf) -> Buf {
 /// Expand to `w × h` (bilinear, pixel-centre aligned with [`down`]'s grid).
 pub fn up(b: &Buf, w: usize, h: usize) -> Buf {
     let mut out = Buf::new(w, h, b.c);
-    out.data.par_chunks_mut(w * b.c).enumerate().for_each(|(y, row)| {
-        let fy = (y as f32 + 0.5) / 2.0 - 0.5;
-        let y0 = fy.floor();
-        let ty = fy - y0;
-        let y0 = y0 as isize;
-        for x in 0..w {
-            let fx = (x as f32 + 0.5) / 2.0 - 0.5;
-            let x0 = fx.floor();
-            let tx = fx - x0;
-            let x0 = x0 as isize;
-            for ch in 0..b.c {
-                let a = b.at(x0, y0, ch);
-                let bb = b.at(x0 + 1, y0, ch);
-                let c = b.at(x0, y0 + 1, ch);
-                let d = b.at(x0 + 1, y0 + 1, ch);
-                let top = a + (bb - a) * tx;
-                let bot = c + (d - c) * tx;
-                row[x * b.c + ch] = top + (bot - top) * ty;
-            }
-        }
-    });
+    out.data.par_chunks_mut(w * b.c).enumerate().for_each(|(y, row)| up_row(b, y, |i, v| row[i] = v, w));
     out
+}
+
+/// Row `y` of [`up`] at width `w`: `put(sample, value)` for each of its samples.
+#[inline]
+fn up_row(b: &Buf, y: usize, mut put: impl FnMut(usize, f32), w: usize) {
+    for x in 0..w {
+        let v = up_at(b, x, y);
+        for ch in 0..b.c {
+            put(x * b.c + ch, v(ch));
+        }
+    }
+}
+
+/// Pixel (`x`, `y`) of [`up`], by channel.
+#[inline]
+fn up_at(b: &Buf, x: usize, y: usize) -> impl Fn(usize) -> f32 + '_ {
+    let place = |i: usize| {
+        let f = (i as f32 + 0.5) / 2.0 - 0.5;
+        (f.floor() as isize, f - f.floor())
+    };
+    let ((x0, tx), (y0, ty)) = (place(x), place(y));
+    move |ch| {
+        let a = b.at(x0, y0, ch);
+        let bb = b.at(x0 + 1, y0, ch);
+        let c = b.at(x0, y0 + 1, ch);
+        let d = b.at(x0 + 1, y0 + 1, ch);
+        let top = a + (bb - a) * tx;
+        let bot = c + (d - c) * tx;
+        top + (bot - top) * ty
+    }
 }
 
 /// Fill pixels with weight 0 from their neighbourhood (push–pull: weighted pyramid down, fill
 /// from coarser levels up). `vals` has `c` channels; `wgt` one.
-pub fn push_pull(vals: &mut Buf, wgt: &[f32]) {
-    if wgt.iter().all(|&w| w > 0.0) || !wgt.iter().any(|&w| w > 0.0) {
+pub fn push_pull(vals: &mut Buf, wgt: &[f16]) {
+    if wgt.iter().all(|&w| w > f16::ZERO) || !wgt.iter().any(|&w| w > f16::ZERO) {
         return;
     }
     let (w, h, c) = (vals.w, vals.h, vals.c);
-    // premultiplied values + weight as the last channel
-    let mut pm = Buf::new(w, h, c + 1);
-    for i in 0..w * h {
-        let a = wgt[i].clamp(0.0, 1.0);
-        for ch in 0..c {
-            pm.data[i * (c + 1) + ch] = vals.data[i * c + ch] * a;
-        }
-        pm.data[i * (c + 1) + c] = a;
+    if w * h <= 1 {
+        return;
     }
-    // the finer levels, and the coarsest (1 × 1) one
-    let (mut levels, mut l) = (Vec::new(), pm);
+    // premultiplied values + weight as the last channel: the finest level only as the next is made from it, then the
+    // coarser ones, and the coarsest (1 × 1) one
+    let mut l = down_of(w, h, c + 1, |i, ch| {
+        let a = wgt[i].to_f32().clamp(0.0, 1.0);
+        if ch == c { a } else { vals.data[i * c + ch] * a }
+    });
+    let mut levels = Vec::new();
     while l.w > 1 || l.h > 1 {
         let d = down(&l);
         levels.push(std::mem::replace(&mut l, d));
@@ -123,32 +139,37 @@ pub fn push_pull(vals: &mut Buf, wgt: &[f32]) {
         }
         f
     };
-    for l in levels.iter().rev() {
-        let coarse = up(&filled, l.w, l.h);
-        let mut f = Buf::new(l.w, l.h, c);
+    while let Some(l) = levels.pop() {
+        let mut f = up(&filled, l.w, l.h);
         for i in 0..l.w * l.h {
             let a = l.data[i * (c + 1) + c].min(1.0);
             for ch in 0..c {
                 let v = if a > 1e-12 { l.data[i * (c + 1) + ch] / l.data[i * (c + 1) + c] } else { 0.0 };
-                f.data[i * c + ch] = v * a + coarse.data[i * c + ch] * (1.0 - a);
+                f.data[i * c + ch] = v * a + f.data[i * c + ch] * (1.0 - a);
             }
         }
         filled = f;
     }
-    for i in 0..w * h {
-        if wgt[i] <= 0.0 {
+    vals.data.par_chunks_mut(w * c).zip(wgt.par_chunks(w)).enumerate().for_each(|(y, (row, wgt))| {
+        for (x, _) in wgt.iter().enumerate().filter(|(_, a)| **a <= f16::ZERO) {
+            let v = up_at(&filled, x, y);
             for ch in 0..c {
-                vals.data[i * c + ch] = filled.data[i * c + ch];
+                row[x * c + ch] = v(ch);
             }
         }
-    }
+    });
 }
 
-/// Accumulates tiles into the canvas Laplacian pyramid.
+/// Accumulates tiles into the canvas Laplacian pyramid. The finest level, three quarters of it, is held in half floats: it
+/// is the detail left once the coarser ones are taken away, in logarithms, so a half float's step is a small part of the
+/// picture's.
 pub struct Blender {
     pub levels: usize,
     pub w: usize,
     pub h: usize,
+    /// The finest level: three channels, and their weight.
+    fine: Vec<[f16; 4]>,
+    /// The coarser levels.
     acc: Vec<Buf>,
     wsum: Vec<Buf>,
 }
@@ -158,11 +179,11 @@ impl Blender {
     pub fn new(w: usize, h: usize, levels: usize) -> Blender {
         let mut acc = Vec::new();
         let mut wsum = Vec::new();
-        for l in 0..=levels {
+        for l in 1..=levels {
             acc.push(Buf::new(w >> l, h >> l, 3));
             wsum.push(Buf::new(w >> l, h >> l, 1));
         }
-        Blender { levels, w, h, acc, wsum }
+        Blender { levels, w, h, fine: vec![[f16::ZERO; 4]; w * h], acc, wsum }
     }
 
     /// Add a tile at canvas offset (`x0`, `y0`) (multiples of 2^levels; tile size too): `vals`
@@ -172,50 +193,50 @@ impl Blender {
         let mut m = mask;
         for l in 0..=self.levels {
             let (ox, oy) = (x0 >> l, y0 >> l);
-            let (gn, mn) = if l < self.levels { (Some(down(&g)), Some(down(&m))) } else { (None, None) };
-            let lap = match &gn {
-                Some(gn) => {
-                    let u = up(gn, g.w, g.h);
-                    let mut lap = g.clone();
-                    for (a, b) in lap.data.iter_mut().zip(&u.data) {
-                        *a -= b;
-                    }
-                    lap
-                }
-                None => g.clone(),
-            };
-            let (acc, ws) = (&mut self.acc[l], &mut self.wsum[l]);
-            let aw = acc.w;
-            let tw = lap.w;
-            acc.data.par_chunks_mut(aw * 3).zip(ws.data.par_chunks_mut(aw)).enumerate().for_each(|(y, (arow, wrow))| {
-                if y < oy || y >= oy + lap.h {
-                    return;
-                }
-                let ty = y - oy;
-                for tx in 0..tw {
-                    let x = ox + tx;
-                    if x >= aw {
-                        break;
-                    }
-                    let mk = m.data[ty * tw + tx];
-                    if mk <= 0.0 {
-                        continue;
-                    }
-                    for ch in 0..3 {
-                        arow[x * 3 + ch] += lap.data[(ty * tw + tx) * 3 + ch] * mk;
-                    }
-                    wrow[x] += mk;
-                }
-            });
-            if let (Some(gn), Some(mn)) = (gn, mn) {
-                g = gn;
-                m = mn;
+            let coarser = (l < self.levels).then(|| (down(&g), down(&m)));
+            // the level's own detail: what the coarser one, expanded, doesn't say
+            if let Some((gn, _)) = &coarser {
+                let w = g.w;
+                g.data.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| up_row(gn, y, |i, v| row[i] -= v, w));
             }
+            let (tw, th) = (g.w, g.h);
+            // (canvas row `y`: the tile's row and its mask's)
+            let row = |y: usize| {
+                let ty = y.checked_sub(oy).filter(|ty| *ty < th)?;
+                Some((g.data.get(ty * tw * 3..(ty + 1) * tw * 3)?, m.data.get(ty * tw..(ty + 1) * tw)?))
+            };
+            if l == 0 {
+                self.fine.par_chunks_mut(self.w).enumerate().for_each(|(y, arow)| {
+                    let Some((lap, mask)) = row(y) else { return };
+                    for ((a, lap), &mk) in arow.iter_mut().skip(ox).zip(lap.as_chunks::<3>().0).zip(mask).filter(|(_, mk)| **mk > 0.0) {
+                        for ch in 0..3 {
+                            a[ch] = f16::from_f32(a[ch].to_f32() + lap[ch] * mk);
+                        }
+                        a[3] = f16::from_f32(a[3].to_f32() + mk);
+                    }
+                });
+            } else {
+                let (acc, ws) = (&mut self.acc[l - 1], &mut self.wsum[l - 1]);
+                let aw = acc.w;
+                acc.data.par_chunks_mut(aw * 3).zip(ws.data.par_chunks_mut(aw)).enumerate().for_each(|(y, (arow, wrow))| {
+                    let Some((lap, mask)) = row(y) else { return };
+                    let canvas = arow.as_chunks_mut::<3>().0.iter_mut().zip(wrow).skip(ox);
+                    for (((a, w), lap), &mk) in canvas.zip(lap.as_chunks::<3>().0).zip(mask).filter(|(_, mk)| **mk > 0.0) {
+                        for ch in 0..3 {
+                            a[ch] += lap[ch] * mk;
+                        }
+                        *w += mk;
+                    }
+                });
+            }
+            let Some((gn, mn)) = coarser else { break };
+            g = gn;
+            m = mn;
         }
     }
 
-    /// Normalise and collapse the pyramid into the canvas.
-    pub fn finish(self) -> Buf {
+    /// Normalise and collapse the pyramid: the canvas, read a row at a time ([`Blended::row`]).
+    pub fn finish(self) -> Blended {
         let mut res: Option<Buf> = None;
         // coarsest level first, each freed once the next finer one has taken it
         for (mut b, ws) in self.acc.into_iter().zip(self.wsum).rev() {
@@ -226,21 +247,53 @@ impl Blender {
                 }
             }
             if let Some(r) = res {
-                let u = up(&r, b.w, b.h);
-                for (a, v) in b.data.iter_mut().zip(&u.data) {
-                    *a += v;
-                }
+                let w = b.w;
+                b.data.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| up_row(&r, y, |i, v| row[i] += v, w));
             }
             res = Some(b);
         }
-        // `0..=levels` always yields level 0
-        res.unwrap_or_else(|| Buf::new(self.w, self.h, 3))
+        Blended { w: self.w, fine: self.fine, coarse: res }
+    }
+}
+
+/// A blended canvas: its finest level of detail over the rest of the picture at half its size, put together as it is
+/// read (floats for the whole canvas are 12 bytes a pixel more).
+pub struct Blended {
+    w: usize,
+    fine: Vec<[f16; 4]>,
+    coarse: Option<Buf>,
+}
+
+impl Blended {
+    /// Row `y` of the canvas, three channels a pixel, into `out` (as many pixels as it holds).
+    pub fn row(&self, y: usize, out: &mut [f32]) {
+        let fine = self.fine.iter().skip(y * self.w).take(self.w);
+        for (x, (o, f)) in out.as_chunks_mut::<3>().0.iter_mut().zip(fine).enumerate() {
+            let s = f[3].to_f32();
+            for ch in 0..3 {
+                o[ch] = if s > 1e-8 { f[ch].to_f32() / s } else { 0.0 };
+            }
+            if let Some(c) = &self.coarse {
+                let up = up_at(c, x, y);
+                for (ch, o) in o.iter_mut().enumerate() {
+                    *o += up(ch);
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn whole(b: Blender) -> Buf {
+        let mut out = Buf::new(b.w, b.h, 3);
+        let w = b.w;
+        let blended = b.finish();
+        out.data.chunks_mut(w * 3).enumerate().for_each(|(y, row)| blended.row(y, row));
+        out
+    }
 
     #[test]
     fn single_tile_reconstructs_exactly() {
@@ -253,9 +306,9 @@ mod tests {
         m.data.fill(1.0);
         let mut b = Blender::new(w, h, 3);
         b.add(0, 0, v.clone(), m);
-        let out = b.finish();
+        let out = whole(b);
         for (a, b) in v.data.iter().zip(&out.data) {
-            assert!((a - b).abs() < 1e-4);
+            assert!((a - b).abs() < 5e-4, "{a} {b}");
         }
     }
 
@@ -275,7 +328,7 @@ mod tests {
             }
             b.add(0, 0, v, m);
         }
-        let out = b.finish();
+        let out = whole(b);
         let row: Vec<f32> = (0..w).map(|x| out.data[(16 * w + x) * 3]).collect();
         let max_step = row.windows(2).map(|p| (p[1] - p[0]).abs()).fold(0.0, f32::max);
         assert!(max_step < 0.15, "max step {max_step}");
@@ -286,11 +339,11 @@ mod tests {
     fn push_pull_fills_holes() {
         let (w, h) = (20, 10);
         let mut v = Buf::new(w, h, 1);
-        let mut wg = vec![0.0; w * h];
+        let mut wg = vec![f16::ZERO; w * h];
         for y in 0..h {
             for x in 0..w / 2 {
                 v.data[y * w + x] = 0.7;
-                wg[y * w + x] = 1.0;
+                wg[y * w + x] = f16::ONE;
             }
         }
         push_pull(&mut v, &wg);

@@ -378,7 +378,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Similar Photos",
             ["Photo"],
             None,
-            "{id?, similarity?: 0..1 (0.8), filter?: bool (true)} — photos that look like the active one (composition and tones), most similar first; filters the view to them (Clear Filters to go back) → {photos: [{id, similarity}]}. In the app the photos are read on a worker thread under an activity row: a control request is answered with this when the search ends, and from a menu the answer is {background: true, count}",
+            "{id?, by?: auto|content|looks (auto), similarity?: 0..1, limit?: 1..5000, filter?: bool (true), everywhere?: bool (false)} — photos like the active one, most similar first; filters the view to them in that order (Clear Filters to go back), with `everywhere` in the whole library and without the other filters, leaving the view as it is when no other photo is like it → {photos: [{id, similarity}], by: content|looks, source?: local|server, compared, libraryPhotos}. `content` compares what the photos show, from the vectors search by description worked out (this device's, or its server's; no model is run and no photo read); `looks` compares composition and tones, reading every photo the first time; `auto` is by content when the photo and at least half of the library have been described, else by looks. `compared` of the library's `libraryPhotos` were compared. In the app the work is done on a worker thread under an activity row: a control request is answered with this when the search ends, and from a menu the answer is {background: true, count}",
             super::similar::no_search_running,
             super::similar::run
         ),

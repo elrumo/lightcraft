@@ -235,21 +235,22 @@ pub fn result_body(ui: &mut egui::Ui, summary: &str, omitted: &[String]) {
 /// The message for a finished merge (`what`: "Panorama", …; `info`: its result): a panorama
 /// smaller than its photos' resolution says why (issue #1455).
 fn added_message(what: &str, info: &Value) -> String {
-    let size = |k: &str| info[k].as_f64().map(|mp| format!("{mp:.0} MP"));
-    let message = match (info["limit"].as_str(), size("megapixels"), size("nativeMegapixels")) {
-        (Some("memory"), Some(mp), Some(full)) => crate::i18n::tr_format!(
+    use lightcraft_apphost::merge::Smaller;
+    let size = |mp: f64| format!("{mp:.0} MP");
+    let message = match lightcraft_apphost::merge::smaller(info) {
+        Some((Smaller::Memory, mp, full)) => crate::i18n::tr_format!(
             "{what} merge added at {mp}: its full size, {full}, needs more memory than this computer has",
             what = what,
-            mp = mp,
-            full = full
+            mp = size(mp),
+            full = size(full)
         ),
-        (Some("size"), Some(mp), Some(full)) => crate::i18n::tr_format!(
+        Some((Smaller::Largest, mp, full)) => crate::i18n::tr_format!(
             "{what} merge added at {mp}, the largest a panorama can be (its full size is {full})",
             what = what,
-            mp = mp,
-            full = full
+            mp = size(mp),
+            full = size(full)
         ),
-        _ => crate::i18n::tr_format!("{what} merge added", what = what),
+        None => crate::i18n::tr_format!("{what} merge added", what = what),
     };
     if info["used"].is_array() && info["omitted"].is_array() { format!("{message}\n{}", inclusion_summary(info)) } else { message }
 }
