@@ -139,6 +139,166 @@ fn auto_tag_tracks_never_joins_two_sessions_and_names_its_errors() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn place(s: &Session, id: u64) -> [String; 3] {
+    let m = s.catalog.photo(PhotoId(id)).unwrap().meta.clone();
+    [m.city.clone(), m.state.clone(), m.country.clone()]
+}
+
+/// The names the library shows for a position.
+fn named(lat: f64, lon: f64) -> [String; 3] {
+    let n = lightcraft_geo::Gazetteer::global().name_of(lat, lon).unwrap();
+    [n.city, n.region, n.country].map(|t| t.unwrap_or_default().to_string())
+}
+
+#[test]
+fn a_photo_near_a_track_gets_the_names_of_the_place_and_no_position() {
+    let (mut s, dir) = library("near");
+    let ids = photos(&mut s, 7);
+    let no_place = json!({"location": "", "city": "", "state": "", "country": ""});
+    let mut clear = no_place.clone();
+    clear["ids"] = json!(ids);
+    s.execute("photo.setMeta", &clear).unwrap();
+    // Madrid in the morning, Toledo in the afternoon, as two recordings
+    let t0 = 1_777_629_600_000i64; // 2026-05-01T10:00:00Z
+    let (madrid, toledo) = ((40.4168, -3.7038), (39.8581, -4.0226));
+    let hour = 3_600_000i64;
+    s.execute("track.create", &json!({"points": [[t0, madrid.0, madrid.1], [t0 + 60_000, madrid.0 + 0.001, madrid.1]]})).unwrap();
+    let b = s
+        .execute("track.create", &json!({"points": [[t0 + 4 * hour, toledo.0, toledo.1], [t0 + 4 * hour + 60_000, toledo.0 + 0.001, toledo.1]]}))
+        .unwrap();
+    set_time(&mut s, ids[0], "2026-05-01T10:00:30+00:00"); // on the first track
+    set_time(&mut s, ids[1], "2026-05-01T11:00:00+00:00"); // an hour after it
+    set_time(&mut s, ids[2], "2026-05-01T13:30:00+00:00"); // half an hour before the second
+    set_time(&mut s, ids[3], "2026-05-01T12:00:00+00:00"); // two hours from either
+    set_time(&mut s, ids[4], "2026-05-01T11:00:00+00:00");
+    s.execute("photo.setMeta", &json!({"ids": [ids[4]], "city": "Segovia"})).unwrap();
+    set_time(&mut s, ids[5], "2026-05-01T15:10:00"); // no zone: 13:10 UTC with the offset
+    set_time(&mut s, ids[6], "2026-05-03T10:00:00+00:00"); // days later
+
+    let all = json!({"ids": ids, "offset": "+02:00", "near": 3600});
+    let without = s.execute("photo.autoTagTracks", &json!({"ids": ids, "offset": "+02:00", "dryRun": true})).unwrap();
+    assert_eq!(
+        (without["tagged"].as_u64(), without["named"].as_u64(), without["skipped"]["outside"].as_u64()),
+        (Some(1), None, Some(6)),
+        "{without}"
+    );
+    let before: Vec<_> = ids.iter().map(|i| (gps(&s, *i), place(&s, *i))).collect();
+    let mut dry = all.clone();
+    dry["dryRun"] = json!(true);
+    let plan = s.execute("photo.autoTagTracks", &dry).unwrap();
+    assert_eq!(ids.iter().map(|i| (gps(&s, *i), place(&s, *i))).collect::<Vec<_>>(), before, "a dry run changes nothing");
+    let undo = s.undo.len();
+    let r = s.execute("photo.autoTagTracks", &all).unwrap();
+    assert_eq!(r, plan, "a dry run says what is done");
+    assert_eq!((r["tagged"].as_u64(), r["named"].as_u64()), (Some(1), Some(3)), "{r}");
+    assert_eq!(r["skipped"], json!({"noTime": 0, "outside": 2, "hasGps": 0, "hasPlace": 1, "private": 0}));
+    assert!(gps(&s, ids[0]).is_some() && ids[1..].iter().all(|i| gps(&s, *i).is_none()), "only the one on the track has a position");
+    assert_eq!(place(&s, ids[1]), named(madrid.0 + 0.001, madrid.1), "the last point of the first track");
+    assert_eq!(place(&s, ids[2]), named(toledo.0, toledo.1));
+    assert_eq!((place(&s, ids[1])[1].as_str(), place(&s, ids[2])[0].as_str()), ("Madrid", "Toledo"));
+    assert_eq!(place(&s, ids[5]), named(toledo.0, toledo.1), "its clock is two hours ahead of UTC");
+    assert_eq!(place(&s, ids[4])[0], "Segovia", "a place somebody wrote stays");
+    assert_eq!(place(&s, ids[3]), ["", "", ""].map(String::from));
+    let second = r["places"].as_array().unwrap().iter().find(|p| p["id"] == ids[2]).unwrap();
+    assert_eq!((second["track"].clone(), second["apart"].as_f64()), (b["session"].clone(), Some(1800.0)));
+    // one undo step for the positions and the names
+    assert_eq!(s.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(ids.iter().map(|i| (gps(&s, *i), place(&s, *i))).collect::<Vec<_>>(), before);
+    for bad in [json!(-1), json!("1h"), json!(true)] {
+        assert!(s.execute("photo.autoTagTracks", &json!({"ids": ids, "near": bad})).is_err(), "{bad}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_track_inside_a_private_location_names_no_place() {
+    let (mut s, dir) = library("near-private");
+    let ids = photos(&mut s, 2);
+    s.execute("photo.setMeta", &json!({"ids": ids, "location": "", "city": "", "state": "", "country": ""})).unwrap();
+    let t0 = 1_777_629_600_000i64;
+    s.execute("track.create", &json!({"points": [[t0, 40.4168, -3.7038], [t0 + 60_000, 40.4169, -3.7038]]})).unwrap();
+    s.map.locations.add("Home", 40.4168, -3.7038, 500.0, true, None).unwrap();
+    set_time(&mut s, ids[0], "2026-05-01T10:40:00+00:00");
+    // in the open sea no town is near either
+    s.execute("track.create", &json!({"points": [[t0 + 86_400_000, 0.0, -30.0], [t0 + 86_460_000, 0.001, -30.0]]})).unwrap();
+    set_time(&mut s, ids[1], "2026-05-02T10:40:00+00:00");
+    let r = s.execute("photo.autoTagTracks", &json!({"ids": ids, "near": 3600})).unwrap();
+    assert_eq!((r["named"].as_u64(), r["skipped"]["private"].as_u64(), r["skipped"]["outside"].as_u64()), (Some(0), Some(1), Some(1)), "{r}");
+    assert!(ids.iter().all(|i| place(&s, *i).iter().all(String::is_empty)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import with `tracks` places the photos it adds, in the import's own undo step; without a stored track, or with one
+/// that fits none of them, they come in as they are.
+#[test]
+fn an_import_places_its_photos_from_the_recorded_tracks() {
+    use crate::smart_import::tests::dated_png;
+    let src = std::env::temp_dir().join(format!("lc-track-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&src);
+    std::fs::create_dir_all(&src).unwrap();
+    for (i, (name, taken)) in
+        [("first", "2026-05-01T10:00:30"), ("on", "2026-05-01T12:00:30"), ("near", "2026-05-01T13:00:00"), ("far", "2026-06-01T12:00:00")]
+            .iter()
+            .enumerate()
+    {
+        dated_png(&src, name, i as u8, taken);
+    }
+    let file = |n: &str| src.join(format!("{n}.png"));
+    // (the camera wrote no zone: its clock is read in the track's)
+    let option = json!({"offset": "track", "near": 7200});
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file("first")], "tracks": option})).unwrap();
+    assert!(r["imported"].as_array().is_some_and(|a| a.len() == 1) && r.get("tracks").is_none(), "nothing recorded, nothing to say: {r}");
+    let t0 = 1_777_629_600_000i64; // 2026-05-01T10:00:00Z, noon on the camera's clock
+    s.execute("track.create", &json!({"tz": 120, "points": [[t0, 40.4168, -3.7038], [t0 + 60_000, 40.4188, -3.7038]]})).unwrap();
+    let undo = s.undo.len();
+    let r = s.execute("library.import", &json!({"paths": [file("on"), file("near"), file("far")], "tracks": option})).unwrap();
+    assert_eq!(r["tracks"], json!({"tagged": 1, "named": 1}), "{r}");
+    let id = |n: &str| s.catalog.photos().find(|p| p.file_name == format!("{n}.png")).unwrap().id.0;
+    assert_eq!(gps(&s, id("on")), Some((40.4178, -3.7038)));
+    assert_eq!((gps(&s, id("near")), place(&s, id("near"))), (None, named(40.4188, -3.7038)));
+    assert_eq!((gps(&s, id("far")), place(&s, id("far"))), (None, ["", "", ""].map(String::from)));
+    assert_eq!(gps(&s, id("first")), None, "a photo that was there already is left alone");
+    assert_eq!(s.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.len(), 1, "one undo takes the photos back");
+    // without the option nothing is placed
+    let r = s.execute("library.import", &json!({"paths": [file("on")]})).unwrap();
+    assert!(r.get("tracks").is_none() && s.catalog.photos().all(|p| p.meta.gps.is_none()), "{r}");
+    for bad in [json!(true), json!({"near": -1}), json!({"maxGap": -1}), json!({"offset": "noon"}), json!({"replace": true})] {
+        let e = s.execute("library.import", &json!({"paths": [file("far")], "tracks": bad})).unwrap_err().to_string();
+        assert!(e.contains("library.import"), "{bad}: {e}");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn the_cameras_clock_can_be_the_tracks() {
+    let (mut s, dir) = library("track-zone");
+    let ids = photos(&mut s, 2);
+    set_time(&mut s, ids[0], "2026-05-01T12:00:30"); // noon on the camera's clock
+    set_time(&mut s, ids[1], "2026-05-01T10:00:30+00:00"); // the same moment, with its zone
+    let t0 = 1_777_629_600_000i64; // 2026-05-01T10:00:00Z
+    let points = json!([[t0, 46.0, 7.0], [t0 + 60_000, 46.002, 7.0]]);
+    let bare = s.execute("track.create", &json!({"points": points})).unwrap();
+    let ask = json!({"ids": ids, "offset": "track", "dryRun": true});
+    let r = s.execute("photo.autoTagTracks", &ask).unwrap();
+    assert_eq!(
+        (r["tagged"].as_u64(), r["skipped"]["outside"].as_u64(), r["assumedUtc"].as_u64()),
+        (Some(1), Some(1), Some(0)),
+        "the track has no zone: {r}"
+    );
+    s.execute("track.delete", &json!({"session": bare["session"]})).unwrap();
+    s.execute("track.create", &json!({"points": points, "tz": 120})).unwrap();
+    let r = s.execute("photo.autoTagTracks", &ask).unwrap();
+    assert_eq!((r["tagged"].as_u64(), r["assumedUtc"].as_u64()), (Some(2), Some(0)), "{r}");
+    assert!(r["photos"].as_array().unwrap().iter().all(|p| p["gps"] == json!([46.001, 7.0])), "{r}");
+    // the GPX command has no track of its own to take a zone from
+    assert!(s.execute("photo.autoTagTracklog", &json!({"ids": ids, "gpx": GPX, "offset": "track"})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A walk east from (40, -3) at about 5 km/h, a point a minute, from `t0` (ms) for `minutes`.
 fn walk(t0: i64, minutes: usize, lat: f64, lon: f64) -> Vec<Value> {
     (0..=minutes).map(|i| json!([t0 + i as i64 * 60_000, lat, lon + i as f64 * 0.001])).collect()

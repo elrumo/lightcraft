@@ -143,6 +143,8 @@ pub struct Run {
     /// Each photo into the album nearest it in time (`library.import`'s `smart`), matched against the library as the
     /// import began.
     pub smart: Option<lightcraft_engine::smart_import::SmartImport>,
+    /// Positions from the recorded tracks for the photos without one (`library.import`'s `tracks`).
+    pub tracks: Option<Value>,
 }
 
 impl std::fmt::Debug for Run {
@@ -167,6 +169,7 @@ impl Run {
         let job = ImportJob::new(session, req.opts).map_err(|e| e.to_string())?;
         let mut run = Self::start(job, queue, req.album, req.album_name, watch)?;
         run.smart = req.smart;
+        run.tracks = req.tracks;
         Ok(run)
     }
 
@@ -182,7 +185,7 @@ impl Run {
         let (total, done) = (job.total.clone(), job.done.clone());
         let (opts, now) = (job.opts.clone(), job.now().to_string());
         let runner = Self::spawn(job, queue, cancel.clone(), watch)?;
-        Ok(Run { runner, cancel, total, done, opts, now, album, album_name, smart: None })
+        Ok(Run { runner, cancel, total, done, opts, now, album, album_name, smart: None, tracks: None })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -281,11 +284,12 @@ fn commit_with(
     run: &mut Run,
     add: impl FnOnce(&mut Session, &ImportOptions, &str) -> lightcraft_engine::Result<lightcraft_engine::import::ImportReport>,
 ) -> Result<Value, String> {
-    let (opts, now, album, album_name, smart) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone(), run.smart.as_ref());
+    let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
+    let (smart, tracks) = (run.smart.as_ref(), run.tracks.as_ref());
     let v = session
         .execute_fn("library.import", |s| {
             let report = add(s, opts, now)?;
-            lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref(), smart)
+            lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref(), smart, tracks)
         })
         .map_err(|e| e.to_string())?;
     if let Some(a) = v["album"].as_u64() {
@@ -318,6 +322,9 @@ pub struct Tally {
     /// Smart import: photos filed in the album nearest them in time, and those albums.
     pub filed: usize,
     pub filed_albums: std::collections::BTreeSet<u64>,
+    /// Photos given a position from the recorded tracks, and given only the names of the place a track was near.
+    pub tagged: usize,
+    pub named: usize,
     /// Files converted on the way in (`convert`): how many, the bytes of their originals and of the files made, and whether the
     /// originals are in the library too.
     pub converted: usize,
@@ -354,6 +361,9 @@ impl Tally {
         for k in v["kept"].as_array().into_iter().flatten() {
             log::warn!("import: kept {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
         }
+        let placed = |k: &str| v["tracks"][k].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        self.tagged = self.tagged.saturating_add(placed("tagged"));
+        self.named = self.named.saturating_add(placed("named"));
         self.filed += v["smart"]["filed"].as_u64().map_or(0, |n| n as usize);
         self.filed_albums.extend(v["smart"]["albums"].as_array().into_iter().flatten().filter_map(Value::as_u64));
         for c in v["converted"].as_array().into_iter().flatten() {
@@ -386,7 +396,8 @@ impl Tally {
     }
 
     /// As a frontend reads it: `{imported, restored, duplicates, existing, failed, moved, kept, warnings, keptOwnProfile,
-    /// notMeasured: [reason], first, filed, filedAlbums, converted?, unconverted?}` (`filed`: photos smart import put in an album, `filedAlbums`: how many albums;
+    /// notMeasured: [reason], first, filed, filedAlbums, tagged, named, converted?, unconverted?}` (`filed`: photos smart import put in an album, `filedAlbums`: how many albums;
+    /// `tagged`: photos given a position from the recorded tracks, `named`: photos given only a place's names from them;
     /// `converted`: `{count, originalBytes, bytes, withOriginals}`; `unconverted`: `{counts: {reason: how many}, files: [{path,
     /// reason, detail}]}`, both only when there are any).
     pub fn to_json(&self) -> Value {
@@ -394,7 +405,7 @@ impl Tally {
             "imported": self.imported, "restored": self.restored, "duplicates": self.duplicates, "existing": self.existing,
             "failed": self.failed, "moved": self.moved, "kept": self.kept, "warnings": self.warnings, "first": self.first,
             "keptOwnProfile": self.kept_own_profile, "notMeasured": self.not_measured,
-            "filed": self.filed, "filedAlbums": self.filed_albums.len(),
+            "filed": self.filed, "filedAlbums": self.filed_albums.len(), "tagged": self.tagged, "named": self.named,
         });
         if self.converted > 0 {
             v["converted"] = json!({
@@ -536,7 +547,11 @@ mod tests {
             .apply(lightcraft_catalog::Op::SetAlbumPhotos { id: lightcraft_catalog::AlbumId(hike), photos: vec![lightcraft_catalog::PhotoId(9_000)] })
             .unwrap();
         let undo0 = s.undo.len();
-        let tally = run_to_end(&mut s, files, &json!({"mode": "add", "smart": {"window": 3600}}));
+        // (a track over the first minutes of them, in the camera's zone: the option goes with every batch too)
+        let t0 = lightcraft_catalog::dates::iso_seconds("2026-08-12T10:00:00").unwrap() * 1000;
+        s.execute("track.create", &json!({"points": [[t0, 40.4168, -3.7038], [t0 + 120_000, 40.4168, -3.7038]]})).unwrap();
+        let tally = run_to_end(&mut s, files, &json!({"mode": "add", "smart": {"window": 3600}, "tracks": {"maxGap": 120, "near": 86_400}}));
+        assert!(tally.tagged >= 5 && tally.tagged + tally.named == n, "{tally:?}");
         assert_eq!((tally.imported, tally.filed, tally.filed_albums.len()), (n, n, 1), "{tally:?}");
         assert_eq!(tally.to_json()["filedAlbums"], 1);
         let members = |s: &Session| s.catalog.album(lightcraft_catalog::AlbumId(hike)).map_or(0, |a| a.photos.len());
@@ -545,6 +560,17 @@ mod tests {
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!((s.catalog.len(), members(&s)), (1, 1), "one undo takes back the photos and the album additions");
         let _ = std::fs::remove_dir_all(&src);
+    }
+
+    /// What the recorded tracks gave the photos of each batch is counted over the import.
+    #[test]
+    fn photos_placed_from_the_recorded_tracks_are_counted() {
+        let mut t = Tally::default();
+        assert_eq!((t.to_json()["tagged"].as_u64(), t.to_json()["named"].as_u64()), (Some(0), Some(0)));
+        t.add(&json!({"imported": [1, 2, 3], "tracks": {"tagged": 2, "named": 1}}));
+        t.add(&json!({"imported": [4], "tracks": {"tagged": 1, "named": 0}}));
+        t.add(&json!({"imported": [5]}));
+        assert_eq!((t.to_json()["tagged"].as_u64(), t.to_json()["named"].as_u64()), (Some(3), Some(1)));
     }
 
     /// The app killed in the middle of a Move import (card #497): only the first batch was committed, the rest was readied
