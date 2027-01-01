@@ -162,7 +162,7 @@ fn new_findings_reach_an_open_view_and_a_photo_is_looked_at_once() {
     let (mut s, [dog, street, maybe, empty], told) = four();
     assert_eq!(showing(&mut s, json!([{"thing": "dog"}])), [dog]);
     // one more photo, the others with it (all of the demo library would take a minute to render here)
-    let known: Vec<_> = [dog, street, maybe, empty].iter().filter_map(|id| s.catalog.photo(*id)).map(|p| crate::media::content_key(&p)).collect();
+    let known: Vec<_> = [dog, street, maybe, empty].iter().filter_map(|id| s.catalog.photo(*id)).map(|p| crate::media::content_key(p)).collect();
     let more = s.catalog.photos().find(|p| !known.contains(&crate::media::content_key(p))).map(|p| p.id).unwrap();
     let ids = json!({"ids": [dog.0, street.0, maybe.0, empty.0, more.0], "wait": true});
     told.photos.lock().unwrap().push(vec![("dog", 0.7)]);

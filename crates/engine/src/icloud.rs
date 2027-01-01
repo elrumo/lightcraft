@@ -472,7 +472,14 @@ impl Session {
                 ic.save(lib.files_mut());
                 self.icloud = None;
             }
-            (false, None) => {}
+            (false, None) => {
+                // (turned off before it was ever on: a choice too, which a frontend that turns sync on by itself leaves alone)
+                if lib.files_mut().read(STATE).ok().flatten().is_none() {
+                    let mut ic = ICloud::new(Saved { epoch: now_ms().unsigned_abs(), ..Saved::default() }, BTreeMap::new());
+                    ic.saved_dirty = true;
+                    ic.save(lib.files_mut());
+                }
+            }
         }
         // (on: the trips' album references become the albums' uids)
         self.trips_follow_mode();
@@ -1119,7 +1126,8 @@ impl Session {
         let xmp = v.get("xmp").and_then(Value::as_str).ok_or_else(|| EngineError::Other("not an edit: no XMP".into()))?;
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let sc = crate::sidecar::parse_sidecar(xmp, crate::crs::Target::for_photo(p)).map_err(EngineError::Other)?.resolve_label(&self.catalog);
-        let mut ops = crate::sidecar::sidecar_ops(p, &sc, &self.lut_profiles, &(self.clock)(), LABEL);
+        let ops = crate::sidecar::sidecar_ops(p, &sc, &self.lut_profiles, &(self.clock)(), LABEL);
+        let mut ops = self.photo_library_carries(id, ops);
         // (Recently Deleted and Hidden: what the record says, absent = not)
         let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
         if flag("deleted") != p.deleted {
@@ -1142,7 +1150,8 @@ impl Session {
         }
         let promote = p.local;
         self.apply_system(crate::sidecar::with_history(ops))?;
-        if promote {
+        self.photo_library_edit_came(id);
+        if promote || self.photo_library_home {
             self.save_photo_library();
         }
         Ok(())
