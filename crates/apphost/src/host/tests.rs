@@ -1843,3 +1843,26 @@ fn an_engine_left_alone_sleeps_longer_and_still_answers() {
         assert!(r["error"].is_null() && r["result"].is_object(), "{r}");
     }
 }
+
+// Find Similar Photos runs on a worker under its activity row: asked for while it reads, the engine answers other
+// requests, and the search itself when it ends, with the view set to what it found
+#[test]
+fn similar_photos_are_found_while_the_engine_goes_on() {
+    let h = demo();
+    let first = h.call(&req(1, "engine.execute", json!({"command": "catalog.query", "params": {"limit": 1}})), Duration::from_secs(30));
+    let photo = first["result"]["photos"][0]["id"].as_u64().unwrap();
+    let all = h.call(&req(2, "host.state", json!({})), Duration::from_secs(30))["result"]["visibleCount"].as_u64().unwrap();
+    h.submit(&req(3, "engine.execute", json!({"command": "library.findSimilar", "params": {"id": photo, "similarity": 0.5}}))).unwrap();
+    h.submit(&req(4, "engine.execute", json!({"command": "library.findSimilar", "params": {"id": photo}}))).unwrap();
+    let busy = h.reply_to(4);
+    assert!(busy["error"]["message"].as_str().is_some_and(|e| e.contains("already running")), "one at a time: {busy}");
+    let found = h.reply_to(3);
+    let photos = found["result"]["photos"].as_array().unwrap_or_else(|| panic!("{found}"));
+    assert_eq!(photos[0]["id"], photo, "itself first: {found}");
+    assert!((photos.len() as u64) < all, "{found}");
+    let state = h.call(&req(5, "host.state", json!({})), Duration::from_secs(30));
+    assert_eq!(state["result"]["visibleCount"], photos.len() as u64, "the view shows them");
+    // refused at once: nothing to go by
+    let r = h.call(&req(6, "engine.execute", json!({"command": "library.findSimilar", "params": {"id": 999_999}})), Duration::from_secs(30));
+    assert!(r["error"].is_object(), "{r}");
+}

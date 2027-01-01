@@ -209,6 +209,27 @@ colours; one with other words still needs the model (or the server's), and says 
   The thresholds are not calibrated on a large real library. A device that searches locally while the server holds the
   colours (a phone with no pass of its own) uses `source: server`.
 
+## Find similar photos
+
+*Photo ▸ Find Similar Photos* (`library.findSimilar {id?, by?, everywhere?, similarity?, limit?}`) lists the photos like
+one, most similar first, and the view keeps that order. It looks among the photos in view; with `everywhere` in the whole
+library, which it then shows with no other filter (the view stays as it is when nothing is like the photo). The vectors above say what each photo shows, so when they are there the
+search is one comparison per photo: it runs no model and reads no photo.
+
+- **Which vectors:** this device's when they cover the library (or the library is kept to this device), else the sync
+  server's (`GET /api/search/similar`), else this device's when at least half of the library is described. So a phone
+  that can't run the model has Find Similar by content too, from the vectors a computer sent it or from its server.
+- **Without them** (the model isn't installed, or the photo hasn't been described) the photos' *looks* are compared, as
+  before: an 8 x 8 picture of each photo's tones, for which every photo is read once. `by: content` or `by: looks` asks
+  for one or the other; the answer's `by`, `source`, `compared` and `libraryPhotos` say what was done, and on how much
+  of the library.
+- **The cut-off** is a cosine of 0.7 by content (`similarity` changes it) and 0.8 by looks. Measured on 287 photos of
+  COCO's validation set, whose subjects are labelled: a photo's best match shares a subject with it in 91 of 100 by
+  content and in 37 of 100 by looks, where two photos taken at random do in 35. At 0.7 a photo has 5.4 others on
+  average, 86 in 100 of which share a subject, and 14 in 100 photos have none.
+- **Limits:** "like" is the scene and its subjects, not who is in it (that is People) nor the same place from another
+  angle. Those photos are single snapshots; in a library of series the nearest are the shots of the same series.
+
 ## On the server
 
 The server indexes each user's photos from the previews it already keeps (a worker wakes when a preview arrives, a folder
@@ -217,6 +238,7 @@ scan builds one, and every 30 s) and answers searches:
 ```text
 GET  /api/search/status            {available, installed, enabled, installing, model, dim, indexed, total, text: {installed, engine, indexed}}
 GET  /api/search?q=…&limit=…       {query, ids: [photo id], scores: [f32], indexed, total}
+GET  /api/search/similar?id=…&limit=…   {id, described, ids, scores, indexed, total}   photos like one (status has similar: true)
 GET  /api/index/embeddings/keys    {model, dim, keys: [content hash]}      what the server already has
 POST /api/index/embeddings         vectors a device computed (checked whole; see below)
 ```

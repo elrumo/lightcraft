@@ -1184,6 +1184,7 @@ impl Session {
         self.photo_library_return = None;
         self.before.clear();
         self.signatures.clear();
+        self.best_first.clear();
         // positions and capture times set in the last library say nothing about this one's photos
         self.gps_edited.clear();
         self.gps_unconfirmed.clear();

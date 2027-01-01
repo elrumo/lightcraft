@@ -18,6 +18,7 @@
 //! - [`import`]: importing in the background: the scan the review shows, files readied on a
 //!   worker in batches, each added to the catalog between frames or ticks.
 //! - [`faces`]: how fast face recognition's background scan may work, from what the user is doing.
+//! - [`similar`]: Find Similar Photos on a worker thread, with its activity row.
 //! - [`superres`]: AI Super Resolution on a worker thread, with its activity row.
 //! - [`sync`]: self-hosted sync driven from the frontend's loop (requests on worker threads, answers
 //!   applied between frames or ticks).
@@ -48,6 +49,7 @@ pub mod merge;
 pub mod region;
 pub mod render;
 pub mod sidebar;
+pub mod similar;
 pub mod startup;
 pub mod superres;
 pub mod sync;

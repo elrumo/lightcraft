@@ -899,6 +899,8 @@ pub struct Session {
     pub label_sets: Vec<cmd::manage::LabelSet>,
     /// Look-alike signatures by content key (Find Similar).
     pub signatures: std::collections::HashMap<String, [f32; 64]>,
+    /// What Find Similar showed, most alike first: while the filter's `only` holds just these, the view keeps their order.
+    pub(crate) best_first: Vec<PhotoId>,
     /// Imported `.cube` LUT profiles.
     pub lut_profiles: Vec<cmd::lut_profiles::LutProfile>,
     /// The target album B adds to (`None` = the Quick Collection).
@@ -1188,6 +1190,7 @@ impl Session {
             mask_tool_effects: Default::default(),
             label_sets: Vec::new(),
             signatures: Default::default(),
+            best_first: Vec::new(),
             lut_profiles: Vec::new(),
             target_album: None,
             gps_edited: Default::default(),
@@ -3557,8 +3560,10 @@ impl Session {
                 self.library_folder = None;
                 return self.visible_unnarrowed();
             }
-            if self.filter.semantic.is_some() || self.source == LibrarySource::Sensitive {
-                // a search by description: best match first, whatever the sort (the flagged photos: most likely first)
+            let ranked = self.filter.semantic.is_some() || (!self.best_first.is_empty() && self.filter.only == self.best_first);
+            if ranked || self.source == LibrarySource::Sensitive {
+                // a search by description or Find Similar: best match first, whatever the sort (the flagged photos: most
+                // likely first)
                 let order = if self.source == LibrarySource::Sensitive { &f.only } else { &self.filter.only };
                 let rank: std::collections::HashMap<PhotoId, usize> = order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
                 visible.sort_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX));
