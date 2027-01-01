@@ -1300,7 +1300,6 @@ pub(crate) fn put(st: &State, req: &mut Request, l: &Mutex<UserLib>, user: &str,
         clips(l.catalog()).into_iter().map(|(_, c)| c).find(|c| c.hash == hash)
     };
     let Some(clip) = clip else { return error(404, "this library has no video with that content hash") };
-    let incoming = req.body_length().map_or(0, |n| n as u64);
     let kept: Cell<Option<Record>> = Cell::new(None);
     let mut check = |part: &Path, total: u64| -> Result<Option<Value>, (u16, String)> {
         let info = lightcraft_video::probe_path(part).map_err(|e| (422, format!("not a video this server can read: {e}")))?;
@@ -1335,7 +1334,6 @@ pub(crate) fn put(st: &State, req: &mut Request, l: &Mutex<UserLib>, user: &str,
     if resp.status_code().0 == 200
         && let Some(rec) = kept.take()
     {
-        st.sizes.add(user, incoming);
         st.video.settle(st, user, hash, rec);
     }
     resp

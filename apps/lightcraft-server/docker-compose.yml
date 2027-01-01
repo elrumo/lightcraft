@@ -21,6 +21,9 @@ services:
       dockerfile: apps/lightcraft-server/Dockerfile
     image: lightcraft-server
     restart: unless-stopped
+    # the server needs no privileges of the system's, and can't gain any
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     environment:
       LIGHTCRAFT_LOG: info
       # minutes between scans of the library folders (0: at start and from the admin page only)

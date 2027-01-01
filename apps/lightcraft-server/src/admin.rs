@@ -3,7 +3,8 @@
 //!
 //! - **First run:** while no user is an admin, the server prints a one-time setup code to its log
 //!   at start; `/admin` asks for it to create the first admin (so a server just put on the
-//!   internet can't be claimed by whoever finds it first). Wrong codes rotate it after a few tries.
+//!   internet can't be claimed by whoever finds it first). Wrong codes must wait like wrong passwords, and rotate it
+//!   after a few tries.
 //! - **Sessions:** an admin signs in with their user name and password and gets a session of its own;
 //!   it is not a device and can't sync, and a device token never opens these routes. The page keeps
 //!   its session in an `HttpOnly` cookie (`lc_admin`, `SameSite=Strict`, and every request that changes
@@ -64,6 +65,35 @@ const SIZES_TTL: Duration = Duration::from_secs(60);
 pub struct Sizes {
     known: Arc<Mutex<HashMap<String, (Instant, u64)>>>,
     walking: Arc<AtomicBool>,
+    /// Bytes of the uploads arriving now, by user ([`Sizes::reserve`]).
+    arriving: Mutex<HashMap<String, u64>>,
+}
+
+/// Why an upload is refused before it is read.
+pub(crate) enum NoRoom {
+    /// Over the user's storage limit, with this many bytes used.
+    Quota { used: u64, quota: u64 },
+    /// The disk would be left with less than the server keeps free.
+    Disk,
+}
+
+/// The place of an upload that is arriving, until dropped: uploads sent together each count what the others will take.
+pub(crate) struct Arriving<'a> {
+    sizes: &'a Sizes,
+    name: String,
+    bytes: u64,
+}
+
+impl Drop for Arriving<'_> {
+    fn drop(&mut self) {
+        let mut all = self.sizes.arriving.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = all.get_mut(&self.name) {
+            *n = n.saturating_sub(self.bytes);
+            if *n == 0 {
+                all.remove(&self.name);
+            }
+        }
+    }
 }
 
 impl Sizes {
@@ -80,6 +110,29 @@ impl Sizes {
         }
         let bytes = size_of(&accounts::user_dir(data, name).join("blobs"), 3);
         self.known.lock().unwrap_or_else(PoisonError::into_inner).entry(name.to_string()).or_insert((Instant::now(), bytes)).1
+    }
+
+    /// Make room for `bytes` that are about to arrive for `name`: within `quota`, and leaving `keep_free` bytes on the
+    /// disk after them and all the other uploads arriving now.
+    pub(crate) fn reserve(&self, data: &Path, name: &str, bytes: u64, quota: Option<u64>, keep_free: u64) -> Result<Arriving<'_>, NoRoom> {
+        if quota.is_some() {
+            // (the first count walks the folder: not while other uploads wait for the lock below)
+            self.used(data, name);
+        }
+        let mut all = self.arriving.lock().unwrap_or_else(PoisonError::into_inner);
+        let mine = all.get(name).copied().unwrap_or(0);
+        if let Some(quota) = quota {
+            let used = self.used(data, name).saturating_add(mine);
+            if used.saturating_add(bytes) > quota {
+                return Err(NoRoom::Quota { used, quota });
+            }
+        }
+        let arriving = all.values().fold(bytes, |a, b| a.saturating_add(*b));
+        if lightcraft_engine::usage::disk_space(data).is_some_and(|d| d.free < arriving.saturating_add(keep_free)) {
+            return Err(NoRoom::Disk);
+        }
+        all.insert(name.to_string(), mine.saturating_add(bytes));
+        Ok(Arriving { sizes: self, name: name.to_string(), bytes })
     }
 
     /// `bytes` more arrived for `name` (an upload), until the next count.
@@ -426,7 +479,7 @@ pub fn api(st: &State, req: &mut Request, method: &Method, rest: &str) -> Resp {
             Ok(id) => st.accounts.lock().unwrap_or_else(PoisonError::into_inner).revoke(name, id).map(|()| json!({})).map_err(|e| Ok((404, e))),
             Err(_) => Err(Ok((400, format!("not a device id: {id}")))),
         },
-        (Method::Get, ["users", name, "shares"]) => Ok(json!(st.shares.lock().unwrap_or_else(PoisonError::into_inner).list(name))),
+        (Method::Get, ["users", name, "shares"]) => Ok(json!(st.shares.lock().unwrap_or_else(PoisonError::into_inner).list(&st.data, name))),
         (Method::Delete, ["users", name, "shares", id]) => {
             let r = st.shares.lock().unwrap_or_else(PoisonError::into_inner).remove(&st.data, name, id);
             match r {
@@ -757,8 +810,16 @@ fn setup(st: &State, req: &mut Request) -> Resp {
     if accounts::has_admin(&st.data) || code.is_none() {
         return error(409, "this server has an admin already: sign in");
     }
+    // (guessing waits, as at a sign-in: it would also change the code under the person typing it)
+    let ip = crate::throttle::client(req.remote_addr().copied(), header_value(req, "X-Forwarded-For"));
+    let keys = [format!("setup:{ip}")];
     let given = s.code.trim().to_ascii_uppercase();
-    if code.as_deref() != Some(given.as_str()) {
+    let right = || if code.as_deref().is_some_and(|c| accounts::same_secret(c, &given)) { Ok(()) } else { Err(LoginError::Refused) };
+    let right = match crate::api::guarded(st, &keys, right) {
+        Ok(r) => r.is_ok(),
+        Err(wait) => return wait,
+    };
+    if !right {
         let tries = st.setup_tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst).saturating_add(1);
         if tries >= SETUP_TRIES {
             *code = new_setup_code();
@@ -789,17 +850,14 @@ fn login(st: &State, req: &mut Request) -> Resp {
         Err(r) => return r,
     };
     let keys = crate::api::throttle_keys(req, &l.user);
-    if let Some(r) = crate::api::throttled(st, &keys) {
-        return r;
-    }
-    let r = st.accounts.lock().unwrap_or_else(PoisonError::into_inner).admin_login(&l.user, &l.password, l.remember);
-    let mut t = st.throttle.lock().unwrap_or_else(PoisonError::into_inner);
-    if matches!(r, Err(LoginError::Refused)) {
-        t.failed(&keys)
-    } else {
-        t.succeeded(&keys)
-    }
-    drop(t);
+    let r = crate::api::guarded(st, &keys, || {
+        let who = accounts::check_password(&st.data, &l.user, &l.password, true)?;
+        st.accounts.lock().unwrap_or_else(PoisonError::into_inner).admin_login(&who, l.remember)
+    });
+    let r = match r {
+        Ok(r) => r,
+        Err(wait) => return wait,
+    };
     match r {
         Ok(token) => {
             log::info!("admin {} signed in to the admin page{}", l.user, if l.remember { " (kept signed in)" } else { "" });
@@ -819,13 +877,9 @@ fn login(st: &State, req: &mut Request) -> Resp {
     }
 }
 
-/// Bytes on the file system holding `dir`: (total, available), from `df` where there is one.
+/// Bytes on the file system holding `dir`: (total, available).
 fn disk(dir: &Path) -> Option<(u64, u64)> {
-    let out = std::process::Command::new("df").arg("-Pk").arg(dir).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let cols: Vec<&str> = text.lines().nth(1)?.split_whitespace().collect();
-    let k = |i: usize| cols.get(i)?.parse::<u64>().ok().map(|n| n.saturating_mul(1024));
-    Some((k(1)?, k(3)?))
+    lightcraft_engine::usage::disk_space(dir).map(|d| (d.total, d.free))
 }
 
 /// Bytes of the files under `dir` (a user's photo files), at most a few levels deep.
@@ -1160,7 +1214,7 @@ fn users(st: &State) -> AdminResult {
             "bytes": st.sizes.get(name).map(|kept| kept.saturating_add(in_folders)), "folderBytes": in_folders,
             // (their storage limit counts the files kept for them only)
             "quota": u.quota,
-            "shares": st.shares.lock().unwrap_or_else(PoisonError::into_inner).list(name).len(),
+            "shares": st.shares.lock().unwrap_or_else(PoisonError::into_inner).list(&st.data, name).len(),
             "folders": folders, "scan": crate::folders::status_of(st, name),
         }));
     }

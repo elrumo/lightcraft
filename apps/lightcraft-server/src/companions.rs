@@ -17,7 +17,7 @@ use serde_json::json;
 
 use crate::State;
 use crate::accounts;
-use crate::api::{Resp, UserLib, error, json, lib, over_quota, query};
+use crate::api::{Resp, UserLib, error, json, lib, make_room, query};
 use crate::http::Request;
 
 /// The largest companion file taken (a layered Photoshop edit can be a few GB).
@@ -63,9 +63,10 @@ pub fn put(st: &State, req: &mut Request, user: &str, hash: &str, q: &str) -> Re
     if incoming > MAX_BYTES {
         return error(413, format!("larger than {MAX_BYTES} bytes"));
     }
-    if let Some(r) = over_quota(st, user, incoming) {
-        return r;
-    }
+    let _arriving = match make_room(st, user, incoming) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
     let dir = store_dir(&st.data, user, &hash);
     let stored = (|| -> Result<(), String> {
         let io = |e: std::io::Error| e.to_string();
@@ -87,6 +88,9 @@ pub fn put(st: &State, req: &mut Request, user: &str, hash: &str, q: &str) -> Re
         return error(500, e);
     }
     let placed = place(st, user, &hash);
+    if placed == 0 {
+        st.sizes.add(user, incoming);
+    }
     json(200, &json!({"placed": placed}))
 }
 
@@ -115,7 +119,7 @@ pub(crate) fn place(st: &State, user: &str, hash: &str) -> usize {
     else {
         return 0;
     };
-    let Some(original) = index.path_of(&key).filter(|p| p.is_file()) else { return 0 };
+    let Some(original) = index.path_inside(&key).filter(|p| p.is_file()) else { return 0 };
     let Some(folder) = original.parent() else { return 0 };
     let original = original.to_string_lossy().to_string();
     let naming = index
@@ -141,8 +145,14 @@ pub(crate) fn place(st: &State, user: &str, hash: &str) -> usize {
             let _ = std::fs::remove_file(&src);
             continue;
         }
-        let temp = folder.join(format!(".{name}.lightcraft-part"));
-        let copied = std::fs::copy(&src, &temp).and_then(|_| std::fs::OpenOptions::new().write(true).open(&temp)?.sync_all());
+        // (a name nobody can guess, and never a file that is there: a link left under it would be written through)
+        let Ok(unique) = accounts::random_hex(8) else { break };
+        let temp = folder.join(format!(".{unique}.lightcraft-part"));
+        let copied = std::fs::File::open(&src).and_then(|mut from| {
+            let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+            std::io::copy(&mut from, &mut to)?;
+            to.sync_all()
+        });
         let moved =
             copied.and_then(|()| if target.exists() { Err(std::io::ErrorKind::AlreadyExists.into()) } else { std::fs::rename(&temp, &target) });
         match moved {

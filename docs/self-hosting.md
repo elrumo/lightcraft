@@ -270,6 +270,16 @@ User=lightcraft
 Environment=LIGHTCRAFT_DATA=/srv/lightcraft LIGHTCRAFT_LISTEN=127.0.0.1:8080 LIGHTCRAFT_WEB=/opt/lightcraft/web
 ExecStart=/usr/local/bin/lightbites-server serve
 Restart=on-failure
+# what it makes is for its own user, and it can't gain rights or write outside its data
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/srv/lightcraft
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
 
 [Install]
 WantedBy=multi-user.target
@@ -280,6 +290,8 @@ sudo useradd --system --home /srv/lightcraft --create-home lightcraft
 sudo systemctl enable --now lightcraft
 journalctl -u lightcraft          # the setup code
 ```
+
+A library folder the server may write in (XMP sidecars, uploads) goes in `ReadWritePaths` too, after a space.
 
 Caddy in front of it is two lines (`photos.example.com { reverse_proxy 127.0.0.1:8080 }`); another proxy must allow
 large request bodies (raw files: nginx's `client_max_body_size` defaults to 1 MB).
@@ -488,16 +500,22 @@ lightcraft-cli run --library ~/LightCraft-synced sync.signIn server=photos.examp
 | The app asks **Sync This Library** after you sign in | This library and the server's both have photos. **Add this library to the server's** uploads this one into it (photos both have are kept once), **Use the server's library instead** replaces this one (a copy is kept in its folder), **Sign Out** leaves things as they are. Details: [sync.md](sync.md#when-this-library-and-the-servers-both-have-photos). |
 | `this library is a copy of another library on that server` | The server was set up again (or the user's library replaced): remove the library from this device (Settings ▸ Sync ▸ **Remove Library from This Device…**; what hasn't reached the server is lost) and sign in again, or sign in from a new library; in a browser, `?reset` on the address also clears everything. |
 | `the server signed this device out` | The device was signed out on the admin page, or its user removed: sign in again as the same user, or (Settings ▸ Sync ▸ **Remove Library from This Device…**) remove the library to sign in as someone else. A sign-out that was waiting for the server never removes anything on its own. |
+| `the server can't write in its data folder …` in the log, and the container restarts over and over (or `Permission denied` from `user add`) | The folder or volume belongs to another user than the server's (10001 in Docker). Images from 0.21.1 to 0.23.0 made new volumes that way: update to a newer image, and an empty volume is put right when the container starts. For a volume or folder with files in it: `docker run --rm -u 0 -v <volume or folder>:/data --entrypoint chown elrumo/lightbites-server:latest -R 10001 /data`. |
 | The admin page asks for a setup code | No admin exists yet: the code is in the server's log. |
 | A library folder `isn't there (not mounted?)` / `is empty but had photos` | The path is the one inside the container (`/photos/…`); check the volume mount, and that uid 10001 can read it. |
 | Photos without thumbnails for a while | Their previews are still being built (admin page ▸ Users ▸ the user ▸ Library folders shows how many are built and left, and which photos are being built now). |
 | Uploads of big raws fail behind your own proxy | Allow large request bodies (nginx: `client_max_body_size 0;`). |
 | `over the storage limit` | The user's [storage limit](sync.md#storage-limits) is reached: raise it on the admin page, or free room (delete photos for good, then clean up storage). |
+| `the server's disk is nearly full` | Uploads stop while less than 512 MB would be left on the disk the data is on, so libraries can still be saved: make room there. |
 
 ## Security checklist
 
 - Only Caddy (443), `tailscale serve`, or your home network reaches the server — never port 8080 from the internet.
 - Strong passwords (8 characters at least are required). Sign out devices you no longer use (admin page ▸ Users ▸ the user ▸ Devices); an app's own **Sign Out** also removes its token from the server.
+- **A new password doesn't sign devices out.** If a password got out, or a device was stolen, reset the password *and*
+  sign its devices out on the same page.
+- **A removed user's files stay** in `users/NAME/`, and whoever is added under that name later gets that library. Move
+  or delete the folder before you give the name to somebody else.
 - Library folders mounted read-only (`:ro`), unless you want the server to write XMP sidecars or file uploads there
   (then mount that one `:rw`, make it writable for uid 10001, and switch it on in the admin page).
 - Album links are secret addresses: send them to people you'd send the photos to, give them an end date (and a

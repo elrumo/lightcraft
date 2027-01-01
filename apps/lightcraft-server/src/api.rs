@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::State;
 use crate::accounts::{self, LoginError, Session};
+use crate::admin::NoRoom;
 use crate::folders::PreviewState;
 
 /// Largest JSON body (a push is at most a few hundred ops).
@@ -425,15 +426,36 @@ pub(crate) fn throttle_keys(req: &Request, user: &str) -> Vec<String> {
     vec![format!("ip:{ip}"), format!("user:{}", user.chars().take(64).collect::<String>().to_lowercase())]
 }
 
+fn throttle(st: &State) -> std::sync::MutexGuard<'_, crate::throttle::Throttle> {
+    st.throttle.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// `429` while these sign-in keys must wait.
 pub(crate) fn throttled(st: &State, keys: &[String]) -> Option<Resp> {
-    let wait = st.throttle.lock().unwrap_or_else(PoisonError::into_inner).wait(keys)?;
+    let wait = throttle(st).wait(keys)?;
+    Some(wait_first(wait))
+}
+
+fn wait_first(wait: Duration) -> Resp {
     let secs = wait.as_secs().max(1);
     let mut r = error(429, format!("too many wrong passwords: try again in {secs} s"));
     if let Some(h) = header("Retry-After", &secs.to_string()) {
         r.add_header(h);
     }
-    Some(r)
+    r
+}
+
+/// Check a password with `check`, throttled by `keys`: `429` while they must wait; else the try is counted before the
+/// check, so tries sent together don't all get one, and taken back when the password was right (or the server failed).
+pub(crate) fn guarded<T>(st: &State, keys: &[String], check: impl FnOnce() -> Result<T, LoginError>) -> Result<Result<T, LoginError>, Resp> {
+    throttle(st).attempt(keys).map_err(wait_first)?;
+    let r = check();
+    match &r {
+        Ok(_) => throttle(st).succeeded(keys),
+        Err(LoginError::Failed(_)) => throttle(st).refund(keys),
+        Err(LoginError::Refused) => {}
+    }
+    Ok(r)
 }
 
 fn login(st: &State, req: &mut Request) -> Resp {
@@ -442,17 +464,14 @@ fn login(st: &State, req: &mut Request) -> Resp {
         Err(r) => return r,
     };
     let keys = throttle_keys(req, &l.user);
-    if let Some(r) = throttled(st, &keys) {
-        return r;
-    }
-    let r = st.accounts.lock().unwrap_or_else(PoisonError::into_inner).login(&l.user, &l.password, &l.device);
-    let mut t = st.throttle.lock().unwrap_or_else(PoisonError::into_inner);
-    if matches!(r, Err(LoginError::Refused)) {
-        t.failed(&keys)
-    } else {
-        t.succeeded(&keys)
-    }
-    drop(t);
+    let r = guarded(st, &keys, || {
+        let who = accounts::check_password(&st.data, &l.user, &l.password, false)?;
+        st.accounts.lock().unwrap_or_else(PoisonError::into_inner).login(&who, &l.device)
+    });
+    let r = match r {
+        Ok(r) => r,
+        Err(wait) => return wait,
+    };
     match r {
         Ok((token, d, library)) => {
             if let Err(e) = lib(st, &l.user) {
@@ -806,9 +825,17 @@ fn folder_original(st: &State, l: &Mutex<UserLib>, user: &str, hash: &str) -> Op
 
 /// Where a library folder keeps the original with this content, when it is there, unchanged and readable.
 pub(crate) fn folder_original_path(st: &State, l: &Mutex<UserLib>, user: &str, hash: &str) -> Option<PathBuf> {
-    let found = l.lock().unwrap_or_else(PoisonError::into_inner).index.originals(hash);
-    for (path, size, mtime) in &found {
-        if crate::folders::unchanged(path, *size, *mtime) && std::fs::File::open(path).is_ok() {
+    let found: Vec<_> = {
+        let l = l.lock().unwrap_or_else(PoisonError::into_inner);
+        let ix = &l.index;
+        ix.keys_of(hash)
+            .iter()
+            .filter_map(|k| Some((ix.root_of(k)?, ix.path_of(k)?, ix.files.get(k)?)))
+            .map(|(r, p, e)| (r, p, e.size, e.mtime))
+            .collect()
+    };
+    for (root, path, size, mtime) in &found {
+        if crate::folders::unchanged(path, *size, *mtime) && crate::folders::within(root, path) && std::fs::File::open(path).is_ok() {
             return Some(path.clone());
         }
     }
@@ -879,20 +906,25 @@ fn blob(st: &State, req: &mut Request, method: &Method, l: &Mutex<UserLib>, user
             Response::new(StatusCode(status), headers, Box::new(f.take(n)), size, None)
         }
         Method::Put => {
-            let incoming = req.body_length().map_or(0, |n| n as u64);
-            if let Some(r) = over_quota(st, user, incoming) {
-                return r;
-            }
+            let _arriving = match make_room(st, user, req.body_length().map_or(0, |n| n as u64)) {
+                Ok(a) => a,
+                Err(r) => return r,
+            };
+            // what the file takes here, finished or not: an upload that breaks off leaves its bytes for the next try
+            let part = if kind == "video" { crate::video::part_of(&dir, &hash) } else { part_path(&dir, &hash) };
+            let taken = || [&path, &part].iter().filter_map(|p| std::fs::metadata(p).ok()).fold(0u64, |n, m| n.saturating_add(m.len()));
+            let before = taken();
+            let count = || st.sizes.add(user, taken().saturating_sub(before));
             if kind == "video" {
-                return crate::video::put(st, req, l, user, &dir, &hash, &path);
+                let resp = crate::video::put(st, req, l, user, &dir, &hash, &path);
+                count();
+                return resp;
             }
             // `?previews=1` on an original: the device asks the server to build its previews
             let previews = kind == "original" && req.url().split_once('?').is_some_and(|(_, q)| query(q, "previews") == Some("1"));
             let missing = matches!(kind, "smart" | "mini") && crate::folders::previews_missing(&dir, &hash);
             let resp = put_blob(st, req, &dir, kind, &path, if kind == "original" { Check::Hash } else { Check::Magic }, None);
-            if resp.status_code().0 == 200 {
-                st.sizes.add(user, incoming);
-            }
+            count();
             if kind == "original" && resp.status_code().0 == 200 {
                 // (an imports folder takes it)
                 st.writer.file_uploads(user);
@@ -909,15 +941,19 @@ fn blob(st: &State, req: &mut Request, method: &Method, l: &Mutex<UserLib>, user
     }
 }
 
-/// `507` when `incoming` more bytes would take `user` over their storage limit ([`accounts::User::quota`]).
-pub(crate) fn over_quota(st: &State, user: &str, incoming: u64) -> Option<Resp> {
-    let quota = accounts::quota_of(&st.data, user)?;
-    let used = st.sizes.used(&st.data, user);
-    if used.saturating_add(incoming) <= quota {
-        return None;
-    }
+/// Room for `incoming` more bytes of `user`'s, held until the returned value is dropped; `507` when they would go over
+/// the user's storage limit ([`accounts::User::quota`]) or fill the server's disk.
+pub(crate) fn make_room<'a>(st: &'a State, user: &str, incoming: u64) -> Result<crate::admin::Arriving<'a>, Resp> {
     let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
-    Some(error(507, format!("over the storage limit: {} of {} used on the server; ask its admin for more room", gb(used), gb(quota))))
+    st.sizes.reserve(&st.data, user, incoming, accounts::quota_of(&st.data, user), st.keep_free).map_err(|e| match e {
+        NoRoom::Quota { used, quota } => {
+            error(507, format!("over the storage limit: {} of {} used on the server; ask its admin for more room", gb(used), gb(quota)))
+        }
+        NoRoom::Disk => {
+            log::warn!("{user}: refused {} to keep room on the disk", gb(incoming));
+            error(507, "the server's disk is nearly full: ask its admin to make room")
+        }
+    })
 }
 
 /// A device asked for a preview that isn't there, for a photo whose original this server has (uploaded, or in a
