@@ -55,6 +55,7 @@ pub mod missing;
 mod models;
 pub mod negative;
 pub(crate) use negative::{SCAN, choice_needs_measuring, converts_alike, measure_read, remeasure_for_choice};
+mod objects;
 mod organize;
 pub mod packs;
 mod path;
@@ -248,6 +249,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(path::specs());
         v.extend(video::specs());
         v.extend(vision::specs());
+        v.extend(objects::specs());
         v.extend(xmp::specs());
         v.extend(preset_files::specs());
         v.extend(preset_groups::specs());

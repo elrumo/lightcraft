@@ -2105,6 +2105,8 @@
   "Current password": "Současné heslo",
   "Download Sensitive-Content Model": "Stáhnout model citlivého obsahu",
   "Enter the password to see your hidden photos.": "Zadejte heslo, abyste viděli skryté fotografie.",
+  "Find everyday things in photos and count them (people, animals, vehicles, food: 80 kinds), to filter the library by what photos show (opt-in)": "Hledání a počítání běžných věcí na fotkách (lidé, zvířata, vozidla, jídlo: 80 druhů) pro filtrování knihovny podle toho, co fotky ukazují (volitelné)",
+  "Without": "Bez",
   "Flag photos that might be sensitive, to review and hide (opt-in)": "Označit fotografie, které mohou být citlivé, ke kontrole a skrytí (volitelné)",
   "Hidden": "Skryté",
   "Hidden keeps photos out of sight; it doesn't encrypt them.": "Album Skryté jen schová fotografie z dohledu, nešifruje je.",

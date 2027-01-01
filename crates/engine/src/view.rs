@@ -280,6 +280,11 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
         (n, need) if need >= n => add("People: all of them".into(), json!({"peopleMatch": "any"})),
         (_, need) => add(format!("People: at least {need}"), json!({"peopleMatch": "any"})),
     }
+    // what the photos show: a chip for each thing asked for, which leaves the others
+    for (i, rule) in f.objects.iter().enumerate() {
+        let others: Vec<_> = f.objects.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, r)| r).collect();
+        add(rule.label(), json!({"objects": others}));
+    }
     if let Some(d) = &f.date {
         add(format!("Date: {}", date_label(d)), json!({"date": Null}));
     }

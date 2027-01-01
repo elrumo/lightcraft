@@ -568,6 +568,8 @@ struct PrefsFile {
     hidden_password: Option<String>,
     /// Check photos for sensitive content (`vision.setSensitive`).
     search_sensitive: bool,
+    /// Look for things in photos (`vision.setObjects`).
+    search_objects: bool,
     /// Which weights check photos: `auto`, `cpu` or `gpu` (`vision.setSensitiveBackend`; missing = auto).
     search_sensitive_backend: Option<String>,
     /// Which model checks photos: `auto`, `compact` or `large` (`vision.setSensitiveModel`; missing = auto).
@@ -1390,6 +1392,7 @@ impl Session {
         self.vision.people_place = prefs.people_place.as_deref().and_then(crate::people_place::PeoplePlace::from_key);
         self.vision.server_people = prefs.server_people;
         self.vision.sensitive = prefs.search_sensitive;
+        self.vision.objects = prefs.search_objects;
         self.vision.sensitive_backend =
             prefs.search_sensitive_backend.filter(|b| matches!(b.as_str(), "auto" | "cpu" | "gpu")).unwrap_or_else(|| "auto".into());
         self.vision.sensitive_model =
@@ -2374,6 +2377,7 @@ impl Session {
             search_faces: self.vision.faces,
             hidden_password: self.hidden.password.clone(),
             search_sensitive: self.vision.sensitive,
+            search_objects: self.vision.objects,
             search_sensitive_backend: Some(self.vision.sensitive_backend.clone()),
             search_sensitive_model: Some(self.vision.sensitive_model.clone()),
             depth_backend: Some(self.depth_backend()),

@@ -249,6 +249,24 @@ pub fn nsfw_gpu_downloads(dir: &Path, env: Option<&str>, file: Option<&Path>) ->
     part_downloads(NSFW_GPU_PARTS, "nsfw", dir, env, file)
 }
 
+/// The detector that finds things in photos (Megvii's YOLOX-S, Apache-2.0, trained on COCO): the ONNX export of its own
+/// release, which can't change under its tag's file without failing the check.
+pub const OBJECT_PARTS: &[OcrPart] = &[OcrPart {
+    dir: "",
+    files: &[FileSpec {
+        name: "yolox_s.onnx",
+        size: Some(35_858_002),
+        sha256: Some("c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063"),
+        max: 35_858_002,
+    }],
+    default_mirror: "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0",
+}];
+
+/// What to download for the detector of things into `dir` (see [`part_downloads`]; folder `objects`).
+pub fn object_downloads(dir: &Path, env: Option<&str>, file: Option<&Path>) -> Vec<Download> {
+    part_downloads(OBJECT_PARTS, "objects", dir, env, file)
+}
+
 /// What to download for the face models into `dir` (see [`part_downloads`]; folder `faces`).
 pub fn face_downloads(dir: &Path, env: Option<&str>, file: Option<&Path>) -> Vec<Download> {
     part_downloads(FACE_PARTS, "faces", dir, env, file)

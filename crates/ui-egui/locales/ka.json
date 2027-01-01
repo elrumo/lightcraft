@@ -2759,6 +2759,8 @@
   "Current password": "მიმდინარე პაროლი",
   "Download Sensitive-Content Model": "მგრძნობიარე შინაარსის მოდელის ჩამოტვირთვა",
   "Enter the password to see your hidden photos.": "შეიყვანეთ პაროლი, რომ დამალული ფოტოები იხილოთ.",
+  "Find everyday things in photos and count them (people, animals, vehicles, food: 80 kinds), to filter the library by what photos show (opt-in)": "ფოტოებზე ყოველდღიური საგნების პოვნა და დათვლა (ადამიანები, ცხოველები, ტრანსპორტი, საკვები: 80 სახე), რომ ბიბლიოთეკა გაიფილტროს იმით, რაც ფოტოებზე ჩანს (არასავალდებულო)",
+  "Without": "გარეშე",
   "Flag photos that might be sensitive, to review and hide (opt-in)": "იმ ფოტოების მონიშვნა, რომლებიც შეიძლება მგრძნობიარე იყოს, გადასახედად და დასამალად (არჩევითი)",
   "Hidden": "დამალული",
   "Hidden keeps photos out of sight; it doesn't encrypt them.": "ალბომი „დამალული“ ფოტოებს თვალს არიდებს, მაგრამ არ შიფრავს.",
