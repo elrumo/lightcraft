@@ -2004,6 +2004,7 @@ impl Engine {
                 .session
                 .icloud_rev()
                 .map(|rev| serde_json::json!({"rev": rev, "epoch": self.session.icloud_epoch(), "folder": self.session.icloud_folder().is_some()})),
+            photo_library: self.session.photo_library_home,
         }
     }
 
