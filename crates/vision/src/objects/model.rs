@@ -133,8 +133,7 @@ fn decode(out: &[f32], side: usize) -> Result<Vec<Detection>, Error> {
         (0..cols * cols).map(move |i| ((i % cols) as f32, (i / cols) as f32, s as f32))
     });
     let mut found = Vec::new();
-    for (cell, (col, row, stride)) in out.chunks_exact(STEP).zip(at) {
-        let &[x, y, lw, lh, there, ref classes @ ..] = cell else { continue };
+    for (&[x, y, lw, lh, there, ref classes @ ..], (col, row, stride)) in out.as_chunks::<STEP>().0.iter().zip(at) {
         if there.is_nan() || there < SCORE_FLOOR {
             continue;
         }
@@ -166,4 +165,58 @@ fn nms(mut found: Vec<Detection>) -> Vec<Detection> {
         }
     }
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIDE: usize = 64;
+
+    /// An answer with nothing in it but the cells of `set`: (cell, its box, how sure, of which class).
+    fn answer(set: &[(usize, [f32; 4], f32, usize)]) -> Vec<f32> {
+        let cells: usize = STRIDES.iter().map(|s| (SIDE / s) * (SIDE / s)).sum();
+        let mut out = vec![0.0; cells * STEP];
+        for (cell, [x, y, w, h], sure, class) in set {
+            let at = &mut out[cell * STEP..(cell + 1) * STEP];
+            at[..5].copy_from_slice(&[*x, *y, *w, *h, *sure]);
+            at[5 + class] = 1.0;
+        }
+        out
+    }
+
+    #[test]
+    fn a_cells_answer_is_a_box_in_the_pictures_pixels() {
+        // the first stride has 8 x 8 cells: cell 10 is column 2 of row 1
+        let found = decode(&answer(&[(10, [0.5, 0.5, 0.0, 2f32.ln()], 0.9, 16)]), SIDE).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((CLASSES[usize::from(found[0].class)], found[0].score), ("dog", 0.9));
+        for (got, want) in found[0].rect.iter().zip([16.0, 4.0, 24.0, 20.0]) {
+            assert!((got - want).abs() < 1e-3, "{:?}", found[0].rect);
+        }
+        // the second stride's cells come after them, 16 pixels each
+        let found = decode(&answer(&[(64 + 5, [0.0; 4], 0.9, 0)]), SIDE).unwrap();
+        assert_eq!(found[0].rect, [8.0, 8.0, 24.0, 24.0]);
+    }
+
+    #[test]
+    fn two_boxes_of_one_thing_are_one_and_of_two_things_two() {
+        let on_top = [(10, [0.5, 0.5, 1.0, 1.0], 0.8, 16), (11, [-0.5, 0.5, 1.0, 1.0], 0.9, 16)];
+        let found = nms(decode(&answer(&on_top), SIDE).unwrap());
+        assert_eq!(found.iter().map(|d| d.score).collect::<Vec<_>>(), [0.9], "the surer one stays");
+        let (mut cat, mut apart) = (on_top, on_top);
+        cat[0].3 = 15;
+        assert_eq!(nms(decode(&answer(&cat), SIDE).unwrap()).len(), 2, "a cat in front of a dog");
+        apart[0].0 = 50;
+        assert_eq!(nms(decode(&answer(&apart), SIDE).unwrap()).len(), 2, "two dogs");
+    }
+
+    #[test]
+    fn an_answer_that_makes_no_sense_finds_nothing_or_is_an_error() {
+        assert!(decode(&answer(&[])[1..], SIDE).is_err());
+        assert!(decode(&[], SIDE).is_err());
+        let odd = [(0, [0.0; 4], f32::NAN, 1), (1, [f32::NAN; 4], 0.9, 1), (2, [0.0, 0.0, 1e9, 0.0], 0.9, 1), (3, [0.0; 4], 0.01, 1)];
+        assert!(decode(&answer(&odd), SIDE).unwrap().is_empty());
+        assert!(Yolox::from_bytes(b"not a model".to_vec()).is_err());
+    }
 }
