@@ -477,6 +477,23 @@ nearest point within `maxGap` counts; never across a break, a missing chunk or f
 tracks cover a photo, an interpolated place beats a nearest one and a nearer point a farther one. One undo step. With
 no stored track the answer is `no such track: none stored`.
 
+- **A camera that writes no time zone.** Its capture times are read at `offset`, else as UTC, or with `offset: "track"` in
+  the zone each track was recorded in: the camera was most likely set to it, wherever the photos are tagged later. Such a
+  photo is then matched with no track that doesn't say its zone (a GPX file), as a guess could put it hours along it.
+- **Near a track, not on it: only the place's names.** With `near` (seconds), a photo `maxGap` finds no position for, taken
+  at most that long before or after a recorded point, gets the names of the town, region and country at the nearest one
+  (in time) as its City, State and Country, and no position: no pin on the map claims where it was taken. The names are
+  those the library shows for a photo with a position there ([Searching by place](#searching-by-place)), so a search for
+  the town finds it; the gazetteer has places of 15 000 people and more, so a village is named by the nearest larger town
+  (within 50 km, else region and country alone). A photo that has a position or any place field is left as it is
+  (`skipped.hasPlace`), and so is one whose point lies in a private saved location (`skipped.private`): the names would
+  tell an export where that is. `named` counts them and `places` lists them (`{id, city, state, country, track, apart}`,
+  `apart` in seconds).
+- **On import.** `library.import {tracks: {offset?, maxGap?, near?}}` (`import.start` too) does this for the photos the
+  import adds, in the import's undo step, and answers `tracks: {tagged, named}` (`import.start`: `tagged` and `named`). Without
+  a stored track nothing happens, and what goes wrong is said (`error`) without stopping the import. A photo with a
+  position of its own keeps it.
+
 ## Searching by place
 
 The search field (and `library.filter` `text`, smart albums, the CLI and MCP) understands:
@@ -705,7 +722,7 @@ and trips stay in the library and go only to the sync you set up ([sync.md](sync
 | `map.bounds` | the box around the visible located photos |
 | `map.route {ids?, stopRadius?, gapHours?, arcKm?, detail?}` | an [estimated route](#estimated-routes) through the located photos by capture time: routes, stops, legs (distance, speed, mode) and their lines |
 | `map.path {ids? \| album? \| trip?, fromMs?, toMs?, tracks?, privacyTrim?, stopRadius?, gapHours?, arcKm?, detail?, stopMinutes?, maxPoints?}` | [one path](#recorded-and-estimated-paths): recorded where a stored track covers the time, estimated elsewhere, with stops, the photos placed on it, stats and the privacy trim |
-| `photo.autoTagTracks {ids?, tracks?, offset?, maxGap?, replace?, dryRun?}` | positions for photos from the [stored tracks](#auto-tag-from-the-recorded-tracks) by capture time; one undo step |
+| `photo.autoTagTracks {ids?, tracks?, offset?, maxGap?, near?, replace?, dryRun?}` | positions (with `near`, also place names) for photos from the [stored tracks](#auto-tag-from-the-recorded-tracks) by capture time; one undo step. `library.import`'s `tracks` does it for the photos it adds |
 | `map.place {query}` | what a place name means (city, region, country) with the box that shows it |
 | `photo.place {id?}` | a photo's GPS position and the place it is in, in words |
 | `map.tileSource` | `{}` reports the source; `{id: "osm" \| "opentopomap" \| "esri-streets" \| "esri-topo" \| "offline"}`, `{offline: true \| false}`, or `{urlTemplate, attribution, maxZoom?, id?}` sets it (saved in `prefs.json`); the Esri styles need a key → `{…, esriKeySet}` |
