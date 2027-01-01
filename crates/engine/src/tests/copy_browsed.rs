@@ -200,6 +200,35 @@ fn undoing_a_move_leaves_the_photo_on_the_moved_file() {
     assert_eq!(c.s.catalog.photo(a).unwrap().develop.light.exposure, 0.0);
 }
 
+/// `tracks` places a browsed photo that comes into the library with its file, as any photo an import adds, in the import's
+/// undo step: undone, it is on its card again and without the position.
+#[test]
+fn a_browsed_photo_is_placed_from_the_recorded_tracks_as_it_comes_in() {
+    for mode in ["copy", "move"] {
+        let mut c = Card::browsed(&format!("tracks-{mode}"));
+        crate::smart_import::tests::dated_png(&c.card, "dated", 9, "2026-05-01T12:00:30");
+        c.browse();
+        let id = c.id("dated.png");
+        c.mark(id);
+        let t0 = 1_777_629_600_000i64; // 2026-05-01T10:00:00Z, noon on the camera's clock
+        c.run("track.create", json!({"tz": 120, "points": [[t0, 40.4168, -3.7038], [t0 + 60_000, 40.4188, -3.7038]]}));
+        let gps = |c: &Card| c.s.catalog.photo(id).unwrap().meta.gps;
+        let undo = c.s.undo.len();
+        let r = c.import(&["dated.png"], mode, json!({"tracks": {"offset": "track"}}));
+        assert_eq!((&r["imported"], &r["tracks"]), (&json!([id.0]), &json!({"tagged": 1, "named": 0})), "{mode}: {r}");
+        let new = c.dest.join("dated.png");
+        assert_eq!((c.place(id), gps(&c)), ((new.clone(), false), Some((40.4178, -3.7038))), "{mode}");
+        c.assert_marked(id);
+        assert_eq!(c.s.undo.len(), undo + 1, "{mode}: one step");
+        c.run("edit.undo", json!({}));
+        let back = if mode == "move" { new.clone() } else { c.card.join("dated.png") };
+        assert_eq!((c.place(id), gps(&c)), ((back, true), None), "{mode}: undone");
+        c.assert_marked(id);
+        c.run("edit.redo", json!({}));
+        assert_eq!((c.place(id), gps(&c)), ((new, false), Some((40.4178, -3.7038))), "{mode}: redone");
+    }
+}
+
 /// A card nothing can be written to, as a locked one: the photos are copied and nothing on it changes.
 #[cfg(unix)]
 #[test]

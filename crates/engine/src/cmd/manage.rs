@@ -70,34 +70,97 @@ fn set_names_ops(s: &crate::Session, names: &[String; 5]) -> Vec<Op> {
         .collect()
 }
 
-/// The photos an auto-tag looks at (`ids`, else the selection), each with the moment it was taken (UTC seconds), what
-/// it passed over on the way, and the `maxGap` (seconds) to match them within.
+/// The photos an auto-tag looks at (`ids`, else the selection), each with the moment it was taken, what it passed over
+/// on the way, and the `maxGap` (seconds) to match them within.
 pub(crate) struct ToTag {
-    pub photos: Vec<(PhotoId, f64)>,
+    pub photos: Vec<(PhotoId, Taken)>,
     pub max_gap: f64,
+    /// The names of the place a track was near are asked for too ([`Found::Near`]), so the answer counts them.
+    pub names: bool,
     no_time: usize,
     has_gps: usize,
     assumed_utc: usize,
 }
 
-/// Where an auto-tag found a photo: its position, how, and on which stored track (`photo.autoTagTracks`).
-pub(crate) type Found<'a> = Option<(Gps, Match, Option<&'a str>)>;
+/// When a photo was taken.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Taken {
+    /// UTC seconds; with `local`, the camera's clock read as if it were UTC.
+    pub at: f64,
+    /// Its time has no zone and the track says which it is ([`Clock::Track`]).
+    pub local: bool,
+}
 
-/// Read an auto-tag's `ids`, `offset`, `maxGap` and `replace` (`photo.autoTagTracklog`, `photo.autoTagTracks`). Track
-/// times are UTC; capture times are the camera's local clock, so a photo's recorded zone (Exif `OffsetTimeOriginal`)
-/// or the `offset` parameter converts them (not given: `default_offset`, minutes east of UTC).
-pub(crate) fn photos_to_tag(s: &crate::Session, p: &Value, c: &str, default_offset: Option<i64>) -> Result<ToTag> {
-    // minutes east of UTC; `None` = not given (zone-less capture times are then read as UTC)
-    let offset: Option<i64> = match p.get("offset") {
-        None => default_offset,
-        Some(v) => crate::tracklog::parse_offset(c, v)?,
+/// The zone of a capture time that carries none (`offset`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Clock {
+    /// Not given: read as UTC.
+    Unknown,
+    /// Minutes east of UTC.
+    Zone(i64),
+    /// `"track"`: the camera was set to the zone each track was recorded in (`photo.autoTagTracks` only).
+    Track,
+}
+
+/// Where an auto-tag found a photo.
+pub(crate) enum Found<'a> {
+    /// Nowhere: no track covers its time.
+    Outside,
+    /// Its position, how, and on which stored track (`photo.autoTagTracks`).
+    At(Gps, Match, Option<&'a str>),
+    /// Too long before or after a stored track for a position, near enough for the place the track was at
+    /// (`photo.autoTagTracks`'s `near`): the recorded point nearest it in time, and how many seconds away that is.
+    Near { lat: f64, lon: f64, track: &'a str, apart: f64 },
+}
+
+/// The names a photo gets from where a track was near its time: the city, region and country as the library shows
+/// those of a photo with a position ([`lightcraft_geo::Gazetteer::name_of`]). `Err`: why it gets none.
+fn near_place(s: &crate::Session, ph: &lightcraft_catalog::Photo, lat: f64, lon: f64) -> std::result::Result<lightcraft_catalog::Meta, NoPlace> {
+    let m = &ph.meta;
+    // (with `replace`, a photo that has a position keeps it: a town's name says less)
+    if m.gps.is_some() || [&m.location, &m.city, &m.state, &m.country].iter().any(|f| !f.trim().is_empty()) {
+        return Err(NoPlace::Has);
+    }
+    if s.map.locations.private_at(Some((lat, lon))).is_some() {
+        return Err(NoPlace::Private);
+    }
+    let name = lightcraft_geo::Gazetteer::global().name_of(lat, lon).ok_or(NoPlace::Unknown)?;
+    let text = |t: Option<&str>| t.unwrap_or_default().to_string();
+    let mut meta = m.clone();
+    (meta.city, meta.state, meta.country) = (text(name.city), text(name.region), text(name.country));
+    Ok(meta)
+}
+
+/// Why a photo near a track gets no place name ([`near_place`]).
+enum NoPlace {
+    /// It has a position or a place already.
+    Has,
+    /// The track was inside a private saved location, whose place no export tells.
+    Private,
+    /// No town, region or country is known there (open sea).
+    Unknown,
+}
+
+/// An auto-tag's `offset` and `maxGap` (seconds), checked.
+pub(crate) fn match_params(p: &Value, c: &str, default_clock: Clock) -> Result<(Clock, f64)> {
+    let clock = match p.get("offset") {
+        None => default_clock,
+        Some(v) => crate::tracklog::parse_offset(c, v)?.map_or(Clock::Unknown, Clock::Zone),
     };
     let max_gap = f64_or(p, "maxGap", crate::tracklog::DEFAULT_MAX_GAP);
     if max_gap.is_nan() || max_gap < 0.0 {
         return Err(bad(c, "maxGap must be ≥ 0 seconds"));
     }
+    Ok((clock, max_gap))
+}
+
+/// Read an auto-tag's `ids`, `offset`, `maxGap` and `replace` (`photo.autoTagTracklog`, `photo.autoTagTracks`). Track
+/// times are UTC; capture times are the camera's local clock, so a photo's recorded zone (Exif `OffsetTimeOriginal`)
+/// or the `offset` parameter converts them (not given: `default_clock`).
+pub(crate) fn photos_to_tag(s: &crate::Session, p: &Value, c: &str, default_clock: Clock) -> Result<ToTag> {
+    let (clock, max_gap) = match_params(p, c, default_clock)?;
     let replace = bool_or(p, "replace", false);
-    let mut t = ToTag { photos: Vec::new(), max_gap, no_time: 0, has_gps: 0, assumed_utc: 0 };
+    let mut t = ToTag { photos: Vec::new(), max_gap, names: false, no_time: 0, has_gps: 0, assumed_utc: 0 };
     for id in s.targets(p)? {
         let Some(ph) = s.catalog.photo(id) else { continue };
         if ph.meta.gps.is_some() && !replace {
@@ -108,25 +171,48 @@ pub(crate) fn photos_to_tag(s: &crate::Session, p: &Value, c: &str, default_offs
             t.no_time += 1;
             continue;
         };
-        if dt.offset_minutes.is_none() && offset.is_none() {
+        let bare = dt.offset_minutes.is_none();
+        if bare && clock == Clock::Unknown {
             t.assumed_utc += 1;
         }
-        t.photos.push((id, crate::tracklog::capture_utc(&dt, offset)));
+        let offset = if let Clock::Zone(m) = clock { Some(m) } else { None };
+        t.photos.push((id, Taken { at: crate::tracklog::capture_utc(&dt, offset), local: bare && clock == Clock::Track }));
     }
     Ok(t)
 }
 
 /// Tag `t.photos` where `found` (parallel to them) says, as one undo step named `undo` unless `dryRun`: the answer's
-/// counts and photos (`track` named when the place came from a stored track).
+/// counts and photos (`track` named when the place came from a stored track), and with `t.names` the `named` and `places`
+/// of those that only got the names of a place ([`Found::Near`]).
 pub(crate) fn apply_tags(s: &mut crate::Session, p: &Value, undo: &str, t: &ToTag, found: &[Found<'_>]) -> Result<Map<String, Value>> {
-    let (mut outside, mut interpolated) = (0, 0);
+    let (mut outside, mut interpolated, mut has_place, mut private) = (0, 0, 0, 0);
     let mut ops = Vec::new();
     let mut photos = Vec::new();
+    let mut places = Vec::new();
+    // the photos given a position
+    let mut placed = Vec::new();
     for (&(id, _), f) in t.photos.iter().zip(found) {
         let Some(ph) = s.catalog.photo(id) else { continue };
-        let Some((g, m, track)) = f else {
-            outside += 1;
-            continue;
+        let (g, m, track) = match f {
+            Found::At(g, m, track) => (g, m, track),
+            Found::Outside => {
+                outside += 1;
+                continue;
+            }
+            Found::Near { lat, lon, track, apart } => {
+                match near_place(s, ph, *lat, *lon) {
+                    Ok(meta) => {
+                        places.push(json!({
+                            "id": id.0, "city": meta.city, "state": meta.state, "country": meta.country, "track": track, "apart": apart.round(),
+                        }));
+                        ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+                    }
+                    Err(NoPlace::Has) => has_place += 1,
+                    Err(NoPlace::Private) => private += 1,
+                    Err(NoPlace::Unknown) => outside += 1,
+                }
+                continue;
+            }
         };
         if *m == Match::Interpolated {
             interpolated += 1;
@@ -141,6 +227,7 @@ pub(crate) fn apply_tags(s: &mut crate::Session, p: &Value, undo: &str, t: &ToTa
             let mut meta = ph.meta.clone();
             meta.gps = Some(pos);
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+            placed.push(id);
         }
     }
     let tagged = photos.len();
@@ -148,21 +235,21 @@ pub(crate) fn apply_tags(s: &mut crate::Session, p: &Value, undo: &str, t: &ToTa
         // the positions are LightCraft's (as photo.setGps's): marked once the commit landed (a
         // refused one marks nothing), before the sidecars are written after the command, so they
         // and an undo follow them
-        let ids: Vec<_> = ops
-            .iter()
-            .filter_map(|op| match op {
-                Op::SetMeta { id, .. } => Some(*id),
-                _ => None,
-            })
-            .collect();
         s.commit(undo, Op::Batch { ops })?;
-        s.own_gps(ids);
+        s.own_gps(placed);
     }
     let mut o = Map::new();
     o.insert("tagged".into(), json!(tagged));
     o.insert("interpolated".into(), json!(interpolated));
     o.insert("nearest".into(), json!(tagged - interpolated));
-    o.insert("skipped".into(), json!({"noTime": t.no_time, "outside": outside, "hasGps": t.has_gps}));
+    let mut skipped = json!({"noTime": t.no_time, "outside": outside, "hasGps": t.has_gps});
+    if t.names {
+        skipped["hasPlace"] = json!(has_place);
+        skipped["private"] = json!(private);
+        o.insert("named".into(), json!(places.len()));
+        o.insert("places".into(), Value::Array(places));
+    }
+    o.insert("skipped".into(), skipped);
     o.insert("assumedUtc".into(), json!(t.assumed_utc));
     o.insert("photos".into(), Value::Array(photos));
     Ok(o)
@@ -183,8 +270,9 @@ fn auto_tag_tracklog(s: &mut crate::Session, p: &Value) -> Result<Value> {
         (std::sync::Arc::new(lightcraft_meta::parse_gpx(&text).map_err(|e| bad(C, e.to_string()))?), None)
     };
     let (start, end) = log.span().ok_or_else(|| bad(C, "the track log has no timed track points"))?;
-    let t = photos_to_tag(s, p, C, map_offset)?;
-    let found: Vec<Found<'_>> = t.photos.iter().map(|&(_, utc)| log.locate(utc, t.max_gap).map(|(g, m)| (g, m, None))).collect();
+    let t = photos_to_tag(s, p, C, map_offset.map_or(Clock::Unknown, Clock::Zone))?;
+    let found: Vec<Found<'_>> =
+        t.photos.iter().map(|(_, taken)| log.locate(taken.at, t.max_gap).map_or(Found::Outside, |(g, m)| Found::At(g, m, None))).collect();
     let mut o = apply_tags(s, p, "Auto-Tag from Tracklog", &t, &found)?;
     o.insert("points".into(), json!(log.points.len()));
     o.insert("start".into(), json!(crate::map::iso(start)));

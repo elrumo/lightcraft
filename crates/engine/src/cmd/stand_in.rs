@@ -989,14 +989,20 @@ pub(crate) mod tests {
             s.execute("album.addPhotos", &json!({"id": album, "ids": [id.0]})).unwrap();
             mark(&mut s, id, "photo.rate", json!({"rating": 4}));
             mark(&mut s, id, "develop.set", json!({"control": "light.exposure", "value": 0.5}));
+            // (a recorded track covers its time: an import with `tracks` places the photos it adds, which this one isn't)
+            s.commit("t", Op::SetCaptured { id, captured: Some("2026-05-01T10:00:30+00:00".into()) }).unwrap();
+            let t0 = 1_777_629_600_000i64; // 2026-05-01T10:00:00Z
+            s.execute("track.create", &json!({"points": [[t0, 40.4168, -3.7038], [t0 + 60_000, 40.4188, -3.7038]]})).unwrap();
             let before = s.catalog.photo(id).unwrap().clone();
+            assert_eq!(before.meta.gps, None);
             let raw = on_card(&files, "DSC_0001.cr3");
             let case = format!("{mode}, old {old}");
 
             let seen = s.execute("library.importPreview", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
             assert_eq!(seen["candidates"][0]["duplicate"], Value::Null, "{case}: not on this device yet: {seen}");
-            let r = import(&mut s, &dir, &raw, json!({"mode": mode}));
+            let r = import(&mut s, &dir, &raw, json!({"mode": mode, "tracks": {"near": 3600}}));
             assert_eq!((&r["imported"], &r["joined"]), (&json!([id.0]), &json!([id.0])), "{case}: {r}");
+            assert!(r["tracks"].is_null(), "{case}: {r}");
             assert_eq!(s.catalog.photos().count(), 1, "{case}");
             let at = if mode == "add" { raw.clone() } else { dir.join("Photos/DSC_0001.cr3") };
             assert_eq!(std::fs::read(&at).unwrap(), raw_bytes("DSC_0001.cr3"), "{case}");

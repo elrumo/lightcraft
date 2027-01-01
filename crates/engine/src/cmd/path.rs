@@ -9,7 +9,7 @@ use lightcraft_geo::track::Point;
 use lightcraft_meta::{Match, TrackPoint, Tracklog};
 use serde_json::{Value, json};
 
-use super::manage::{Found, apply_tags, photos_to_tag};
+use super::manage::{Clock, Found, Taken, apply_tags, match_params, photos_to_tag};
 use super::{CommandSpec, always, bad, cmd, f64_or};
 use crate::map::iso;
 use crate::tracks as store;
@@ -52,10 +52,25 @@ fn session_points(pieces: &[&Value]) -> Vec<Point> {
     out
 }
 
-/// A session's first and last moment (ms) and its points, from its summary.
-fn span_of(session: &str, pieces: &[&Value]) -> (i64, i64, u64) {
+/// A session to match photos with: its first and last moment (ms), its points, and the zone it was recorded in (minutes
+/// east of UTC).
+#[derive(Clone, Copy, Debug)]
+struct Span {
+    start: i64,
+    end: i64,
+    points: u64,
+    zone: Option<i64>,
+}
+
+/// A session's [`Span`], from its summary.
+fn span_of(session: &str, pieces: &[&Value]) -> Span {
     let s = store::summary(session, pieces);
-    (s["startMs"].as_i64().unwrap_or(i64::MAX), s["endMs"].as_i64().unwrap_or(i64::MIN), s["points"].as_u64().unwrap_or(0))
+    Span {
+        start: s["startMs"].as_i64().unwrap_or(i64::MAX),
+        end: s["endMs"].as_i64().unwrap_or(i64::MIN),
+        points: s["points"].as_u64().unwrap_or(0),
+        zone: s["tz"].as_i64(),
+    }
 }
 
 /// `tracks`: `None` for all (or `"auto"` where the command takes it), else the sessions named.
@@ -90,62 +105,165 @@ fn tracklog_of(points: &[Point]) -> Tracklog {
     Tracklog { points: out, tracks: 1, names: vec![String::new()], untimed: 0 }
 }
 
-/// Where each photo taken at `times` (UTC seconds) was, from the sessions (`spans`: first and last moment in ms, and
-/// points; `read(k)` gives session k's points): the place [`Tracklog::locate`] finds within `max_gap`, from the session
-/// it came from. An interpolated place beats a nearest one, a nearer point a farther one; otherwise the first session
-/// keeps it. A session is read only when a photo lies within its reach, and once; at most [`POINTS_READ_MAX`] points
-/// are read.
+/// Where each photo taken at `times` was, from the sessions (`spans`; `read(k)` gives session k's points): the place
+/// [`Tracklog::locate`] finds within `max_gap`, from the session it came from. An interpolated place beats a nearest one,
+/// a nearer point a farther one; otherwise the first session keeps it ([`each_within`] reads them).
 fn locate_all(
-    times: &[f64],
-    spans: &[(i64, i64, u64)],
+    times: &[Taken],
+    spans: &[Span],
     max_gap: f64,
-    mut read: impl FnMut(usize) -> Vec<Point>,
+    read: impl FnMut(usize) -> Vec<Point>,
 ) -> Result<Vec<Option<(lightcraft_meta::Gps, Match, usize)>>> {
-    let mut order: Vec<usize> = (0..times.len()).collect();
-    let time = |i: usize| times.get(i).copied().unwrap_or(f64::NAN);
-    order.sort_by(|a, b| time(*a).total_cmp(&time(*b)));
     // (the place, how, the session, how far in time from the point it came from)
     let mut best: Vec<Option<(lightcraft_meta::Gps, Match, usize, f64)>> = vec![None; times.len()];
+    each_within(times, spans, max_gap, read, |i, t, k, log| {
+        let Some((g, m)) = log.locate(t, max_gap) else { return };
+        let off = match m {
+            Match::Interpolated => 0.0,
+            Match::Nearest => nearest_point(log, t).map_or(f64::INFINITY, |q| (q.time - t).abs()),
+        };
+        if let Some(slot) = best.get_mut(i)
+            && slot.as_ref().is_none_or(|(_, had, _, was)| (*had == Match::Nearest && m == Match::Interpolated) || (*had == m && off < *was))
+        {
+            *slot = Some((g, m, k, off));
+        }
+    })?;
+    Ok(best.into_iter().map(|b| b.map(|(g, m, k, _)| (g, m, k))).collect())
+}
+
+/// The recorded point nearest in time to each photo taken at `times`, at most `reach` seconds from it: where it is, its
+/// session and how many seconds lie between. Always a point that was recorded: over hours, the middle of two is a place
+/// nobody may have been at.
+fn nearest_all(times: &[Taken], spans: &[Span], reach: f64, read: impl FnMut(usize) -> Vec<Point>) -> Result<Vec<Option<(f64, f64, usize, f64)>>> {
+    let mut best: Vec<Option<(f64, f64, usize, f64)>> = vec![None; times.len()];
+    each_within(times, spans, reach, read, |i, t, k, log| {
+        let Some(q) = nearest_point(log, t) else { return };
+        let apart = (q.time - t).abs();
+        if apart <= reach
+            && let Some(slot) = best.get_mut(i)
+            && slot.is_none_or(|(_, _, _, was)| apart < was)
+        {
+            *slot = Some((q.latitude, q.longitude, k, apart));
+        }
+    })?;
+    Ok(best)
+}
+
+/// The point of `log` nearest in time to `t` (the earlier of two as near).
+fn nearest_point(log: &Tracklog, t: f64) -> Option<&TrackPoint> {
+    let j = log.points.partition_point(|q| q.time < t);
+    [j.checked_sub(1), Some(j)]
+        .into_iter()
+        .flatten()
+        .filter_map(|j| log.points.get(j))
+        .min_by(|a, b| (a.time - t).abs().total_cmp(&(b.time - t).abs()))
+}
+
+/// Call `with(photo, its UTC time, session, the session's points)` for each photo and session at most `reach` seconds
+/// apart. A photo whose clock is the track's ([`Taken::local`]) is read in the zone of each session, and matched with none
+/// that doesn't say its zone: a guess could put it hours along the wrong track. A session is read only when a photo lies
+/// within its reach, and once; at most [`POINTS_READ_MAX`] points are read.
+fn each_within(
+    times: &[Taken],
+    spans: &[Span],
+    reach: f64,
+    mut read: impl FnMut(usize) -> Vec<Point>,
+    mut with: impl FnMut(usize, f64, usize, &Tracklog),
+) -> Result<()> {
+    let by_time = |local: bool| {
+        let mut v: Vec<(usize, f64)> = times.iter().enumerate().filter(|(_, t)| t.local == local).map(|(i, t)| (i, t.at)).collect();
+        v.sort_by(|a, b| a.1.total_cmp(&b.1));
+        v
+    };
+    let (zoned, local) = (by_time(false), by_time(true));
     let mut total = 0u64;
-    for (k, &(a, b, n)) in spans.iter().enumerate() {
-        let lo = order.partition_point(|&i| time(i) < a as f64 / 1000.0 - max_gap);
-        let hi = order.partition_point(|&i| time(i) <= b as f64 / 1000.0 + max_gap);
-        let Some(near) = order.get(lo..hi).filter(|o| !o.is_empty()) else { continue };
-        total = total.saturating_add(n);
+    for (k, span) in spans.iter().enumerate() {
+        // the photos of `order` within reach, and what to take from their times for UTC
+        let within = |order: &[(usize, f64)], shift: f64| -> Vec<(usize, f64)> {
+            let lo = order.partition_point(|x| x.1 - shift < span.start as f64 / 1000.0 - reach);
+            let hi = order.partition_point(|x| x.1 - shift <= span.end as f64 / 1000.0 + reach);
+            order.get(lo..hi).unwrap_or_default().iter().map(|&(i, t)| (i, t - shift)).collect()
+        };
+        let mut near = within(&zoned, 0.0);
+        if let Some(zone) = span.zone {
+            near.extend(within(&local, zone as f64 * 60.0));
+        }
+        if near.is_empty() {
+            continue;
+        }
+        total = total.saturating_add(span.points);
         if total > POINTS_READ_MAX {
             return Err(too_many_points(total));
         }
         let log = tracklog_of(&read(k));
-        for &i in near {
-            let t = time(i);
-            let Some((g, m)) = log.locate(t, max_gap) else { continue };
-            let off = match m {
-                Match::Interpolated => 0.0,
-                Match::Nearest => {
-                    let j = log.points.partition_point(|q| q.time < t);
-                    [j.checked_sub(1), Some(j)]
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|j| log.points.get(j))
-                        .map(|q| (q.time - t).abs())
-                        .fold(f64::INFINITY, f64::min)
-                }
-            };
-            if let Some(slot) = best.get_mut(i)
-                && slot.as_ref().is_none_or(|(_, had, _, was)| (*had == Match::Nearest && m == Match::Interpolated) || (*had == m && off < *was))
-            {
-                *slot = Some((g, m, k, off));
-            }
+        for (i, t) in near {
+            with(i, t, k, &log);
         }
     }
-    Ok(best.into_iter().map(|b| b.map(|(g, m, k, _)| (g, m, k))).collect())
+    Ok(())
+}
+
+/// The clock of a command that reads the stored tracks when its `offset` is `"track"`, and its other params, as the GPX
+/// one takes them.
+fn clock_params(p: &Value) -> (Clock, Value) {
+    let mut rest = p.clone();
+    if p.get("offset").and_then(Value::as_str) != Some("track") {
+        return (Clock::Unknown, rest);
+    }
+    if let Some(o) = rest.as_object_mut() {
+        o.remove("offset");
+    }
+    (Clock::Track, rest)
+}
+
+/// `near` (seconds): how far in time from a track a photo may be to get the names of the place the track was at.
+fn near_param(p: &Value, c: &str) -> Result<Option<f64>> {
+    match p.get("near") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(Some).ok_or_else(|| bad(c, "`near` must be 0 seconds or more")),
+    }
+}
+
+/// `library.import`'s `tracks: {offset?, maxGap?, near?}`, checked as `photo.autoTagTracks` checks them; `None` without it.
+pub(crate) fn import_option(p: &Value) -> Result<Option<Value>> {
+    const C: &str = "library.import";
+    let Some(t) = p.get("tracks").filter(|v| !v.is_null()) else { return Ok(None) };
+    let given = t.as_object().ok_or_else(|| bad(C, "`tracks` must be {offset?, maxGap?, near?}"))?;
+    if let Some(k) = given.keys().find(|k| !["offset", "maxGap", "near"].contains(&k.as_str())) {
+        return Err(bad(C, format!("`tracks` takes offset, maxGap and near, not `{k}`")));
+    }
+    let (clock, rest) = clock_params(t);
+    match_params(&rest, C, clock)?;
+    near_param(t, C)?;
+    Ok(Some(t.clone()))
+}
+
+/// Tag photos an import has just added from the stored tracks with its `tracks` option ([`import_option`]): what
+/// `photo.autoTagTracks` did, in numbers. `None` when there is no track or no photo to tag. The photos are in the library
+/// whatever comes of it, so a failure is logged and said in the answer, never the import's.
+pub(crate) fn tag_imported(s: &mut Session, option: &Value, ids: &[u64]) -> Option<Value> {
+    if ids.is_empty() || store::sessions(s.tracks.items()).is_empty() {
+        return None;
+    }
+    let mut p = option.clone();
+    p["ids"] = json!(ids);
+    Some(match auto_tag_tracks(s, &p) {
+        Ok(r) => json!({"tagged": r["tagged"], "named": r["named"].as_u64().unwrap_or(0)}),
+        Err(e) => {
+            log::warn!("import: the photos were not placed from the recorded tracks: {e}");
+            json!({"tagged": 0, "named": 0, "error": e.to_string()})
+        }
+    })
 }
 
 /// Geotag photos from the stored tracks by capture time: `photo.autoTagTracklog` with the tracks as the log.
 fn auto_tag_tracks(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.autoTagTracks";
     let named = named_tracks(p, C, false)?;
-    let t = photos_to_tag(s, p, C, None)?;
+    let near = near_param(p, C)?;
+    let (clock, rest) = clock_params(p);
+    let mut t = photos_to_tag(s, &rest, C, clock)?;
+    t.names = near.is_some();
     let by = store::sessions(s.tracks.items());
     if by.is_empty() {
         return Err(none_stored());
@@ -155,16 +273,34 @@ fn auto_tag_tracks(s: &mut Session, p: &Value) -> Result<Value> {
         Some(list) => list.iter().map(|id| by.get_key_value(id.as_str()).map(|(k, v)| (*k, v)).ok_or_else(|| no_such(id))).collect::<Result<_>>()?,
     };
     // by their start, so the earliest recording is the first to offer a place
-    chosen.sort_by_cached_key(|(k, v)| (span_of(k, v).0, *k));
-    let spans: Vec<(i64, i64, u64)> = chosen.iter().map(|(k, v)| span_of(k, v)).collect();
-    let times: Vec<f64> = t.photos.iter().map(|x| x.1).collect();
-    let best = locate_all(&times, &spans, t.max_gap, |k| chosen.get(k).map(|(_, v)| session_points(v)).unwrap_or_default())?;
-    let points = spans.iter().map(|x| x.2).fold(0u64, u64::saturating_add);
-    let start = spans.iter().map(|x| x.0 as f64 / 1000.0).fold(f64::INFINITY, f64::min);
-    let end = spans.iter().map(|x| x.1 as f64 / 1000.0).fold(f64::NEG_INFINITY, f64::max);
+    chosen.sort_by_cached_key(|(k, v)| (span_of(k, v).start, *k));
+    let spans: Vec<Span> = chosen.iter().map(|(k, v)| span_of(k, v)).collect();
+    let times: Vec<Taken> = t.photos.iter().map(|x| x.1).collect();
+    let read = |k: usize| chosen.get(k).map(|(_, v)| session_points(v)).unwrap_or_default();
+    let best = locate_all(&times, &spans, t.max_gap, read)?;
+    // the photos no position was found for, and the place each of them was near
+    let left: Vec<Taken> = times.iter().zip(&best).filter(|(_, b)| b.is_none()).map(|(t, _)| *t).collect();
+    let mut nearby = match near {
+        Some(reach) if !left.is_empty() => nearest_all(&left, &spans, reach, read)?,
+        _ => Vec::new(),
+    }
+    .into_iter();
+    let points = spans.iter().map(|x| x.points).fold(0u64, u64::saturating_add);
+    let start = spans.iter().map(|x| x.start as f64 / 1000.0).fold(f64::INFINITY, f64::min);
+    let end = spans.iter().map(|x| x.end as f64 / 1000.0).fold(f64::NEG_INFINITY, f64::max);
     let names: Vec<String> = chosen.iter().map(|(k, _)| k.to_string()).collect();
     let tracks = names.len();
-    let found: Vec<Found<'_>> = best.into_iter().map(|b| b.map(|(g, m, k)| (g, m, names.get(k).map(String::as_str)))).collect();
+    let track = |k: usize| names.get(k).map(String::as_str);
+    let found: Vec<Found<'_>> = best
+        .into_iter()
+        .map(|b| match b {
+            Some((g, m, k)) => Found::At(g, m, track(k)),
+            None => match nearby.next().flatten() {
+                Some((lat, lon, k, apart)) => Found::Near { lat, lon, track: track(k).unwrap_or_default(), apart },
+                None => Found::Outside,
+            },
+        })
+        .collect();
     let mut o = apply_tags(s, p, "Auto-Tag from Tracks", &t, &found)?;
     let finite = |x: f64| if x.is_finite() { Some(x) } else { None };
     o.insert("tracks".into(), json!(tracks));
@@ -353,7 +489,7 @@ fn map_path(s: &mut Session, p: &Value) -> Result<Value> {
             Some((from.unwrap_or(if empty { f64::NEG_INFINITY } else { first }), to.unwrap_or(if empty { f64::INFINITY } else { last })))
         }
     };
-    let mut chosen: Vec<(&str, &Vec<&Value>, (i64, i64, u64))> = match &sel.tracks {
+    let mut chosen: Vec<(&str, &Vec<&Value>, Span)> = match &sel.tracks {
         Some(list) => list
             .iter()
             .map(|id| by.get_key_value(id.as_str()).map(|(k, v)| (*k, v, span_of(k, v))).ok_or_else(|| no_such(id)))
@@ -361,11 +497,11 @@ fn map_path(s: &mut Session, p: &Value) -> Result<Value> {
         None => by
             .iter()
             .map(|(k, v)| (*k, v, span_of(k, v)))
-            .filter(|(_, _, (a, b, _))| span.is_some_and(|(from, to)| *b as f64 / 1000.0 >= from && *a as f64 / 1000.0 <= to))
+            .filter(|(_, _, t)| span.is_some_and(|(from, to)| t.end as f64 / 1000.0 >= from && t.start as f64 / 1000.0 <= to))
             .collect(),
     };
-    chosen.sort_by_key(|c| (c.2.0, c.0));
-    let read: u64 = chosen.iter().map(|c| c.2.2).fold(0, u64::saturating_add);
+    chosen.sort_by_key(|c| (c.2.start, c.0));
+    let read: u64 = chosen.iter().map(|c| c.2.points).fold(0, u64::saturating_add);
     if read > POINTS_READ_MAX {
         return Err(too_many_points(read));
     }
@@ -390,7 +526,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Auto-Tag Photos from Recorded Tracks",
                 [],
                 None,
-                "{ids?, tracks?: [session] (default all stored), offset?: camera clock's UTC offset for photos whose capture time has no zone (`+02:00`, or hours; default UTC), maxGap?: seconds (600), replace?: bool (also photos that already have GPS), dryRun?: bool} → {tagged, interpolated, nearest, skipped: {noTime, outside, hasGps}, assumedUtc, tracks, points, start, end, startIso, endIso, photos: [{id, gps: [lat, lon], match: interpolated|nearest, track: session}]}: positions from the stored tracks by capture time, as photo.autoTagTracklog takes them from a GPX file: interpolated between two points of one stretch of recording at most `maxGap` apart, else the nearest point within `maxGap`; never across a break (or a chunk that is missing). Where two tracks cover a photo, an interpolated place wins. `start`/`end` are seconds since 1970 (UTC). One undo step. No stored track: `no such track: none stored`",
+                "{ids?, tracks?: [session] (default all stored), offset?: camera clock's UTC offset for photos whose capture time has no zone (`+02:00`, or hours; default UTC), or `track`: the zone each track was recorded in (a track that doesn't say its zone then places none of them), maxGap?: seconds (600), near?: seconds (a photo no position is found for, taken at most this long before or after a recorded point, gets the names of the town, region and country there, as its City, State and Country, and no position; not a photo that has a position or a place already, nor where the point is inside a private saved location), replace?: bool (also photos that already have GPS), dryRun?: bool} → {tagged, interpolated, nearest, skipped: {noTime, outside, hasGps}, assumedUtc, tracks, points, start, end, startIso, endIso, photos: [{id, gps: [lat, lon], match: interpolated|nearest, track: session}]}, with `near` also {named, places: [{id, city, state, country, track: session, apart: seconds}], skipped: {hasPlace, private}}: positions from the stored tracks by capture time, as photo.autoTagTracklog takes them from a GPX file: interpolated between two points of one stretch of recording at most `maxGap` apart, else the nearest point within `maxGap`; never across a break (or a chunk that is missing). Where two tracks cover a photo, an interpolated place wins. `start`/`end` are seconds since 1970 (UTC). One undo step. No stored track: `no such track: none stored`",
                 always,
                 auto_tag_tracks
             )
@@ -447,15 +583,41 @@ mod tests {
         assert_eq!(session_points(&by[session2.as_str()]).iter().filter(|q| q.new_segment).count(), 1);
     }
 
+    fn utc(at: f64) -> Taken {
+        Taken { at, local: false }
+    }
+
+    fn span(start: i64, end: i64, points: u64) -> Span {
+        Span { start, end, points, zone: None }
+    }
+
+    /// A photo whose clock is the track's is read in the zone of each session, and matched with none that has no zone.
+    #[test]
+    fn a_clock_without_a_zone_is_read_in_the_zone_of_each_track() {
+        // noon to 12:10 in two zones: UTC+2 (10:00 UTC) at 10 degrees north, UTC-4 (16:00 UTC) at 20
+        let h = 3_600_000i64;
+        let tracks = [(10 * h, 10.0, Some(120)), (16 * h, 20.0, Some(-240)), (12 * h, 30.0, None)];
+        let spans: Vec<Span> = tracks.iter().map(|t| Span { start: t.0, end: t.0 + h / 6, points: 2, zone: t.2 }).collect();
+        let read = |k: usize| vec![pt(tracks[k].0, tracks[k].1, 0.0), pt(tracks[k].0 + h / 6, tracks[k].1, 0.0)];
+        let noon = 12.0 * 3600.0 + 60.0;
+        let bare = Taken { at: noon, local: true };
+        let best = locate_all(&[bare, utc(noon)], &spans, 600.0, read).unwrap();
+        assert_eq!(best[0].map(|b| (b.0.latitude, b.2)), Some((10.0, 0)), "the earlier of the two tracks that were on at noon there");
+        assert_eq!(best[1].map(|b| (b.0.latitude, b.2)), Some((30.0, 2)), "one with a zone goes by UTC");
+        let best = nearest_all(&[bare], &spans[1..], 6.0 * 3600.0, |k| read(k + 1)).unwrap();
+        assert_eq!(best[0].map(|b| b.2), Some(0), "never the track without a zone, though noon UTC is in it");
+        assert!(nearest_all(&[bare], &spans[2..], 86_400.0, |k| read(k + 2)).unwrap()[0].is_none());
+    }
+
     #[test]
     fn locate_all_prefers_interpolated_and_reads_a_session_once() {
         // session 0 has a fix only near the photo (nearest); session 1 brackets it (interpolated)
         let s0 = vec![pt(1_000_500, 10.0, 10.0)];
         let s1 = vec![pt(990_000, 20.0, 20.0), pt(1_010_000, 20.0, 20.002)];
-        let spans = [(1_000_500, 1_000_500, 1), (990_000, 1_010_000, 2), (5_000_000_000, 5_000_000_000, 1)];
+        let spans = [span(1_000_500, 1_000_500, 1), span(990_000, 1_010_000, 2), span(5_000_000_000, 5_000_000_000, 1)];
         let mut reads = vec![0; 3];
         let tracks = [s0, s1, vec![pt(5_000_000_000, 0.0, 0.0)]];
-        let best = locate_all(&[1000.0, 1001.0, f64::NAN], &spans, 600.0, |k| {
+        let best = locate_all(&[1000.0, 1001.0, f64::NAN].map(utc), &spans, 600.0, |k| {
             reads[k] += 1;
             tracks[k].clone()
         })
@@ -466,7 +628,7 @@ mod tests {
         assert!((g.longitude - 20.001).abs() < 1e-9);
         assert!(best[2].is_none(), "a time that isn't one matches nothing");
         // too much to read: refused
-        let e = locate_all(&[0.0], &[(0, 0, POINTS_READ_MAX + 1)], 600.0, |_| Vec::new()).unwrap_err().to_string();
+        let e = locate_all(&[utc(0.0)], &[span(0, 0, POINTS_READ_MAX + 1)], 600.0, |_| Vec::new()).unwrap_err().to_string();
         assert!(e.starts_with("limit: "), "{e}");
     }
 
@@ -474,8 +636,8 @@ mod tests {
     fn a_hundred_thousand_photos_and_a_year_of_tracks() {
         // a session every day for a year (8 hours, a point every 30 s), a photo every 5 minutes
         let day = 86_400_000i64;
-        let spans: Vec<(i64, i64, u64)> = (0..365).map(|d| (d * day, d * day + 8 * 3_600_000, 961)).collect();
-        let times: Vec<f64> = (0..100_000).map(|i| i as f64 * 300.0).collect();
+        let spans: Vec<Span> = (0..365).map(|d| span(d * day, d * day + 8 * 3_600_000, 961)).collect();
+        let times: Vec<Taken> = (0..100_000).map(|i| utc(i as f64 * 300.0)).collect();
         let started = std::time::Instant::now();
         let mut reads = 0;
         let best = locate_all(&times, &spans, 600.0, |k| {

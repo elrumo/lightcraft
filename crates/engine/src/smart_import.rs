@@ -324,7 +324,7 @@ pub fn add_by_time(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use lightcraft_catalog::{Photo, Source};
 

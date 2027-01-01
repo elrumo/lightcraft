@@ -165,6 +165,8 @@ pub struct ImportRequest {
     pub album_name: Option<String>,
     /// Each photo into the album nearest it in time (`smart`); the rest into `album`.
     pub smart: Option<crate::smart_import::SmartImport>,
+    /// Positions for the photos without one from the recorded tracks (`tracks`, as `photo.autoTagTracks` takes them).
+    pub tracks: Option<Value>,
 }
 
 /// Validate layouts before a manual transfer or a change to the watched folder's settings.
@@ -294,7 +296,8 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     }
     let album_name = str_param(p, "albumName").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     let smart = crate::smart_import::import_option(s, p)?;
-    Ok(ImportRequest { paths, opts, album, album_name, smart })
+    let tracks = crate::cmd::path::import_option(p)?;
+    Ok(ImportRequest { paths, opts, album, album_name, smart, tracks })
 }
 
 /// `library.import`'s `motions`: `{still path: clip path}`, Live Photos' clips (at most one per still given).
@@ -318,15 +321,26 @@ fn motions_param(p: &Value) -> Result<std::collections::BTreeMap<String, String>
 
 /// After a batch of an import was committed: with `smart`, each photo goes into the album nearest
 /// it in time; the album (a new one named `album_name` when there is no `album` and something was
-/// imported) gets the rest. Returns the report as JSON (with `album`, and `smart: {filed, albums}`).
+/// imported) gets the rest. With `tracks`, the photos it added that have no position get theirs from the recorded tracks.
+/// Returns the report as JSON (with `album`, `smart: {filed, albums}`, and `tracks: {tagged, named, error?}`).
 pub fn import_batch_done(
     s: &mut Session,
     report: crate::import::ImportReport,
     mut album: Option<u64>,
     album_name: Option<&str>,
     smart: Option<&crate::smart_import::SmartImport>,
+    tracks: Option<&Value>,
 ) -> Result<Value> {
+    // (the new ones alone: a photo brought back from Recently Deleted is as it was left, and so is one that was in the library
+    // already and only got its raw)
+    let placed = tracks.and_then(|t| {
+        let new: Vec<u64> = report.imported.iter().copied().filter(|id| !report.joined.contains(id)).collect();
+        crate::cmd::path::tag_imported(s, t, &new)
+    });
     let mut report = serde_json::to_value(report).unwrap_or_default();
+    if let Some(placed) = placed {
+        report["tracks"] = placed;
+    }
     // photos an import restored from Recently Deleted take part like new ones (album, selection)
     let mut imported: Vec<u64> =
         ["imported", "restored"].iter().flat_map(|k| report[*k].as_array().into_iter().flatten().filter_map(Value::as_u64)).collect();
