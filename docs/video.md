@@ -1,6 +1,6 @@
 # Video clips
 
-> **Last reviewed:** 2026-11-04 · **Changes:** [revision history](#revision-history)
+> **Last reviewed:** 2027-01-01 · **Changes:** [revision history](#revision-history)
 
 LightCraft lists video clips next to photos: MP4 / M4V / MOV files import as photos of kind **Video** with their length,
 size, recording date and place, and a **poster frame** stands for them in the grid, the filmstrip, the loupe and in the
@@ -13,7 +13,7 @@ previews a sync server builds. There is no player, trim, edit or export yet (see
 |---|---|---|
 | Containers | MP4, M4V, MOV (also QuickTime files that start with `moov`) | MKV, WebM, AVI, MPEG-TS |
 | Video | H.264 (Baseline, Main, High: 8-bit 4:2:0, progressive), HEVC (Main, Main 10, Main 4:2:2 10: 4:2:0 and 4:2:2, up to 10-bit). With a frontend that brings the system's decoder, whatever that reads too: [A frontend's decoder](#a-frontends-decoder) | without one: AV1, VP9, ProRes, 4:4:4, 4:2:2 or 10-bit H.264, interlaced; these clips are catalogued with their length and size but have no picture (`video.info` names the format in `format` and says why in `unsupported`) |
-| Colour | BT.601 / 709 / 2020 matrices, limited and full range, sRGB-like SDR curves; PQ and HLG get a plain SDR mapping with a soft shoulder; a clip written again (export, lighter copy) rolls its highlights off up to 1000 nits, so a bright sky keeps its detail | exact HDR tone mapping, the `clap` clean aperture |
+| Colour | BT.601 / 709 / 2020 matrices, limited and full range, sRGB-like SDR curves; PQ and HLG get a plain SDR mapping with a soft shoulder; a clip written again (export, lighter copy) rolls its highlights off up to 1000 nits, so a bright sky keeps its detail; camera log: [Log footage](#log-footage) | exact HDR tone mapping, the `clap` clean aperture |
 | Audio | none | decode, playback, export |
 
 Clips are read by [FilmCraft](https://github.com/storytold/filmcraft)'s clean-room pure-Rust demuxer and H.264 decoder
@@ -95,6 +95,7 @@ too: they show on its poster frame like on a photo and are applied to every pict
   answers name the ones set in `notApplied` (`video_export::not_applied`), so a clip written here is not taken for the one that
   plays steadied in that frontend. Porting them needs motion estimation of this engine's own (image registration), which it
   doesn't have.
+- `video.setLog {id?|ids?, log}` and `video.logProfiles`: the camera log the clip was filmed in: [Log footage](#log-footage).
 - `video.frame {time?, edits?}`: one picture; with `edits` as an export shows it (develop settings and crop applied, and
   the clip's own film kinds drawn by its time), without as recorded. No `time` is the poster frame the clip was given, else the library's pick; the answer's `time` says which, so a
   frontend that draws a paused clip itself shows the same picture.
@@ -178,12 +179,63 @@ its clip, the **motion**, is kept with it (`crates/engine/src/live_photo.rs`):
 - **Not yet.** Importing a folder's `IMG_0001.MOV` as the still's own motion (the `Motion/` kept copy, `live: true`),
   syncing the motion, developing it.
 
+## Log footage
+
+A camera that films in log writes flat, grey pictures: the numbers in the file are the scene's light on a logarithmic curve, in
+the camera's own wide gamut, so that many stops fit into few bits. Files seldom say so (most are tagged BT.709, an ordinary
+picture), which is why a log clip looks washed out everywhere. Given its **log profile**, a clip is read as the light the
+camera saw and **developed as a raw photo is**: Exposure, white balance, Highlights and Shadows work on scene light, and the
+engine's default tone makes an ordinary picture of it, with no table to find first.
+
+- `video.logProfiles` lists them (`{profiles: [{id, name, maker}]}`); `video.setLog {id?|ids?, log}` gives one or several clips
+  a profile (`null`: an ordinary picture again), one undo step; the answer's `changed` says which clips it was new to. It is
+  `log` in the clip's `video` settings (`VideoEdit.log`, written only while set): undoable, synced, left out of Copy Settings
+  and presets. An id this build doesn't know (a newer build's) is kept and draws as no profile.
+- `video.detectLog {id?}` answers `{photo, looksLog, log, suggested}`: whether a clip read as an ordinary picture looks like log
+  footage, for a frontend to **offer** a profile with. It looks at the clip's thumbnail (`lightcraft_color::log::looks_like_log`): no
+  black, no white, the tones in the middle and little colour. `suggested` is the profile most clips of the same camera in the
+  library have, else the one its maker's cameras usually record (`LogProfile::usual`; a clip that doesn't name its camera takes the maker of the
+  photos whose names begin alike, `2V2A0001.MP4` with `2V2A0002.CR3`), else `null`. Fog looks like that too, so nothing is ever set from it.
+- `video.info` gives the profile in use (`log`) and the one the file itself names (`fileLog`); `video.source` gives `log`.
+- **At import** a clip whose file names its curve gets that profile by itself (`crates/video/src/logtag.rs`: what Apple, Sony,
+  Canon, Panasonic, Nikon and others write in the file's metadata). A file that says nothing is left as it is: guessing wrong would spoil an
+  ordinary clip. Clips already in the library are never changed.
+
+`lightcraft_color::log` holds the profiles. Each is a curve (code value to scene-linear light, 0.18 is the grey card) and the
+primaries of its gamut, both from the maker's published document or a permissively licensed source that quotes it:
+
+| Maker | Profiles |
+|---|---|
+| Canon | C-Log, C-Log 2, C-Log 3 in Cinema Gamut; C-Log and C-Log 3 in BT.709 and BT.2020 |
+| Sony | S-Log2 (S-Gamut), S-Log3 (S-Gamut3.Cine, S-Gamut3) |
+| Panasonic | V-Log (V-Gamut) |
+| Fujifilm | F-Log, F-Log2 (BT.2020), F-Log2 C (F-Gamut C) |
+| Nikon | N-Log (BT.2020) |
+| ARRI, RED | LogC3, LogC4, Log3G10 |
+| DJI | D-Log (D-Gamut), D-Log M |
+| Apple | Apple Log, Apple Log 2 |
+| Blackmagic, Leica, Samsung | Film Gen 5, L-Log, Samsung Log |
+
+- **Two are not from their maker.** DJI publishes no formula for D-Log M: the curve is fitted to a published measurement, so
+  its tones are close, not exact. Apple Log 2's primaries are the ones secondary sources quote.
+- **Full and limited range.** A curve is defined over the whole container, 0 to 1. A limited-range file's 16 to 235 is put
+  back into it ((signal x 876 + 64) / 1023) before the curve; a full-range file's numbers are the curve's own.
+- **Colours outside the working space.** A camera's gamut reaches past Rec. 2020. A colour outside keeps its lightness and hue and
+  gives up the saturation that doesn't fit (`hold_gamut`), where a plain clip turned saturated blues and reds into flat patches.
+- **8-bit clips.** Log spreads few codes far apart, and one step of an 8-bit clip's chroma is a visible block in a plain sky. In such
+  a clip a colour sample is averaged with the ones around it that are at most one code away (`yuv::smooth_chroma`), which evens
+  the steps and leaves every real edge alone; the picture's lightness is not touched. 10-bit clips are read as they are.
+- **Everywhere.** The poster, thumbnails, previews, `video.frame` and `video.export` all read the clip with its profile
+  (`SourceInfo {raw: true, relative_wb: true}`), and so does a sync server's preview. A frontend's decoder is asked for the
+  plain signal (`HostClipAsk.signal`) for such a clip, since a system that converts the colours itself would undo the log.
+
 ## A frontend's decoder
 
 Cameras write clips the core's decoders don't read (4:2:2 10-bit H.264, ProRes, an AVCHD-style interlaced H.264),
 and the system under a native frontend often does. Such a frontend installs a decoder
 (`files::set_host_clip_decoder`, `lightcraft_video::set_host_decoder`): given a file, a time and the longest edge wanted, it
-answers the picture shown then, upright, in linear Rec. 2020.
+answers the picture shown then, upright, in linear Rec. 2020. For a log clip it is asked for the `signal` instead: the file's own
+encoded R'G'B', 0 to 1 over its range, with no colour conversion.
 
 - **Asked last.** `Clip::poster_timed`, `frame_at` and `for_each_frame` try the core's decoders first and ask the frontend
   only when they refuse the clip or fail on it, so a clip the core reads looks as it did. Everything above `Clip` (thumbnails,
@@ -526,6 +578,7 @@ sRGB, as a 4:2:0 one's is (82 dB). A camera's own 4:2:2 file has not been tried 
 
 | Date | Change |
 |---|---|
+| 2027-01-01 | Log footage: 24 profiles (`lightcraft_color::log`), `video.setLog`, `video.logProfiles`, `video.detectLog`, read from the file's metadata at import; a log clip is developed as a raw. |
 | 2026-12-26 | 4:2:2 HEVC, 8- and 10-bit (what mirrorless cameras write in their log and HDR modes), is decoded by the core itself, with craft-libs' HEVC decoder in place of FilmCraft's: a sync server makes the previews of such clips in its library folders. |
 | 2026-12-25 | An HDR clip's highlights roll off up to 1000 nits when it is written as SDR (export, lighter copy), where everything above about twice SDR white was plain white. |
 | 2026-12-24 | `video.export` takes `fps` (this file's frame rate, the clip's setting left as it is) and `sound: false`. |

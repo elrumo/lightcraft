@@ -615,3 +615,115 @@ fn a_clips_own_film_kinds_are_drawn_on_its_pictures_and_go_on_clips_only() {
         assert!(row(3) < 0.003 && row(48) > 0.01, "{t}: {} {}", row(3), row(48));
     }
 }
+
+/// A log clip is read with its profile everywhere its pictures are made, as one undo step, and comes back flat without it.
+#[test]
+fn a_log_profile_reads_the_clip_as_scene_light_everywhere() {
+    let dir = folder("log");
+    // 18 % grey in C-Log3's 8-bit luma, brightening by three codes a picture
+    std::fs::write(dir.join("LOG.MP4"), lightcraft_video::testdata::clip_with(20, 10, 2, |i| 88 + 3 * i as u8)).unwrap();
+    std::fs::write(dir.join("TWO.MP4"), lightcraft_video::testdata::clip_with(10, 5, 0, |_| 88)).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let clips: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    let clip = s.catalog.photos().find(|p| p.file_name.starts_with("LOG")).map(|p| p.id).unwrap();
+    let list = s.execute("video.logProfiles", &json!({})).unwrap();
+    assert!(list["profiles"].as_array().unwrap().iter().any(|p| p["id"] == "canon-log3" && p["maker"] == "Canon"), "{list}");
+
+    let picture = |s: &mut Session| mean(&s.render_job(clip, 64, 64, false, true).unwrap().run().rendered.unwrap().image);
+    let flat = picture(&mut s);
+    let key = crate::media::content_key(s.catalog.photo(clip).unwrap());
+    assert!(!s.source_info(clip).raw);
+    let r = s.execute("video.setLog", &json!({"ids": clips.iter().map(|i| i.0).collect::<Vec<_>>(), "log": "canon-log3"})).unwrap();
+    assert_eq!(r["changed"].as_array().unwrap().len(), 2, "{r}");
+    // the clip is developed as a raw from here on, with its white balance relative to how it was shot
+    let info = s.source_info(clip);
+    assert!(info.raw && info.relative_wb);
+    assert_ne!(crate::media::content_key(s.catalog.photo(clip).unwrap()), key);
+    let read = picture(&mut s);
+    assert!((read - flat).abs() > 3.0, "{flat} -> {read}");
+    assert_eq!(s.execute("video.source", &json!({"id": clip.0})).unwrap()["log"], "canon-log3");
+    // `video.frame` with the edits, and with a poster frame of the clip's own, is the same scene; as recorded it is the file's
+    let frame = |s: &mut Session, edits: bool| {
+        let to = dir.join(format!("{edits}.png"));
+        s.execute("video.frame", &json!({"id": clip.0, "time": 1.0, "edits": edits, "path": to.to_string_lossy()})).unwrap();
+        mean(&lightcraft_codecs::decode(&std::fs::read(&to).unwrap(), Default::default()).unwrap().to_srgb8())
+    };
+    let (edited, recorded) = (frame(&mut s, true), frame(&mut s, false));
+    assert!((edited - recorded).abs() > 3.0, "{recorded} -> {edited}");
+    s.execute("video.setCover", &json!({"id": clip.0, "time": 1.0})).unwrap();
+    assert!((picture(&mut s) - edited).abs() < 2.0, "{edited}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    // an export is the clip as it looks; without the edits, as it was recorded
+    for (edits, want) in [(true, edited), (false, recorded)] {
+        let out = dir.join(format!("out-{edits}.mp4"));
+        s.execute("video.export", &json!({"id": clip.0, "path": out.to_string_lossy(), "edits": edits, "wait": true})).unwrap();
+        let red = f64::from(lightcraft_color::transfer::linear_to_srgb(clip_mean_red(&out, 1.0))) * 255.0;
+        assert!((red - want).abs() < 6.0, "{edits}: {red} {want}");
+    }
+    // Reset keeps how the file is read, and the profile is not copied with the settings
+    s.execute("develop.merge", &json!({"ids": [clip.0], "settings": {"light": {"exposure": 1.0}}})).unwrap();
+    s.execute("develop.reset", &json!({"ids": [clip.0]})).unwrap();
+    let d = s.develop_of(clip).unwrap();
+    assert_eq!((d.light.exposure, d.video.and_then(|v| v.log)), (0.0, Some(lightcraft_color::log::LogProfile::CanonLog3)));
+    assert!(lightcraft_develop::extract_groups(&d, &lightcraft_develop::SettingsGroup::ALL).get("video").is_none());
+    // refused: a profile there isn't, none given
+    for bad in [json!({"id": clip.0, "log": "x-log9"}), json!({"id": clip.0}), json!({"id": clip.0, "log": 3})] {
+        assert!(s.execute("video.setLog", &bad).is_err(), "{bad}");
+    }
+    s.execute("video.setLog", &json!({"id": clip.0, "log": null})).unwrap();
+    assert!(s.develop_of(clip).unwrap().video.is_none());
+    assert!((picture(&mut s) - flat).abs() < 1.0);
+}
+
+/// A clip whose camera wrote which log profile it used opens with it, unedited.
+#[test]
+fn a_clip_whose_file_names_its_log_profile_opens_with_it() {
+    let dir = folder("log-named");
+    let xml = br#"<Item name="CaptureGammaEquation" value="s-log3-cine"/>"#;
+    let mut data = lightcraft_video::testdata::clip(10, 5, 0);
+    data.extend((xml.len() as u32 + 8).to_be_bytes());
+    data.extend(b"meta");
+    data.extend(xml);
+    std::fs::write(dir.join("SONY.MP4"), data).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let p = s.catalog.photos().next().cloned().unwrap();
+    let want = Some(lightcraft_color::log::LogProfile::SLog3Cine);
+    assert_eq!((crate::media::clip_log(&p), p.is_edited()), (want, false));
+    let i = s.execute("video.info", &json!({"id": p.id.0})).unwrap();
+    assert_eq!((i["log"].as_str(), i["fileLog"].as_str()), (Some("s-log3-cine"), Some("s-log3-cine")), "{i}");
+    // taken away by hand, it stays away, and the file still says it
+    s.execute("video.setLog", &json!({"id": p.id.0, "log": null})).unwrap();
+    assert_eq!(crate::media::clip_log(s.catalog.photo(p.id).unwrap()), None);
+    assert_eq!(s.execute("video.info", &json!({"id": p.id.0})).unwrap()["fileLog"].as_str(), Some("s-log3-cine"));
+}
+
+/// A clip that looks like log is offered a profile (the one its camera's other clips are read with); one that is read with its profile already, or that
+/// looks like an ordinary picture, isn't.
+#[test]
+fn log_footage_is_offered_the_profile_of_its_cameras_other_clips() {
+    let (mut s, ordinary, still, dir) = with_clip("detect-log");
+    let more = dir.join("more");
+    std::fs::create_dir_all(&more).unwrap();
+    for (name, frames) in [("2V2A0001.MP4", 10), ("2V2A0002.MP4", 15)] {
+        std::fs::write(more.join(name), lightcraft_video::testdata::clip_flat(frames)).unwrap();
+    }
+    s.execute("library.import", &json!({"paths": [more.to_string_lossy()]})).unwrap();
+    let flat: Vec<u64> = s.catalog.photos().filter(|p| p.is_video() && p.id != ordinary).map(|p| p.id.0).collect();
+    assert_eq!(flat.len(), 2);
+    let ask = |s: &mut Session, id: u64| s.execute("video.detectLog", &json!({"id": id})).unwrap();
+    assert_eq!(ask(&mut s, ordinary.0)["looksLog"], false);
+    assert!(s.execute("video.detectLog", &json!({"id": still.0})).is_err(), "a photo");
+    let first = ask(&mut s, flat[0]);
+    assert_eq!(first, json!({"photo": flat[0], "looksLog": true, "log": null, "suggested": null}), "its maker isn't known");
+    // a photo of the camera whose files are named like the clip, which doesn't say what filmed it
+    let id = s.catalog.alloc_photo_id();
+    let mut photo = lightcraft_catalog::Photo::new(id, lightcraft_catalog::Source::Demo { scene: 0 }, "2V2A0003.CR3", "CR3", 10, 10, "2027-01-01");
+    photo.meta.edit_details(|d| d.make = "Canon".into());
+    s.apply_system(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    assert_eq!(ask(&mut s, flat[0])["suggested"], "canon-log3");
+    s.execute("video.setLog", &json!({"id": flat[0], "log": "v-log"})).unwrap();
+    assert_eq!(ask(&mut s, flat[0]), json!({"photo": flat[0], "looksLog": false, "log": "v-log", "suggested": null}));
+    assert_eq!(ask(&mut s, flat[1])["suggested"], "v-log");
+}

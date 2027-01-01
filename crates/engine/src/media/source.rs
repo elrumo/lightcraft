@@ -756,6 +756,9 @@ pub struct ProbeInfo {
     pub orientation: Option<lightcraft_geom::Orientation>,
     /// A video clip's length in seconds (`None` for a picture).
     pub duration: Option<f64>,
+    /// The log profile a video clip's file says it was recorded with ([`lightcraft_video::VideoInfo::log`]). Import puts it into the
+    /// clip's import look ([`crate::import::apply_default_log`]), so the clip opens as its camera saw the scene, unedited.
+    pub log: Option<lightcraft_color::log::LogProfile>,
     /// A crop the file asks for by itself, `[x0, y0, x1, y1]` as fractions of the picture shown (after
     /// [`Self::orientation`]): an Olympus / OM System ORF shot at 3:2, 16:9 or 1:1 holds the whole 4:3 sensor area and
     /// its JPEG preview, and says which frame the camera's own JPEG was cut to

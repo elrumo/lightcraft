@@ -43,7 +43,7 @@ pub(crate) use cache::chosen_lens;
 pub(crate) use cache::rendered_budget;
 pub(crate) use cache::{FailedScan, FlatScan, scan_fingerprint};
 pub use clip_thumbs::{ClipThumbAsk, ClipThumbDrawer, set_host_clip_drawer};
-pub use quick::{QuickJob, QuickSource, clip_cover, content_key, lens_key, source_info};
+pub use quick::{QuickJob, QuickSource, clip_cover, clip_log, content_key, lens_key, source_info};
 pub(crate) use quick::{decoder_key, shrink};
 pub use render::{
     ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame, develop, develop_hdr, develop_reporting, develop_reporting_hdr, fit_cached,

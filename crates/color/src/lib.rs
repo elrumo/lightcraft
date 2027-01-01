@@ -4,6 +4,7 @@
 //! - Chromatic adaptation (Bradford), correlated colour temperature ↔ chromaticity, and the
 //!   temperature/tint white-balance model ([`cct`]).
 //! - Transfer functions (sRGB, gamma, PQ, HLG) in [`transfer`].
+//! - Camera log curves and their primaries (Canon Log 3, S-Log3, V-Log, Apple Log, …) in [`log`].
 //! - Perceptual spaces: OkLab / OkLCh, HSL/HSV in [`perceptual`].
 //! - Tone-curve splines in [`spline`].
 //!
@@ -12,6 +13,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod cct;
+pub mod log;
 pub mod perceptual;
 pub mod spline;
 pub mod transfer;

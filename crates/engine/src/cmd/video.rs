@@ -1,9 +1,9 @@
 //! Video clips: `video.info` (what the file says about itself) and `video.frame` (one picture of it).
 //!
 //! Both read the clip from its file in place, so they work for any size of clip and only on a computer that holds the
-//! file (a photo that lives on a sync server is not a local file). The pictures are the clip as recorded: develop
-//! settings are not applied to them yet.
+//! file (a photo that lives on a sync server is not a local file).
 
+use lightcraft_color::log::LogProfile;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
@@ -59,6 +59,9 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
         "muted": edit.muted,
         "stabilize": edit.stabilize.unwrap_or(0.0),
         "denoise": edit.denoise.unwrap_or(0.0),
+        // the log profile the clip is read with, and the one its file names
+        "log": edit.log.map(LogProfile::id),
+        "fileLog": v.log.map(LogProfile::id),
         // the clip's edits this engine's `video.export` leaves out (a native frontend's)
         "notApplied": crate::video_export::not_applied(&edit),
     }))
@@ -75,7 +78,11 @@ fn frame(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let edge = edge as usize;
     let asked = p.get("time").filter(|v| !v.is_null());
-    let cover = s.develop_of(id).and_then(|d| d.video).and_then(|v| v.cover);
+    let edit = s.develop_of(id).and_then(|d| d.video).unwrap_or_default();
+    let cover = edit.cover;
+    // (with `edits`, the picture as an export shows it: the develop settings applied and the crop, a log clip read with its profile)
+    let edits = p.get("edits").and_then(Value::as_bool).unwrap_or(false);
+    let clip = clip.with_log(edit.log.filter(|_| edits));
     let (img, time) = match (asked, cover) {
         (Some(t), _) => {
             let t = t.as_f64().filter(|t| t.is_finite()).ok_or_else(|| bad(C, "`time` must be a number of seconds"))?;
@@ -92,9 +99,7 @@ fn frame(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         img
     };
-    // (with `edits`, the picture as an export shows it: the develop settings applied and the crop)
     let photo = s.catalog.photo(id).ok_or_else(|| bad(C, "no photo"))?;
-    let edits = p.get("edits").and_then(Value::as_bool).unwrap_or(false);
     let out = crate::video_export::finish_picture(
         img,
         &crate::media::source_info(photo),
@@ -339,6 +344,100 @@ fn set_denoise(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"photo": id.0, "strength": v.denoise.unwrap_or(0.0), "changed": changed}))
 }
 
+fn set_log(s: &mut Session, p: &Value) -> Result<Value> {
+    use lightcraft_catalog::{MediaKind, Op};
+    const C: &str = "video.setLog";
+    let log = match p.get("log") {
+        None => return Err(bad(C, "pass `log`: a profile's id (`video.logProfiles` lists them), or null for a clip that isn't log")),
+        Some(Value::Null) => None,
+        Some(v) => {
+            Some(v.as_str().and_then(LogProfile::from_id).ok_or_else(|| bad(C, format!("no log profile {v}: `video.logProfiles` lists them")))?)
+        }
+    };
+    let ids = match super::photo_ids(p, C)? {
+        Some(ids) => ids,
+        None => vec![clip_target(s, C, p)?.0],
+    };
+    let mut ops = Vec::new();
+    let mut clips = Vec::new();
+    for id in ids {
+        let photo = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
+        let was = photo.develop.video.unwrap_or_default();
+        if photo.kind != MediaKind::Video || was.log == log || clips.contains(&id) {
+            continue;
+        }
+        let mut d = (*photo.develop).clone();
+        d.video = Some(lightcraft_develop::VideoEdit { log, ..was }).filter(|v| !v.is_empty());
+        ops.push(Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "Log Profile".into(), edited: Some((s.clock)()) });
+        clips.push(id);
+    }
+    if !ops.is_empty() {
+        s.commit("Log Profile", Op::Batch { ops })?;
+        // (the pictures decoded with the old profile are of no use)
+        clips.iter().for_each(|id| s.media.forget(*id));
+    }
+    Ok(json!({"log": log.map(LogProfile::id), "changed": clips.iter().map(|id| id.0).collect::<Vec<_>>()}))
+}
+
+/// Whether a clip that is shown as it was recorded looks like log footage, and the profile to offer for it: the one most clips of the same
+/// camera here are read with, else the one its maker's cameras usually record.
+fn detect_log(s: &mut Session, p: &Value) -> Result<Value> {
+    use lightcraft_color::{SRGB, WORKING, transfer::linear_to_srgb};
+    const C: &str = "video.detectLog";
+    let (id, _) = clip_target(s, C, p)?;
+    let Some(photo) = s.catalog.photo(id) else { return Err(bad(C, "no photo")) };
+    let log = crate::media::clip_log(photo);
+    let (make, model) = photo.meta.make_and_model();
+    let (make, model, file) = (make.to_string(), model.to_string(), photo.file_name.clone());
+    if let Some(log) = log {
+        return Ok(json!({"photo": id.0, "looksLog": false, "log": log.id(), "suggested": null}));
+    }
+    let src = s.source_now(id, crate::media::SourceLevel::Thumb).map_err(|e| bad(C, e))?;
+    let to_srgb = WORKING.to_space(&SRGB);
+    let step = (src.data.len() / 20_000).max(1);
+    let shown: Vec<[f32; 3]> = src.data.iter().step_by(step).map(|c| to_srgb.apply_f32(*c).map(|v| linear_to_srgb(v.clamp(0.0, 1.0)))).collect();
+    if !lightcraft_color::log::looks_like_log(&shown) {
+        return Ok(json!({"photo": id.0, "looksLog": false, "log": null, "suggested": null}));
+    }
+    let used = s
+        .catalog
+        .photos()
+        .filter(|o| o.is_video() && o.meta.make_and_model() == (make.as_str(), model.as_str()))
+        .filter_map(|o| crate::media::clip_log(o));
+    let suggested = most_common(used).or_else(|| LogProfile::usual(&make)).or_else(|| {
+        // (a clip whose camera isn't in its file, which editors and apps leave out: that of the photos it was shot among)
+        let prefix = camera_prefix(&file).filter(|_| make.is_empty())?;
+        let makers =
+            s.catalog.photos().filter(|o| camera_prefix(&o.file_name) == Some(prefix)).map(|o| o.meta.make_and_model().0).filter(|m| !m.is_empty());
+        most_common(makers).and_then(LogProfile::usual)
+    });
+    Ok(json!({"photo": id.0, "looksLog": true, "log": null, "suggested": suggested.map(LogProfile::id)}))
+}
+
+/// What there is most of in `items`, the first of several.
+fn most_common<T: PartialEq>(items: impl Iterator<Item = T>) -> Option<T> {
+    let mut counted: Vec<(T, usize)> = Vec::new();
+    for item in items {
+        match counted.iter_mut().find(|(i, _)| *i == item) {
+            Some((_, n)) => *n += 1,
+            None => counted.push((item, 1)),
+        }
+    }
+    let most = counted.iter().map(|(_, n)| *n).max()?;
+    counted.into_iter().find(|(_, n)| *n == most).map(|(item, _)| item)
+}
+
+/// The four characters a camera begins its files' names with (`2V2A` of `2V2A0001.CR3`; the rest is the picture's number), when they say anything: every phone
+/// and many cameras write `IMG_`.
+fn camera_prefix(file: &str) -> Option<&str> {
+    let (prefix, number) = file.split_at_checked(4)?;
+    (number.len() > 4 && number.bytes().take(4).all(|b| b.is_ascii_digit()) && !prefix.eq_ignore_ascii_case("IMG_")).then_some(prefix)
+}
+
+fn log_profiles(_: &mut Session, _: &Value) -> Result<Value> {
+    Ok(json!({"profiles": LogProfile::ALL.iter().map(|p| json!({"id": p.id(), "name": p.name(), "maker": p.maker()})).collect::<Vec<_>>()}))
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "video.export";
     #[cfg(target_arch = "wasm32")]
@@ -392,6 +491,7 @@ fn source(s: &mut Session, p: &Value) -> Result<Value> {
         "motionBlur": edit.motion_blur,
         "stabilize": edit.stabilize.unwrap_or(0.0),
         "denoise": edit.denoise.unwrap_or(0.0),
+        "log": edit.log.map(LogProfile::id),
     }))
 }
 
@@ -489,6 +589,33 @@ pub fn specs() -> Vec<CommandSpec> {
             set_denoise
         ),
         cmd!(
+            "video.setLog",
+            "Log Profile",
+            [],
+            None,
+            "{id? | ids?: [photo id], log: profile id | null} → {log, changed: [photo id]} — the log profile a video clip was recorded with (`video.logProfiles`), or null for an ordinary picture. With one, the clip is read back to the light its camera saw and developed as a raw is: exposure, white balance and highlights work on that light, and the picture gets the normal contrast and colour of a raw instead of the flat, grey one in the file. Poster, grid, `video.frame` with `edits` and `video.export` follow it. A clip whose file names its profile is imported with it. `ids` sets several clips at once (photos among them are left alone). One undo step",
+            always,
+            set_log
+        ),
+        cmd!(
+            query "video.logProfiles",
+            "Log Profiles",
+            [],
+            None,
+            "{} → {profiles: [{id, name, maker}]} — the cameras' log profiles this version reads, for `video.setLog`, maker by maker",
+            always,
+            log_profiles
+        ),
+        cmd!(
+            query "video.detectLog",
+            "Looks Like Log Footage",
+            [],
+            None,
+            "{id?} → {photo, looksLog, log, suggested} — whether a clip shown as it was recorded looks like log footage (flat, grey, no black or white in it: a guess to ask a person about, never to act on), the log profile it is read with already, and the one to offer: what most clips of the same camera in the library are read with, else the one its maker's cameras usually record, the maker of a clip that doesn't name its camera being that of the photos whose file names begin alike (null: not known)",
+            always,
+            detect_log
+        ),
+        cmd!(
             "video.export",
             "Export Video",
             [],
@@ -511,7 +638,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Video Source",
             [],
             None,
-            "{id?} → {photo, path, available, remote, duration, trimStart, trimEnd, cover, muted, speed, smooth, volume, fps, motionBlur, stabilize, denoise} — where a video clip can be played from (and, from the library alone, how it is trimmed): `path` is its file on this computer (null when it is not here: `remote` says it is a synced clip whose original is still on the server, which `sync.downloadOriginals` brings)",
+            "{id?} → {photo, path, available, remote, duration, trimStart, trimEnd, cover, muted, speed, smooth, volume, fps, motionBlur, stabilize, denoise, log} — where a video clip can be played from (and, from the library alone, how it is trimmed): `path` is its file on this computer (null when it is not here: `remote` says it is a synced clip whose original is still on the server, which `sync.downloadOriginals` brings)",
             always,
             source
         ),
@@ -529,7 +656,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Video Info",
             [],
             None,
-            "{id?} → {photo, duration, width, height, rotation, fps, codec, format, bitDepth, hdr, hasAudio, frames, created, gps, make, model, unsupported, trimStart, trimEnd, cover, muted, stabilize, denoise, notApplied} — what a video clip's file says about itself, read in place (the active photo when `id` is left out). `format` is the picture's format as people write it (`10-bit 4:2:2 HEVC`). `unsupported` says why this version's own decoders can't read its pictures (a codec that isn't built in), else null: a frontend that brings the system's decoder still shows, plays and exports the clip where that reads it; `notApplied` names the clip's edits this engine's `video.export` leaves out (`stabilize`, `denoise`: a frontend that measures the camera's motion applies them; `motionBlur`, `smooth` while the clip is slowed: a frontend's frame interpolation)",
+            "{id?} → {photo, duration, width, height, rotation, fps, codec, format, bitDepth, hdr, hasAudio, frames, created, gps, make, model, unsupported, trimStart, trimEnd, cover, muted, stabilize, denoise, log, fileLog, notApplied} — what a video clip's file says about itself, read in place (the active photo when `id` is left out). `format` is the picture's format as people write it (`10-bit 4:2:2 HEVC`). `unsupported` says why this version's own decoders can't read its pictures (a codec that isn't built in), else null: a frontend that brings the system's decoder still shows, plays and exports the clip where that reads it; `log` is the log profile the clip is read with (`video.setLog`) and `fileLog` the one its file names, when its camera wrote it (most don't); `notApplied` names the clip's edits this engine's `video.export` leaves out (`stabilize`, `denoise`: a frontend that measures the camera's motion applies them; `motionBlur`, `smooth` while the clip is slowed: a frontend's frame interpolation)",
             always,
             info
         ),
@@ -538,7 +665,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Video Frame",
             [],
             None,
-            "{id?, time?: seconds, maxEdge?: 1024 (16-4096), edits?: false, path?} → {photo, time, width, height, png: base64 | path} — one picture of a video clip: the one at `time`, else the poster frame (the one the clip was given, else a key frame about a tenth of the way in, skipping black ones), and its `time` in seconds. As recorded, or with `edits` as an export shows it (develop settings and crop applied). With `path` the picture is written there (PNG, or JPEG for .jpg) instead of returned",
+            "{id?, time?: seconds, maxEdge?: 1024 (16-4096), edits?: false, path?} → {photo, time, width, height, png: base64 | path} — one picture of a video clip: the one at `time`, else the poster frame (the one the clip was given, else a key frame about a tenth of the way in, skipping black ones), and its `time` in seconds. As recorded, or with `edits` as an export shows it (its log profile, develop settings and crop applied). With `path` the picture is written there (PNG, or JPEG for .jpg) instead of returned",
             always,
             frame
         ),

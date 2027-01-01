@@ -53,7 +53,7 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | O. Merge (MERGE) | 3 | 1 | 0 | 0 | — | — |
 | P. Enhance (ENH) | 0 | 1 | 1 | 0 | — | — |
 | Q. HDR (HDR) | 3 | 3 | 0 | 0 | — | — |
-| R. Video (VID) | 1 | 7 | 1 | 1 | — | 0/3 (0%) |
+| R. Video (VID) | 2 | 7 | 1 | 1 | — | 0/3 (0%) |
 | S. Export (EXP) | 15 | 5 | 0 | 0 | 7/7 (100%) | 6/8 (75%) |
 | T. Share (SHARE) | 0 | 0 | 0 | 4 | — | — |
 | U. Map & location (MAP) | 1 | 10 | 0 | 0 | — | 1/1 (100%) |
@@ -63,11 +63,11 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | Y. Menus | 92 | 4 | 2 | 5 | 46/47 (98%) | 25/25 (100%) |
 | Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 44 | 27 | 17 | 8 | — | 22/27 (81%) |
-| **Total** | 434 | 125 | 37 | 27 | 191/203 (94%) | 145/170 (85%) |
+| **Total** | 435 | 125 | 37 | 27 | 191/203 (94%) | 145/170 (85%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.3%** of 596 in-scope rows — P0 97.0% of 203 · P1 92.1% of 170 · P2 64.9% of 202.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.3%** of 597 in-scope rows — P0 97.0% of 203 · P1 92.1% of 170 · P2 64.9% of 202.
 
-Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md), computed from the `cmd:` references): **237 yes**, 0 no (window 0, os 0, engine-gap 0), 0 partial, 386 unknown of 623 rows.
+Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md), computed from the `cmd:` references): **238 yes**, 0 no (window 0, os 0, engine-gap 0), 0 partial, 386 unknown of 624 rows.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
@@ -419,6 +419,7 @@ differences and missing bindings are in [ui-parity.md](ui-parity.md#shortcuts).
 | LR-VID-MUTE | Mute and volume (this fork) | — | ✅ | `cmd:video.setMuted`, `cmd:video.setVolume`, `path:crates/engine/src/video_export.rs`, `path:crates/engine/src/tests_video.rs` | the clip plays and is exported without its sound (`VideoEdit.muted`), or at a level of 0 to 100 % (`VideoEdit.volume`, a slider's drag one undo step): synced; a native frontend's player and writer honour both. The engine's export copies the sound, so it writes none at 0 and the recorded level otherwise. Missing: a desktop (egui) control, a level above 100 % |
 | LR-VID-SPEED | Speed and frame rate (this fork) | — | 🟡 | `cmd:video.setSpeed`, `cmd:video.setFrameRate`, `path:crates/engine/src/video_export.rs`, `path:crates/engine/src/tests_video.rs` | a clip plays and is exported at 0.25x to 4x (`VideoEdit.speed`, the trim in the clip's own seconds) and at a frame rate of its own (`VideoEdit.fps`: pictures held or dropped, a film's cadence), each one undo step, synced. `smooth` (pictures made between, for slow motion) and `motion_blur` are a native frontend's (frame interpolation and motion blur by the system); the engine's export holds pictures (its `notApplied` names `motionBlur` and a slowed clip's `smooth`) and writes no sound at another speed. Missing: a desktop (egui) control, speed ramps, sound retimed by the engine |
 | LR-VID-STAB | Stabilisation and temporal noise reduction (this fork) | — | 🟡 | `cmd:video.setStabilize`, `cmd:video.setDenoise`, `path:crates/engine/src/tests_video.rs` | how much a clip is steadied and how much noise is taken out of its pictures with the pictures around each one (`VideoEdit.stabilize`, `VideoEdit.denoise`, 0 to 100, a slider's drag one undo step), synced. The work is a native frontend's (camera path from image registration, smoothed, each picture moved onto it and zoomed to hide the edges; the system's temporal noise filter or a recursive one); the engine's export does neither, and its answers and `video.info` say so (`notApplied`). Missing: a desktop (egui) control, the engine's own stabilisation and temporal noise reduction |
+| LR-VID-LOG | Log footage (this fork) | — | ✅ | `cmd:video.setLog`, `cmd:video.logProfiles`, `cmd:video.detectLog`, `path:crates/color/src/log.rs`, `path:crates/video/src/logtag.rs`, `path:crates/engine/src/tests_video.rs` | a clip filmed in log (Canon, Sony, Panasonic, Fujifilm, Nikon, ARRI, RED, DJI, Apple, Blackmagic, Leica, Samsung: 24 profiles) is read as scene light and developed as a raw is: poster, previews, `video.frame` and export; a file that names its curve gets its profile at import, and `video.detectLog` says which clips look like log. Missing: a desktop (egui) control; an exact D-Log M curve (DJI publishes none) |
 | LR-VID-COVER | Cover frame | P2 | 🟡 | `cmd:video.setCover`, `path:crates/engine/src/media.rs` (`clip_cover`), `path:crates/engine/src/files.rs` (`at_time`) | the poster frame chosen: the grid, the loupe and the local previews show it, one undo step. Missing: the sync server's previews still show the library's own pick (a changed frame needs a preview of its own), a desktop (egui) control |
 | LR-VID-EXPORT | Video export | P2 | 🟡 | `cmd:video.export`, `cmd:video.exportStatus`, `path:crates/video/src/encode.rs`, `path:crates/engine/src/video_export.rs`, `path:docs/video.md` | H.264 in MP4 with the edits, the trim, a size and a quality, the sound copied, in the background with a row in the activity stack. Pure-Rust software encoding only; the Mac's hardware H.264 / HEVC encoder was measured against it (30x faster, 140-300x less CPU time: docs/video.md, Hardware video) and is not adopted yet. Missing: HEVC / ProRes, HDR, presets, an export dialog on the desktop (egui) |
 | LR-VID-PHOTO2VIDEO | Photo to video (generative) | OOS | 🚫 | | |
@@ -1447,3 +1448,4 @@ LR-PROF-CAMERACOLOR remains partial; summary counts and status are unchanged. Li
 | 2026-12-26 | minor | LR-VID-IMPORT: the core decodes 4:2:2 HEVC (8- and 10-bit) itself, so a sync server makes the previews of a camera's log and HDR clips; status unchanged (🟡) |
 | 2026-12-26 | minor | LR-REM-DEBLUR: the whole photo at once (`deblur.add`'s `whole`), kept as what the network changed; status unchanged (🟡) |
 | 2027-01-01 | minor | LR-FILT-THINGS added (this fork): photos filtered by the things they show and how many of them (`library.filter`'s `objects`), found by an opt-in detector |
+| 2027-01-01 | minor | LR-VID-LOG added (this fork): clips filmed in log read with their camera's profile (`video.setLog`, `video.logProfiles`, `video.detectLog`); LR-PRE-PREMIUM: shipped and pack presets go on a clip as their clip variant, and the group Grades for Clips; status unchanged (✅) |

@@ -39,6 +39,12 @@ pub fn clip_textured(frames: usize, keyint: u32, bframes: u8) -> Vec<u8> {
     build(frames, keyint, bframes, picture, false)
 }
 
+/// A clip of `frames` pictures that looks like log footage: a grey ramp from a tenth of the range to two thirds of it, no black, no white, no colour.
+pub fn clip_flat(frames: usize) -> Vec<u8> {
+    let picture = |_: usize| ((0..W * H).map(|p| 50 + (p % W) as u8).collect(), vec![128u8; W * H / 4], vec![128u8; W * H / 4]);
+    build(frames, 5, 0, picture, false)
+}
+
 /// Every picture a flat grey of luma `luma(i)`.
 fn flat(luma: impl Fn(usize) -> u8) -> impl Fn(usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     move |i| (vec![luma(i); W * H], vec![128u8; W * H / 4], vec![128u8; W * H / 4])

@@ -11,9 +11,21 @@ use std::sync::{Arc, PoisonError, RwLock};
 use lightcraft_color::transfer::linear_to_srgb;
 use lightcraft_raster::Rgb32f;
 
-/// The picture shown `seconds` into the clip at a path, upright, in linear Rec.2020, at most about `edge` pixels on the long side
-/// (never larger than the clip); an error when it can't decode that clip. Called on worker threads, several at once.
-pub type HostDecoder = dyn Fn(&Path, f64, usize) -> Result<Rgb32f, String> + Send + Sync;
+/// The picture a frontend's decoder is asked for.
+#[derive(Clone, Copy, Debug)]
+pub struct HostAsk<'a> {
+    pub path: &'a Path,
+    /// The picture shown this many seconds into the clip.
+    pub seconds: f64,
+    /// At most about this many pixels on the long side (never larger than the clip).
+    pub edge: usize,
+    /// Not the picture as shown, in linear Rec.2020, but its signal as recorded: R'G'B' from 0 (black) to 1 (white) in the clip's own
+    /// range and primaries, no colour management, what lies outside kept. A log clip is asked for so.
+    pub signal: bool,
+}
+
+/// The picture asked for, upright; an error when it can't decode that clip. Called on worker threads, several at once.
+pub type HostDecoder = dyn Fn(&HostAsk<'_>) -> Result<Rgb32f, String> + Send + Sync;
 
 static HOST: RwLock<Option<Arc<HostDecoder>>> = RwLock::new(None);
 
@@ -31,8 +43,8 @@ pub(crate) fn installed() -> bool {
 }
 
 /// The picture the frontend's decoder gives, checked: it comes from outside this crate.
-pub(crate) fn picture(path: &Path, seconds: f64, edge: usize) -> Result<Rgb32f, String> {
-    let img = host().ok_or("no decoder")?(path, seconds, edge.max(1))?;
+pub(crate) fn picture(ask: HostAsk<'_>) -> Result<Rgb32f, String> {
+    let img = host().ok_or("no decoder")?(&HostAsk { edge: ask.edge.max(1), ..ask })?;
     let pixels = img.width.checked_mul(img.height).filter(|n| *n > 0 && *n == img.data.len());
     if pixels.is_none() || !img.data.iter().flatten().all(|v| v.is_finite()) {
         return Err(format!("a picture of {} × {} with {} pixels", img.width, img.height, img.data.len()));

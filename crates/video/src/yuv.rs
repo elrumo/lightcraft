@@ -6,6 +6,7 @@
 //! caller needs is reduced during the conversion by averaging whole blocks of luma, so a 4K frame wanted at 512 px never
 //! exists as a 4K float image.
 
+use lightcraft_color::log::{LogProfile, hold_gamut};
 use lightcraft_color::{DISPLAY_P3, REC2020, RgbSpace, SRGB, WORKING, transfer};
 use lightcraft_raster::{Rgb32f, par_rows};
 
@@ -47,6 +48,16 @@ impl Plane {
             Plane::U16(v) => v.get(start..end).map_or(0, |s| s.iter().map(|x| u64::from(*x)).sum()),
         }
     }
+}
+
+/// How a clip's pictures come into the working space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// As the picture a screen shows: its own transfer curve undone, an HDR one brought into the SDR range by this shoulder.
+    Shown(Shoulder),
+    /// As the light of the scene (0.18: a grey card, highlights above 1): recorded with this log profile, whatever curve and primaries the file
+    /// names (a camera's file has no code points for its log, and names BT.709 or BT.2020 in their place).
+    Scene(LogProfile),
 }
 
 /// How the samples are to be read (H.273 code points; 2 = unspecified).
@@ -230,6 +241,26 @@ fn curve_table(transfer_code: u16, shoulder: Shoulder) -> &'static [f32] {
     table.get_or_init(|| (0..=CURVE_STEPS).map(|i| linear(transfer_code, shoulder, i as f32 / CURVE_STEPS as f32)).collect())
 }
 
+/// `profile`'s curve over the code values 0..=1 as `CURVE_STEPS + 1` values.
+fn log_table(profile: LogProfile) -> Vec<f32> {
+    (0..=CURVE_STEPS).map(|i| profile.decode(i as f64 / CURVE_STEPS as f64) as f32).collect()
+}
+
+/// The scene of a picture whose samples are the signal as recorded (R'G'B', 0 to 1 in its own range; a frontend's decoder gives a log
+/// clip's so, [`crate::HostAsk::signal`]), read with `profile`.
+pub(crate) fn scene_from_signal(mut picture: Rgb32f, profile: LogProfile, full_range: bool) -> Rgb32f {
+    let m = profile.to_working().to_f32();
+    let table = log_table(profile);
+    let width = picture.width;
+    par_rows(&mut picture.data, width, |_, row| {
+        for px in row {
+            let c = px.map(|v| lookup(&table, LogProfile::signal_to_code(f64::from(v), full_range) as f32));
+            *px = hold_gamut(m.map(|r| r[0] * c[0] + r[1] * c[1] + r[2] * c[2]));
+        }
+    });
+    picture
+}
+
 /// `table` (from [`curve_table`]) at `v` in 0..=1, interpolated.
 #[inline]
 fn lookup(table: &[f32], v: f32) -> f32 {
@@ -243,21 +274,45 @@ fn lookup(table: &[f32], v: f32) -> f32 {
 
 /// `f` as linear Rec.2020 in display orientation, reduced by the largest whole factor that leaves its larger side at
 /// least `2 * max_edge` (the whole picture when it is smaller): the caller finishes with a proper resize.
-pub(crate) fn to_working(f: &Frame, max_edge: usize, rotation: u8, shoulder: Shoulder) -> Result<Rgb32f> {
+pub(crate) fn to_working(f: &Frame, max_edge: usize, rotation: u8, reading: Reading) -> Result<Rgb32f> {
     let long = f.width.max(f.height);
-    to_working_by(f, (long / max_edge.max(1).saturating_mul(2)).max(1), rotation, shoulder)
+    to_working_by(f, (long / max_edge.max(1).saturating_mul(2)).max(1), rotation, reading)
 }
 
 /// [`to_working`] reduced by the smallest whole factor that brings the larger side to at most `2 * max_edge` (never
 /// smaller than `max_edge`, unless the picture is): fewer pixels to convert, and to resize after, for a picture only a
 /// thumbnail is made of.
-pub(crate) fn to_working_within(f: &Frame, max_edge: usize, rotation: u8) -> Result<Rgb32f> {
+pub(crate) fn to_working_within(f: &Frame, max_edge: usize, rotation: u8, reading: Reading) -> Result<Rgb32f> {
     let long = f.width.max(f.height);
-    to_working_by(f, long.div_ceil(max_edge.max(1).saturating_mul(2)).max(1), rotation, Shoulder::Short)
+    to_working_by(f, long.div_ceil(max_edge.max(1).saturating_mul(2)).max(1), rotation, reading)
+}
+
+/// Where [`smooth_chroma`] looks round a sample, in chroma samples: near ones for the noise of a flat place, far ones for a slow gradient's
+/// steps.
+const CHROMA_TAPS: [(isize, isize); 12] = [(-3, -3), (0, -3), (3, -3), (-3, 0), (3, 0), (-3, 3), (0, 3), (3, 3), (-8, 0), (8, 0), (0, -8), (0, 8)];
+
+/// The colour (Cb, Cr) at a chroma sample, averaged with those round it that differ by no more than one step of its codes in either: what
+/// the codes' rounding did is taken back, and an edge or a real change of colour, which is further away, is left as it is.
+fn smooth_chroma(f: &Frame, cx: usize, cy: usize) -> (f32, f32) {
+    let (w, h) = (f.chroma_width, f.chroma_height);
+    let at = |x: usize, y: usize| (f.u.at(y * f.uv_stride + x), f.v.at(y * f.uv_stride + x));
+    let (u, v) = at(cx, cy);
+    let (mut su, mut sv, mut n) = (u, v, 1u32);
+    for (dx, dy) in CHROMA_TAPS {
+        let (Some(x), Some(y)) = (cx.checked_add_signed(dx), cy.checked_add_signed(dy)) else { continue };
+        if x >= w || y >= h {
+            continue;
+        }
+        let (a, b) = at(x, y);
+        if a.abs_diff(u) <= 1 && b.abs_diff(v) <= 1 {
+            (su, sv, n) = (su + a, sv + b, n + 1);
+        }
+    }
+    (su as f32 / n as f32, sv as f32 / n as f32)
 }
 
 /// `f` as linear Rec.2020 in display orientation, each output pixel the mean of a `factor` × `factor` block of luma.
-fn to_working_by(f: &Frame, factor: usize, rotation: u8, shoulder: Shoulder) -> Result<Rgb32f> {
+fn to_working_by(f: &Frame, factor: usize, rotation: u8, reading: Reading) -> Result<Rgb32f> {
     f.check()?;
     let factor = factor.max(1);
     let (ow, oh) = ((f.width / factor).max(1), (f.height / factor).max(1));
@@ -265,14 +320,26 @@ fn to_working_by(f: &Frame, factor: usize, rotation: u8, shoulder: Shoulder) -> 
     let kg = 1.0 - kr - kb;
     let (cr_r, cb_b) = (2.0 * (1.0 - kr), 2.0 * (1.0 - kb));
     let (cr_g, cb_g) = (cr_r * kr / kg, cb_b * kb / kg);
-    let m = primaries(f.color.primaries).to_space(&WORKING).to_f32();
+    let (m, own) = match reading {
+        Reading::Shown(_) => (primaries(f.color.primaries).to_space(&WORKING).to_f32(), Vec::new()),
+        Reading::Scene(profile) => (profile.to_working().to_f32(), log_table(profile)),
+    };
     let scale = (1u32 << (f.bit_depth - 8)) as f32;
     let (y_off, y_rng, c_mid, c_rng) = if f.color.full_range {
         (0.0, ((1u32 << f.bit_depth) - 1) as f32, 128.0 * scale, ((1u32 << f.bit_depth) - 1) as f32)
     } else {
         (16.0 * scale, 219.0 * scale, 128.0 * scale, 224.0 * scale)
     };
-    let curve = curve_table(f.color.transfer, shoulder);
+    let curve = match reading {
+        Reading::Shown(shoulder) => curve_table(f.color.transfer, shoulder),
+        Reading::Scene(_) => own.as_slice(),
+    };
+    let scene = matches!(reading, Reading::Scene(_));
+    let (floor, ceiling) = if scene { (-0.08, 1.1) } else { (-0.07, 1.09) };
+    // (a log clip's colour lies within a few dozen codes of grey and is spread far apart again here: one 8-bit step of it shows as blocks in a sky)
+    let smooth = scene && f.bit_depth == 8;
+    // (a log curve is over the whole container: a video-range picture's signal runs past its 0 and 1 there, where a camera keeps highlights)
+    let code = |v: f32| if scene && !f.color.full_range { (v * 876.0 + 64.0) / 1023.0 } else { v };
     // (4:2:2 has a chroma row for every row of luma, 4:2:0 one for every two)
     let rows_per_chroma = if f.chroma_height >= f.height { 1 } else { 2 };
     let mut out = Rgb32f::new(ow, oh);
@@ -289,18 +356,17 @@ fn to_working_by(f: &Frame, factor: usize, rotation: u8, shoulder: Shoulder) -> 
             let luma = if n == 0 { 0.0 } else { sum as f32 / n as f32 };
             let (cx, cy) = (((x0 + x1) / 2) / 2, ((y0 + y1) / 2) / rows_per_chroma);
             let ci = cy * f.uv_stride + cx;
-            let (cb, cr) = (f.u.at(ci) as f32, f.v.at(ci) as f32);
-            let yn = ((luma - y_off) / y_rng).clamp(-0.07, 1.09);
+            let (cb, cr) = if smooth { smooth_chroma(f, cx, cy) } else { (f.u.at(ci) as f32, f.v.at(ci) as f32) };
+            let yn = ((luma - y_off) / y_rng).clamp(floor, ceiling);
             let (pb, pr) = ((cb - c_mid) / c_rng, (cr - c_mid) / c_rng);
-            let r = (yn + cr_r * pr).clamp(0.0, 1.0);
-            let g = (yn - cb_g * pb - cr_g * pr).clamp(0.0, 1.0);
-            let b = (yn + cb_b * pb).clamp(0.0, 1.0);
-            let lin = [lookup(curve, r), lookup(curve, g), lookup(curve, b)];
-            *px = [
+            // (the curve's ends hold what is past them)
+            let lin = [yn + cr_r * pr, yn - cb_g * pb - cr_g * pr, yn + cb_b * pb].map(|v| lookup(curve, code(v)));
+            let out = [
                 m[0][0] * lin[0] + m[0][1] * lin[1] + m[0][2] * lin[2],
                 m[1][0] * lin[0] + m[1][1] * lin[1] + m[1][2] * lin[2],
                 m[2][0] * lin[0] + m[2][1] * lin[1] + m[2][2] * lin[2],
             ];
+            *px = if scene { hold_gamut(out) } else { out };
         }
     });
     for _ in 0..(rotation % 4) {

@@ -3024,7 +3024,11 @@ impl Session {
     pub fn preset_variant(&self, id: PhotoId, pid: &str, amount: f64) -> std::result::Result<DevelopSettings, String> {
         let preset = self.presets.iter().find(|x| x.id == pid).ok_or_else(|| format!("no preset `{pid}`"))?;
         let photo = self.catalog.photo(id).ok_or("no such photo")?;
-        let base = DevelopSettings { crop: photo.develop.crop, orientation: photo.develop.orientation, ..photo.import_defaults() };
+        let mut base = DevelopSettings { crop: photo.develop.crop, orientation: photo.develop.orientation, ..photo.import_defaults() };
+        // (the log a clip was filmed in says how its file is read, whatever look goes on it)
+        if let Some(log) = media::clip_log(photo) {
+            base.video = Some(lightcraft_develop::VideoEdit { log: Some(log), ..base.video.unwrap_or_default() });
+        }
         Ok(preset.apply(&base, amount.clamp(0.0, 2.0)))
     }
 

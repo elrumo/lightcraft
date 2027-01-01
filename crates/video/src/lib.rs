@@ -13,6 +13,9 @@
 //! built in) is an [`Error::Unsupported`] with a reason, never a panic. A frontend with a decoder of its own (the
 //! system's) is asked for the pictures these decoders don't take ([`set_host_decoder`]).
 //!
+//! A clip recorded with a camera's log profile is read back to the light of the scene ([`Clip::with_log`]), as a raw is; which
+//! profile, the file says when its camera wrote it ([`VideoInfo::log`]).
+//!
 //! Not here yet: audio, playback, AV1 / VP9, the `clap` clean aperture, and exact HDR tone mapping (PQ and HLG
 //! clips get a plain SDR mapping, enough for a poster).
 
@@ -26,6 +29,7 @@ mod host;
 mod info;
 #[cfg(all(feature = "encode", not(target_arch = "wasm32")))]
 mod lighter;
+mod logtag;
 /// Synthetic clips, for the tests of this crate and the ones above it (feature `testdata`).
 #[cfg(any(test, feature = "testdata"))]
 #[doc(hidden)]
@@ -36,7 +40,7 @@ pub use decode::Clip;
 #[cfg(feature = "encode")]
 pub use encode::{EncodeOptions, Mp4Encoder, Tuning};
 pub use filmcraft_isobmff::ByteSource;
-pub use host::{HostDecoder, set_host_decoder};
+pub use host::{HostAsk, HostDecoder, set_host_decoder};
 #[cfg(not(target_arch = "wasm32"))]
 pub use info::probe_path;
 pub use info::{VideoInfo, is_video, probe};

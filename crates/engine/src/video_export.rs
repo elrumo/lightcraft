@@ -251,7 +251,9 @@ fn even(img: Rgba8) -> Rgba8 {
 impl Prepared {
     /// Write the file: `progress(done, total)` after each picture; stops (leaving nothing) when `cancel` is set.
     pub fn run(self, progress: &dyn Fn(u64, u64), cancel: &AtomicBool) -> Result<Value, String> {
-        let clip = lightcraft_video::Clip::open_path(Path::new(&self.source)).map_err(|e| e.to_string())?;
+        // (without its edits it is written as recorded, log and all)
+        let log = self.settings.video.and_then(|v| v.log).filter(|_| self.apply_edits);
+        let clip = lightcraft_video::Clip::open_path(Path::new(&self.source)).map_err(|e| e.to_string())?.with_log(log);
         let sound = if self.muted { None } else { clip.audio_track() };
         let (part, file) = PartFile::new(Path::new(&self.path))?;
         let mut encoder: Option<lightcraft_video::Mp4Encoder<std::io::BufWriter<std::fs::File>>> = None;

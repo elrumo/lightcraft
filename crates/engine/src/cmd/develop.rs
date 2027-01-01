@@ -821,7 +821,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 .filter_map(|(id, _d)| {
                     // back to the photo's import defaults when a default preset gave it its look
                     let look = s.catalog.photo(id).and_then(|p| p.import_look.clone());
-                    let fresh = match look {
+                    let mut fresh = match look {
                         Some(l) => (*l).clone(),
                         None => {
                             // the photo's built-in defaults (raws: capture sharpening and colour noise
@@ -842,6 +842,10 @@ pub fn specs() -> Vec<CommandSpec> {
                             fresh
                         }
                     };
+                    // (how a log clip's file is read is no edit of its look: without its profile it would come back flat and grey)
+                    if let Some(log) = s.catalog.photo(id).and_then(|p| crate::media::clip_log(p)) {
+                        fresh.video = Some(lightcraft_develop::VideoEdit { log: Some(log), ..fresh.video.unwrap_or_default() });
+                    }
                     // a fresh start renders with the current process (a section or slider reset doesn't change it)
                     s.develop_op(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset")
                 })

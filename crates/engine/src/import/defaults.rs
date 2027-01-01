@@ -148,6 +148,24 @@ pub fn apply_default_crop(p: &mut Photo, crop: Option<[f64; 4]>) {
     p.import_look = Some(look);
 }
 
+/// Give a video clip the log profile its file names ([`crate::media::ProbeInfo::log`]) as part of its import look: it opens with the
+/// light and colours its camera recorded instead of flat and grey, isn't edited by it, and Reset returns to it. A profile its settings
+/// already have (a sidecar's) stays. Call it after [`apply_import_defaults`] (or whatever else sets its starting settings).
+pub fn apply_default_log(p: &mut Photo, log: Option<lightcraft_color::log::LogProfile>) {
+    let Some(log) = log.filter(|_| p.kind == lightcraft_catalog::MediaKind::Video) else { return };
+    if p.develop.video.is_some_and(|v| v.log.is_some()) {
+        return;
+    }
+    let with = |d: &lightcraft_develop::DevelopSettings| {
+        let mut d = d.clone();
+        d.video = Some(lightcraft_develop::VideoEdit { log: Some(log), ..d.video.unwrap_or_default() });
+        std::sync::Arc::new(d)
+    };
+    let look = with(&p.import_defaults());
+    p.develop = with(&p.develop);
+    p.import_look = Some(look);
+}
+
 /// What a photo's settings start from, before any default preset: the camera defaults, and for a raw developed from its
 /// sensor data (not shown from its embedded JPEG) the colour noise reduction `d` asks for ([`ImportDefaults::color_noise_reduction`]).
 fn starting_look(p: &Photo, d: &ImportDefaults) -> lightcraft_develop::DevelopSettings {

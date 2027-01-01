@@ -23,12 +23,13 @@ type Asked = Arc<Mutex<Vec<(f64, usize)>>>;
 fn install(mine: &Path, picture: impl Fn(f64, usize) -> Result<Rgb32f, String> + Send + Sync + 'static) -> Asked {
     let asked: Asked = Arc::default();
     let (seen, mine) = (asked.clone(), mine.to_path_buf());
-    set_host_decoder(Some(Arc::new(move |path: &Path, seconds: f64, edge: usize| {
-        if path != mine {
+    set_host_decoder(Some(Arc::new(move |ask: &HostAsk<'_>| {
+        if ask.path != mine {
             return Err("not this test's".to_string());
         }
-        seen.lock().unwrap().push((seconds, edge));
-        picture(seconds, edge)
+        seen.lock().unwrap().push((ask.seconds, ask.edge));
+        // (a log clip is asked for as its signal: this stand-in's is the C-Log3 grey card in a video-range clip's terms)
+        if ask.signal { flat((351.0 - 64.0) / 876.0) } else { picture(ask.seconds, ask.edge) }
     })));
     asked
 }
@@ -60,6 +61,10 @@ fn a_clip_this_build_cannot_decode_gets_its_pictures_from_the_frontend() {
     c.frame_at(0.57, 4096).unwrap();
     let (t, edge) = asked.lock().unwrap()[0];
     assert!(t > 0.5 && t < 0.51 && edge == W.max(H), "{t} {edge}");
+    // a log clip's is its signal, read with the profile
+    let log = Clip::open_path(&path).unwrap().with_log(Some(lightcraft_color::log::LogProfile::CanonLog3));
+    let card = log.frame_at(0.57, 64).unwrap().data[0];
+    assert!(card.iter().all(|c| (c - 0.18).abs() < 0.002), "{card:?}");
     // a stretch: each picture once, in order, at its own time
     let mut times = Vec::new();
     c.for_each_frame(0.3, 0.7, 64, |t, _| {

@@ -1,4 +1,4 @@
-use super::quick::clip_cover;
+use super::quick::{clip_cover, clip_log};
 use super::settings_hash::SettingsHashes;
 use super::source::{
     ARRIVED_MAX, Catalogued, DecodedSource, DenoiseSpec, PairLoader, RENDERED_MEM_BYTES, SourceLevel, SourceRef, THUMB_SOURCE_BYTES,
@@ -585,9 +585,13 @@ impl MediaCache {
         if let (SourceRef::File { denoise, .. }, Some((spec, loader))) = (&mut r, self.denoise.get(p.id)) {
             *denoise = Some((spec.clone(), loader.clone()));
         }
-        // a clip with a poster frame of its own is loaded at that time (the loader reads it off the path)
-        if let (SourceRef::File { path, .. }, Some(t)) = (&mut r, clip_cover(p)) {
-            *path = crate::files::at_time(path, t);
+        // a clip with a poster frame of its own is loaded at that time, and one with a log profile read with it (the loader
+        // reads both off the path)
+        let (cover, log) = (clip_cover(p), clip_log(p));
+        if let SourceRef::File { path, .. } = &mut r
+            && (cover.is_some() || log.is_some())
+        {
+            *path = crate::files::clip_path(path, cover, log);
         }
         r
     }

@@ -1,7 +1,7 @@
 use super::colour::stream_bin_factor;
 use super::load::{load_vec, load_vec_compact, load_vec_pair, load_vec_reduced};
 use super::preview::{fit_box, fs_preview_loader, preview_fits_raw, preview_orientation};
-use super::probe::{head_of, probe_bytes_in, split_time};
+use super::probe::{head_of, probe_bytes_in, split_clip_path};
 #[cfg(not(target_arch = "wasm32"))]
 use super::probe::{load_video, probe_video_path};
 use super::{Arc, DenoiseSpec, FileLoader, FileProbe, Filter, PairLoader, ReducedLoader, fit};
@@ -243,7 +243,7 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn load_video(_: &str, _: usize, _: Option<f64>) -> Result<(Rgb32f, SourceInfo), String> {
+pub(crate) fn load_video(_: &str, _: usize, _: Option<f64>, _: Option<lightcraft_color::log::LogProfile>) -> Result<(Rgb32f, SourceInfo), String> {
     Err("video clips need their file on disk".to_string())
 }
 
@@ -279,12 +279,12 @@ fn fs_load<T>(
     load: impl FnOnce(Vec<u8>) -> Result<T, String>,
     from_video: impl FnOnce(Rgb32f, SourceInfo) -> T,
 ) -> Result<T, String> {
-    let (path, time) = split_time(path);
+    let (path, time, log) = split_clip_path(path);
     let gate = crate::memory::work_gate();
     let hold = |weight| if crate::memory::is_background() { gate.acquire(weight) } else { gate.acquire_urgent(weight) };
     if head_of(path).is_some_and(|h| lightcraft_video::is_video(&h)) {
         let _permit = hold(VIDEO_WEIGHT);
-        let r = load_video(path, max_edge, time);
+        let r = load_video(path, max_edge, time, log);
         crate::memory::release();
         return r.map(|(img, info)| from_video(img, info));
     }
