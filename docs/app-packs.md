@@ -11,7 +11,8 @@ copying); the engine reads them and keeps the result in memory:
   preset while the id, and every photo edited with it, stays. Only the file's header is read: the table is
   parsed when a render first needs it (`lut::register_file`), so a pack of big tables adds nothing to a start.
 - every `.lcpreset` file (see `presets.rs`) adds its presets to the list as built-in ones: they can be hidden and made
-  favourites, not edited, moved, renamed or deleted.
+  favourites, not edited, moved, renamed or deleted. On a video clip a pack's preset goes on as its variant for clips, which the
+  engine makes; a preset may name settings of its own for clips under a `clip` key ([video](video.md#presets-on-a-clip)).
 
 Nothing of a pack is copied into the library, saved or synced. An app update therefore changes its looks for everyone,
 a photo edited with one of its profiles keeps the profile's id and renders with the look on every device that has the

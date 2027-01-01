@@ -229,6 +229,31 @@ primaries of its gamut, both from the maker's published document or a permissive
   (`SourceInfo {raw: true, relative_wb: true}`), and so does a sync server's preview. A frontend's decoder is asked for the
   plain signal (`HostClipAsk.signal`) for such a clip, since a system that converts the colours itself would undo the log.
 
+## Presets on a clip
+
+A look made for photos is made for one picture, seen for a long time at the size of a print. On a clip the same numbers do something
+else, so the presets that ship with the app and the looks of its packs ([app packs](app-packs.md)) go on a clip as their **clip
+variant** (`crates/engine/src/presets/clip.rs`), made from the preset when it is applied (`preset.apply`) or drawn as a tile. The
+preset's tables (its profile) and its amount are as they are.
+
+| In the preset | On a clip |
+|---|---|
+| Spots, red eye, deblur, exposure layers, expand, enhance, HDR, sharpening and noise, film negative | left out: work on one picture's own pixels, or on a raw's development |
+| Grain | 0.7 of the amount (it moves, and every picture's is new to the encoder), and as large as on a movie camera's smaller frame: 1.45 times, at least 18 (digital noise at least 10), so it outlives compression; roughness at most 75 |
+| Glow | spread 1.45 times, for the same reason |
+| Clarity, Texture, Dehaze above 0 | 0.4, 0.3 and 0.5 of it: they bring out what the camera's sharpening and compression left in every picture. Below 0 (softening) as it is |
+| A film strip or a Super 8 frame | the clip's own gauge (`gauge35`, `gauge8`), which runs |
+| A filed carrier's edge, an instant print's card | left out: a print's |
+| Dust and scratches | with the gate's weave |
+
+- **A preset's own word.** A shipped or a pack's preset may carry a `clip` key with settings that replace the variant's
+  (`"clip": {"glow": {"amount": 8}}`, a group's settings one by one). A photo never gets them.
+- **Not changed:** the person's own presets and a sync server's, which go on as they were saved, and the two groups made for clips.
+- **Grades for Clips** (`CLIP_GRADE_GROUP`): ten grades of colour and tone alone (Clean Natural, Teal and Amber, Cold Steel, Last Light,
+  Day for Night, Soft Documentary, Deep Forest, Summer Print, Neon City, Quiet Monochrome), next to **Film for Clips**
+  ([film effects](film-effects.md#on-a-clip)). `presets.list` marks both groups' presets `forClips: true`: a frontend offers
+  them on clips only.
+
 ## A frontend's decoder
 
 Cameras write clips the core's decoders don't read (4:2:2 10-bit H.264, ProRes, an AVCHD-style interlaced H.264),
@@ -578,6 +603,7 @@ sRGB, as a 4:2:0 one's is (82 dB). A camera's own 4:2:2 file has not been tried 
 
 | Date | Change |
 |---|---|
+| 2027-01-01 | Presets on a clip: shipped and pack presets go on a clip as their clip variant, the group Grades for Clips, `forClips` in `presets.list`. |
 | 2027-01-01 | Log footage: 24 profiles (`lightcraft_color::log`), `video.setLog`, `video.logProfiles`, `video.detectLog`, read from the file's metadata at import; a log clip is developed as a raw. |
 | 2026-12-26 | 4:2:2 HEVC, 8- and 10-bit (what mirrorless cameras write in their log and HDR modes), is decoded by the core itself, with craft-libs' HEVC decoder in place of FilmCraft's: a sync server makes the previews of such clips in its library folders. |
 | 2026-12-25 | An HDR clip's highlights roll off up to 1000 nits when it is written as SDR (export, lighter copy), where everything above about twice SDR white was plain white. |

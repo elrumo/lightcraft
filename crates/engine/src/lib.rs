@@ -3029,7 +3029,7 @@ impl Session {
         if let Some(log) = media::clip_log(photo) {
             base.video = Some(lightcraft_develop::VideoEdit { log: Some(log), ..base.video.unwrap_or_default() });
         }
-        Ok(preset.apply(&base, amount.clamp(0.0, 2.0)))
+        Ok(presets::for_source(preset, photo.is_video()).apply(&base, amount.clamp(0.0, 2.0)))
     }
 
     /// Auto Sync carries an edit of photo `id` labelled `label` to the other selected photos: it is

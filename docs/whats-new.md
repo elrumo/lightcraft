@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Log footage opens as what the camera saw
+- A clip filmed in log looks flat and grey in an ordinary player. Give it its camera's log profile and it is read as the light of its
+  scene and developed like a raw: Exposure, white balance and Highlights work as on a photo, with no LUT to find first.
+- 24 profiles: Canon Log 3, 2 and 1, S-Log3 and S-Log2, V-Log, N-Log, F-Log, F-Log2 and F-Log2 C, D-Log and D-Log M, Apple Log and
+  Log 2, Samsung Log, L-Log, LogC3 and LogC4, Log3G10 and Blackmagic Film Gen 5.
+- A clip whose file names its profile gets it at import. Most files don't; those open as before, and so do the clips already in your library.
+- Here it is an agent's command; the desktop app has no menu for it yet. Agents: `video.setLog {ids, log}`, `video.logProfiles`, and
+  `video.detectLog`, which says whether a clip looks like log footage.
+
+### Presets on a clip are made for video
+- The presets that come with the app go on a clip as a version made for moving pictures: a grain that suits them, a wider glow, gentler Clarity,
+  Texture and Dehaze, and nothing that only a single picture can have. The colours are the same as on a photo.
+- Clips you already edited keep their look, and your own presets go on as you saved them.
+- *Grades for Clips*: ten new grades for clips, from Clean Natural and Teal and Amber to Day for Night and Quiet Monochrome.
+
 ### Find Similar Photos goes by what a photo shows
 - *Photo ▸ Find Similar Photos* compared an 8 x 8 picture of each photo's light and dark, so it found the same framing and seldom the
   same thing. With search by description set up it now compares what the photos show: a dog finds the other dogs, a beach the other

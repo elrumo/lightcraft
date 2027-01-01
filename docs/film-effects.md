@@ -185,7 +185,8 @@ Tests: `finish::tests::grain_styles_are_film_a_sensor_and_colour`, the GPU equiv
 The built-in **Film Effects** group (`presets::film_effects`): Light Leak, First Frame (a burnt edge and a leak),
 Dusty Negative (filed edge, dust, scratches), 35mm Slide, Negative Strip, Instant Print and Old Projector. Each sets
 `film` (a frame and marks with fixed seeds; every photo still draws its own, `film.vary`) with film's grain and a
-little tone. `presets::tests::film_effects_presets_draw_film`.
+little tone. `presets::tests::film_effects_presets_draw_film`. On a clip they go on as their clip variant: a strip or a Super 8 frame
+becomes the running gauge, a filed edge and an instant card are left out ([video](video.md#presets-on-a-clip)).
 
 ## On a clip
 
@@ -323,6 +324,7 @@ catalog format 29 would drop it, so a device holds it back from one ([`sync.md`]
 
 | Date | Change |
 |---|---|
+| 2027-01-01 | The presets' frames and marks on a clip are a movie film's (`presets/clip.rs`). |
 | 2026-12-30 | The Gradient map group (`gradient_map`): the photo's tones in a gradient's colours, kept by the core and drawn by a native frontend. |
 | 2026-12-25 | Grain style `realistic`: film simulated crystal by crystal by a native frontend's own renderer; the core draws it as its crystal grain. |
 | 2026-12-21 | The Border group (`border.*`): a border, mat or frame round the photo, kept by the core and drawn by a native frontend. |

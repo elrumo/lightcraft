@@ -699,6 +699,27 @@ fn a_clip_whose_file_names_its_log_profile_opens_with_it() {
     assert_eq!(s.execute("video.info", &json!({"id": p.id.0})).unwrap()["fileLog"].as_str(), Some("s-log3-cine"));
 }
 
+/// A photo look goes on a clip as its variant for clips, its tile shows that, the clip stays read as the log it was filmed in, and the list says
+/// which presets are a clip's.
+#[test]
+fn a_photo_look_goes_on_a_clip_as_its_clip_variant() {
+    let (mut s, clip, still, _dir) = with_clip("clip-look");
+    s.execute("video.setLog", &json!({"id": clip.0, "log": "canon-log3"})).unwrap();
+    s.execute("preset.apply", &json!({"id": "lc.fx-slide", "ids": [clip.0, still.0]})).unwrap();
+    let (c, p) = (s.develop_of(clip).unwrap(), s.develop_of(still).unwrap());
+    assert_eq!((p.grain.amount, p.grain.size, p.film.frame), (12.0, 20.0, lightcraft_develop::FilmFrame::Strip));
+    assert_eq!((c.grain.amount, c.grain.size, c.film.frame), (8.4, 28.9, lightcraft_develop::FilmFrame::None));
+    assert!(c.film.layers.iter().any(|l| l.kind == lightcraft_develop::FilmKind::Gauge35), "the strip is the clip's own film");
+    assert_eq!((c.color.saturation, c.light.contrast), (p.color.saturation, p.light.contrast), "the grade is the same");
+    let log = Some(lightcraft_color::log::LogProfile::CanonLog3);
+    assert_eq!(c.video.and_then(|v| v.log), log);
+    let tile = s.preset_variant(clip, "lc.fx-slide", 1.0).unwrap();
+    assert_eq!((tile.grain, tile.film.clone(), tile.video.and_then(|v| v.log)), (c.grain, c.film.clone(), log));
+    let list = s.execute("presets.list", &json!({})).unwrap();
+    let marked = |id: &str| list.as_array().unwrap().iter().find(|p| p["id"] == id).unwrap()["forClips"].clone();
+    assert_eq!((marked("lc.clip-grade-natural"), marked("lc.clip-wide"), marked("lc.fx-slide")), (json!(true), json!(true), json!(null)));
+}
+
 /// A clip that looks like log is offered a profile (the one its camera's other clips are read with); one that is read with its profile already, or that
 /// looks like an ordinary picture, isn't.
 #[test]
