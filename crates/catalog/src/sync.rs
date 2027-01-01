@@ -51,7 +51,23 @@ pub fn original_path(hash: &str, name: &str) -> String {
 /// The server's key for a photo's files: its content hash (without the suffix that keeps converted
 /// copies apart), when it is a 128-bit hex hash.
 pub fn content_key(p: &Photo) -> Option<String> {
-    let h = p.content_hash.as_deref()?.split(':').next()?;
+    hash_key(p.content_hash.as_deref()?)
+}
+
+/// The key of the photo's picture for devices that have its file but share no server: [`content_key`], or, for a photo shown from a
+/// DNG that this device's decoder developed ([`Photo::stand_in_for`]), that of its raw, the file the other devices have (card
+/// #1124). `None` too while only the beginning of the raw's hash is known ([`Photo::original_hash_start`]).
+pub fn picture_key(p: &Photo) -> Option<String> {
+    if p.stand_in_for.is_some() { hash_key(p.raw_hash()?) } else { content_key(p) }
+}
+
+/// Whether `key` is the photo's [`picture_key`], or that of the raw it knows only the beginning of.
+pub fn is_picture(p: &Photo, key: &str) -> bool {
+    if p.stand_in_for.is_some() { p.is_developed_from(key) } else { content_key(p).as_deref() == Some(key) }
+}
+
+fn hash_key(hash: &str) -> Option<String> {
+    let h = hash.split(':').next()?;
     (h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit())).then(|| h.to_ascii_lowercase())
 }
 
@@ -222,8 +238,11 @@ pub fn portable(p: &Photo) -> Photo {
     p.history_cursor = None;
     p.local = false;
     p.local_baseline = None;
-    // (a path on this disk, as the source's was)
-    p.stand_in_for = None;
+    // (a path on this disk, as the source's was. The raw itself is on this device alone: another one, which gets the DNG, must
+    // not pass that raw over as a photo it has)
+    if p.stand_in_for.take().is_some() {
+        p.converted_from = None;
+    }
     p.lens_checked = String::new();
     p.sidecar_read_profile = None;
     p
@@ -431,7 +450,8 @@ fn needs_v28(op: &Op) -> bool {
 fn photo_needs_v28(p: &Photo) -> bool {
     p.source_relative_wb.is_some()
         || p.dng_origin.is_some()
-        || p.converted_from.is_some()
+        // (a stand-in's stays here, [`portable`])
+        || (p.converted_from.is_some() && p.stand_in_for.is_none())
         || meta_needs_v28(&p.meta)
         || p.analysis.as_ref().is_some_and(|a| a.rank.is_some())
         || p.embedded_lens.as_deref().is_some_and(lens_needs_v28)

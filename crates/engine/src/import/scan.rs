@@ -30,7 +30,7 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
     if found.is_empty() {
         return by_path;
     }
-    for p in library.photos() {
+    for p in super::files::library_last(library) {
         if let Some(path) = p.kept_path()
             && found.contains(Path::new(path))
         {
@@ -56,21 +56,29 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
 }
 
 /// Which photo of the library has each of the contents `hashes` (the later one where several
-/// have it). One pass over the library, and an entry only for a content that was asked about.
+/// have it, but one in Recently Deleted only where no other does). One pass over the library,
+/// and an entry only for a content that was asked about.
 pub(super) fn library_hashes<'a>(
     photos: impl Iterator<Item = &'a std::sync::Arc<Photo>>,
     hashes: impl Iterator<Item = &'a str>,
 ) -> HashMap<String, PhotoId> {
     let wanted: std::collections::HashSet<&str> = hashes.collect();
-    let mut by_hash = HashMap::new();
+    let (mut in_library, mut in_trash) = (HashMap::new(), HashMap::new());
     if wanted.is_empty() {
-        return by_hash;
+        return in_library;
     }
+    let starts: HashMap<&str, &str> = wanted.iter().filter_map(|h| Some((h.get(..16)?, *h))).collect();
     for p in photos {
+        let by_hash = if p.deleted { &mut in_trash } else { &mut in_library };
         if let Some(raw) = p.imported_raw_hash()
             && wanted.contains(raw)
+            && !super::files::lost_original(p)
         {
             by_hash.entry(raw.to_owned()).or_insert(p.id);
+        }
+        // (a stand-in of a build that didn't note its raw)
+        if let Some(raw) = p.original_hash_start().filter(|_| !p.deleted).and_then(|start| starts.get(start)) {
+            by_hash.entry((*raw).to_owned()).or_insert(p.id);
         }
         if let Some(h) = &p.content_hash
             && wanted.contains(h.as_str())
@@ -78,7 +86,10 @@ pub(super) fn library_hashes<'a>(
             by_hash.insert(h.clone(), p.id);
         }
     }
-    by_hash
+    for (hash, id) in in_trash {
+        in_library.entry(hash).or_insert(id);
+    }
+    in_library
 }
 
 /// Progress and cancellation of a running [`scan_with`].

@@ -159,3 +159,39 @@ fn a_batch_cancel_stopped_before_a_file_is_cut_short() {
     assert_eq!(out.items.len(), 1, "only the known file has its item");
     assert!(out.cut_short, "the new file was left undone");
 }
+
+/// Given a photo and its virtual copy, both in Recently Deleted, when the library is looked up, then their file is the photo (which
+/// brings the copy back with it), and a photo that the library still has of that content comes before both (card #1127).
+#[test]
+fn a_deleted_photos_file_is_that_photo_and_not_its_virtual_copy() {
+    let mut s = Session::new();
+    s.catalog = library(2);
+    let master = s.catalog.photos().find(|p| p.file_name == "b.jpg").unwrap().clone();
+    let hash = master.content_hash.clone().unwrap();
+    let add = |s: &mut Session, change: &dyn Fn(&mut Photo)| {
+        let mut p = (*master).clone();
+        p.id = s.catalog.alloc_photo_id();
+        change(&mut p);
+        let id = p.id;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let owner = |s: &mut Session| {
+        let mut job = ImportJob::new(s, ImportOptions { mode: ImportMode::Add, on_deleted: OnDeleted::Restore, ..Default::default() }).unwrap();
+        job.prepare_files(Vec::new(), &std::sync::atomic::AtomicBool::new(false));
+        job.by_hash.get(&hash).copied().flatten()
+    };
+    let copy = add(&mut s, &|p| p.copy_of = Some(master.id));
+    for id in [master.id, copy] {
+        s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+    }
+    assert_eq!(owner(&mut s), Some(master.id));
+    // (the copy alone put back: its photo is still the one to restore)
+    s.catalog.apply(Op::SetDeleted { id: copy, deleted: false }).unwrap();
+    assert_eq!(owner(&mut s), Some(master.id));
+    s.catalog.apply(Op::SetDeleted { id: copy, deleted: true }).unwrap();
+    let kept = add(&mut s, &|p| p.source = Source::File { path: "/pics/elsewhere.jpg".into() });
+    assert_eq!(owner(&mut s), Some(kept));
+    s.catalog.apply(Op::SetDeleted { id: kept, deleted: true }).unwrap();
+    assert_ne!(owner(&mut s), Some(copy));
+}

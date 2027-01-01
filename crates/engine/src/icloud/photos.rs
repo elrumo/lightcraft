@@ -25,6 +25,7 @@ use std::path::{Component, Path, PathBuf};
 use lightcraft_catalog::{Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
+use super::collections::Pictures;
 use super::{EDIT, ICloud};
 use crate::{EngineError, Result, Session};
 
@@ -34,11 +35,13 @@ const REL_MAX: usize = 1024;
 pub(super) const ADOPT_MAX: usize = 16;
 /// Originals moved at once at most.
 pub(super) const MOVE_MAX: usize = 64;
+/// Bytes of raws read in one pass at most to learn which they are ([`Session::icloud_note_raws`]); one at least.
+const NOTE_BYTES: u64 = 256 << 20;
 
-/// `p`'s original as a path relative to `folder` (with `/`), when it is in it.
+/// `p`'s original as a path relative to `folder` (with `/`), when it is in it: the file the person keeps, for a raw shown from a DNG
+/// developed here ([`Photo::kept_path`]).
 pub(super) fn file_in(p: &Photo, folder: &Path) -> Option<String> {
-    let Source::File { path } = &p.source else { return None };
-    relative(Path::new(path).strip_prefix(folder).ok()?)
+    relative(Path::new(p.kept_path()?).strip_prefix(folder).ok()?)
 }
 
 fn relative(rel: &Path) -> Option<String> {
@@ -76,9 +79,7 @@ pub(super) fn in_folder(s: &Session, folder: &Path) -> Vec<PhotoId> {
 pub(super) fn in_folder_with(s: &Session, folder: &Path, key: &str) -> Vec<PhotoId> {
     s.catalog
         .photos()
-        .filter(|p| {
-            !p.local && p.copy_of.is_none() && file_in(p, folder).is_some() && lightcraft_catalog::sync::content_key(p).as_deref() == Some(key)
-        })
+        .filter(|p| !p.local && p.copy_of.is_none() && file_in(p, folder).is_some() && lightcraft_catalog::sync::is_picture(p, key))
         .map(|p| p.id)
         .collect()
 }
@@ -86,8 +87,13 @@ pub(super) fn in_folder_with(s: &Session, folder: &Path, key: &str) -> Vec<Photo
 /// The photos other devices keep in the iCloud Drive folder that this library doesn't have: what *Keep Photos in iCloud
 /// Drive* would bring here (a frontend offers it on a device that has it off).
 pub(super) fn elsewhere(s: &Session, ic: &ICloud) -> usize {
-    let here: HashSet<String> = s.catalog.photos().filter(|p| !p.local).filter_map(|p| lightcraft_catalog::sync::content_key(p)).collect();
-    ic.held.values().filter(|h| h.kind == EDIT && !here.contains(&h.key) && file_of(&h.data).is_some()).count()
+    let here = here(s);
+    ic.held.values().filter(|h| h.kind == EDIT && !here.has(&h.key) && file_of(&h.data).is_some()).count()
+}
+
+/// The pictures this library has, virtual copies' included.
+fn here(s: &Session) -> Pictures {
+    Pictures::of(s, |p| !p.local)
 }
 
 /// The `file` an edit record's data names.
@@ -158,6 +164,7 @@ impl Session {
             ic.folder = folder;
             // (which photos travel depends on it: all of them are looked at again)
             ic.scanned = false;
+            ic.raws_noted = false;
             ic.rev = ic.rev.wrapping_add(1);
         }
         Ok(())
@@ -189,6 +196,64 @@ impl Session {
         Ok(())
     }
 
+    /// Learn which raw each photo shown from a DNG was developed from, for the photos that travel and those in albums and stacks:
+    /// a photo developed before the catalog noted it (card #1105) has only the beginning of the raw's hash, and a record goes by
+    /// all of it. The asset opened, or a record the cloud had of it, says it; else the raw is read ([`NOTE_BYTES`] of them in a
+    /// pass, the rest in the next ones). One in the iCloud Drive that isn't on this device is wanted first.
+    pub(super) fn icloud_note_raws(&mut self, ic: &mut ICloud) {
+        if ic.raws_noted || self.interaction.is_some() {
+            return;
+        }
+        let assets = self.photo_library.photos();
+        let grouped: HashSet<PhotoId> =
+            self.catalog.albums().flat_map(|a| a.photos.iter()).chain(self.catalog.stacks().flat_map(|s| s.photos.iter())).copied().collect();
+        let travels =
+            |p: &Photo| assets.contains(&p.id) || grouped.contains(&p.id) || ic.folder.as_deref().is_some_and(|folder| file_in(p, folder).is_some());
+        let unknown: Vec<(PhotoId, String, String)> = self
+            .catalog
+            .photos()
+            .filter(|p| !p.local && travels(p))
+            .filter_map(|p| Some((p.id, p.original_hash_start()?.to_ascii_lowercase(), p.kept_path()?.to_string())))
+            .collect();
+        let mut left = NOTE_BYTES;
+        let mut more = false;
+        for (id, start, raw) in unknown {
+            let opened = self.photo_library.entry_of(id).and_then(|(hash, _)| hash).filter(|h| h.starts_with(&start)).map(str::to_string);
+            let recorded = || {
+                let known = ic.saved.known.values().map(|k| (&k.kind, &k.key)).chain(ic.held.values().map(|h| (&h.kind, &h.key)));
+                known.filter(|(kind, _)| *kind == EDIT).find_map(|(_, key)| key.starts_with(&start).then(|| key.clone()))
+            };
+            let hash = opened.or_else(recorded);
+            // (iCloud Drive may have taken the raw back: a record that says which it is does without it)
+            let size = std::fs::metadata(&raw).map(|m| m.len()).ok().filter(|_| hash.is_some() || !self.media.availability.is_offline(&raw));
+            let hash = match (hash, size) {
+                (Some(hash), _) => Some(hash),
+                (None, None) => None,
+                (None, Some(_)) if left == 0 => {
+                    more = true;
+                    None
+                }
+                (None, Some(size)) => {
+                    left = left.saturating_sub(size);
+                    crate::cmd::stand_in::hash_raw(&raw, &start)
+                }
+            };
+            let Some(hash) = hash else { continue };
+            match crate::cmd::stand_in::note_raw(self, id, &raw, hash, size.unwrap_or(0)) {
+                Ok(()) => {
+                    ic.dirty.insert(id);
+                    ic.seen.collections = None;
+                }
+                Err(e) => log::warn!("iCloud: photo {}: {e}", id.0),
+            }
+        }
+        ic.raws_noted = !more;
+        if more {
+            // (the host's next pass goes on)
+            ic.rev = ic.rev.wrapping_add(1);
+        }
+    }
+
     /// The files of the iCloud Drive folder this device needs (`limit` at most): the photos other devices keep there
     /// that this library doesn't have, and this library's own that iCloud Drive took back to save space. `{files:
     /// [{file, key?, id?}], total}`; the host brings each down, then hands it over with `icloud.adopt`. The activity row
@@ -209,14 +274,14 @@ impl Session {
     }
 
     fn icloud_wanted_files(&self, ic: &ICloud, folder: &Path) -> Vec<Value> {
-        let here: HashSet<String> = self.catalog.photos().filter(|p| !p.local).filter_map(|p| lightcraft_catalog::sync::content_key(p)).collect();
+        let here = here(self);
         // (a record whose place holds a photo of this library's own, an import or a move having taken the name first, is never
         // wanted: `icloud_adopt` takes that file for this library's, so the host would hand it over again and again)
         let ours: HashSet<String> = self.catalog.photos().filter(|p| !p.local).filter_map(|p| file_in(p, folder)).collect();
         let mut out: Vec<Value> = ic
             .held
             .values()
-            .filter(|h| h.kind == EDIT && !here.contains(&h.key))
+            .filter(|h| h.kind == EDIT && !here.has(&h.key))
             .filter_map(|h| {
                 let file = file_of(&h.data)?;
                 path_in(folder, &file)?;
@@ -224,8 +289,13 @@ impl Session {
             })
             .collect();
         for p in self.catalog.photos().filter(|p| !p.local && p.copy_of.is_none()) {
-            // (asked without blocking: the app's cache answers, and checks on a worker)
-            if let (Some(file), Source::File { path }) = (file_in(p, folder), &p.source)
+            // (asked without blocking: the app's cache answers, and checks on a worker; a raw whose DNG is shown isn't needed,
+            // unless it was never read to know which it is)
+            let needed = match &p.source {
+                Source::File { path } if p.original_hash_start().is_none() => Some(path.as_str()),
+                _ => p.kept_path(),
+            };
+            if let (Some(file), Some(path)) = (file_in(p, folder), needed)
                 && self.media.availability.is_offline(path)
             {
                 out.push(json!({"file": file, "id": p.id.0}));
@@ -255,14 +325,14 @@ impl Session {
             };
             let path_s = path.to_string_lossy().to_string();
             // a photo of this library whose file iCloud Drive took back, and that has come again
-            let own: Vec<PhotoId> =
-                self.catalog.photos().filter(|p| matches!(&p.source, Source::File { path } if *path == path_s)).map(|p| p.id).collect();
+            let own: Vec<PhotoId> = self.catalog.photos().filter(|p| p.kept_path() == Some(path_s.as_str())).map(|p| p.id).collect();
             if !path.is_file() {
                 missing += 1;
                 continue;
             }
             if !own.is_empty() {
                 self.media.availability.forget(&path_s);
+                ic.raws_noted = false;
                 for id in own {
                     self.media.forget(id);
                     self.media.note_arrived(id);
@@ -290,6 +360,8 @@ impl Session {
                 self.icloud_refresh_photo(ic, id);
                 added += 1;
             }
+            // (the albums and stacks that were waiting for them: nothing else says that they came)
+            ic.seen.collections = None;
         }
         let left = self.icloud_wanted_files(ic, &folder).len();
         if let Some((guard, done)) = ic.bringing.as_mut() {
@@ -308,9 +380,11 @@ impl Session {
         self.catalog
             .photos()
             .filter(|p| !p.local && p.copy_of.is_none() && !self.photo_library.has(p.id))
-            .filter_map(|p| match &p.source {
-                Source::File { path } if Path::new(path).starts_with(&originals) => Some((p.id, path.clone(), p.file_size)),
-                _ => None,
+            .filter_map(|p| {
+                let path = p.kept_path().filter(|path| Path::new(path).starts_with(&originals))?;
+                // (the catalog has the DNG's size for a raw developed here)
+                let raw = p.converted_from.as_deref().filter(|c| p.stand_in_for.is_some() && c.size > 0);
+                Some((p.id, path.to_string(), raw.map_or(p.file_size, |c| c.size)))
             })
             .collect()
     }
@@ -323,7 +397,7 @@ impl Session {
 
     /// Move up to `limit` ([`MOVE_MAX`] at most) of the originals the library keeps itself into the iCloud Drive folder,
     /// keeping their place (`YYYY/YYYY-MM-DD/name`): each file with its sidecars, then its photo (and virtual copies)
-    /// pointed there. Not an undo step. `{moved, failed: [{file, error}], left, bytesLeft}`.
+    /// pointed there. A raw shown from its DNG moves and is still shown from it. Not an undo step. `{moved, failed: [{file, error}], left, bytesLeft}`.
     pub fn icloud_move_in(&mut self, limit: usize) -> Result<Value> {
         let folder = self.icloud_import_root().ok_or_else(|| EngineError::Other("Keep Photos in iCloud Drive is off for this library".into()))?;
         let originals = self.library.as_ref().map(|l| l.originals_dir()).ok_or_else(|| EngineError::Other("no library is open".into()))?;
@@ -340,9 +414,7 @@ impl Session {
         // every photo of each file, virtual copies included
         let mut of_path: std::collections::HashMap<&str, Vec<PhotoId>> = paths.iter().map(|p| (p.as_str(), Vec::new())).collect();
         for p in self.catalog.photos() {
-            if let Source::File { path } = &p.source
-                && let Some(ids) = of_path.get_mut(path.as_str())
-            {
+            if let Some(ids) = p.kept_path().and_then(|path| of_path.get_mut(path)) {
                 ids.push(p.id);
             }
         }
@@ -377,17 +449,13 @@ impl Session {
             };
             if went {
                 files += 1;
-                let name = to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                for id in of_path.get(from.as_str()).into_iter().flatten() {
-                    ops.push(Op::Relink {
-                        id: *id,
-                        file_name: name.clone(),
-                        source: Source::File { path: to_s.clone() },
-                        format: None,
-                        kind: None,
-                        converted_from: None,
-                    });
-                    moved.push(*id);
+                for p in of_path.get(from.as_str()).into_iter().flatten().filter_map(|id| self.catalog.photo(*id)) {
+                    if p.stand_in_for.is_some() {
+                        ops.extend(crate::cmd::stand_in::raw_is_at(p, &to_s));
+                    } else {
+                        ops.push(crate::cmd::missing::relink_op(p.id, &to_s));
+                    }
+                    moved.push(p.id);
                 }
             }
         }
@@ -406,6 +474,8 @@ impl Session {
                 guard.progress(*done, done.saturating_add(left as u64));
             }
             ic.moving_row(&activity, left);
+            // (in the folder, they travel now)
+            ic.dirty.extend(moved.iter().copied());
             ic.rev = ic.rev.wrapping_add(1);
         }
         Ok(json!({"moved": files, "failed": failed, "left": left, "bytesLeft": bytes_left}))

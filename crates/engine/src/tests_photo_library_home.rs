@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use lightcraft_catalog::{ColorLabel, Flag, OriginKind, PhotoId, Source};
+use lightcraft_catalog::{ColorLabel, Flag, Op, OriginKind, PhotoId, Source};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -369,4 +369,205 @@ fn bad_params_are_errors() {
     let id = open(&mut s, &root, "A1", 1, json!({"favorite": false, "rating": 200, "caption": " x ", "keywords": ["a|b", "", "  "]}));
     let p = s.catalog.photo(id).unwrap();
     assert_eq!((p.rating, p.meta.caption.as_str(), p.meta.keywords.clone()), (5, "x", vec!["ab".to_string()]));
+}
+
+use crate::cmd::stand_in::tests::{develop, raw_bytes, walk};
+
+/// A raw this build shows from its JPEG, until the host's decoder develops it ([`develop`]).
+fn raw(p: &Path) -> String {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, raw_bytes("IMG_0001.cr3")).unwrap();
+    p.to_string_lossy().to_string()
+}
+
+/// The raw, added to the library from a card and developed by the host: the photo, and the library's own copy of the raw.
+fn imported_raw(s: &mut Session, root: &Path) -> (PhotoId, PathBuf) {
+    let card = raw(&root.join("card").join("IMG_0001.cr3"));
+    run(s, "library.import", json!({"paths": [card], "mode": "copy"}));
+    let id = only_photo(s);
+    develop(s, root, id);
+    s.undo.clear();
+    (id, PathBuf::from(s.catalog.photo(id).unwrap().kept_path().unwrap()))
+}
+
+/// The library opened when the photo library has dropped what was deleted in it.
+fn a_month_later(root: &Path) -> Session {
+    let mut s = Session::new().with_fs();
+    let later = lightcraft_catalog::dates::shift_iso(&(s.clock)(), 31 * 86_400).unwrap();
+    s.clock = Box::new(move || later.clone());
+    s.open_library(root.join("lib"), false).unwrap();
+    s
+}
+
+fn own_files(root: &Path) -> Vec<PathBuf> {
+    ["Originals", "Derived", super::photo_library::CACHE_DIR].iter().flat_map(|d| walk(&root.join("lib").join(d))).collect()
+}
+
+/// A photo's content is its DNG's once the host's decoder has developed it, not the asset's any more: it is that asset's photo
+/// all the same. Deleted there and taken back, it is back with its edit; its time up, its raw and its DNG go with the record.
+#[test]
+fn a_developed_photo_deleted_there_goes_and_comes_back() {
+    let root = temp_dir("developed-gone");
+    let mut s = session(&root);
+    let p = raw(&root.join("staging").join("raw").join("IMG_0001.cr3"));
+    let id = PhotoId(run(&mut s, "photoLibrary.open", json!({"asset": "A1", "path": p, "details": plain()}))["id"].as_u64().unwrap());
+    develop(&mut s, &root, id);
+    edit(&mut s, id, 0.5);
+    run(&mut s, "photoLibrary.close", json!({"id": id.0}));
+    s.undo.clear();
+    assert_eq!(run(&mut s, "photoLibrary.pull", json!({"gone": ["A1"]}))["gone"], 1);
+    assert!(s.catalog.photo(id).is_some_and(|p| p.deleted));
+    s.persist().unwrap();
+    drop(s);
+
+    let mut s = reopened(&root);
+    run(&mut s, "photoLibrary.pull", json!({"photos": [{"asset": "A1", "favorite": false}]}));
+    assert!(s.catalog.photo(id).is_some_and(|p| !p.deleted && p.is_edited()), "back, edit and all");
+
+    run(&mut s, "photoLibrary.pull", json!({"gone": ["A1"]}));
+    s.persist().unwrap();
+    drop(s);
+    let s = a_month_later(&root);
+    assert!(s.catalog.photo(id).is_none(), "the photo library has dropped it by now");
+    assert_eq!(own_files(&root), Vec::<PathBuf>::new());
+}
+
+/// A developed photo added to the photo library is known by its raw: developed again, by a newer decoder say, it isn't
+/// added there a second time. The settings it was developed with are no edit to write there; the person's are. Deleted there, its
+/// files go with its record when its time is up, but for those another photo needs.
+#[test]
+fn a_developed_photo_is_added_once_and_goes_with_its_files() {
+    for shared in [false, true] {
+        let root = temp_dir(&format!("developed-filed-{shared}"));
+        let mut s = session(&root);
+        let (id, kept) = imported_raw(&mut s, &root);
+        let waiting = run(&mut s, "photoLibrary.outbox", json!({}));
+        assert_eq!(waiting["photos"][0]["path"].as_str(), kept.to_str(), "the raw, not the DNG: {waiting}");
+        let size = bytes_of(&kept.to_string_lossy());
+        run(&mut s, "photoLibrary.filed", json!({"id": id.0, "asset": "A1", "bytes": size, "details": plain()}));
+        assert!(kept.is_file(), "it goes on being developed from it");
+        let edits = |s: &mut Session| (state(s)["edits"]["total"].as_u64(), state(s)["edited"].as_u64());
+        assert_eq!(edits(&mut s), (Some(0), Some(0)), "nobody edited it");
+        edit(&mut s, id, 0.5);
+        assert_eq!(edits(&mut s), (Some(1), Some(1)));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(edits(&mut s), (Some(0), Some(0)));
+
+        let p = s.catalog.photo(id).unwrap().clone();
+        s.apply_quiet(Op::SetContent {
+            id,
+            file_size: p.file_size + 1,
+            width: p.width,
+            height: p.height,
+            content_hash: Some("00112233445566778899aabbccddeeff".into()),
+            preview_only: None,
+            preview_checked: String::new(),
+        })
+        .unwrap();
+        s.persist().unwrap();
+        drop(s);
+        let mut s = reopened(&root);
+        assert_eq!(run(&mut s, "photoLibrary.outbox", json!({}))["total"], 0, "developed again: still that asset");
+        assert_eq!(run(&mut s, "photoLibrary.added", json!({})), json!({"A1": id.0}));
+
+        if shared {
+            let mut other = (**s.catalog.photo(id).unwrap()).clone();
+            other.id = PhotoId(id.0 + 100);
+            s.apply_quiet(Op::AddPhoto { photo: Box::new(other) }).unwrap();
+        }
+        run(&mut s, "photoLibrary.pull", json!({"gone": ["A1"]}));
+        assert!(s.catalog.photo(id).is_none_or(|p| p.deleted));
+        s.persist().unwrap();
+        drop(s);
+        let s = a_month_later(&root);
+        assert!(s.catalog.photo(id).is_none());
+        assert_eq!(own_files(&root).len(), if shared { 2 } else { 0 }, "shared: {shared}: {:?}", own_files(&root));
+    }
+}
+
+/// A DNG the person converted a photo to is theirs, and was never in the photo library: deleting the asset it was made of
+/// removes nothing here, now or when the asset's time is up.
+#[test]
+fn a_photo_converted_here_outlives_its_asset() {
+    let root = temp_dir("converted");
+    let mut s = session(&root);
+    import(&mut s, &root, 1);
+    let id = only_photo(&s);
+    let p = s.catalog.photo(id).unwrap().clone();
+    let file = file_of(&s, id);
+    // (not taken whole: the library keeps its copy)
+    run(&mut s, "photoLibrary.filed", json!({"id": id.0, "asset": "A1", "details": plain()}));
+    let dng = root.join("lib/Originals/IMG_1.dng");
+    std::fs::create_dir_all(dng.parent().unwrap()).unwrap();
+    std::fs::copy(file_of(&s, id), &dng).unwrap();
+    assert_ne!(file, dng.to_string_lossy());
+    let from = lightcraft_catalog::ConvertedFrom {
+        hash: p.content_hash.clone().unwrap(),
+        size: p.file_size,
+        name: p.file_name.clone(),
+        format: p.format.clone(),
+    };
+    let source = Source::File { path: dng.to_string_lossy().into() };
+    let relink =
+        Op::Relink { id, file_name: "IMG_1.dng".into(), source, format: Some("DNG".into()), kind: None, converted_from: Some(Box::new(from)) };
+    let content = Op::SetContent {
+        id,
+        file_size: 10,
+        width: p.width,
+        height: p.height,
+        content_hash: Some("00112233445566778899aabbccddeeff".into()),
+        preview_only: None,
+        preview_checked: String::new(),
+    };
+    s.apply_quiet(Op::Batch { ops: vec![relink, content] }).unwrap();
+    s.undo.clear();
+    run(&mut s, "photoLibrary.pull", json!({"gone": ["A1"]}));
+    assert!(s.catalog.photo(id).is_some_and(|p| !p.deleted) && dng.is_file(), "the person's own file");
+    s.persist().unwrap();
+    drop(s);
+    let s = a_month_later(&root);
+    assert!(s.catalog.photo(id).is_some_and(|p| !p.deleted) && dng.is_file());
+}
+
+/// The library's copy of a file the photo library has goes, unless another photo is developed from it: that one's raw stays where it is.
+#[test]
+fn a_copy_another_photo_is_developed_from_stays() {
+    let root = temp_dir("handed-shared");
+    let mut s = session(&root);
+    import(&mut s, &root, 1);
+    let id = only_photo(&s);
+    let file = file_of(&s, id);
+    let mut other = (**s.catalog.photo(id).unwrap()).clone();
+    (other.id, other.stand_in_for) = (PhotoId(id.0 + 100), Some(Box::new(file.clone())));
+    other.source = Source::File { path: root.join("lib/Derived/x/IMG_1.dng").to_string_lossy().into() };
+    s.apply_quiet(Op::AddPhoto { photo: Box::new(other) }).unwrap();
+    for stored in [None, Some(bytes_of(&file))] {
+        let asset = if stored.is_some() { "A1" } else { "A0" };
+        run(&mut s, "photoLibrary.filed", json!({"id": id.0, "asset": asset, "bytes": stored}));
+        assert!(Path::new(&file).is_file() && file_of(&s, id) == file, "{stored:?}");
+        s.photo_library = Default::default();
+    }
+}
+
+/// A photo gone through on the card first, then copied in, is the photo library's like any other import: it waits for it
+/// there, and no copy of it is left behind here.
+#[test]
+fn a_photo_browsed_before_its_import_goes_there_too() {
+    let root = temp_dir("browsed");
+    let mut s = session(&root);
+    let card = root.join("card").join("IMG_1.png");
+    png(&card, 1);
+    run(&mut s, "library.browse", json!({"path": card.parent().unwrap().to_string_lossy()}));
+    let id = only_photo(&s);
+    run(&mut s, "photo.rate", json!({"ids": [id.0], "rating": 4}));
+    run(&mut s, "library.import", json!({"paths": [card.to_string_lossy()], "mode": "copy", "copyBrowsed": true}));
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.local, p.rating, p.origin.as_ref().map(|o| o.kind)), (false, 4, Some(OriginKind::Photos)));
+    let file = file_of(&s, id);
+    assert!(Path::new(&file).starts_with(root.join("lib").join("Originals")), "{file}");
+    let out = run(&mut s, "photoLibrary.outbox", json!({}));
+    assert_eq!((out["total"].as_u64(), out["photos"][0]["rating"].as_u64()), (Some(1), Some(4)), "{out}");
+    run(&mut s, "photoLibrary.filed", json!({"id": id.0, "asset": "A1", "bytes": bytes_of(&file)}));
+    assert_eq!(own_files(&root), Vec::<PathBuf>::new(), "the photo library has it");
+    assert!(card.is_file(), "the card is left as it was");
 }

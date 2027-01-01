@@ -35,7 +35,7 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Capture time, GPS | `exif:DateTimeOriginal`, `photoshop:DateCreated`, `exif:GPSLatitude`/`GPSLongitude` |
 | Film stock (the film a scan was shot on) | `AnalogExif:Film` (AnalogExif's schema, `http://analogexif.sourceforge.net/ns`, which ExifTool reads; the schema's spelling with a trailing `#` reads too) |
 | A scan of film's camera (only a photo with a film stock: the camera, lens and exposure it was shot with) | `tiff:Make`, `tiff:Model`, `exifEX:LensModel`, `exif:FocalLength`, `exif:FNumber`, `exif:ExposureTime`, `exif:ISOSpeedRatings`; read back only from a packet with `AnalogExif:Film`, and never cleared from a sidecar that has them |
-| Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
+| Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) and, for Lightroom Classic, `xmpDM:pick` (`1`, `-1`, `0`) with `xmpDM:good` (`true`, `false`, absent); `lc:pick` repeats the `xmpDM:pick` written (see below). Not in the edit records iCloud carries between LightCraft's own apps, which have `lc:flag` |
 | Location | `lc:location` |
 | Film stock / film camera / film lens | `lc:filmStock` / `lc:filmCamera` / `lc:filmLens` (free text, written only when set) |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots and crop; a `process` number from an older LightCraft is ignored) |
@@ -71,6 +71,18 @@ remains available in the raw property map, and does not prevent the next valid c
 `xmp:Rating="-1"` (the XMP convention for rejected) sets the reject flag, also when the sidecar still holds an `lc:flag`
 LightCraft wrote before another app rejected the photo. Develop settings come from
 `lc:settings` when present (exact); otherwise from the `crs:` fields below (approximate).
+
+**Pick flags** of Lightroom Classic (`xmpDM:pick`) are told from LightCraft's own by `lc:pick`, the value LightCraft wrote:
+
+- `xmpDM:pick` differs from `lc:pick`: another app changed the flag since, so its value is taken, `0` (no flag) included.
+- Both are the same: `lc:flag` stands.
+- There is no `lc:pick` (Lightroom's own sidecar, or one an older LightCraft saved last): a pick or reject in `lc:flag`
+  stands, otherwise a `1` or `-1` in `xmpDM:pick` is taken. A `0` says nothing here, as it may stand for a photo that was
+  never flagged there. So a flag taken off in an older LightCraft, which leaves `xmpDM:pick` as it was, comes back.
+
+A sidecar from before these properties gets them when its photo is next saved, not by being read. An `xmpDM:good` that
+doesn't repeat an `xmpDM:pick` of `1` or `-1` beside it is a video editor's mark of a good take and is kept. The values are those its users report for
+Lightroom Classic 13.2 and later, not taken from Adobe's documentation.
 
 When foreign `crs:` settings are only partly transferable, `library.import` includes per-photo `warnings` in its
 report. Warnings identify unsupported profile names, saved Upright geometry that can't be kept and will be recalculated, and other

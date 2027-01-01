@@ -346,7 +346,7 @@ pub(crate) fn now_ms() -> i64 {
 
 /// The located photos of a library by capture time, for the photos inside trips' ranges, and, when asked for, the
 /// photos by content hash (for trips that hold photos one by one).
-pub(crate) struct Located(Vec<(i64, PhotoId)>, Option<HashMap<String, PhotoId>>);
+pub(crate) struct Located(Vec<(i64, PhotoId)>, Option<crate::icloud::collections::Pictures>);
 
 impl Located {
     /// [`Located::of`], with the photos by content hash when `keys`.
@@ -578,9 +578,9 @@ impl Session {
                     &own
                 }
             };
-            for id in keys.iter().filter_map(|k| index.get(*k)) {
-                if self.catalog.photo(*id).is_some_and(|p| shown(&self.catalog, p)) && seen.insert(*id) {
-                    ids.push(*id);
+            for id in keys.iter().filter_map(|k| index.get(k)) {
+                if self.catalog.photo(id).is_some_and(|p| shown(&self.catalog, p)) && seen.insert(id) {
+                    ids.push(id);
                 }
             }
         }

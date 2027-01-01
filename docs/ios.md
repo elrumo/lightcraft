@@ -182,7 +182,7 @@ whose portable helpers (safe file names, unique paths, the folder walk) are test
   and 1 GiB; a memory warning releases decoded photos. The global allocator is `lightcraft_sysmem::ReturningAlloc`,
   so freed image buffers leave the footprint iOS ends the app by.
 - **Paths.** A library opened from another folder than last time (iOS gives the container a new path on every app
-  update) re-points the photos stored under its old folder (`location.json`).
+  update) re-points the photos stored under its old folder (`location.json`), and the raws of those shown from a DNG made for them.
 
 **Checked by hand** (2026-10-08; simulator: iPhone 18 Pro, iOS 27.0; device: iPhone 17 Pro, iOS 27.2, through Xcode,
 see *Xcode, on a Mac*):

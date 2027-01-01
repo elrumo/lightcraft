@@ -208,7 +208,8 @@ impl ScanReader {
         let mut asked: Vec<Ask> = Vec::new();
         for (i, it) in items.iter().enumerate() {
             let PreparedItem::Ready(r) = it else { continue };
-            if !self.may_convert(r) {
+            // (a browsed photo coming in with its record has been measured, or not, as it was edited)
+            if r.browsed.is_some() || !self.may_convert(r) {
                 continue;
             }
             let (p, before_recipe) = self.predicted(r);

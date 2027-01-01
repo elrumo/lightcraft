@@ -1643,6 +1643,14 @@ impl Session {
         }
         // the photos developed by the host's decoder stay in the folders of their originals (their files are in Derived)
         crate::cmd::stand_in::note_stand_ins(self);
+        // (a library that moved before its raws followed it: card #1135)
+        if on_disk {
+            crate::cmd::stand_in::find_moved_raws(self);
+        }
+        // (and the other devices know which raws those are: a library of a build before card #1126)
+        if on_disk {
+            crate::cmd::stand_in::tell_raws(self, None);
+        }
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);
@@ -1659,6 +1667,10 @@ impl Session {
         self.tidy_photo_library();
         // motion clips of photos deleted for good (or forgotten) since
         self.tidy_live_photos();
+        // and the DNGs a host's decoder made for them: undo could bring such a photo back until the library closed
+        if on_disk && self.knows_its_photos() {
+            crate::cmd::stand_in::tidy_stand_ins(self);
+        }
         // stand-ins made before their DNG said the host's decoder corrected the lens lose a lens profile that corrected it twice
         if on_disk {
             crate::cmd::stand_in::drop_second_lens_corrections(self);
@@ -1697,6 +1709,16 @@ impl Session {
         Ok(())
     }
 
+    /// Whether a file that no photo of the library just opened uses is one that none needs: its catalog was read whole, has photos, and
+    /// no other program can have it open.
+    fn knows_its_photos(&self) -> bool {
+        self.library.as_ref().is_some_and(|l| {
+            let r = &l.report;
+            let whole = !r.created && r.damaged.is_none() && r.repaired.is_empty() && r.failed == 0;
+            whole && l.lock.as_ref().is_some_and(LibraryLock::held)
+        }) && self.catalog.photos().next().is_some()
+    }
+
     /// A library opened from another folder than last time: point the photos stored under the
     /// old folder at the same files under the new one (when they are there), then remember the
     /// new folder. See the module docs.
@@ -1724,28 +1746,32 @@ impl Session {
             let bases = moved_with(from, &dir);
             // (per folder: whether it was left behind and is at the new place; asked once, a share is slow)
             let mut folders: std::collections::HashMap<PathBuf, Option<PathBuf>> = std::collections::HashMap::new();
-            let mut ops = Vec::new();
-            for p in self.catalog.photos() {
-                let lightcraft_catalog::Source::File { path } = &p.source else { continue };
-                let path = Path::new(path);
+            // where the file at `path`, of `size` bytes (0: not known), is now, when it moved with the library
+            let mut moved_to = |path: &Path, size: u64| -> Option<String> {
                 let to = if let Ok(rest) = path.strip_prefix(from) {
                     // in the library (Originals/): wherever its file is under the new folder
-                    Some(dir.join(rest)).filter(|to| to.is_file())
-                } else if let (Some((old_base, new_base)), Some(folder), Some(name)) = (bases.as_ref(), path.parent(), path.file_name()) {
-                    let Ok(rest) = folder.strip_prefix(old_base) else { continue };
+                    Some(dir.join(rest)).filter(|to| to.is_file())?
+                } else {
+                    let ((old_base, new_base), folder, name) = (bases.as_ref()?, path.parent()?, path.file_name()?);
+                    let rest = folder.strip_prefix(old_base).ok()?;
                     let moved = folders.entry(folder.to_path_buf()).or_insert_with(|| {
                         let there = new_base.join(rest);
                         // left behind (not reachable at its old place from here), there at the new one, and the
                         // same folder: this photo's file is there with its size
-                        let same = |f: &Path| f.metadata().is_ok_and(|m| m.is_file() && (p.file_size == 0 || m.len() == p.file_size));
+                        let same = |f: &Path| f.metadata().is_ok_and(|m| m.is_file() && (size == 0 || m.len() == size));
                         (!folder.is_dir() && same(&there.join(name))).then_some(there)
                     });
-                    moved.as_ref().map(|f| f.join(name))
-                } else {
-                    None
+                    moved.as_ref()?.join(name)
                 };
-                if let Some(to) = to {
-                    let source = lightcraft_catalog::Source::File { path: to.to_string_lossy().to_string() };
+                Some(to.to_string_lossy().to_string())
+            };
+            let mut found = Vec::new();
+            for p in self.catalog.photos() {
+                let mut ops = Vec::new();
+                if let lightcraft_catalog::Source::File { path } = &p.source
+                    && let Some(path) = moved_to(Path::new(path), p.file_size)
+                {
+                    let source = lightcraft_catalog::Source::File { path };
                     ops.push(lightcraft_catalog::Op::Relink {
                         id: p.id,
                         file_name: p.file_name.clone(),
@@ -1755,14 +1781,27 @@ impl Session {
                         converted_from: None,
                     });
                 }
+                // (and the raw of a photo shown from a DNG developed from it: card #1135)
+                if let Some(raw) = p.stand_in_for.as_deref()
+                    && let Some(path) = moved_to(Path::new(raw), p.converted_from.as_deref().map_or(0, |c| c.size))
+                {
+                    ops.push(lightcraft_catalog::Op::SetStandIn { id: p.id, path: Some(path) });
+                }
+                if !ops.is_empty() {
+                    found.push(ops);
+                }
             }
             let mut relinked = 0;
-            for op in ops {
-                // device-local (paths aren't synced) and not undoable: the old paths are gone
-                if self.catalog.apply(op.clone()).is_ok() {
-                    self.pending_log.push(op);
-                    relinked += 1;
+            for ops in found {
+                let mut any = false;
+                for op in ops {
+                    // device-local (paths aren't synced) and not undoable: the old paths are gone
+                    if self.catalog.apply(op.clone()).is_ok() {
+                        self.pending_log.push(op);
+                        any = true;
+                    }
                 }
+                relinked += usize::from(any);
             }
             if let Some(d) = self.smart_previews_dir.as_ref().and_then(|d| d.strip_prefix(from).ok()).map(|rest| dir.join(rest)) {
                 self.media.smart_dir = Some(d.clone());

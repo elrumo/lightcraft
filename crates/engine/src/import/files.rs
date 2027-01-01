@@ -424,12 +424,32 @@ pub fn launch_path_until(
     Some(LaunchPath::Import(shown))
 }
 
+/// The photos of `c`, those in Recently Deleted first: in a table where the later one stays, a file that the library has as well is
+/// the library's photo (a merged duplicate came back when its file was imported again, card #1127).
+pub(super) fn library_last(c: &lightcraft_catalog::Catalog) -> impl Iterator<Item = &std::sync::Arc<lightcraft_catalog::Photo>> {
+    c.photos().filter(|p| p.deleted).chain(c.photos().filter(|p| !p.deleted))
+}
+
+/// Whether the original of a deleted photo is gone with it: one an import converted, or a raw a stand-in was developed from. The
+/// deleted photo can't be restored for it, and the original imported again is a new photo. (Convert to DNG keeps its originals,
+/// and restores its DNG for them.) Asks the disk, for such a photo alone.
+pub(super) fn lost_original(p: &lightcraft_catalog::Photo) -> bool {
+    p.deleted && !p.is_dng_of_a_raw() && p.converted_from.is_some() && p.kept_path().is_some_and(|f| !Path::new(f).exists())
+}
+
 /// The content hashes of `c`'s photos whose file size `keep` takes ([`lightcraft_preview::KnownHashes`]): what a file
 /// probed now is checked against, so a file the library had before HB-532 keeps its old hash. `prefer_old`: new files
 /// get the old hash too ([`Session::new_files_get_old_hash`]).
 pub fn known_hashes(c: &lightcraft_catalog::Catalog, prefer_old: bool, keep: impl Fn(u64) -> bool) -> lightcraft_preview::KnownHashes {
     let photos = c.photos().flat_map(|p| p.content_hashes()).filter(|(size, _)| keep(*size));
-    lightcraft_preview::KnownHashes::new(photos, prefer_old)
+    // (a stand-in of a build that didn't note its raw, or whose raw was away when it was noted, or one of another device: the size of
+    // that raw isn't known)
+    let unsized_raw = |p: &'_ std::sync::Arc<lightcraft_catalog::Photo>| -> Option<String> {
+        let noted = p.converted_from.as_deref().filter(|c| c.size == 0 && p.stand_in_for.is_some()).and_then(|c| c.hash.get(..16));
+        noted.or_else(|| p.original_hash_start()).or_else(|| p.raw_elsewhere()?.get(..16)).map(str::to_string)
+    };
+    let starts: Vec<String> = c.photos().filter_map(unsized_raw).collect();
+    lightcraft_preview::KnownHashes::new(photos, prefer_old).with_starts(starts.iter().map(String::as_str))
 }
 
 /// Probe files (headers + content hash) as an import would.
@@ -851,6 +871,7 @@ mod prepared_tests {
             auto_read: None,
             scan: None,
             made: Default::default(),
+            browsed: None,
         };
         let mut prepared = Prepared {
             scanned: 2,

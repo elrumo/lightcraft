@@ -280,13 +280,17 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         convert,
         backup,
         local: bool_or(p, "local", false),
+        copy_browsed: bool_or(p, "copyBrowsed", false),
         motions: motions_param(p)?,
         origin: None,
         // (only the Lightroom import makes records of duplicates)
         read_duplicates: false,
         recipe: crate::cmd::recipe_param(p, "library.import")?,
     };
-    // (here, not only when the import starts: the dialog creates a new album after this check)
+    // (here, not only when the import starts: the dialog creates a new album after these checks)
+    if let Some(e) = crate::import::copy_browsed_refusal(&opts) {
+        return Err(bad("library.import", e));
+    }
     if let Some(e) = crate::import::backup_refusal(s, &opts) {
         return Err(bad("library.import", e));
     }
@@ -327,8 +331,12 @@ pub fn import_batch_done(
     smart: Option<&crate::smart_import::SmartImport>,
     tracks: Option<&Value>,
 ) -> Result<Value> {
-    // (the new ones alone: a photo brought back from Recently Deleted is as it was left)
-    let placed = tracks.and_then(|t| crate::cmd::path::tag_imported(s, t, &report.imported));
+    // (the new ones alone: a photo brought back from Recently Deleted is as it was left, and so is one that was in the library
+    // already and only got its raw)
+    let placed = tracks.and_then(|t| {
+        let new: Vec<u64> = report.imported.iter().copied().filter(|id| !report.joined.contains(id)).collect();
+        crate::cmd::path::tag_imported(s, t, &new)
+    });
     let mut report = serde_json::to_value(report).unwrap_or_default();
     if let Some(placed) = placed {
         report["tracks"] = placed;

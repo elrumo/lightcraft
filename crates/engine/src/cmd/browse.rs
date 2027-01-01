@@ -279,17 +279,90 @@ impl Session {
         if dry_run {
             return plan;
         }
+        self.carry_out(&plan);
+        if !plan.evict.is_empty() {
+            log::info!("forgot {} untouched Local record(s) of folders not browsed for {days} days", plan.evict.len());
+        }
+        plan
+    }
+
+    fn carry_out(&mut self, plan: &lightcraft_catalog::ForgetPlan) {
         for op in plan.ops() {
             match self.catalog.apply(op.clone()) {
                 Ok(_) => self.pending_log.push(op),
                 Err(e) => log::warn!("forget Local records: {e}"),
             }
         }
-        if !plan.evict.is_empty() {
-            log::info!("forgot {} untouched Local record(s) of folders not browsed for {days} days", plan.evict.len());
+    }
+
+    /// Forget the Local records of the files in `folder` and the folders inside it, now, whenever they were browsed: with
+    /// `changed`, those that were rated, flagged or edited too (a card gone through, its keepers in the library).
+    /// Shown and selected ones go as well, and the undo and redo steps about nothing else go with them; a step that is
+    /// also about another photo keeps the ones it names. As with [`Session::forget_local`], nothing on disk changes and
+    /// it is no undo step.
+    pub fn forget_local_in(&mut self, folder: &str, changed: bool, dry_run: bool) -> lightcraft_catalog::ForgetPlan {
+        let smart = self.media.smart_dir.clone();
+        let editing = self.interaction.as_ref().map(|i| i.photo);
+        // a smart preview may be all that is left of the picture
+        let held = |p: &lightcraft_catalog::Photo| editing == Some(p.id) || smart.as_ref().is_some_and(|d| crate::smart::file_path(d, p).exists());
+        let could_go = self.catalog.forget_folder_plan(folder, changed, &held).evict.into_iter().collect();
+        let keep = named_with_others(self.undo.iter().chain(&self.redo), &could_go);
+        let plan = self.catalog.forget_folder_plan(folder, changed, &|p| keep.contains(&p.id) || held(p));
+        if dry_run || plan.evict.is_empty() {
+            return plan;
         }
+        self.carry_out(&plan);
+        let gone: HashSet<PhotoId> = plan.evict.iter().copied().collect();
+        for steps in [&mut self.undo, &mut self.redo] {
+            steps.retain(|e| {
+                let mut about_gone = false;
+                e.op.photo_ids(&mut |id| about_gone |= gone.contains(&id));
+                !about_gone
+            });
+        }
+        self.selection.ids.retain(|id| !gone.contains(id));
+        self.selection.active = self.selection.active.filter(|id| !gone.contains(id));
+        self.previous_active = self.previous_active.filter(|id| !gone.contains(id));
+        self.before.retain(|id, _| !gone.contains(id));
+        self.keep_active_in_view();
+        log::info!("forgot {} Local record(s) of files in {folder}", gone.len());
         plan
     }
+}
+
+/// Those of `photos` that a step of `steps` names together with something else: a photo that isn't one of them, one of
+/// them kept for that reason, or a change on disk.
+fn named_with_others<'a>(steps: impl Iterator<Item = &'a crate::UndoEntry>, photos: &HashSet<PhotoId>) -> HashSet<PhotoId> {
+    // the photos each step names, the steps naming each photo, and the steps not looked at yet that are about something else
+    let mut named: Vec<Vec<PhotoId>> = Vec::new();
+    let mut steps_of: std::collections::HashMap<PhotoId, Vec<usize>> = std::collections::HashMap::new();
+    let mut mixed = Vec::new();
+    for (i, step) in steps.enumerate() {
+        let (mut mine, mut others) = (HashSet::new(), step.changes_files());
+        step.op.photo_ids(&mut |id| {
+            if photos.contains(&id) {
+                mine.insert(id);
+            } else {
+                others = true;
+            }
+        });
+        for id in &mine {
+            steps_of.entry(*id).or_default().push(i);
+        }
+        if others {
+            mixed.push(i);
+        }
+        named.push(mine.into_iter().collect());
+    }
+    let mut keep = HashSet::new();
+    while let Some(step) = mixed.pop() {
+        for id in named.get_mut(step).map(std::mem::take).unwrap_or_default() {
+            if keep.insert(id) {
+                mixed.extend(steps_of.remove(&id).unwrap_or_default());
+            }
+        }
+    }
+    keep
 }
 
 fn forget_local(s: &mut Session, p: &Value) -> Result<Value> {
@@ -300,6 +373,13 @@ fn forget_local(s: &mut Session, p: &Value) -> Result<Value> {
             Some(v.as_u64().ok_or_else(|| bad("library.forgetLocal", "days must be a whole number (0 = never)"))?.min(u64::from(u32::MAX)) as u32)
         }
     };
+    let changed = bool_or(p, "changed", false);
+    if let Some(folder) = p.get("folder").filter(|f| !f.is_null()) {
+        return forget_folder(s, folder, changed, dry_run, days.is_some());
+    }
+    if changed {
+        return Err(bad("library.forgetLocal", "changed needs a folder: photos that were rated, flagged or edited are only forgotten where you say"));
+    }
     let used = days.unwrap_or(s.forget_local_days);
     let plan = s.forget_local(dry_run, days);
     if !dry_run && !plan.evict.is_empty() {
@@ -314,6 +394,32 @@ fn forget_local(s: &mut Session, p: &Value) -> Result<Value> {
         "keptTouched": plan.kept_touched,
         "keptInUse": plan.kept_in_use,
         "foldersStamped": plan.stamp.len(),
+    }))
+}
+
+/// `library.forgetLocal {folder}`: the records of one folder, now.
+fn forget_folder(s: &mut Session, folder: &Value, changed: bool, dry_run: bool, days: bool) -> Result<Value> {
+    const C: &str = "library.forgetLocal";
+    if days {
+        return Err(bad(C, "days and folder can't be combined: a folder's photos are forgotten now, whenever it was browsed"));
+    }
+    let typed =
+        folder.as_str().filter(|f| !f.trim_end_matches(['/', '\\']).is_empty()).ok_or_else(|| bad(C, "folder must be the path of a folder"))?;
+    let dir = std::path::absolute(Path::new(typed)).map_err(|e| bad(C, e.to_string()))?;
+    // as `library.browse` spells it, while it is there (a card may be out by now)
+    let dir = crate::import::browse_path(&dir).unwrap_or(dir).to_string_lossy().to_string();
+    let plan = s.forget_local_in(&dir, changed, dry_run);
+    if !dry_run && !plan.evict.is_empty() {
+        s.compact_soon();
+    }
+    Ok(json!({
+        "dryRun": dry_run,
+        "folder": dir,
+        "changed": changed,
+        "local": plan.local,
+        "forgotten": plan.evict.len(),
+        "keptTouched": plan.kept_touched,
+        "keptInUse": plan.kept_in_use,
     }))
 }
 
@@ -480,7 +586,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Forget Unchanged Local Photos",
             [],
             None,
-            "{dryRun?: bool, days?: n (default: the library preference, 0 = never)} — remove Local (browsed, not added) photos nobody changed, of folders not browsed for `days`, from the catalog; files and sidecars stay, browsing the folder again brings them back; not an undo step → {local, forgotten, keptRecent, keptTouched, keptInUse, foldersStamped, days, dryRun}",
+            "{dryRun?: bool, days?: n (default: the library preference, 0 = never)} — remove Local (browsed, not added) photos nobody changed, of folders not browsed for `days`, from the catalog; files and sidecars stay, browsing the folder again brings them back; not an undo step → {local, forgotten, keptRecent, keptTouched, keptInUse, foldersStamped, days, dryRun}. {folder: path, changed?: bool, dryRun?} — the Local photos of that folder and the folders inside it instead, now, shown and selected ones too; with `changed` also those that were rated, flagged or edited (a card gone through). Never a photo of the library; kept are those in an album or a stack, with a virtual copy or a smart preview, or named by an undo step that is about another photo too; undo steps about the forgotten ones alone go with them → {folder, changed, local, forgotten, keptTouched, keptInUse, dryRun}",
             always,
             forget_local
         ),

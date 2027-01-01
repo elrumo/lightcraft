@@ -432,7 +432,7 @@ fn prepare_guarded(
         session.look_here(p).map_err(|e| e.to_string())?;
     }
     let file_name = o.file_name_for(p, seq);
-    let source_dir = original_folder(&p.source);
+    let source_dir = original_folder(p);
     let subfolder = o.subfolder_for(p, seq, album, now);
     // HDR output only for photos edited in HDR; the rest of the batch exports as usual
     let sdr_opts;
@@ -616,13 +616,14 @@ fn prepare_guarded(
     Ok(PreparedExport { photo: id, file_name, source_dir, subfolder, work, guard, weight })
 }
 
-/// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
+/// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]: that of the file the person keeps, not of the DNG a
+/// raw was developed into in the library's `Derived` folder ([`lightcraft_catalog::Photo::kept_path`]). None for a demo
 /// photo, and on the web, where an original lives in the browser's storage, not in a folder.
-fn original_folder(source: &lightcraft_catalog::Source) -> Option<String> {
-    let lightcraft_catalog::Source::File { path } = source else { return None };
+fn original_folder(p: &lightcraft_catalog::Photo) -> Option<String> {
     if cfg!(target_arch = "wasm32") {
         return None;
     }
+    let path = p.kept_path()?;
     let dir = std::path::Path::new(path).parent()?.to_string_lossy().to_string();
     (!dir.is_empty()).then_some(dir)
 }

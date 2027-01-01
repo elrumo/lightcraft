@@ -298,7 +298,7 @@ pub fn merge(local: &Catalog, server: Catalog, space: u32) -> Merged {
 }
 
 /// Bring this device's local state from `from` (the library before the merge) into the merged `to`: where
-/// each photo's file is on this disk, its name, History, and the Local records and browsed folders — the
+/// each photo's file is on this disk (and the raw a stand-in was developed from), its name, History, and the Local records and browsed folders — the
 /// records under new ids, since the ids they had belong to this library's numbering. Returns the new ids of the
 /// Local records.
 pub fn carry_local_mapped(from: &Catalog, to: &mut Catalog, photos: &HashMap<PhotoId, PhotoId>) -> HashMap<PhotoId, PhotoId> {
@@ -310,6 +310,10 @@ pub fn carry_local_mapped(from: &Catalog, to: &mut Catalog, photos: &HashMap<Pho
             p.history = old.history.clone();
             p.history_cursor = crate::sync::cursor_kept(old, p);
             p.local_baseline = old.local_baseline;
+            p.stand_in_for = old.stand_in_for.clone();
+            if p.converted_from.is_none() {
+                p.converted_from = old.converted_from.clone();
+            }
             p.lens_checked = old.lens_checked.clone();
             p.sidecar_read_profile = old.sidecar_read_profile.clone();
         }

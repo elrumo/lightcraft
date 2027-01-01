@@ -59,6 +59,9 @@ pub use offline::{Connection, OfflineItem, OfflineItems, OfflineRemoval, Offline
 pub use shares::{SHARE_PASSWORD_MAX, SHARE_PASSWORD_MIN, ShareOptions};
 
 pub const CONFIG: &str = "sync.json";
+/// How the names of the safety copies of a library's catalog begin (`catalog-before-sync-<time>.snap`, `catalog-before-signout-…`): each
+/// opens as the library that was, with the files it names.
+pub(crate) const SAFETY_COPY: &str = "catalog-before-";
 /// The queue of changes waiting for the server ([`Outbox::read_file`]): the queue whole as its first line, then a
 /// line for each save of what it changed, so a change costs a line, not the whole queue written again (HB-629: a big
 /// batch of changes in a big queue rewrote all of it for each one). Written whole again once the lines outweigh it
@@ -3226,7 +3229,7 @@ impl Session {
             st.error = None;
             return Ok(json!({"choice": how.id()}));
         }
-        let backup = match self.keep_library_copy("catalog-before-sync") {
+        let backup = match self.keep_library_copy("sync") {
             Ok(name) => name,
             Err(e) => {
                 st.conflict = Some(conflict);
@@ -3257,19 +3260,18 @@ impl Session {
         Ok(json!({"choice": how.id(), "backup": backup, "joined": joined}))
     }
 
-    /// A copy of this library's catalog, kept beside it before the server's library joins or replaces
-    /// it (`prefix`: `catalog-before-sync`) or before it is removed on signing out (`catalog-before-signout`). Its
-    /// file name.
-    fn keep_library_copy(&mut self, prefix: &str) -> Result<String> {
+    /// A copy of this library's catalog, kept beside it ([`SAFETY_COPY`]) before the server's library joins or replaces
+    /// it (`what`: `sync`) or before it is removed on signing out (`signout`). Its file name.
+    fn keep_library_copy(&mut self, what: &str) -> Result<String> {
         let stamp: String = (self.clock)().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
         let lib = self.library.as_mut().ok_or_else(|| EngineError::Other("sync needs a library that is saved (open or create one first)".into()))?;
         // (an earlier copy is never overwritten: the same second, or a host whose clock stands still)
-        let mut name = format!("{prefix}-{stamp}.snap");
+        let mut name = format!("{SAFETY_COPY}{what}-{stamp}.snap");
         for n in 2..100 {
             if lib.files_mut().read(&name).ok().flatten().is_none() {
                 break;
             }
-            name = format!("{prefix}-{stamp}-{n}.snap");
+            name = format!("{SAFETY_COPY}{what}-{stamp}-{n}.snap");
         }
         lightcraft_catalog::journal::write_backup(lib.files_mut(), &name, &self.catalog)
             .map_err(|e| EngineError::Other(format!("can't keep a copy of this library first ({e}): nothing was changed")))?;

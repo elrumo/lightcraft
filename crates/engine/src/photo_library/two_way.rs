@@ -30,7 +30,7 @@ use lightcraft_catalog::{Flag, MediaKind, Meta, Op, OriginKind, Photo, PhotoId, 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Entry, MAX_ASSET, asset_param, cloud_param, id_param, kept_in_photos, live};
+use super::{Entry, MAX_ASSET, asset_param, cloud_param, id_param, is_the_file_of, kept_in_photos, live, still_shows};
 use crate::cmd::{CommandSpec, bad, cmd, str_param};
 use crate::import::Organize;
 use crate::{EngineError, Result, Session};
@@ -202,13 +202,20 @@ fn look(p: &Photo) -> String {
     format!("{:016x}", p.develop.hash64())
 }
 
+/// Whether the person edited `p`. A raw that the host's decoder developed has had a raw's default settings since then, which the
+/// catalog can't note as the ones it started from ([`crate::cmd::convert::heal_preview_only`]): they look like an edit, but one
+/// nobody made at any time. (Masks are always somebody's.) Only for what is shown and written: nothing is removed on its word.
+fn edited_by_hand(p: &Photo) -> bool {
+    p.is_edited() && !(p.stand_in_for.is_some() && p.edited.is_none() && p.develop.masks.is_empty())
+}
+
 /// What `e`'s photo `p` needs written to the photo library: an edit it doesn't have (`Some(false)`), or the original back
 /// (`Some(true)`). Clips are left out: a photo library takes an edited clip only as a re-encoded one.
 fn edit_due(p: &Photo, e: &Entry) -> Option<bool> {
     if p.kind == MediaKind::Video {
         return None;
     }
-    let edited = p.is_edited();
+    let edited = edited_by_hand(p);
     match &e.wrote {
         None => edited.then_some(false),
         Some(_) if !edited => Some(true),
@@ -312,7 +319,7 @@ impl Session {
     pub(super) fn photo_library_keeps_gone(&mut self, e: &Entry) -> bool {
         let Some(gone) = e.gone.as_deref() else { return false };
         let id = PhotoId(e.id);
-        if !self.catalog.photo(id).is_some_and(|p| p.content_hash == e.hash) {
+        if !self.catalog.photo(id).is_some_and(|p| is_the_file_of(p, e.hash.as_deref())) {
             return false;
         }
         let until = lightcraft_catalog::dates::shift_iso(gone, GONE_DAYS * 86_400);
@@ -333,7 +340,7 @@ impl Session {
         let back = |e: &&Entry| e.gone.is_some() || (opened && self.photo_library_home);
         let Some(e) = self.photo_library.assets.get(asset).filter(back).cloned() else { return Ok(()) };
         let id = PhotoId(e.id);
-        let Some(deleted) = self.catalog.photo(id).filter(|p| p.content_hash == e.hash).map(|p| p.deleted) else { return Ok(()) };
+        let Some(deleted) = self.catalog.photo(id).filter(|p| still_shows(p, e.hash.as_deref())).map(|p| p.deleted) else { return Ok(()) };
         if deleted {
             self.apply_system(Op::SetDeleted { id, deleted: false })?;
         }
@@ -403,9 +410,14 @@ impl Session {
     fn photo_library_deleted(&mut self, asset: &str) -> Result<bool> {
         let Some(e) = self.photo_library.assets.get(asset).filter(|e| e.gone.is_none()).cloned() else { return Ok(false) };
         let id = PhotoId(e.id);
+        // (a DNG the person converted it to, or one another device developed, was never there: it stays, as a photo of its own)
+        if live(self, &e).is_some_and(|p| !is_the_file_of(p, e.hash.as_deref())) {
+            self.photo_library.remove(asset);
+            return Ok(false);
+        }
         let Some(p) = live(self, &e) else {
             // (deleted here already, by another device's record: its 30 days start now)
-            if self.catalog.photo(id).is_none_or(|p| p.content_hash != e.hash) {
+            if self.catalog.photo(id).is_none_or(|p| !is_the_file_of(p, e.hash.as_deref())) {
                 return Ok(false);
             }
             self.photo_library.insert(asset, Entry { gone: Some((self.clock)()), ..e });
@@ -455,10 +467,14 @@ impl Session {
         }
         let sharing: Vec<PhotoId> =
             self.catalog.photos().filter(|o| matches!(&o.source, Source::File { path: other } if other == path)).map(|o| o.id).collect();
+        // (nor one that another photo goes on being developed from)
+        if self.catalog.photos().any(|o| o.stand_in_for.as_deref().is_some_and(|raw| raw == path)) {
+            return Ok(());
+        }
         let whole = stored.is_some() && std::fs::metadata(path).ok().map(|m| m.len()) == stored;
         // (only a photo that counts as the photo library's is fetched again once its copy is gone)
         if whole && !p.is_edited() && sharing.len() == 1 && kept_in_photos(&p) {
-            self.remove_own_copy(Path::new(path));
+            self.remove_own_file(Path::new(path), &self.copies_dirs(), id);
             if motion {
                 self.detach_motion(id);
             }
@@ -615,7 +631,7 @@ fn state(s: &mut Session, p: &Value) -> Result<Value> {
     for (asset, e) in s.photo_library.assets.iter().filter(|(_, e)| e.gone.is_none()) {
         let Some(p) = live(s, e) else { continue };
         photos += usize::from(!p.local);
-        edited += usize::from(!p.local && p.is_edited());
+        edited += usize::from(!p.local && edited_by_hand(p));
         if e.agreed.is_none() {
             unread.push(json!(asset));
         }
@@ -695,7 +711,10 @@ fn filed(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => None,
     };
-    let entry = Entry { id: id.0, hash: photo.content_hash.clone(), placed: true, cloud: cloud_param(p), filed: true, agreed, ..Default::default() };
+    // (of a photo the host's decoder developed, what the asset holds is its raw: the DNG may be made again)
+    let raw = photo.converted_from.as_deref().filter(|c| photo.stand_in_for.is_some() && !c.hash.is_empty()).map(|c| c.hash.clone());
+    let hash = raw.or_else(|| photo.content_hash.clone());
+    let entry = Entry { id: id.0, hash, placed: true, cloud: cloud_param(p), filed: true, agreed, ..Default::default() };
     // (known before its copy is touched: nothing adds it to the photo library a second time)
     s.photo_library.insert(&asset, entry);
     s.save_photo_library();

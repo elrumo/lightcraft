@@ -15,6 +15,7 @@ mod batch_sidebar;
 mod bursts;
 mod color;
 mod constrain_crop;
+mod copy_browsed;
 mod crop_angle;
 mod crop_aspect;
 mod crop_aspects;
@@ -89,6 +90,7 @@ mod slow_drive;
 #[cfg(not(target_arch = "wasm32"))]
 mod smart_interpretation;
 mod spots;
+mod stand_in_files;
 mod sync;
 mod task_queue;
 mod tracklog;

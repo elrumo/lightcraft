@@ -67,10 +67,16 @@ const NAMESPACES: &[(&str, &str)] = &[
     // Declared by the writer only when the packet has a film.
     ("AnalogExif", ANALOGEXIF_NS),
     ("AnalogExif", "http://analogexif.sourceforge.net/ns#"),
+    // Pick flags (`xmpDM:pick`, `xmpDM:good`) of Lightroom Classic. Not declared by the writer: a caller that adds them
+    // declares it.
+    ("xmpDM", XMP_DM_NS),
 ];
 
 /// The AnalogExif namespace URI (prefix `AnalogExif`).
 const ANALOGEXIF_NS: &str = "http://analogexif.sourceforge.net/ns";
+
+/// The XMP dynamic media namespace URI (prefix `xmpDM`).
+pub const XMP_DM_NS: &str = "http://ns.adobe.com/xmp/1.0/DynamicMedia/";
 
 /// The camera-raw-settings namespace URI (prefix `crs`), read for interchange only.
 pub const CRS_NS: &str = "http://ns.adobe.com/camera-raw-settings/1.0/";
@@ -1290,11 +1296,11 @@ pub fn write_xmp_with(meta: &Metadata, with: &XmpWrite) -> String {
     x.push_str(&format!("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"{}\">\n", escape(xml_safe(with.toolkit))));
     x.push_str(" <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n");
     x.push_str("  <rdf:Description rdf:about=\"\"");
-    // the caller's namespace takes the place of `crs`, which is read only, as is `xmpNote`
+    // the caller's namespace takes the place of `crs`, which is read only, as are `xmpNote` and `xmpDM`
     let own = with.namespace.map(|n| (n.prefix, n.uri));
     for (p, u) in NAMESPACES.iter().skip(2).filter_map(|&ns| match ns.0 {
         "crs" => own,
-        "xmpNote" => None,
+        "xmpNote" | "xmpDM" => None,
         "AnalogExif" if ns.1 == ANALOGEXIF_NS && meta.film.is_some() => Some(ns),
         "AnalogExif" => None,
         _ => Some(ns),

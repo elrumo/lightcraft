@@ -191,6 +191,7 @@ impl Device {
     }
 }
 
+mod stand_ins;
 mod tracks;
 mod trips;
 

@@ -174,6 +174,41 @@ are not a concern for it, so the file never has to be re-derived elsewhere. Sync
   `photo.attachDecoded`; this device's, like the source path, so never synced). Libraries of older builds kept it in the
   library's `stand-ins.json` (DNG path below `Derived` → original): `stand_in::note_stand_ins` moves what it lists into the
   catalog when such a library opens, for the photos whose source is still that DNG and that don't say yet.
+- A library that opens from another folder than last time (`location.json`; on iOS an app update can move it) finds the raws as it finds
+  the photos' own files (card #1135, `Session::follow_moved_library`). One that moved while an older build followed only the photos' own
+  files finds the raws of its `Originals` when it opens (`stand_in::find_moved_raws`): at the same place there, with the size on record.
+- The photo is known by its raw too (card #1105: with the DNG's size and content in the catalog, the same card put in again brought
+  the raw in a second time). `Photo::converted_from` holds the raw's hash, size and name, as for a photo converted on import, so an
+  import, its review and the list of a camera's files find it. Its `format` is left empty: named, `Photo::camera_format` would have the
+  DNG developed as that camera's raw. A stand-in made before has no such note, but its folder in `Derived` is named after the first 16
+  digits of the raw's hash (`Photo::original_hash_start`), and an import and its review go by those (a file on a camera is
+  recognised by the raw's name and the second it was taken, both known: `devices::LibraryIndex`). In Recently Deleted, a photo is known by its raw only while the raw it kept is there, and one without
+  the note not at all, so the last copy of a raw is never passed over.
+- A picture of the Photos library is known the same way after its raw was developed (card #1125): `photoLibrary.open` finds the photo by
+  the raw's hash, closing a picture that was only looked at removes the raw it copied and the DNG it made (from the library's own
+  folders, and never a file another photo uses), and a raw fetched again is put back beside the DNG, or shown itself when that DNG
+  is gone.
+- That note stays on this device (`sync::portable`): the server and the other devices get the DNG and never had the raw. What they are
+  told is whose DNG it is (card #1126), in a field that syncs already: `Photo::dng_origin` is (the raw's hash, `stand-in:` + the DNG's
+  hash), set by `photo.attachDecoded` and, for the photos developed before, once when the library opens (`stand_in::tell_raws`: from the
+  catalog alone, so with the 16 digits when it has no more). A build from before that doesn't read this form and imports the raw as a
+  new photo, as it always did; it never passes one over.
+- There, `Photo::raw_elsewhere` is the raw the photo is waiting for. An import of that raw (copied, moved or added, `import/commit.rs`)
+  makes it the photo's original on that device, as if it had been developed there: `stand_in_for` and the note, nothing else. The report
+  counts it under `imported` and names it in `joined`; undo takes the raw off the photo again. The import review shows the raw as new, as
+  it isn't on that device. Not joined: a photo in Recently Deleted (the raw is a new photo), and a raw that was browsed and edited or
+  given virtual copies before (it stays a photo of its own). A browsed one's rating, flag and label go to the photo where it has none.
+- `library.findDuplicates` groups photos by that raw too, so a second photo made before is found, and `library.mergeDuplicates` gives a
+  kept photo without its raw here a copy's (card #1127). Both photos then have one file, so `photo.trashFiles` counts the raw a photo was
+  developed from as that photo's file.
+- `photo.trashFiles` moves the raw and its sidecar (card #1132), after asking about the raw's own disk when that has no Trash. The DNG
+  stays for undo, until the library opens the next time. The photo stays when its raw can't be reached or is gone. No file in the `DCIM`
+  folder of a mounted card or camera is moved or erased (`Bin::on_card`), a developed raw or not. (No frontend offers the command yet.)
+- Deleting such a photo for good leaves its raw on disk, like every original, and the DNG until the library opens the next time, as undo
+  brings the photo back (card #1131, `stand_in::tidy_stand_ins`). Then the DNGs in a folder of `Derived` go once no photo is shown from
+  that folder, one in Recently Deleted, a virtual copy or a browsed one included; nothing else in `Derived` is touched. A library that was
+  found damaged, has no photo or isn't locked against a second program removes nothing, and DNGs older than the newest safety copy of the
+  catalog (`catalog-before-….snap`) stay, as it may name them. `library.emptyRecentlyDeleted` lists the raw among the files that stay.
 - The host also sends its default rendering as `previewPath`. With it the engine's existing DNG tone fit
   (`fit_dng_tone`, "DNGTONE accepted") gives the raw Apple's starting look; without it the raw renders flat and dark
   (mean luma 108 against 135 on an OM-1 file).

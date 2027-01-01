@@ -89,6 +89,12 @@ pub struct ImportOptions {
     /// folder of its own), and verified as the main copy is. A file the import adds where it is
     /// gets none, and is reported ([`ImportReport::backup_failed`]). `None` (the default): no backup.
     pub backup: Option<String>,
+    /// Copy or Move: a file that was only browsed (Local) is copied or moved into the destination as a new file is, and its
+    /// record goes with it: the photo keeps its id, rating, flag, label and edits, as do its virtual copies, and is in the
+    /// library from then on. The preset, keywords, metadata preset and recipe of the import are not applied to it, as when
+    /// a browsed photo joins the library where it is. Off (the default), such a photo is added where it is, whatever the
+    /// mode. Not with a conversion or [`ImportOptions::local`] ([`super::copy_browsed_refusal`]).
+    pub copy_browsed: bool,
     /// A duplicate by content is read as a new file is, its XMP sidecar included: the Lightroom
     /// import makes a record of its own from it ([`Duplicate::file`], #2589). Any other import
     /// skips it without looking up its sidecar (a round trip per name on a network share, #2954).
@@ -280,6 +286,10 @@ pub struct Skipped {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ImportReport {
     pub imported: Vec<u64>,
+    /// Those of [`ImportReport::imported`] that the library had already, developed on another device from the raw imported now:
+    /// that raw is their original here from now on, and everything else about them is as it was.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub joined: Vec<u64>,
     pub duplicates: Vec<Duplicate>,
     /// [`OnDeleted::Restore`]: photos brought back from Recently Deleted instead of imported.
     #[serde(skip_serializing_if = "Vec::is_empty")]

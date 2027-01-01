@@ -577,6 +577,8 @@ pub struct Photo {
     /// The file an import made this photo's file from, when it converted it (a DNG from a CR3, a JPEG XL from a JPEG). The photo's
     /// own [`Photo::content_hash`], size and format are the converted file's; this is what tells that the original, met again, is
     /// this photo ([`Photo::content_hashes`]). `None` for every other photo. Set when the photo is added (catalog format 25).
+    /// Also the raw a stand-in was developed from ([`Photo::stand_in_for`]), without a format: its DNG is developed as the DNG it
+    /// is ([`Photo::camera_format`]). That one is this device's, and never sent ([`crate::sync::portable`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub converted_from: Option<Box<ConvertedFrom>>,
 }
@@ -777,6 +779,9 @@ pub fn preview_stamp_for(format: &str, preview_only: &Option<String>) -> String 
     if format.eq_ignore_ascii_case("orf") { preview_check_version(format).to_string() } else { preview_stamp(preview_only) }
 }
 
+/// How the second half of [`Photo::dng_origin`] begins for a stand-in ([`Photo::developed_mark`]): its DNG's hash follows.
+const DEVELOPED: &str = "stand-in:";
+
 impl Photo {
     /// An alias for finding the converted photo: the hash of the raw its DNG was made of ([`Photo::dng_origin`]), or of the original an
     /// import converted ([`Photo::converted_from`]). Restore must still verify the photo's own file itself.
@@ -859,6 +864,51 @@ impl Photo {
     pub fn content_hashes(&self) -> impl Iterator<Item = (u64, &str)> {
         let own = self.content_hash.as_deref().map(|h| (self.file_size, h));
         own.into_iter().chain(self.converted_from.as_deref().map(|c| (c.size, c.hash.as_str())).filter(|(_, h)| !h.is_empty()))
+    }
+    /// How the content hash of the raw a stand-in was developed from begins (16 digits): its DNG's folder is named after that hash.
+    /// All there is of it for a photo developed by a build that didn't note the raw yet; `None` for one that has the note
+    /// ([`Photo::converted_from`]), and for every photo that is not a stand-in.
+    pub fn original_hash_start(&self) -> Option<&str> {
+        let (Some(_), None, None, Source::File { path }) = (&self.stand_in_for, &self.converted_from, self.copy_of, &self.source) else {
+            return None;
+        };
+        let folder = std::path::Path::new(path).parent()?.file_name()?.to_str()?;
+        (folder.len() == 16 && folder.bytes().all(|b| b.is_ascii_hexdigit())).then_some(folder)
+    }
+    /// Whether a file with the content `hash` is this photo again: its own file, the original that file was converted from
+    /// ([`Photo::content_hashes`]), or the raw a stand-in was developed from.
+    pub fn is_known_by(&self, hash: &str) -> bool {
+        self.content_hashes().any(|(_, own)| own == hash) || self.original_hash_start().is_some_and(|start| hash.starts_with(start))
+    }
+    /// The content hash of the raw that this photo's DNG was developed from by a host's decoder ([`Photo::stand_in_for`]), or how it
+    /// begins (16 digits: [`Photo::original_hash_start`]). `None` for a photo that is its own file, one an import or a person
+    /// converted included: its original is not kept as the photo's.
+    pub fn raw_hash(&self) -> Option<&str> {
+        self.stand_in_for.as_ref()?;
+        self.converted_from.as_deref().map(|c| c.hash.as_str()).filter(|h| !h.is_empty()).or_else(|| self.original_hash_start())
+    }
+    /// The raw that this photo's DNG was developed from by a decoder of another device (its content hash, or how it begins): the
+    /// photo is here without that raw, which joins it when it is imported (card #1126). `None` for one that has it
+    /// ([`Photo::raw_hash`]), for a virtual copy, and once the photo has another file than that DNG.
+    pub fn raw_elsewhere(&self) -> Option<&str> {
+        let (raw, made) = self.dng_origin.as_deref().filter(|_| self.stand_in_for.is_none() && self.copy_of.is_none())?;
+        (made.strip_prefix(DEVELOPED) == self.content_hash.as_deref() && self.content_hash.is_some() && !raw.is_empty()).then_some(raw)
+    }
+    /// What [`Photo::dng_origin`] says of a stand-in, for the library's other devices: the raw, and the DNG developed from it in a
+    /// form that a build without [`Photo::raw_elsewhere`] doesn't take for the photo's own raw ([`Photo::imported_raw_hash`]): it would
+    /// pass over a raw this library doesn't have. `None` when it says so already, and for every other photo.
+    pub fn developed_mark(&self) -> Option<Box<(String, String)>> {
+        let made = format!("{DEVELOPED}{}", self.content_hash.as_deref()?);
+        let told = self.dng_origin.as_deref().is_some_and(|(_, m)| *m == made);
+        self.raw_hash().filter(|_| !told && self.copy_of.is_none()).map(|raw| Box::new((raw.to_string(), made)))
+    }
+    /// Whether this photo's DNG was made of a raw by an import or by Convert to DNG, which keep that raw's hash ([`Photo::dng_origin`]).
+    pub fn is_dng_of_a_raw(&self) -> bool {
+        self.dng_origin.as_deref().is_some_and(|(_, made)| !made.starts_with(DEVELOPED))
+    }
+    /// Whether a file with the content `hash` is the raw this photo's DNG was developed from ([`Photo::raw_hash`]).
+    pub fn is_developed_from(&self, hash: &str) -> bool {
+        self.raw_hash().is_some_and(|raw| hash.starts_with(raw))
     }
     /// The file that is this photo for the folder it is in: the original a stand-in was developed from, else the photo's own
     /// file. `None` for a demo scene. (Where the pixels are read from, and whether the disk is there, go by [`Photo::source`].)
@@ -1318,6 +1368,29 @@ mod edited_tests {
         let back: Photo = serde_json::from_str(&json).unwrap();
         assert!(!back.proraw_local_tone);
         assert!(serde_json::from_str::<Photo>(&serde_json::to_string(&p).unwrap()).unwrap().proraw_local_tone, "kept when true");
+    }
+
+    #[test]
+    fn a_stand_in_s_folder_says_how_its_raw_s_hash_begins() {
+        let start = "0123456789abcdef";
+        let at = |path: &str| {
+            let mut p = Photo::new(PhotoId(1), Source::File { path: path.into() }, "a.dng", "DNG", 10, 10, "2026-10-01T00:00:00");
+            p.stand_in_for = Some(Box::new("/Trip/a.nef".into()));
+            p
+        };
+        let p = at("/lib/Derived/0123456789abcdef/a.dng");
+        assert_eq!(p.original_hash_start(), Some(start));
+        assert!(p.is_known_by("0123456789abcdef0123456789abcdef") && !p.is_known_by("0123456789abcdee0123456789abcdef"));
+        // no hash to name the folder after; not a stand-in; a virtual copy; one that has the whole hash
+        for path in ["/lib/Derived/photo-1/a.dng", "/lib/Derived/photo-1234567890/a.dng", "a.dng", ""] {
+            assert_eq!(at(path).original_hash_start(), None, "{path}");
+        }
+        assert_eq!(Photo { stand_in_for: None, ..p.clone() }.original_hash_start(), None);
+        assert_eq!(Photo { copy_of: Some(PhotoId(2)), ..p.clone() }.original_hash_start(), None);
+        let whole = ConvertedFrom { hash: "0123456789abcdef0000000000000000".into(), ..Default::default() };
+        let noted = Photo { converted_from: Some(Box::new(whole)), ..p };
+        assert_eq!(noted.original_hash_start(), None);
+        assert!(noted.is_known_by("0123456789abcdef0000000000000000") && !noted.is_known_by("0123456789abcdef0123456789abcdef"));
     }
 
     #[test]

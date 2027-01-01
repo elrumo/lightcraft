@@ -75,6 +75,8 @@ impl Kept {
 /// A photo named whose file is to go.
 struct Planned {
     id: PhotoId,
+    /// It is shown from a DNG the library made of the file ([`raw_of`]).
+    developed: bool,
     path: String,
     file: PathBuf,
     folder: PathBuf,
@@ -83,12 +85,40 @@ struct Planned {
     /// [`file_name_index_key`] of `path`.
     name: String,
 }
-/// The path of photo `id`'s file (`None`: no such photo, or no file).
+/// The path of the file that goes with photo `id` (`None`: no such photo, or no file): the one the person keeps. For a photo shown
+/// from a DNG the library made that is the raw it was developed from (card #1132); the DNG is the library's own, which undo needs, and
+/// goes when the library opens the next time ([`crate::cmd::stand_in::tidy_stand_ins`]).
 fn file_of(s: &Session, id: PhotoId) -> Option<&str> {
+    s.catalog.photo(id)?.kept_path()
+}
+
+/// The path of the file photo `id` is shown from (`None`: no such photo, or no file): a photo that stays needs it as much as the raw
+/// it keeps ([`raw_of`]).
+fn shown_from(s: &Session, id: PhotoId) -> Option<&str> {
     match &s.catalog.photo(id)?.source {
         Source::File { path } => Some(path),
         Source::Demo { .. } => None,
     }
+}
+
+/// The raw that photo `id` keeps while it is shown from a DNG developed from it ([`lightcraft_catalog::Photo::stand_in_for`]): as
+/// much its file as the DNG is (card #1127: a merged copy in Recently Deleted can have the same raw).
+fn raw_of(s: &Session, id: PhotoId) -> Option<&str> {
+    s.catalog.photo(id)?.stand_in_for.as_deref().map(String::as_str)
+}
+
+/// The raws of the photos shown from a DNG, but those of `leaving`.
+fn raws<'a, 'l>(catalog: &'a Catalog, leaving: &'l HashSet<PhotoId>) -> impl Iterator<Item = (PhotoId, &'a str)> + use<'a, 'l> {
+    catalog.photos().filter(|p| !leaving.contains(&p.id)).filter_map(|p| Some((p.id, p.stand_in_for.as_deref()?.as_str())))
+}
+
+/// [`raws`] by the folder they are in ([`photo_folder_index_key`]).
+fn raws_by_folder<'a>(catalog: &'a Catalog, leaving: &HashSet<PhotoId>) -> HashMap<String, Vec<&'a str>> {
+    let mut by_folder: HashMap<String, Vec<&str>> = HashMap::new();
+    for (_, raw) in raws(catalog, leaving) {
+        by_folder.entry(photo_folder_index_key(raw).unwrap_or_default()).or_default().push(raw);
+    }
+    by_folder
 }
 
 /// The selection for one Move Files to Trash, before the folders are surveyed.
@@ -123,6 +153,8 @@ pub struct Survey {
 struct Surveyed {
     trash: TrashHere,
     disk: Option<Arc<Disk>>,
+    /// On a memory card or a camera ([`Bin::on_card`]).
+    on_card: bool,
 }
 
 struct EraseCandidate {
@@ -177,6 +209,7 @@ impl TrashPlan {
             match file_of(s, *id) {
                 Some(path) => named.push(Planned {
                     id: *id,
+                    developed: raw_of(s, *id).is_some(),
                     path: path.to_string(),
                     file: PathBuf::from(path),
                     folder: Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default(),
@@ -190,9 +223,10 @@ impl TrashPlan {
         let mut keys = HashSet::new();
         for p in named.iter().filter(|p| keys.insert(p.key.clone())) {
             for id in s.catalog.photos_in_folder_any_case(&p.key).into_iter().filter(|id| !going.contains(id)) {
-                staying.extend(file_of(s, id).map(PathBuf::from));
+                staying.extend(shown_from(s, id).map(PathBuf::from));
             }
         }
+        staying.extend(raws(&s.catalog, &going).map(|(_, raw)| PathBuf::from(raw)));
         Ok(TrashPlan { named, no_file, browsed, going, staying, bin: s.trash.clone(), library: Arc::clone(&s.library_identity) })
     }
 
@@ -214,7 +248,8 @@ impl TrashPlan {
             }
             let disk = disk_of(folder).map(Arc::new);
             let trash = if disk.is_some() { self.bin.trash_here(folder) } else { TrashHere::Unknown };
-            folders.insert(folder.to_path_buf(), Surveyed { trash, disk });
+            let on_card = disk.is_some() && self.bin.on_card(folder);
+            folders.insert(folder.to_path_buf(), Surveyed { trash, disk, on_card });
             if let Some(r) = row {
                 r.progress(done, total);
             }
@@ -224,7 +259,7 @@ impl TrashPlan {
             .iter()
             .filter_map(|p| {
                 let folder = folders.get(&p.folder)?;
-                let disk = folder.disk.as_ref().filter(|_| folder.trash == TrashHere::No)?;
+                let disk = folder.disk.as_ref().filter(|_| folder.trash == TrashHere::No && !folder.on_card)?;
                 // a file that is gone, or that a photo that stays has at this very path, is not
                 // erased: nothing to ask about (a read error says nothing: it may be there)
                 let gone = std::fs::symlink_metadata(&p.file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
@@ -241,16 +276,15 @@ impl TrashPlan {
     fn ownership(&self, s: &Session, real_folders: &HashMap<PathBuf, Option<PathBuf>>) -> Ownership {
         let mut owners = Ownership::default();
         let mut folders = HashSet::new();
+        let raws_in = raws_by_folder(&s.catalog, &self.going);
         for p in &self.named {
             for key in [p.key.clone(), place_key(real_folders, p)] {
                 if !folders.insert((&p.key, key.clone())) {
                     continue;
                 }
-                for id in s.catalog.photos_in_folder_any_case(&key) {
-                    if self.going.contains(&id) {
-                        continue;
-                    }
-                    let Some(path) = file_of(s, id) else { continue };
+                let photos = s.catalog.photos_in_folder_any_case(&key);
+                let files = photos.into_iter().filter(|id| !self.going.contains(id)).filter_map(|id| shown_from(s, id));
+                for path in files.chain(raws_in.get(&key).into_iter().flatten().copied()) {
                     owners.near.entry((p.key.clone(), file_name_index_key(path).unwrap_or_default())).or_default().push(PathBuf::from(path));
                     owners.beside.add_under(&p.key, Path::new(path));
                 }
@@ -312,7 +346,9 @@ impl TrashPlan {
                 entries.insert((disk.canonical.clone(), name));
             }
         }
-        let entry_owners = EntryOwners::new(catalog_paths(&s.catalog), &entries, &HashMap::new(), cancel);
+        // (the raws of the photos that go too: they are the files that go)
+        let nobody = HashSet::new();
+        let entry_owners = EntryOwners::new(catalog_paths(&s.catalog).chain(raws(&s.catalog, &nobody)), &entries, &HashMap::new(), cancel);
         let order = entry_owners.move_order(&named, &real_folders, cancel);
         let mut w = Worker {
             bin: bin.as_ref(),
@@ -433,14 +469,18 @@ fn real_entry(folders: &HashMap<PathBuf, Option<PathBuf>>, path: &Path) -> Optio
 pub(crate) fn library_holds(s: &Session) -> impl FnMut(&Path) -> bool + '_ {
     let mut indexed = HashSet::new();
     let mut kept = Kept::default();
+    let raws_in = raws_by_folder(&s.catalog, &HashSet::new());
     move |sidecar| {
         let (Some(text), Some(stem)) = (sidecar.to_str(), sidecar.file_stem()) else { return true };
         let Some(key) = photo_folder_index_key(text) else { return true };
         if indexed.insert(key.clone()) {
             for id in s.catalog.photos_in_folder_any_case(&key) {
-                if let Some(path) = file_of(s, id) {
+                if let Some(path) = shown_from(s, id) {
                     kept.add_under(&key, Path::new(path));
                 }
+            }
+            for raw in raws_in.get(&key).into_iter().flatten() {
+                kept.add_under(&key, Path::new(raw));
             }
         }
         kept.holds(&key, &stem.to_string_lossy().to_lowercase())
@@ -628,6 +668,11 @@ impl<'a> Worker<'a> {
             return;
         }
         let symlink = match std::fs::symlink_metadata(&p.file) {
+            // (a folder the survey didn't reach is asked about now)
+            Ok(_) if self.survey.folders.get(&p.folder).map_or_else(|| self.bin.on_card(&p.folder), |f| f.on_card) => {
+                self.fail(p, format!("{}: it is on a memory card or a camera, where no file is moved or erased", p.path));
+                return;
+            }
             Ok(meta) => {
                 let t = meta.file_type();
                 if !(t.is_file() || (t.is_symlink() && std::fs::metadata(&p.file).is_ok_and(|m| m.is_file()))) {
@@ -639,7 +684,10 @@ impl<'a> Worker<'a> {
             // gone from a folder that is there: the photo just leaves. A folder that isn't
             // there says nothing about the file (a disk that is away): the photo stays
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if p.folder.is_dir() {
+                if p.folder.is_dir() && p.developed {
+                    // (what is left of it is the library's DNG, which would go for good, not to the Trash)
+                    self.fail(p, format!("{}: the raw is gone, and the picture developed from it is all there is of this photo", p.path));
+                } else if p.folder.is_dir() {
                     self.missing.insert(p.id);
                     self.leave(p.id);
                 } else {
@@ -1121,8 +1169,11 @@ impl<'a> NewOwners<'a> {
         }
         let leaving: HashSet<_> = leaving.iter().copied().collect();
         let paths: Vec<_> = match s.catalog.photos_changed_since(revision, Aspects::FILE.with(Aspects::PRESENCE)) {
-            Some(ids) => ids.into_iter().filter(|id| !leaving.contains(id)).filter_map(|id| file_of(s, id).map(|p| (id, p))).collect(),
-            None => catalog_paths(&s.catalog).filter(|(id, _)| !leaving.contains(id)).collect(),
+            Some(ids) => {
+                let files = |id| [shown_from(s, id), raw_of(s, id)].into_iter().flatten().map(move |p| (id, p));
+                ids.into_iter().filter(|id| !leaving.contains(id)).flat_map(files).collect()
+            }
+            None => catalog_paths(&s.catalog).filter(|(id, _)| !leaving.contains(id)).chain(raws(&s.catalog, &leaving)).collect(),
         };
         if paths.is_empty() {
             return None;
@@ -1205,7 +1256,7 @@ impl<'a> NewOwners<'a> {
                     let owners = real_entry(self.real_folders, &path)
                         .into_iter()
                         .flat_map(|entry| self.originals.of(&entry).map(|o| o.id).collect::<Vec<_>>());
-                    found.extend(owners.filter_map(|owner| file_of(s, owner).map(PathBuf::from)));
+                    found.extend(owners.flat_map(|owner| [shown_from(s, owner), raw_of(s, owner)]).flatten().map(PathBuf::from));
                     found.extend(aliases);
                     found.push(path);
                 }

@@ -221,6 +221,9 @@ pub struct ICloud {
     seen: Seen,
     /// Every photo-library photo was looked at since this was loaded.
     scanned: bool,
+    /// The raws of the photos shown from a DNG developed here are known, as far as they can be read
+    /// ([`Session::icloud_note_raws`]).
+    raws_noted: bool,
     /// Changes whenever what there is to send may have changed.
     rev: u64,
     clock: Box<dyn Fn() -> i64 + Send>,
@@ -258,6 +261,7 @@ impl ICloud {
             dirty: HashSet::new(),
             seen: Seen::default(),
             scanned: false,
+            raws_noted: false,
             rev: 1,
             clock: Box::new(now_ms),
             folder: None,
@@ -546,21 +550,23 @@ impl Session {
 
     /// Photo `p`'s edit record (key and data), when it is one this device sends: a library photo opened from
     /// the photo library, or one whose original is in the iCloud Drive folder `folder`, with a content hash. A photo
-    /// in Recently Deleted or Hidden says so.
+    /// in Recently Deleted or Hidden says so. A raw shown from a DNG developed here goes by the raw, which the other devices
+    /// have ([`lightcraft_catalog::sync::picture_key`], card #1124: its record was deleted, and the photo with it elsewhere).
     fn edit_record(&self, p: &Photo, folder: Option<&Path>) -> Option<(String, String)> {
         if p.local || p.copy_of.is_some() {
             return None;
         }
         let file = folder.and_then(|f| photos::file_in(p, f));
         let cloud = match self.photo_library.entry_of(p.id) {
-            Some((hash, cloud)) if hash == p.content_hash.as_deref() => cloud,
+            Some((hash, cloud)) if hash == p.content_hash.as_deref() || hash.is_some_and(|h| p.is_developed_from(h)) => cloud,
             _ if file.is_some() => None,
             _ => return None,
         };
-        let key = lightcraft_catalog::sync::content_key(p)?;
+        let key = lightcraft_catalog::sync::picture_key(p)?;
+        let raw_name = p.stand_in_for.as_deref().and_then(|raw| Path::new(raw).file_name()).map(|n| n.to_string_lossy());
         let mut data = json!({
-            "xmp": crate::sidecar::sidecar_packet(p, &self.catalog),
-            "name": p.file_name,
+            "xmp": crate::sidecar::own_packet(p, &self.catalog),
+            "name": raw_name.as_deref().unwrap_or(&p.file_name),
             "asset": cloud,
             "versions": p.versions,
         });
@@ -632,6 +638,9 @@ impl Session {
             Self::set_ours(ic, SERVER, server);
             ic.seen.server = Some(server_key);
         }
+        if !linked {
+            self.icloud_note_raws(ic);
+        }
         // albums and stacks (a library signed in to a server has them there)
         if linked {
             ic.ours.retain(|_, m| !collections::is_collection(&m.kind));
@@ -687,6 +696,12 @@ impl Session {
         let name = now.as_ref().map(|(key, _)| record_name(EDIT, key));
         // a photo that has just come (opened, imported, brought from iCloud Drive) takes the edit another device made to
         // its picture, held until now: the other device's work isn't overwritten by an untouched copy
+        // (not one that was here all along, developed from a raw and edited, and went by its DNG before card #1124: its edits
+        // are the ones the person sees, and are sent)
+        let kept_its_own = self.catalog.photo(id).is_some_and(|p| p.stand_in_for.is_some() && p.is_edited());
+        if kept_its_own && let Some(n) = &name {
+            ic.held_dirty |= ic.held.remove(n).is_some();
+        }
         if let Some(n) = name.as_ref().filter(|n| !ic.edits_of.contains_key(&id) && !ic.photo_of.contains_key(*n))
             && let Some(h) = ic.held.get(n).filter(|h| h.kind == EDIT).cloned()
         {
@@ -774,7 +789,7 @@ impl Session {
             let mut docs: HashMap<String, Vec<(String, String)>> = HashMap::new();
             let analysed: Vec<String> =
                 names.iter().take(BATCH_MAX).filter_map(|n| ic.ours.get(n).filter(|m| m.kind == analysis::ANALYSIS)).map(|m| m.key.clone()).collect();
-            let mut found_in = if analysed.is_empty() { HashMap::new() } else { s.analysis_data(&analysed) };
+            let mut found_in = if analysed.is_empty() { HashMap::new() } else { analysis::data(s, ic, &analysed) };
             names
                 .iter()
                 .take(BATCH_MAX)
@@ -1005,7 +1020,7 @@ impl Session {
         // what was found in photos: into this device's indexes
         for (_, _, key, data) in take.iter().filter(|t| t.1 == analysis::ANALYSIS) {
             if let Some(v) = data.as_deref().and_then(|d| serde_json::from_str::<Value>(d).ok())
-                && self.analysis_take(key, &v) != 0
+                && self.analysis_take(&analysis::index_key(self, ic, key), &v) != 0
             {
                 applied += 1;
                 ic.analysis_seen = None;
@@ -1107,7 +1122,7 @@ impl Session {
     /// The photos whose picture is `key` and that travel: photo-library photos (still Local ones included) and those
     /// whose original is in the iCloud Drive folder `folder`.
     fn traveling_with(&self, key: &str, folder: Option<&Path>) -> Vec<PhotoId> {
-        let same = |p: &Photo| p.copy_of.is_none() && lightcraft_catalog::sync::content_key(p).as_deref() == Some(key);
+        let same = |p: &Photo| p.copy_of.is_none() && lightcraft_catalog::sync::is_picture(p, key);
         let mut ids: Vec<PhotoId> = self.photo_library.photo_ids().filter(|id| self.catalog.photo(*id).is_some_and(|p| same(p))).collect();
         if let Some(folder) = folder {
             for id in photos::in_folder_with(self, folder, key) {
@@ -1163,7 +1178,7 @@ impl Session {
         if self.server_linked() {
             return false;
         }
-        let Some(key) = self.catalog.photo(id).and_then(|p| lightcraft_catalog::sync::content_key(p)) else { return false };
+        let Some(key) = self.catalog.photo(id).and_then(|p| lightcraft_catalog::sync::picture_key(p)) else { return false };
         let name = record_name(EDIT, &key);
         self.with_icloud(|s, ic| {
             let Some(h) = ic.held.get(&name).cloned() else { return false };

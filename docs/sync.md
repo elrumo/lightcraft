@@ -593,6 +593,10 @@ control channel) and part of `sync.status`; `ui.inspect` and `ui.widgets` list t
 
 Each device keeps the **whole catalog** (it's small) and **downloads pixels as needed**, by content hash:
 
+**A raw one device shows from a DNG its own decoder developed** (`photo.attachDecoded`): the server and the other devices get the DNG;
+the raw stays on the device that has it. The photo's `dng_origin` says which raw it was, so the same raw imported on another device
+joins that photo instead of being a second one ([apple-raw9.md](apple-raw9.md), card #1126).
+
 **Two content hashes (HB-532).** A file hashed from HB-532 on gets XXH3-128 (`lightcraft_preview::content_hash`, the
 reference function: `xxh128sum` prints the same 32 hex digits); every photo hashed before keeps its SipHash-1-3 hash
 forever, so nothing is hashed again, renamed or rebuilt. Both are 32 hex digits, and every check of a file against a
@@ -1179,6 +1183,12 @@ both. The plan: a small per-device presence record
 (written when a photo opens or closes and about every minute, never faster, backing off on CloudKit's own limits), and a
 field-by-field merge of same-photo edit records like the server's.
 
+**A raw shown from a DNG that a device's own decoder developed** (`photo.attachDecoded`, [apple-raw9.md](apple-raw9.md)) goes by the
+raw everywhere here, as the other devices have that file and not the DNG (`sync::picture_key`, card #1124): its `edit` and
+`analysis` records, its place in `album` and `stack` records and a trip's `photos` and cover. A photo developed before the catalog noted
+its raw has only the beginning of that raw's hash. The rest comes from the Photos library asset it was opened as or from a record that
+begins the same, else the raw is read once (`Session::icloud_note_raws`, up to 256 MB in a pass). Until then nothing is sent for it.
+
 ### Photos through iCloud Drive
 
 A library without a server can keep its photos in a folder of the person's iCloud Drive, which carries them to their
@@ -1191,7 +1201,7 @@ on each device with `icloud.folder {path}`, its own iCloud Drive container on Ap
 - **Photos already in the library** move there when asked (`icloud.moveIn {limit?}`, up to 64 files a call, each with
   its sidecars; the frontend repeats it while `left` is above zero and a call moved something). Only originals the
   library keeps itself move: photos opened from the Photos library stay (iCloud Photos carries them), and so do files
-  referenced where they are. `icloud.status` says how many could (`movable {photos, bytes}`).
+  referenced where they are. Of a raw shown from a DNG developed here it is the raw that moves; the DNG stays in `Derived/`. `icloud.status` says how many could (`movable {photos, bytes}`).
 - **A photo whose original is in the folder** has an `edit` record like a Photos library picture, which also says where
   its file is (`file`, relative to the folder) and whether it is in Recently Deleted or hidden. Another device that has
   no photo with that picture holds the record and lists the file as wanted (`icloud.wanted {limit?}` → `{files: [{file,

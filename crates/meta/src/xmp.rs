@@ -2,7 +2,7 @@
 
 use crate::Metadata;
 use crate::convert::{to_craft, xmp_from_craft};
-pub use craft_metadata::{CRS_NS, XmpError, XmpNamespace, XmpValue, XmpWrite, parse_xmp_with, write_xmp_with};
+pub use craft_metadata::{CRS_NS, XMP_DM_NS, XmpError, XmpNamespace, XmpValue, XmpWrite, parse_xmp_with, write_xmp_with};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

@@ -82,6 +82,11 @@ pub trait Bin: Send + Sync {
     fn trash_here(&self, _folder: &Path) -> TrashHere {
         TrashHere::Unknown
     }
+
+    /// Whether `folder` is on a memory card or a camera: no file there is ever moved or erased.
+    fn on_card(&self, _folder: &Path) -> bool {
+        false
+    }
 }
 
 /// The system's Trash.
@@ -98,6 +103,10 @@ impl Bin for SystemBin {
 
     fn trash_here(&self, folder: &Path) -> TrashHere {
         system_trash_here(folder)
+    }
+
+    fn on_card(&self, folder: &Path) -> bool {
+        crate::devices::on_card(folder, crate::devices::devices_now)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {

@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+### Picks and rejects travel to and from Lightroom Classic
+- XMP sidecars now carry the flag the way Lightroom Classic 13.2 and later keeps it (`xmpDM:pick` and `xmpDM:good`), so picks and
+  rejects made here show there, and the other way round. Before, only a reject was understood, by its rating of -1.
+- A flag changed or removed in another app since LightCraft wrote the sidecar is read back too. Sidecars are not rewritten for this: each
+  gets the flag when its photo is next changed or saved. See [XMP interoperability](xmp-interop.md).
+
+### A raw developed by the system's decoder is recognised when it is imported again
+- Raws only the system can decode (Nikon's high-efficiency ones on a Mac, for example) are shown from a DNG made for them. After that,
+  putting the same card in again added those photos a second time. They are now reported as already in the library, and marked in the
+  import review. This includes photos developed before this version.
+- On another device that synced such a photo, which has only the DNG, the raw is copied in and becomes that photo's original there. It
+  used to be a second photo. The photo's edits, rating and albums stay as they are, and undoing the import takes the raw off it again.
+- *Find Duplicates* finds the second photos made that way before. Merging one gives the photo that is kept its raw.
+- Photos developed before this version are marked in the list of a camera's files too, when the camera says when each was taken.
+
+### A raw opened from the Photos library stays the same photo once the system has developed it
+- Such a raw was no longer taken for the picture it was opened from: opening it again fetched it again and could add it twice, and
+  a picture only looked at left its raw and its DNG behind. A raw kept in iCloud Photos could not be fetched again either, once it had
+  been removed to save space.
+- Records and copied raws an older version left behind are not cleaned up.
+
+### Exporting next to the original works for raws the system developed
+- *Same folder as original photo* put the export of such a raw in a folder inside the library, next to the DNG made for it. It now goes
+  next to the raw itself.
+
+### A raw the system developed no longer disappears from your other devices
+- With *Keep Photos in iCloud Drive* on, a raw that one device developed with the system's decoder went from the other devices' libraries,
+  with its edits and its albums there. (The file itself stayed in iCloud Drive.) It now stays, and one that went comes back once the
+  device that developed it has this version. **Update all your devices**: one that still has an older version can remove it again.
+- Edits of such raws from the Photos library travel to the other devices again, and so does what was found in them (faces, text, search).
+- A raw moved into iCloud Drive moves as the raw, not as the DNG made for it.
+- A photo that reached a device after the album it is in joined that album only after a restart. It does at once now.
+- Photos moved into iCloud Drive reach the other devices at once, not after a restart.
+
+### A library that moved finds the raws the system developed
+- After a library's folder had moved, which an app update can do on an iPhone or iPad, such a raw was looked for at its old place: it was
+  missing from its folder in the library, and its sidecar and its exports had no place to go. It is now found at the new place, also in a
+  library that moved before this version. No file was lost.
+
+### Deleting a raw the system developed frees its space
+- The DNG made for such a raw, often 100 MB or more, stayed in the library after the photo was deleted permanently. It is now removed when the
+  library is opened the next time, and so are those left behind before. The raw itself stays on disk, like every original.
+- *Empty Recently Deleted* names that raw in its list of files that stay, not the DNG.
+
+### A merged duplicate stays merged
+- Importing the file of two merged duplicates again could bring the removed copy back from Recently Deleted. The import now goes by the
+  photo that is in the library, and by one in Recently Deleted only when the library has none.
+
 ### Find Similar Photos goes by what a photo shows
 - *Photo ▸ Find Similar Photos* compared an 8 x 8 picture of each photo's light and dark, so it found the same framing and seldom the
   same thing. With search by description set up it now compares what the photos show: a dog finds the other dogs, a beach the other

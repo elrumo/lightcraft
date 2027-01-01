@@ -31,7 +31,9 @@ fn write_png(path: &Path, seed: u8) {
 
 const XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmp:Rating="4"><dc:subject><rdf:Bag><rdf:li>beach</rdf:li></rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>"#;
 
-/// Wait for the scan after `after` (and its previews) to finish.
+/// Wait for the scan after `after` (and its previews) to finish. The server scans every user's folders as it starts: a test
+/// adds its folder before that and waits for that scan. Added just after the start and asked for with [`Server::scan`], a
+/// folder was sometimes scanned twice on a busy machine, and the status is the second scan's, which finds nothing new.
 fn scanned(server: &Server, after: u64) -> folders::Status {
     for _ in 0..1200 {
         let s = server.folder_status("ann");
@@ -200,12 +202,11 @@ fn scanned_photos_are_added_the_day_they_were_taken() {
     write_png(&photos.join("undated.png"), 2);
     let data = root.join("data");
     accounts::set_user(&data, "ann", "correct horse", false).unwrap();
+    accounts::add_folder(&data, "ann", &photos.to_string_lossy(), None).unwrap();
     let mut cfg = Config::new(&data, "127.0.0.1:0");
     cfg.scan_interval = None;
     cfg.preview_threads = Some(1);
     let server = Server::start(cfg).unwrap();
-    accounts::add_folder(&data, "ann", &photos.to_string_lossy(), None).unwrap();
-    server.scan("ann");
     scanned(&server, 0);
     let mut dev = Session::new().with_fs();
     dev.open_library(root.join("device"), false).unwrap();
@@ -236,12 +237,11 @@ fn screenshots_the_server_finds_are_screenshots_on_a_device() {
     std::fs::write(photos.join("IMG_0001.PNG"), png).unwrap();
     let data = root.join("data");
     accounts::set_user(&data, "ann", "correct horse", false).unwrap();
+    accounts::add_folder(&data, "ann", &photos.to_string_lossy(), None).unwrap();
     let mut cfg = Config::new(&data, "127.0.0.1:0");
     cfg.scan_interval = None;
     cfg.preview_threads = Some(1);
     let server = Server::start(cfg).unwrap();
-    accounts::add_folder(&data, "ann", &photos.to_string_lossy(), None).unwrap();
-    server.scan("ann");
     scanned(&server, 0);
     let mut dev = Session::new().with_fs();
     dev.open_library(root.join("device"), false).unwrap();
@@ -284,9 +284,12 @@ fn uploads_of_folder_files_are_not_duplicated() {
     dev.execute("library.import", &json!({"paths": [root.join("in").to_string_lossy()]})).unwrap();
     dev.execute("sync.signIn", &json!({"server": url, "user": "ann", "password": "correct horse", "device": "test"})).unwrap();
     sync(&mut dev);
+    // (a scan with no folders yet: the server's own scans at its start are over, so one alone finds the folder)
+    server.scan("ann");
+    scanned(&server, 0);
     accounts::add_folder(&data, "ann", &photos.to_string_lossy(), None).unwrap();
     server.scan("ann");
-    let st = scanned(&server, 0);
+    let st = scanned(&server, 1);
     assert_eq!((st.added, st.linked), (0, 1), "{st:?}");
     sync(&mut dev);
     assert_eq!(dev.catalog.len(), 2);
@@ -1159,12 +1162,11 @@ fn olympus_originals_in_a_library_folder_keep_the_cameras_aspect_crop() {
 
     let data = root.join("data");
     accounts::set_user(&data, "ann", "correct horse", false).unwrap();
+    accounts::add_folder(&data, "ann", &photos.to_string_lossy(), Some("Photos")).unwrap();
     let mut cfg = Config::new(&data, "127.0.0.1:0");
     cfg.scan_interval = None;
     cfg.preview_threads = Some(1);
     let server = Server::start(cfg).unwrap();
-    accounts::add_folder(&data, "ann", &photos.to_string_lossy(), Some("Photos")).unwrap();
-    server.scan("ann");
     let st = scanned(&server, 0);
     assert_eq!((st.files, st.added, st.failed), (files.len(), files.len(), 0), "{st:?}");
     let mut dev = Session::new().with_fs();
