@@ -483,6 +483,7 @@ lightcraft-cli run --library ~/LightCraft-synced sync.signIn server=photos.examp
 | `Can't sync: can't reach the server: Connection refused (os error 61)` on an iPhone, iPad or second Mac | The address is `localhost` or `127.0.0.1`, which is the device itself. Use the server computer's network address and let the server listen on the network: [section 4](#the-address-for-another-device-is-not-localhost). |
 | `can't reach the server: …` | Check the address, the port (`8080` unless you changed it) and the scheme (`https://` behind Caddy or `tailscale serve`, `http://` with the port on a home network or tailnet), that the container is `healthy`, that the server listens on the network and the firewall allows the port, and that both devices are on the same network (no guest Wi-Fi that keeps devices apart, no VPN, not mobile data). Open the address in a browser on the device: the server's page should load. |
 | The server isn't listed under **On This Network** in Settings ▸ Sync | Typing its address always works. To be listed it must listen on the network (not `127.0.0.1`), run outside Docker's default network (or with host networking and `LIGHTCRAFT_DISCOVERY=on`), and be on the same network as the device, with no guest Wi-Fi or client isolation between them and UDP port 5353 open. On an iPhone or iPad, Settings ▸ Privacy & Security ▸ Local Network must allow LightBites. [Details](#devices-find-the-server-on-their-own). |
+| `Permission denied (os error 13)` or `can't write in the data folder /data` when you add a user or create the admin; the container is `unhealthy` | The `/data` volume doesn't belong to the server's user: [repair it](#the-server-cant-write-in-its-data-folder). |
 | `wrong user name or password` | Check them on the admin page (Reset password). |
 | `too many wrong passwords: try again in N s` | Wait: after five wrong passwords each try waits longer (up to 15 minutes), per address and per user name. |
 | The app asks **Sync This Library** after you sign in | This library and the server's both have photos. **Add this library to the server's** uploads this one into it (photos both have are kept once), **Use the server's library instead** replaces this one (a copy is kept in its folder), **Sign Out** leaves things as they are. Details: [sync.md](sync.md#when-this-library-and-the-servers-both-have-photos). |
@@ -493,6 +494,28 @@ lightcraft-cli run --library ~/LightCraft-synced sync.signIn server=photos.examp
 | Photos without thumbnails for a while | Their previews are still being built (admin page ▸ Users ▸ the user ▸ Library folders shows how many are built and left, and which photos are being built now). |
 | Uploads of big raws fail behind your own proxy | Allow large request bodies (nginx: `client_max_body_size 0;`). |
 | `over the storage limit` | The user's [storage limit](sync.md#storage-limits) is reached: raise it on the admin page, or free room (delete photos for good, then clean up storage). |
+
+### The server can't write in its data folder
+
+The server in the image runs as uid 10001 and must own its `/data` volume. A new volume takes its owner from the image, and
+the images `0.21.1` to `0.23.0` had the wrong one: with a volume made by them the server starts but saves nothing, and
+adding a user answers `Permission denied (os error 13)`. (Volumes made by an older image are fine.) Newer versions say so
+in the log, `can't write in the data folder /data`, and the container is `unhealthy` until it is repaired.
+
+1. Find the volume's name with `docker volume ls`. Compose puts the project's name in front:
+   `lightcraft_lightcraft-data`, for example.
+2. Give it to the server's user:
+
+   ```sh
+   docker run --rm -u 0 -v <volume>:/data --entrypoint sh elrumo/lightbites-server:latest \
+     -c 'touch /data/.keep && chown -R 10001 /data'
+   ```
+
+   (The `.keep` file matters: Docker gives a volume that is still empty the image's owner again, each time it is used.)
+3. Add the user again. The server doesn't need a restart, and the container is `healthy` within a minute.
+
+If `/data` is a folder of the machine instead (`-v /srv/lightcraft:/data`), run `sudo chown -R 10001 /srv/lightcraft`.
+Without Docker, the folder must belong to the user the server runs as.
 
 ## Security checklist
 

@@ -184,21 +184,18 @@ notarise "$dmg"
 [ "$signed" = 0 ] || xcrun stapler staple "$dmg"
 echo "   $dmg"
 
-# kfg (Kiri Forge), like BuildKit on Kiri, uses a base image that is in Kiri's local store for every platform (an
-# amd64 build on a local arm64 debian gets arm64): refuse to build with one there (measured 2026-11-30)
-guard_local_bases() {
+if [ "$linux" = 1 ]; then
+  echo "== linux (in Docker)"
+  # BuildKit on Kiri uses a base image that is in Kiri's local store for every platform (an amd64 build on a local
+  # arm64 debian gets arm64): refuse to build with one there (measured 2026-11-30)
   for b in rust:1-bookworm debian:bookworm-slim; do
     if docker image inspect "$b" >/dev/null 2>&1; then echo "$b is in Kiri's local store: docker rmi $b, then run again" >&2; exit 1; fi
   done
-}
-
-if [ "$linux" = 1 ]; then
-  echo "== linux (in Docker)"
-  guard_local_bases
   lin=$(mktemp -d)
   # the lite stage holds just the program: export its files and take it out (with the DSN, as the Docker Hub image:
-  # without it the program sends no heartbeat and no Bugsink reports)
-  kfg build --platform linux/amd64,linux/arm64 -f apps/lightcraft-server/Dockerfile --target lite \
+  # without it the program sends no heartbeat and no Bugsink reports). BuildKit, as for the image below, which then
+  # finds this compile in its cache
+  docker buildx build --platform linux/amd64,linux/arm64 -f apps/lightcraft-server/Dockerfile --target lite \
     --build-arg "LIGHTCRAFT_VERSION=$version" --build-arg "LIGHTCRAFT_COMMIT=$commit" \
     --build-arg SERVER_BRAND=packaging/lightbites-server/brand.env -o "type=local,dest=$lin" "$src"
   package linux-x86_64 "$lin/linux_amd64/usr/local/bin/lightcraft-server"
@@ -210,15 +207,15 @@ fi
 
 if [ "$docker_push" = 1 ]; then
   echo "== Docker Hub: $image"
-  guard_local_bases
   minor=${version%.*}
-  common="--platform linux/amd64,linux/arm64 -f apps/lightcraft-server/Dockerfile --build-arg LIGHTCRAFT_VERSION=$version --build-arg LIGHTCRAFT_COMMIT=$commit --label org.opencontainers.image.version=$version --label org.opencontainers.image.source=https://github.com/elrumo/lightcraft"
+  common="-f apps/lightcraft-server/Dockerfile --build-arg LIGHTCRAFT_VERSION=$version --build-arg LIGHTCRAFT_COMMIT=$commit --label org.opencontainers.image.version=$version --label org.opencontainers.image.source=https://github.com/elrumo/lightcraft"
   case "$version" in
     *-*) lite_tags="-t $image:$version" ;; # a prerelease: its own version only
     *) lite_tags="-t $image:$version -t $image:$minor -t $image:latest" ;;
   esac
+  # (refuses to push an image whose files belong to the wrong user)
   # shellcheck disable=SC2086
-  kfg build $common --build-arg SERVER_BRAND=packaging/lightbites-server/brand.env --target lite $lite_tags --push "$src"
+  tools/push-server-image.sh --platform linux/amd64,linux/arm64 $lite_tags -- $common --build-arg SERVER_BRAND=packaging/lightbites-server/brand.env --target lite "$src"
 fi
 
 if [ "$upload" = 1 ]; then

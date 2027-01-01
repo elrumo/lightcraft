@@ -303,13 +303,15 @@ of it.
   linux/arm64, one-file edit: Forge 43-47 s vs BuildKit 60-76 s; unchanged rebuild ~0.1 s vs 2-6 s; a cold build is
   a tie, since cargo dominates). `make build-server` (or `make build-server-lite`; or `kiri build` / `kfg build`)
   builds the server image natively and loads it into Kiri. `docker build` and `docker buildx build` still run
-  BuildKit here (Kiri's `kiri-build` builder), so don't use them for a build. Pushes and multi-platform release
-  builds (`make push-server`, `tools/release-server.sh`) use `kfg build --platform linux/amd64,linux/arm64 --push` /
-  `-o type=local` (`kiri build` itself hands those outputs to BuildKit; tested 2026-11-30 against a local registry and
-  a throwaway tag: correct manifest list, per-platform base layers, same `linux_<arch>/` output layout). Forge has the
-  same multi-platform base-image bug as BuildKit (`docker-on-kiri` memory note): a base tag in Kiri's local store is
-  used for every platform, and Forge's single-platform builds leave `rust:1-bookworm` / `debian:bookworm-slim` there.
-  The Makefile and `tools/release-server.sh` refuse to build while they are there: `docker rmi` them first.
+  BuildKit here (Kiri's `kiri-build` builder), so don't use them for a local build.
+- **Published images are built with BuildKit, never Forge** (2026-12-29): Forge gives every file a build step makes to
+  the account that runs it (501:20 on a Mac), whatever `RUN chown` says. Images 0.21.1 to 0.23.0 went out that way: `/data`
+  wasn't the server's, so it could save nothing in a new volume. `make push-server` and `tools/release-server.sh` push
+  through `tools/push-server-image.sh`: it builds with `docker buildx`, checks the owners on every platform
+  (`tools/check-server-image.py`, which runs nothing) and pushes the files it checked, or refuses. Never `--push` a server image
+  any other way. BuildKit and Forge both use a base tag that is in Kiri's local store for every platform (`docker-on-kiri`
+  memory note), and Forge's single-platform builds leave `rust:1-bookworm` / `debian:bookworm-slim` there: these scripts
+  refuse to build while they are there, `docker rmi` them first.
 - Shell gotcha: `mv`/`cp` are aliased interactive here — use `/bin/mv -f` / `/bin/cp -f`.
 - **Big rebuildable data goes to the Backup drive when it is mounted** (the main drive is small and fills mid-CI):
   `~/bin/ext-storage <subpath> <fallback>` prints `/Volumes/Backup/dev-cache/<subpath>` while the drive is really

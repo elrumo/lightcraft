@@ -67,6 +67,8 @@ RUN --mount=type=cache,id=lightcraft-registry-$TARGETARCH,target=/usr/local/carg
 
 # `--target lite` (`make push-server-lite`): the server and its admin page only, for people who use the apps and not
 # the web client. BuildKit builds just the stages a target needs, so the web stage above is skipped.
+# /data must belong to the server's user in the image: a new volume takes its owner. Kiri Forge loses that, so pushes go
+# through tools/push-server-image.sh, which builds with BuildKit and checks it.
 FROM debian:bookworm-slim AS lite
 RUN useradd --system --uid 10001 --home-dir /data lightcraft && mkdir -p /data && chown lightcraft /data
 COPY --from=server /out/ /usr/local/bin/

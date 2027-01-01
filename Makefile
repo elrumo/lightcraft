@@ -12,10 +12,10 @@
 # is never below the workspace version in Cargo.toml, so the image follows the app's releases, and an
 # existing version is never overwritten.
 #
-# Needs `docker login registry.eliasruiz.com` once. The build and push are Kiri Forge's (`kfg build --push`, which
-# reads docker's credentials; tested 2026-11-30); the version lookup still reads the registry with `docker buildx
-# imagetools`. Forge, like BuildKit, uses a base image that is in Kiri's local store for every platform, so the
-# target refuses to start while rust:1-bookworm or debian:bookworm-slim is there (`docker rmi` them).
+# Needs `docker login registry.eliasruiz.com` once. tools/push-server-image.sh builds the image with BuildKit (Kiri
+# Forge loses who owns its files), refuses to push it unless /data is the server's own, and refuses to start while
+# rust:1-bookworm or debian:bookworm-slim is in Kiri's local store, which would be used for every platform
+# (`docker rmi` them).
 
 IMAGE     ?= registry.eliasruiz.com/library/lightcraft
 PLATFORMS ?= linux/amd64,linux/arm64
@@ -47,7 +47,8 @@ next_version = set -e; \
 
 # Local image build (no push): Kiri Forge, which rebuilds faster than BuildKit (see CLAUDE.md). Native platform
 # only; loads $(LOCAL_IMAGE):$(LOCAL_TAG) into Kiri. `make build-server-lite` leaves out the web client.
-# Pushes and multi-platform builds stay on `docker buildx` (push-server above).
+# Never push this one: Forge gives the image's files, /data too, to the account that builds, so its server may not be
+# able to save in a new volume (its log says so). Pushes are `docker buildx` builds (push-server below).
 LOCAL_IMAGE ?= lightbites-server
 LOCAL_TAG   ?= dev
 .PHONY: build-server build-server-lite
@@ -70,12 +71,10 @@ push-server push-server-lite:
 	fi; \
 	c=$$(git rev-parse --short=10 $(or $(REF),HEAD)); \
 	if [ -z "$(REF)" ] && [ -n "$$(git status --porcelain --untracked-files=no)" ]; then c="$$c-dirty"; fi; \
-	for b in rust:1-bookworm debian:bookworm-slim; do \
-	  if docker image inspect $$b >/dev/null 2>&1; then echo "$$b is in Kiri's local store: a multi-platform build would use it for every platform. Run: docker rmi $$b" >&2; exit 1; fi; \
-	done; \
-	kfg build --platform $(PLATFORMS) -f apps/lightcraft-server/Dockerfile $(if $(STAGE),--target $(STAGE)) \
+	tools/push-server-image.sh --platform $(PLATFORMS) -t "$(IMAGE):$$v" -t "$(IMAGE):latest" -- \
+	  -f apps/lightcraft-server/Dockerfile $(if $(STAGE),--target $(STAGE)) \
 	  --build-arg "LIGHTCRAFT_VERSION=$$v" --build-arg "LIGHTCRAFT_COMMIT=$$c" \
-	  --label "org.opencontainers.image.version=$$v" -t "$(IMAGE):$$v" -t "$(IMAGE):latest" --push "$$ctx"; \
+	  --label "org.opencontainers.image.version=$$v" "$$ctx"; \
 	echo "pushed $(IMAGE):$$v (also :latest)"
 	@docker buildx imagetools inspect $(IMAGE):latest | grep -E 'Name:|Digest:|Platform:' | head -4
 
