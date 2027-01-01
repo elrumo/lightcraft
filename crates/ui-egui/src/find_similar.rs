@@ -1,68 +1,30 @@
-//! Find Similar Photos in the app. The first search reads every photo of the library, which on the
-//! UI thread left the window not responding for as long as that took: hours in a library of tens of
-//! thousands of raws (issue #3468). The photos are read on a worker thread instead, under a row in
-//! the activity stack that counts them and can stop. What was read before a stop is kept, so the
-//! next search goes on from there.
+//! Find Similar Photos in the app: on a worker thread under a row in the activity stack, as one of the app's tasks
+//! (what it does and why it can't be done on the UI thread: [`lightcraft_apphost::similar`]).
 //!
 //! From a menu the command answers at once and says how it ended in a toast. A request from the
 //! control channel (an agent, `mcp --connect`) gets the same `{photos}` as ever, when the search
 //! ends; one that gave up waiting can ask again and is answered from what was read.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
-use lightcraft_engine::cmd::similar;
+use lightcraft_apphost::similar;
+use lightcraft_apphost::similar::End;
+pub use lightcraft_apphost::similar::LABEL;
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::control::{self, Outcome};
 
-/// The activity stack's label (the menu item's name, already translated).
-pub const LABEL: &str = "Find Similar Photos";
-
-/// How a search ended.
-enum End {
-    /// The command's answer.
-    Found(Value),
-    /// Nothing was asked of the view any more: why.
-    Dropped(&'static str),
-    Failed(String),
-}
-
 /// Start a search for `p`: `end` runs on the UI thread when it is over. How many contents it has to
-/// read, or why it can't start.
+/// read at most, or why it can't start.
 fn start(app: &mut LightcraftApp, p: &Value, end: impl FnOnce(&mut LightcraftApp, &egui::Context, End) + Send + 'static) -> Result<usize, String> {
-    similar::no_search_running(&app.session).map_err(|why| format!("library.findSimilar: {why}"))?;
-    let (search, reads) = similar::plan(&mut app.session, p).map_err(|e| e.to_string())?;
-    let count = reads.len();
-    let library = app.session.library_generation();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let (flag, stopped) = (cancel.clone(), cancel.clone());
-    let work = move |task: lightcraft_engine::activity::TaskHandle| {
-        let total = count as u64;
-        task.progress(0, total);
-        lightcraft_engine::guard::catch(LABEL, || similar::measure(reads, &flag, &|done| task.progress(done as u64, total)))
-    };
-    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, found: Result<Vec<similar::Signature>, String>| {
-        let ended = match found {
-            _ if app.session.library_generation() != library => End::Dropped("another library was opened before the search ended"),
-            Err(e) => End::Failed(e),
-            Ok(found) => {
-                similar::keep(&mut app.session, found);
-                if stopped.load(Ordering::Relaxed) {
-                    End::Dropped("the search was stopped")
-                } else {
-                    match app.session.execute_fn("library.findSimilar", |s| similar::apply(s, &search)) {
-                        Ok(answer) => End::Found(answer),
-                        Err(e) => End::Failed(e.to_string()),
-                    }
-                }
-            }
-        };
+    let (work, finish) = similar::prepare(&mut app.session, p)?;
+    let (count, cancel) = (work.count(), work.cancel());
+    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, measured: similar::Measured| {
+        let ended = finish.apply(&mut app.session, measured);
         end(app, ctx, ended);
     };
-    crate::tasks::spawn_tracked(app, LABEL, similar::KIND, cancel, work, done)?;
+    crate::tasks::spawn_tracked(app, LABEL, similar::KIND, cancel, move |row| work.run(&row), done)?;
     Ok(count)
 }
 
@@ -100,11 +62,7 @@ pub fn ask(app: &mut LightcraftApp, p: &Value, reply: Sender<Value>) -> Outcome 
     }
 }
 
-/// Another library was opened: stop a search of the one before, which has nothing left to find (it
-/// could go on reading for hours). Its row goes when the photo being read is done.
+/// Another library was opened: stop a search of the one before.
 pub fn library_changed(app: &LightcraftApp) {
-    for row in app.session.activity.list().into_iter().filter(|r| r.kind == similar::KIND) {
-        // (a row that has just ended can't be stopped: nothing to do)
-        let _ = app.session.activity.cancel(row.id);
-    }
+    similar::library_changed(&app.session);
 }

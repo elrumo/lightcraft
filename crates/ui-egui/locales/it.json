@@ -2031,6 +2031,8 @@
   "Current password": "Password attuale",
   "Download Sensitive-Content Model": "Scarica il modello per contenuti sensibili",
   "Enter the password to see your hidden photos.": "Inserisci la password per vedere le tue foto nascoste.",
+  "Find everyday things in photos and count them (people, animals, vehicles, food: 80 kinds), to filter the library by what photos show (opt-in)": "Trovare e contare le cose di tutti i giorni nelle foto (persone, animali, veicoli, cibo: 80 tipi), per filtrare la libreria in base a ciò che mostrano le foto (facoltativo)",
+  "Without": "Senza",
   "Flag photos that might be sensitive, to review and hide (opt-in)": "Segnala le foto che potrebbero essere sensibili, per rivederle e nasconderle (facoltativo)",
   "Hidden": "Nascosti",
   "Hidden keeps photos out of sight; it doesn't encrypt them.": "Nascosti tiene le foto fuori vista, ma non le cifra.",

@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Find Similar Photos goes by what a photo shows
+- *Photo ▸ Find Similar Photos* compared an 8 x 8 picture of each photo's light and dark, so it found the same framing and seldom the
+  same thing. With search by description set up it now compares what the photos show: a dog finds the other dogs, a beach the other
+  beaches. It reads no photo and runs no model, so the answer comes at once, also the first time.
+- On a device that can't run the model the vectors another computer sent it are used, or its sync server answers. The server needs
+  this version for that.
+- The photos are listed most similar first, and stay in that order until the filter is cleared.
+- Without search by description it works as before, by composition and tones.
+- Agents: `library.findSimilar` takes `by` (`auto`, `content`, `looks`), `everywhere` (the whole library, not the view) and `limit`, and says in its answer what it compared and how
+  much of the library.
+
+### Filter photos by what they show, and how many of it
+- A new optional model (YOLOX-S by Megvii, a 36 MB download, Apache License 2.0) finds everyday things in photos: people, animals,
+  vehicles, furniture, food, 80 kinds in all. The library can then be filtered by them: photos with a dog, with two people or more,
+  without a car. The rules go together with the rest of the filter and can be saved in a filter preset.
+- It is off until you turn it on. It runs on your device, in the background; no photo is sent anywhere.
+- It makes mistakes: it misses small and half-hidden things and counts crowds short. About one photo in six that shows a thing
+  is still listed as being without it.
+- Here it is an agent's command and a filter chip; the filter bar has no picker for it yet. Agents: `library.filter {objects: [{thing,
+  min?, max?}]}`, `vision.objects`, `vision.setObjects`, `vision.objects.download`.
+
 ### Panoramas keep more of their photos' resolution
 - *Photo Merge ▸ Panorama* takes about half the memory it did, so a computer with little of it makes a larger panorama: ten 24 MP photos
   on an 8 GB computer come out at up to 93 MP instead of 54, and ten 45 MP photos, which were refused, at more than 60.

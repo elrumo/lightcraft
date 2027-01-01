@@ -899,6 +899,8 @@ pub struct Session {
     pub label_sets: Vec<cmd::manage::LabelSet>,
     /// Look-alike signatures by content key (Find Similar).
     pub signatures: std::collections::HashMap<String, [f32; 64]>,
+    /// What Find Similar showed, most alike first: while the filter's `only` holds just these, the view keeps their order.
+    pub(crate) best_first: Vec<PhotoId>,
     /// Imported `.cube` LUT profiles.
     pub lut_profiles: Vec<cmd::lut_profiles::LutProfile>,
     /// The target album B adds to (`None` = the Quick Collection).
@@ -1191,6 +1193,7 @@ impl Session {
             mask_tool_effects: Default::default(),
             label_sets: Vec::new(),
             signatures: Default::default(),
+            best_first: Vec::new(),
             lut_profiles: Vec::new(),
             target_album: None,
             gps_edited: Default::default(),
@@ -3456,6 +3459,10 @@ impl Session {
             // (new scores change what it shows, edits or not)
             key.1.push_str(&format!("|{}", self.vision.sensitive_rev()));
         }
+        if !self.filter.objects.is_empty() {
+            // (so does what is found in the photos meanwhile)
+            key.1.push_str(&format!("|things {}", self.things_rev()));
+        }
         // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
         // changed ask something else). Not the checks of Missing Photos below: they fill the view in, they are
         // no other view.
@@ -3502,6 +3509,7 @@ impl Session {
             if self.source == LibrarySource::Sensitive {
                 // the flagged photos, most likely first (an empty list: none, not all of them)
                 f.only = self.sensitive_photos().iter().map(|(id, _)| *id).collect();
+                f.only = self.photos_showing(std::mem::take(&mut f.only), &self.filter.objects);
                 f.semantic = Some("sensitive".into());
             }
             // A held view keeps the photos it shows that stopped matching what is asked of them (a smart album's
@@ -3561,8 +3569,10 @@ impl Session {
                 self.library_folder = None;
                 return self.visible_unnarrowed();
             }
-            if self.filter.semantic.is_some() || self.source == LibrarySource::Sensitive {
-                // a search by description: best match first, whatever the sort (the flagged photos: most likely first)
+            let ranked = self.filter.semantic.is_some() || (!self.best_first.is_empty() && self.filter.only == self.best_first);
+            if ranked || self.source == LibrarySource::Sensitive {
+                // a search by description or Find Similar: best match first, whatever the sort (the flagged photos: most
+                // likely first)
                 let order = if self.source == LibrarySource::Sensitive { &f.only } else { &self.filter.only };
                 let rank: std::collections::HashMap<PhotoId, usize> = order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
                 visible.sort_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX));
@@ -3703,7 +3713,7 @@ impl Session {
             // no folder chosen: nothing (`.` names no folder)
             f.library_folder = Some(self.library_folder.clone().unwrap_or_else(|| ".".into()));
         }
-        f
+        self.only_showing(f)
     }
 
     /// Whether photo `id` matches what the view asks (its source, folder, filter bar and [`Session::narrow`]),
@@ -3724,7 +3734,7 @@ impl Session {
     /// filter bar), the person filter aside. Where the People view lists everyone ([`Session::people_follow_source`]),
     /// the filter bar alone.
     pub fn people_filter(&self) -> Filter {
-        let f = if self.people_follow_source() { self.view_filter(self.source, &self.filter) } else { self.filter.clone() };
+        let f = if self.people_follow_source() { self.view_filter(self.source, &self.filter) } else { self.only_showing(self.filter.clone()) };
         Filter { person: None, ..f }
     }
 

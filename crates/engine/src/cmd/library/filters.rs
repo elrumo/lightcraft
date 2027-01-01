@@ -19,10 +19,21 @@ pub(super) fn merge_rules(
     if patch.get("album").is_some_and(|a| !a.is_null()) {
         problems.extend(cat.album_filter_problem(&f, owner));
     }
+    album_can_hold(&f, c)?;
     if !problems.is_empty() {
         return Err(bad(c, problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")));
     }
     Ok(f)
+}
+
+/// Refuses, as a smart album's rules, a filter that goes by what photos show: an album's rules are the catalog's to
+/// answer, on every device and the server, and they don't all know what photos show. Saved without that part, the album
+/// would hold photos the view it was made from leaves out.
+pub(super) fn album_can_hold(rules: &lightcraft_catalog::Filter, c: &str) -> Result<()> {
+    if rules.objects.is_empty() {
+        return Ok(());
+    }
+    Err(bad(c, "a smart album can't go by what photos show: take those out of the filter first, or save it as a filter preset"))
 }
 
 /// Whether `path` lies above a disk: some of its `ids` photos are on a disk (not the startup

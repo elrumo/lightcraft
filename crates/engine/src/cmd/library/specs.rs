@@ -1,4 +1,4 @@
-use super::filters::{covers_other_disks, merge_rules, view_rules};
+use super::filters::{album_can_hold, covers_other_disks, merge_rules, view_rules};
 use super::gps::parse_gps;
 use super::import::{AutoImportWalk, import_batch_done, import_params, missing_date, organization};
 use super::selection::{
@@ -321,7 +321,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter",
             [],
             None,
-            "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?, merged?: hdr|panorama|hdrPanorama|any, made?: screenshot (screenshots and screen recordings: naming no camera, and named so or a PNG/HEIC at a screen's size)|noCamera (the file names no camera: screenshots, saved images, graphics), edited?, locked?: protected in the camera (the file had the Read-Only attribute when imported), virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, people?: [names] (any case; the photos showing any of them, or as peopleMatch says; library.groups heads each combination of them), peopleMatch?: any|all|{atLeast: n}, camera?, filmStock?: a name from catalog.filmStocks, filmCamera?, filmLens? (case-insensitive substrings of the film notes), missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null, serverFolder?: a folder of the library folders on the sync server (`Photos/2024`; its subfolders too), only?: [photo ids] (an empty list clears it), semantic?: the description of a library.search (null clears it, together with `only: []`)}",
+            "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?, merged?: hdr|panorama|hdrPanorama|any, made?: screenshot (screenshots and screen recordings: naming no camera, and named so or a PNG/HEIC at a screen's size)|noCamera (the file names no camera: screenshots, saved images, graphics), edited?, locked?: protected in the camera (the file had the Read-Only attribute when imported), virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, people?: [names] (any case; the photos showing any of them, or as peopleMatch says; library.groups heads each combination of them), peopleMatch?: any|all|{atLeast: n}, objects?: [{thing, min?, max?}] (what the photos show, all of these: {thing: dog} at least one, {thing: person, min: 2} two or more, {thing: car, max: 0} none; names from vision.objects; photos nobody looked at yet show in none), camera?, filmStock?: a name from catalog.filmStocks, filmCamera?, filmLens? (case-insensitive substrings of the film notes), missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null, serverFolder?: a folder of the library folders on the sync server (`Photos/2024`; its subfolders too), only?: [photo ids] (an empty list clears it), semantic?: the description of a library.search (null clears it, together with `only: []`)}",
             always,
             |s, p| {
                 let mut f = crate::cmd::filters::command_filter("library.filter", p, Some(&s.filter))?;
@@ -1572,6 +1572,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(r) => merge_rules(&lightcraft_catalog::Filter::default(), r, "album.createSmart", &s.catalog, None)?,
                     None => view_rules(s),
                 };
+                album_can_hold(&rules, "album.createSmart")?;
                 s.prepare_filter_save(&rules)?;
                 let parent = p.get("parent").and_then(Value::as_u64).map(AlbumId);
                 let id = s.catalog.alloc_album_id();
@@ -1656,6 +1657,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     // the view is saved as it is, but never as a loop (showing A, which tests this
                     // album, and saving that view here would make it test itself)
                     let view = view_rules(s);
+                    album_can_hold(&view, "album.setRules")?;
                     let loops: Vec<String> = view
                         .rule_set
                         .as_ref()

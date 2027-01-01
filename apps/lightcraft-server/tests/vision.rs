@@ -419,6 +419,72 @@ fn a_thin_client_searches_through_the_server() {
     assert!(e.contains("not installed"), "{e}");
 }
 
+/// `GET /api/search/similar`: the photos most like one, from the vectors there are, for the library's owner alone.
+#[test]
+fn a_photo_finds_the_ones_like_it() {
+    let f = fixture("similar", Some(Arc::new(FakeEmbedder)));
+    write_flat(&f.nas.join("crimson.png"), [200, 10, 40]);
+    f.server.scan("ann");
+    indexed(&f, 5);
+    let ids = ids_by_name(&f);
+    let (status, r) = get(&f.ann, &format!("/api/search/similar?id={}", ids["red"]));
+    assert_eq!((status, r["described"].as_bool(), r["indexed"].as_u64(), r["total"].as_u64()), (200, Some(true), Some(5), Some(5)), "{r}");
+    let found = ranked(&r);
+    assert_eq!(found[..2], [ids["red"], ids["crimson"]], "itself, then the one most like it: {r}");
+    assert_eq!(found.len(), 5);
+    let s = scores(&r);
+    assert!(s[0] > 0.999 && s.windows(2).all(|w| w[0] >= w[1]), "best first: {s:?}");
+    let (_, few) = get(&f.ann, &format!("/api/search/similar?id={}&limit=2", ids["red"]));
+    assert_eq!(ranked(&few), found[..2]);
+    // devices are told it can
+    assert_eq!(get(&f.ann, "/api/search/status").1["similar"], true);
+
+    // refused: no photo named, one nobody has, and someone else's
+    assert_eq!(get(&f.ann, "/api/search/similar").0, 400);
+    assert_eq!(get(&f.ann, "/api/search/similar?id=x").0, 400);
+    assert_eq!(get(&f.ann, "/api/search/similar?id=999999").0, 404);
+    let bob = login(&f.server, "bob", "battery staple");
+    assert_eq!(get(&bob, &format!("/api/search/similar?id={}", ids["red"])).0, 404, "ann's photo is not bob's to ask about");
+    assert_eq!(get(&Who { url: f.ann.url.clone(), token: "nope".into() }, "/api/search/similar?id=1").0, 401);
+
+    // a photo that has no vector yet: said, not an error
+    let none = fixture("similar-none", None);
+    let id = ids_by_name(&none)["red"];
+    let (status, r) = get(&none.ann, &format!("/api/search/similar?id={id}"));
+    assert_eq!((status, r["described"].as_bool(), ranked(&r).len()), (200, Some(false), 0), "{r}");
+}
+
+/// A device with no vectors of its own asks its server, and reads the photos itself when the server can't be reached.
+#[test]
+fn a_thin_client_finds_similar_photos_through_the_server() {
+    let f = fixture("similar-thin", Some(Arc::new(FakeEmbedder)));
+    write_flat(&f.nas.join("crimson.png"), [200, 10, 40]);
+    f.server.scan("ann");
+    indexed(&f, 5);
+    let mut s = Session::new().with_fs();
+    s.open_library(temp("similar-thin-device").join("device"), false).unwrap();
+    s.vision.thin = true;
+    s.execute("sync.signIn", &json!({"server": f.ann.url, "user": "ann", "password": "correct horse", "device": "test"})).unwrap();
+    sync(&mut s);
+    let red = photo_named(&s, "red").0;
+    s.vision_probe_server();
+    sync(&mut s);
+    let r = s.execute("library.findSimilar", &json!({"id": red})).unwrap();
+    assert_eq!((r["by"].as_str(), r["source"].as_str(), r["compared"].as_u64()), (Some("content"), Some("server"), Some(5)), "{r}");
+    let found: Vec<u64> = r["photos"].as_array().unwrap().iter().map(|p| p["id"].as_u64().unwrap()).collect();
+    assert_eq!(found, [red, photo_named(&s, "crimson").0], "{r}");
+    assert_eq!(s.visible_cloned().iter().map(|i| i.0).collect::<Vec<_>>(), found, "the view shows them, best first");
+
+    // kept on the device: nothing is asked of the server
+    s.vision.local_only = true;
+    assert!(s.execute("library.findSimilar", &json!({"id": red, "by": "content"})).is_err());
+    s.vision.local_only = false;
+    // the server is gone: what the photos show can't be told
+    drop(f);
+    let e = s.execute("library.findSimilar", &json!({"id": red, "by": "content"})).unwrap_err().to_string();
+    assert!(e.contains("server"), "{e}");
+}
+
 #[test]
 fn a_desktop_sends_the_server_the_vectors_it_computed() {
     // the server has no model: it can only be given vectors

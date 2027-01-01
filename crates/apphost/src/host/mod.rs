@@ -447,6 +447,8 @@ struct Engine {
     export: Option<PendingExport>,
     /// `enhance.superRes` running on its worker: answered when it ends.
     super_res: Option<PendingSuperRes>,
+    /// Find Similar Photos under way, answered when it ends.
+    similar: Option<PendingSimilar>,
     /// Photo Merge: its previews and full merges (`host.merge.*`), the preview request waiting for
     /// its picture, and a counter for the pictures' keys.
     merge: crate::merge::Runner,
@@ -554,6 +556,13 @@ struct PendingSuperRes {
     id: u64,
     reply: Option<Sender<Event>>,
     running: crate::superres::Running,
+}
+
+/// Find Similar Photos under way, answered when it ends.
+struct PendingSimilar {
+    id: u64,
+    reply: Option<Sender<Event>>,
+    running: crate::similar::Running,
 }
 
 impl Engine {
@@ -670,6 +679,7 @@ impl Engine {
             lightroom_reply: None,
             admin: Default::default(),
             super_res: None,
+            similar: None,
             merge: crate::merge::Runner::default(),
             merge_preview: None,
             merge_shown: 0,
@@ -833,6 +843,14 @@ impl Engine {
         {
             let params = req.params.get("params").cloned().filter(|v| !v.is_null()).unwrap_or_else(|| json!({}));
             return lightcraft_engine::guard::catch("`enhance.superRes`", || self.start_super_res(id, call, &params))
+                .unwrap_or_else(|e| Some(Event::err(id, ErrorBody::new("panic", e))));
+        }
+        // Find Similar Photos likewise: it asks the library's server, or reads every photo the first time
+        if matches!(req.method.as_str(), "engine.execute" | "ui.menu.invoke" | "command")
+            && req.params.get("command").or(req.params.get("id")).and_then(Value::as_str) == Some("library.findSimilar")
+        {
+            let params = req.params.get("params").cloned().filter(|v| !v.is_null()).unwrap_or_else(|| json!({}));
+            return lightcraft_engine::guard::catch("`library.findSimilar`", || self.start_similar(id, call, &params))
                 .unwrap_or_else(|e| Some(Event::err(id, ErrorBody::new("panic", e))));
         }
         // Export with Previous: the last export's options, for the photos chosen now; on a worker like Export Now
@@ -1369,6 +1387,7 @@ impl Engine {
         self.pump_focus();
         self.poll_export();
         self.poll_super_res();
+        self.poll_similar();
         self.poll_expand();
         self.poll_erase();
         self.poll_deblur();
@@ -1738,6 +1757,33 @@ impl Engine {
             }
             Err(e) => Some(Event::err(id, ErrorBody::new("other", e))),
         }
+    }
+
+    /// Start looking for photos like one (`library.findSimilar`'s parameters); `None` (answered when it ends) or the error now.
+    fn start_similar(&mut self, id: u64, call: Option<&Sender<Event>>, p: &Value) -> Option<Event> {
+        match crate::similar::Running::start(&mut self.session, p) {
+            Ok(running) => {
+                self.similar = Some(PendingSimilar { id, reply: call.cloned(), running });
+                self.busy = true;
+                None
+            }
+            Err(e) => Some(Event::err(id, ErrorBody::new("other", e))),
+        }
+    }
+
+    fn poll_similar(&mut self) {
+        let Some(pending) = self.similar.as_mut() else { return };
+        let Some(end) = pending.running.poll(&mut self.session) else {
+            self.busy = true;
+            return;
+        };
+        let Some(p) = self.similar.take() else { return };
+        let event = match end {
+            crate::similar::End::Found(v) => Event::ok(p.id, v),
+            crate::similar::End::Dropped(why) => Event::err(p.id, ErrorBody::new("cancelled", why)),
+            crate::similar::End::Failed(e) => Event::err(p.id, ErrorBody::new("other", e)),
+        };
+        Self::reply(&self.events, p.reply, event);
     }
 
     /// A Generative Expand started with `crop.generate {wait: false}`: store its fill when it ends
