@@ -1474,6 +1474,47 @@ fn a_field_an_older_server_would_lose_waits_for_its_update() {
     assert_eq!(out.take_push_for(10, &c, 25).0.len(), 1);
 }
 
+/// A gradient map (format 29) waits for a server of format 28, on the photo, in a version, in a layer's own edits and on a
+/// photo to add, and the rest go; and a device of format 28 can't take one out, though it may change what loses none.
+#[test]
+fn a_gradient_map_waits_for_a_server_of_its_format_and_no_older_device_drops_it() {
+    use lightcraft_develop::ExposureLayer;
+    let mut c = Catalog::new();
+    let add = add_photo(&mut c);
+    c.apply(add).unwrap();
+    let id = PhotoId(1);
+    let mut mapped = DevelopSettings::default();
+    mapped.gradient_map.enabled = true;
+    let Op::AddPhoto { photo: mut added } = add_photo(&mut c) else { panic!() };
+    added.develop = Arc::new(mapped.clone());
+    for op in [
+        develop(&c, id, |s| s.gradient_map.enabled = true),
+        develop(&c, id, |s| s.exposure_layers.push(ExposureLayer { edits: Some(Box::new(mapped.clone())), ..ExposureLayer::new(2) })),
+        Op::SetVersions { id, versions: vec![version(mapped.clone())] },
+        Op::AddPhoto { photo: added },
+    ] {
+        let mut c = c.clone();
+        let mut out = queued(&mut c, [op.clone(), Op::SetRating { id, rating: 4 }]);
+        for older in [25, 28] {
+            assert_eq!(out.clone().take_push_for(10, &c, older).0, vec![Op::SetRating { id, rating: 4 }], "{older}: {op:?}");
+        }
+        assert_eq!(out.take_push_for(10, &c, 29).0.len(), 2, "{op:?}");
+    }
+    // (a photo whose gradient map is off and as it was made is every other photo)
+    let plain = develop(&c, id, |s| s.light.exposure = 1.0);
+    let mut out = queued(&mut c, [plain]);
+    assert_eq!(out.take_push_for(10, &c, 28).0.len(), 1);
+
+    let mut s = server();
+    let photo = Op::AddPhoto { photo: Box::new((**c.photo(id).unwrap()).clone()) };
+    s.push(0, &[photo, develop(&c, id, |s| s.gradient_map.enabled = true)]).unwrap();
+    let edit = [develop(&c, id, |s| s.light.contrast = 20.0)];
+    assert!(s.loses_newer(28, &edit) && !s.loses_newer(29, &edit));
+    assert!(!s.loses_newer(28, &[Op::SetRating { id, rating: 4 }]));
+    s.push(s.head(), &[Op::SetVersions { id, versions: vec![version(mapped)] }]).unwrap();
+    assert!(s.loses_newer(28, &[Op::SetVersions { id, versions: vec![] }]));
+}
+
 /// A mask of one ellipse, with its Roundness and how it follows the photo's depth.
 fn radial(roundness: f64, depth: Option<lightcraft_develop::DepthFollow>) -> lightcraft_develop::Mask {
     use lightcraft_develop::{Mask, MaskComponent, MaskShape};

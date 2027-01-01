@@ -194,8 +194,8 @@ pub fn recent_list(recent: &[String], open: Option<&Path>) -> Vec<Value> {
 }
 
 /// A library described without opening it: `{name, exists, library (its catalog is there), open,
-/// modified (when its catalog last changed, Unix seconds), sync}`. `sync` is `null` for a library
-/// that never synced (`icloud`: it keeps its photos in iCloud Drive), else `{server, user, signedIn, joined (it is a copy of the account's
+/// modified (when its catalog last changed, Unix seconds), sync, icloud, photos}`. `sync` is `null` for a library
+/// that never synced (`icloud`: it keeps its photos in iCloud Drive; `photos`: they live in the system photo library), else `{server, user, signedIn, joined (it is a copy of the account's
 /// library)}`, from its `sync.json` (the open library's from `session`, which is newer). Reads a
 /// few small files: the folder isn't listed.
 pub fn describe(dir: &Path, session: &Session) -> Value {
@@ -217,6 +217,8 @@ pub fn describe(dir: &Path, session: &Session) -> Value {
             .and_then(|b| serde_json::from_slice::<lightcraft_engine::icloud::Saved>(&b).ok())
             .is_some_and(|s| s.on && s.photos)
     };
+    // (its photos live in the system photo library: `library.preferences {photoLibrary}`)
+    let photos = if open { session.photo_library_home } else { lightcraft_engine::library::photos_in_photo_library(dir) };
     json!({
         "name": name(dir),
         "exists": dir.is_dir(),
@@ -225,6 +227,7 @@ pub fn describe(dir: &Path, session: &Session) -> Value {
         "modified": modified(dir),
         "sync": sync,
         "icloud": icloud,
+        "photos": photos,
     })
 }
 
@@ -464,7 +467,7 @@ mod tests {
             br#"{"server": "https://photos.example.com", "user": "ann", "token": "secret", "library": "lib-1"}"#,
         )
         .unwrap();
-        let s = session_in(&a);
+        let mut s = session_in(&a);
         let d = describe(&b, &s);
         assert_eq!(d["name"], "b");
         assert_eq!((d["exists"].as_bool(), d["library"].as_bool(), d["open"].as_bool()), (Some(true), Some(true), Some(false)));
@@ -479,6 +482,15 @@ mod tests {
         assert_eq!(describe(&b, &s)["icloud"], false);
         std::fs::write(b.join(lightcraft_engine::icloud::STATE), br#"{"on": true, "photos": true}"#).unwrap();
         assert_eq!(describe(&b, &s)["icloud"], true);
+        // its photos live in the photo library: its own preference, read from its folder or from the open library
+        assert_eq!(describe(&b, &s)["photos"], false);
+        std::fs::write(b.join("prefs.json"), br#"{"photoLibrary": true}"#).unwrap();
+        assert_eq!(describe(&b, &s)["photos"], true);
+        std::fs::write(b.join("prefs.json"), b"not json").unwrap();
+        assert_eq!(describe(&b, &s)["photos"], false);
+        assert_eq!(describe(&a, &s)["photos"], false);
+        s.photo_library_home = true;
+        assert_eq!(describe(&a, &s)["photos"], true);
         let gone = describe(&root.join("gone"), &s);
         assert_eq!((gone["exists"].as_bool(), gone["library"].as_bool(), gone["modified"].is_null()), (Some(false), Some(false), true));
         // signed out and emptied (`{}`): never synced

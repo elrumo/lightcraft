@@ -979,6 +979,38 @@ fn merges_preview_and_run_in_the_background() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// A panorama held to the device's memory, or to the largest size, says so when it is added
+#[test]
+fn a_smaller_panorama_says_why() {
+    let added = |info: Value| super::merge_added("Panorama", &info);
+    assert_eq!(
+        added(json!({"limit": "memory", "megapixels": 54.2, "nativeMegapixels": 93.0})),
+        "Panorama merge added at 54 MP: its full size, 93 MP, needs more memory than this device has"
+    );
+    assert_eq!(
+        added(json!({"limit": "size", "megapixels": 512.0, "nativeMegapixels": 700.4})),
+        "Panorama merge added at 512 MP, the largest a panorama can be (its full size is 700 MP)"
+    );
+    // its own size, a size asked for, an HDR merge (which has none)
+    for info in [json!({"limit": null, "megapixels": 90.0, "nativeMegapixels": 90.0}), json!({"limit": "asked", "megapixels": 20.0}), json!({})] {
+        assert_eq!(added(info), "Panorama merge added");
+    }
+}
+
+// The photos a frontend developed go with the merge: what isn't one is said at once, before anything runs
+#[test]
+fn a_merge_checks_the_photos_a_frontend_developed() {
+    let h = demo();
+    let start = |id: u64, developed: Value| {
+        let r = h
+            .call(&req(id, "host.merge.start", json!({"command": "merge.panorama", "ids": [1, 2], "developed": developed})), Duration::from_secs(30));
+        r["error"].clone()
+    };
+    let bad = start(1, json!({"id": 1}));
+    assert!(bad["code"] == "badParams" && bad["message"].as_str().unwrap().contains("developed"), "{bad}");
+    assert!(start(2, json!([{"id": 1, "path": "/nowhere.tif"}])).is_object());
+}
+
 // The UI commands' table, for a native frontend's menu bar and keys: egui's own, shortcuts included
 #[test]
 fn the_ui_commands_are_listed_with_their_keys() {
@@ -1810,4 +1842,27 @@ fn an_engine_left_alone_sleeps_longer_and_still_answers() {
         let r = h.call(&req(id, "host.state", json!({})), Duration::from_secs(30));
         assert!(r["error"].is_null() && r["result"].is_object(), "{r}");
     }
+}
+
+// Find Similar Photos runs on a worker under its activity row: asked for while it reads, the engine answers other
+// requests, and the search itself when it ends, with the view set to what it found
+#[test]
+fn similar_photos_are_found_while_the_engine_goes_on() {
+    let h = demo();
+    let first = h.call(&req(1, "engine.execute", json!({"command": "catalog.query", "params": {"limit": 1}})), Duration::from_secs(30));
+    let photo = first["result"]["photos"][0]["id"].as_u64().unwrap();
+    let all = h.call(&req(2, "host.state", json!({})), Duration::from_secs(30))["result"]["visibleCount"].as_u64().unwrap();
+    h.submit(&req(3, "engine.execute", json!({"command": "library.findSimilar", "params": {"id": photo, "similarity": 0.5}}))).unwrap();
+    h.submit(&req(4, "engine.execute", json!({"command": "library.findSimilar", "params": {"id": photo}}))).unwrap();
+    let busy = h.reply_to(4);
+    assert!(busy["error"]["message"].as_str().is_some_and(|e| e.contains("already running")), "one at a time: {busy}");
+    let found = h.reply_to(3);
+    let photos = found["result"]["photos"].as_array().unwrap_or_else(|| panic!("{found}"));
+    assert_eq!(photos[0]["id"], photo, "itself first: {found}");
+    assert!((photos.len() as u64) < all, "{found}");
+    let state = h.call(&req(5, "host.state", json!({})), Duration::from_secs(30));
+    assert_eq!(state["result"]["visibleCount"], photos.len() as u64, "the view shows them");
+    // refused at once: nothing to go by
+    let r = h.call(&req(6, "engine.execute", json!({"command": "library.findSimilar", "params": {"id": 999_999}})), Duration::from_secs(30));
+    assert!(r["error"].is_object(), "{r}");
 }

@@ -65,6 +65,14 @@ pub(super) fn command_filter(command: &str, request: &Value, base: Option<&Filte
             lightcraft_catalog::rules::missing_key(field).ok_or_else(|| bad(command, format!("unknown metadata field for missing: {field:?}")))?;
         f.missing = Some(key.to_owned());
     }
+    if let Some(objects) = request.get("objects").filter(|o| !o.is_null()) {
+        // (a misspelled `min` would ask for something else)
+        let keys = objects.as_array().into_iter().flatten().filter_map(Value::as_object).flat_map(serde_json::Map::keys);
+        if let Some(key) = keys.into_iter().find(|k| !matches!(k.as_str(), "thing" | "min" | "max")) {
+            return Err(bad(command, format!("unknown field `{key}` in `objects`: each is {{thing, min?, max?}}")));
+        }
+        f.objects = crate::vision::check_rules(&f.objects).map_err(|e| bad(command, e))?;
+    }
     if let Some(rules) = f.rule_set.as_mut() {
         rules.upgrade();
     }

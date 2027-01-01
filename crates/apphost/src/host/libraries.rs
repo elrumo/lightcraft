@@ -18,8 +18,9 @@ use crate::startup::Profile;
 
 /// Background work that doesn't stop a library from being left: what it does is for no library
 /// (model downloads, the server's work this device does) or let go of by every open (the face and
-/// focus scans, the thumbnail cache's tidying), and signing out goes on when the library opens again.
-const SWITCH_OK: [&str; 8] = ["download", "faces", "facesGpu", "helper", "signOut", "focus", "cache", "geocode"];
+/// focus scans, the thumbnail cache's tidying, a search for similar photos), and signing out goes on when the library
+/// opens again.
+const SWITCH_OK: [&str; 9] = ["download", "faces", "facesGpu", "helper", "signOut", "focus", "cache", "geocode", crate::similar::KIND];
 
 /// Files counted at most when a library's size is said before it is deleted.
 const SIZE_FILES_MAX: usize = 500_000;
@@ -221,6 +222,7 @@ impl Engine {
         self.region = None;
         self.histogram_sent = None;
         self.faces_scan = None;
+        crate::similar::library_changed(&self.session);
         self.merge.cancel_preview();
         if let Some((id, reply)) = self.merge_preview.take() {
             Self::reply(&self.events, reply, Event::err(id, ErrorBody::new("cancelled", "another library was opened")));

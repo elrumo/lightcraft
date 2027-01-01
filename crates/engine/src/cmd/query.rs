@@ -512,7 +512,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if tests_missing && let Some(rules) = &f.rule_set && let Some(problem) = rules.check(&s.catalog).first() {
                     return Err(bad("catalog.query", problem.to_string()));
                 }
-                s.catalog.query(&f, &so)
+                s.catalog.query(&s.only_showing(f), &so)
             } else {
                 s.visible_cloned()
             };

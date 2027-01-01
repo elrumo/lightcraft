@@ -548,7 +548,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Process Photos Again",
             [],
             None,
-            "{part: search|text|faces|sensitive|colors, scope?: device|server|both (both)} — forget what one kind of processing found and do it again: `device` deletes this library's results (names written to photos stay) and starts indexing, `server` deletes this user's results on the sync server (which then does every photo again, or has the device that does it for it do so), `both` does both when this library is signed in. The models stay → {part, device, server, indexing}",
+            "{part: search|text|faces|sensitive|objects|colors, scope?: device|server|both (both)} — forget what one kind of processing found and do it again: `device` deletes this library's results (names written to photos stay) and starts indexing, `server` deletes this user's results on the sync server (which then does every photo again, or has the device that does it for it do so), `both` does both when this library is signed in. The models stay → {part, device, server, indexing}",
             always,
             |s, p| {
                 let c = "vision.reprocess";

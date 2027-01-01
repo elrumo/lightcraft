@@ -27,6 +27,7 @@ use lightcraft_catalog::PhotoId;
 use lightcraft_develop::DevelopSettings;
 use lightcraft_raster::Rgba8;
 use lightcraft_vision::faces::index::FaceIndex;
+use lightcraft_vision::objects::{ObjectEngine, ObjectIndex};
 use lightcraft_vision::{Classifier, Embedder, EmbeddingIndex, FaceEngine, Hit, Key, SensitiveIndex, TextIndex, TextReader};
 use serde_json::{Value, json};
 
@@ -38,6 +39,7 @@ mod colors;
 #[cfg(not(target_arch = "wasm32"))]
 mod helper;
 mod helper_usage;
+mod objects;
 mod people;
 mod portable;
 
@@ -49,14 +51,18 @@ pub(crate) mod portable_bits {
 mod reprocess;
 mod sensitive;
 mod server;
+mod similar;
 use colors::{ColorSpec, ColorWhere, with_colors};
 #[cfg(not(target_arch = "wasm32"))]
 pub use helper::{HelperJob, HelperPart};
 pub use helper_usage::{HelperConditions, HelperUsage};
+use objects::{DetectorProvider, ObjectSpec};
+pub use objects::{OBJECTS_BYTES, OBJECTS_DIR, OBJECTS_LICENSE_NAME, OBJECTS_LICENSE_URL, OBJECTS_NOT_INSTALLED, Thing, check_rules};
 pub use people::{Cluster, FaceRef, clusters_of};
 use sensitive::{ClassSpec, ClassifierProvider};
 pub use sensitive::{SENSITIVE_BYTES, SENSITIVE_DIR, SENSITIVE_LICENSE_NAME, SENSITIVE_LICENSE_URL, SENSITIVE_MIN, SENSITIVE_NOT_INSTALLED};
 pub(crate) use server::Aux;
+pub(crate) use similar::{Alike, Near};
 
 /// A number that is never used twice in this process (temporary file names).
 pub(crate) fn next_id() -> u64 {
@@ -205,6 +211,10 @@ struct Shared {
     sensitive_len: AtomicUsize,
     sensitive_rev: AtomicU64,
     sensitive_opened: AtomicBool,
+    detector: Mutex<Option<Arc<dyn ObjectEngine>>>,
+    /// What the photos show ([`objects`]); bumped with every change of it.
+    objects: Mutex<Option<(Option<PathBuf>, ObjectIndex)>>,
+    objects_rev: AtomicU64,
     /// The photos' colours (no model: [`colors`]).
     colors: Mutex<Option<(Option<PathBuf>, lightcraft_vision::ColorIndex)>>,
     colors_len: AtomicUsize,
@@ -364,8 +374,10 @@ pub struct IndexJob {
     pub reading: AtomicBool,
     /// The run is looking for faces in photos (after reading them).
     pub finding: AtomicBool,
-    /// The run is checking photos for sensitive content (last).
+    /// The run is checking photos for sensitive content (after looking for faces).
     pub checking: AtomicBool,
+    /// The run is looking for things in photos (last).
+    pub looking: AtomicBool,
     error: Mutex<Option<String>>,
 }
 
@@ -374,10 +386,12 @@ impl IndexJob {
         self.error.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// What the run is doing now: `describing`, `coloring`, `reading` (text), `finding` (faces) or `checking`
-    /// (sensitive content).
+    /// What the run is doing now: `describing`, `coloring`, `reading` (text), `finding` (faces), `checking`
+    /// (sensitive content) or `looking` (for things).
     pub fn phase(&self) -> &'static str {
-        if self.checking.load(Ordering::Relaxed) {
+        if self.looking.load(Ordering::Relaxed) {
+            "looking"
+        } else if self.checking.load(Ordering::Relaxed) {
             "checking"
         } else if self.finding.load(Ordering::Relaxed) {
             "finding"
@@ -465,6 +479,9 @@ pub struct Vision {
     /// Check photos for sensitive content (nudity and the like). Off until the user turns it on
     /// (persisted in the library's prefs.json): it needs its own download and the user's yes.
     pub sensitive: bool,
+    /// Look for everyday things in photos, to filter by them ([`crate::vision::check_rules`]). Off until the user turns
+    /// it on (persisted in the library's prefs.json): it needs its own download and the user's yes.
+    pub objects: bool,
     /// The work this device does for the sync server it is signed in to, which it claims photos for
     /// (`vision.setHelper`; persisted in the library's prefs.json). Empty: none.
     pub helper_parts: Vec<String>,
@@ -496,6 +513,7 @@ pub struct Vision {
     injected_reader: Option<Arc<dyn TextReader>>,
     injected_finder: Option<Arc<dyn FaceEngine>>,
     injected_classifier: Option<Arc<dyn Classifier>>,
+    injected_objects: Option<Arc<dyn ObjectEngine>>,
     #[cfg(not(target_arch = "wasm32"))]
     helper: Option<Arc<HelperJob>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -512,6 +530,8 @@ pub struct Vision {
     pub(crate) sensitive_marks: std::collections::BTreeMap<String, bool>,
     /// Bumped when [`Vision::sensitive_marks`] change (part of the list's cache key).
     pub(crate) sensitive_marks_rev: u64,
+    /// What the library's photos show, as last worked out.
+    things: objects::Things,
     people: people::Cache,
     remote: server::Remote,
     shared: Arc<Shared>,
@@ -551,6 +571,9 @@ pub struct Vision {
     /// The large classifier's GPU weights' download.
     #[cfg(feature = "vision")]
     sensitive_large_gpu_download: crate::download::Downloader,
+    /// The download of the detector that finds things.
+    #[cfg(feature = "vision")]
+    objects_download: crate::download::Downloader,
     /// Which weights check photos: `auto` (the GPU's when there are any and a GPU), `cpu` or `gpu` (saved with the library).
     pub sensitive_backend: String,
     /// Which model checks photos: `auto` (the large one when it is downloaded), `compact` or `large`.
@@ -570,6 +593,7 @@ impl Default for Vision {
             text: false,
             faces: false,
             sensitive: false,
+            objects: false,
             helper_parts: Vec::new(),
             helper_paused: Vec::new(),
             helper_once: Vec::new(),
@@ -589,6 +613,7 @@ impl Default for Vision {
             injected_reader: None,
             injected_finder: None,
             injected_classifier: None,
+            injected_objects: None,
             #[cfg(not(target_arch = "wasm32"))]
             helper: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -600,6 +625,7 @@ impl Default for Vision {
             sensitive_list: None,
             sensitive_marks: std::collections::BTreeMap::new(),
             sensitive_marks_rev: 0,
+            things: objects::Things::default(),
             people: people::Cache::default(),
             remote: server::Remote::default(),
             shared: Arc::new(Shared::default()),
@@ -629,6 +655,8 @@ impl Default for Vision {
             sensitive_large_download: crate::download::Downloader::default(),
             #[cfg(feature = "vision")]
             sensitive_large_gpu_download: crate::download::Downloader::default(),
+            #[cfg(feature = "vision")]
+            objects_download: crate::download::Downloader::default(),
             sensitive_backend: "auto".to_string(),
             sensitive_model: "auto".to_string(),
         }
@@ -784,6 +812,9 @@ impl Vision {
         s.colors_len.store(0, Ordering::Relaxed);
         s.colors_opened.store(false, Ordering::Relaxed);
         self.sensitive_list = None;
+        *s.objects.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        s.objects_rev.fetch_add(1, Ordering::Relaxed);
+        self.things = objects::Things::default();
     }
 
     /// Notices from background work, for the user (taken: each is returned once).
@@ -1422,16 +1453,18 @@ fn index_pool(threads: usize, lowest: bool) -> Option<(usize, rayon::ThreadPool)
     }
 }
 
-/// What an indexing run does: embed photos (describe), read their text, find faces, or all.
+/// What an indexing run does: embed photos (describe), read their text, find faces or things, or all.
 struct Plan {
     semantic: Option<(Provider, IndexSpec)>,
     text: Option<(ReaderProvider, TextSpec)>,
     faces: Option<(FinderProvider, FaceSpec)>,
     sensitive: Option<(ClassifierProvider, ClassSpec)>,
+    objects: Option<(DetectorProvider, ObjectSpec)>,
     embed: Vec<(Key, RenderJob)>,
     read: Vec<(Key, RenderJob)>,
     scan: Vec<(Key, RenderJob)>,
     check: Vec<(Key, RenderJob)>,
+    look: Vec<(Key, RenderJob)>,
     /// Where the photos' colours are kept, and the photos that only need those (the others get theirs when described).
     colors: (ColorSpec, Vec<(Key, RenderJob)>),
 }
@@ -1440,7 +1473,7 @@ struct Plan {
 /// `plan.read`'s and stores that.
 fn run_index(shared: &Arc<Shared>, plan: Plan, job: &IndexJob) {
     let _busy = Busy::new(shared);
-    let Plan { semantic, text, faces, sensitive, embed, read, scan, check, colors } = plan;
+    let Plan { semantic, text, faces, sensitive, objects, embed, read, scan, check, look, colors } = plan;
     let result = guard::catch("indexing photos", || -> Result<(), String> {
         let (color_spec, color_work) = colors;
         if let Some((provider, spec)) = &semantic {
@@ -1467,6 +1500,13 @@ fn run_index(shared: &Arc<Shared>, plan: Plan, job: &IndexJob) {
         {
             job.checking.store(true, Ordering::Relaxed);
             sensitive::check_photos(shared, provider, spec, check, job)?;
+        }
+        if let Some((provider, spec)) = &objects
+            && !job.cancel.load(Ordering::Relaxed)
+            && job.error().is_none()
+        {
+            job.looking.store(true, Ordering::Relaxed);
+            objects::find_objects(shared, provider, spec, look, job)?;
         }
         Ok(())
     });
@@ -1801,6 +1841,7 @@ impl Session {
                 "download": v.faces_download_status(),
             },
             "sensitive": self.sensitive_status(),
+            "objects": self.objects_status(),
             // (no model, no download: the photos' colours, worked out whenever photos are indexed)
             "colors": {"engine": lightcraft_vision::colors::ENGINE, "analysed": v.shared.colors_opened.load(Ordering::Relaxed).then(|| v.shared.colors_len.load(Ordering::Relaxed))},
             "text": {
@@ -1854,17 +1895,19 @@ impl Session {
         } else {
             Err(String::new())
         };
+        let objects = if self.vision.objects { self.vision.detector_provider().map(|p| (p, self.vision_objects_spec())) } else { Err(String::new()) };
         // (the colours need no model: a run is worth it for them alone while some photo lacks its palette)
         let color_spec = self.vision_colors_spec();
         if semantic.is_err()
             && text.is_err()
             && faces.is_err()
             && sensitive.is_err()
+            && objects.is_err()
             && with_colors(&self.vision.shared, &color_spec, |ix| ix.len())? >= self.vision_photo_count()
         {
             return Err(semantic.err().unwrap_or_default());
         }
-        let (semantic, text, faces, sensitive) = (semantic.ok(), text.ok(), faces.ok(), sensitive.ok());
+        let (semantic, text, faces, sensitive, objects) = (semantic.ok(), text.ok(), faces.ok(), sensitive.ok(), objects.ok());
         let shared = self.vision.shared.clone();
         let mut seen: HashSet<Key> = match &semantic {
             Some((_, spec)) => with_index(&shared, spec, |ix| ix.keys().copied().collect())?,
@@ -1880,6 +1923,10 @@ impl Session {
         };
         let mut seen_checked: HashSet<Key> = match &sensitive {
             Some((_, spec)) => sensitive::with_sensitive(&shared, spec, |ix| ix.keys().collect())?,
+            None => HashSet::new(),
+        };
+        let mut seen_looked: HashSet<Key> = match &objects {
+            Some((_, spec)) => objects::with_objects(&shared, spec, |ix| ix.keys().collect())?,
             None => HashSet::new(),
         };
         let mut seen_colors: HashSet<Key> = with_colors(&shared, &color_spec, |ix| ix.keys().collect())?;
@@ -1900,7 +1947,7 @@ impl Session {
         let (mut embed, mut read, mut scan, mut check): (Vec<(Key, RenderJob)>, Vec<(Key, RenderJob)>, Vec<(Key, RenderJob)>, Vec<(Key, RenderJob)>) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut failed, edge) = (0, self.vision.text_edge);
-        let mut color: Vec<(Key, RenderJob)> = Vec::new();
+        let (mut color, mut look): (Vec<(Key, RenderJob)>, Vec<(Key, RenderJob)>) = (Vec::new(), Vec::new());
         for id in want {
             if self.catalog.photo(id).and_then(|p| self.synced_tier(p)) == Some(0) {
                 continue;
@@ -1911,6 +1958,7 @@ impl Session {
             let reads = text.is_some() && seen_text.insert(key);
             let looks = faces.is_some() && seen_faces.insert(key);
             let checks = sensitive.is_some() && seen_checked.insert(key);
+            let things = objects.is_some() && seen_looked.insert(key);
             // (a photo that is described gets its colours from the same rendering; the others from one of their own)
             if seen_colors.insert(key)
                 && !describe
@@ -1933,7 +1981,7 @@ impl Session {
                     None => failed += 1,
                 }
             }
-            for (wanted, list) in [(reads, &mut read), (looks, &mut scan)] {
+            for (wanted, list, edge) in [(reads, &mut read, edge), (looks, &mut scan, edge), (things, &mut look, objects::OBJECTS_EDGE)] {
                 if !wanted {
                     continue;
                 }
@@ -1946,13 +1994,16 @@ impl Session {
                 }
             }
         }
-        let job = Arc::new(IndexJob { total: embed.len() + read.len() + scan.len() + check.len() + color.len() + failed, ..Default::default() });
+        let job = Arc::new(IndexJob {
+            total: embed.len() + read.len() + scan.len() + check.len() + look.len() + color.len() + failed,
+            ..Default::default()
+        });
         job.done.store(failed, Ordering::Relaxed);
         job.failed.store(failed, Ordering::Relaxed);
         self.vision.job = Some(job.clone());
         self.vision.job_reported = wait;
         self.vision.index_all = all;
-        let plan = Plan { semantic, text, faces, sensitive, embed, read, scan, check, colors: (color_spec, color) };
+        let plan = Plan { semantic, text, faces, sensitive, objects, embed, read, scan, check, look, colors: (color_spec, color) };
         if wait || !self.vision.background || cfg!(target_arch = "wasm32") {
             run_index(&shared, plan, &job);
             self.vision.job_reported = true;
@@ -2184,6 +2235,7 @@ impl Session {
                     (None, "finding") => "YuNet + SFace",
                     (None, "coloring") => "Colours",
                     (None, "checking") => "NSFW Image Detection",
+                    (None, "looking") => "YOLOX-S",
                     (None, _) => "SigLIP 2",
                 });
             }
@@ -2223,14 +2275,15 @@ impl Session {
     }
 
     /// The models this device has ready to look at photos with, as bits: describing them (1: the search model, where
-    /// it can run), their text (2), their faces (4) and sensitive content (8), each of the last three once the user
-    /// turned it on.
+    /// it can run), their text (2), their faces (4), sensitive content (8) and the things in them (16), each of the last
+    /// four once the user turned it on.
     pub fn vision_ready_parts(&self) -> u8 {
         let v = &self.vision;
         u8::from(v.local_available() && v.installed())
             | (u8::from(v.text_available() && v.text_ready()) << 1)
             | (u8::from(v.faces_available() && v.faces_ready()) << 2)
             | (u8::from(v.sensitive_available() && v.sensitive_ready()) << 3)
+            | (u8::from(v.objects_available() && v.objects_ready()) << 4)
     }
 
     /// Has the ready models look at the photos they haven't yet (`vision.index`, in the background): once, and again
@@ -2409,7 +2462,7 @@ impl Session {
         self.vision_unload_idle(IDLE_UNLOAD);
     }
 
-    /// Drops the models (search, text, faces, sensitive content) and the indexes from memory when nothing is using
+    /// Drops the models (search, text, faces, sensitive content, things) and the indexes from memory when nothing is using
     /// them and nothing has for `idle` (zero: the system is short of memory, [`Session::release_memory`]). They reload
     /// on the next request. Whether they were dropped.
     pub(crate) fn vision_unload_idle(&mut self, idle: Duration) -> bool {
@@ -2434,6 +2487,9 @@ impl Session {
             if let Ok(mut c) = sh.classifier.try_lock() {
                 *c = None;
             }
+            if let Ok(mut d) = sh.detector.try_lock() {
+                *d = None;
+            }
             sh.loaded.store(false, Ordering::SeqCst);
             sh.opened.store(false, Ordering::Relaxed);
             sh.text_opened.store(false, Ordering::Relaxed);
@@ -2451,8 +2507,12 @@ mod tests_catch_up;
 #[cfg(test)]
 mod tests_colors;
 #[cfg(test)]
+mod tests_objects;
+#[cfg(test)]
 mod tests_people;
 #[cfg(test)]
 mod tests_sensitive;
+#[cfg(test)]
+mod tests_similar;
 #[cfg(test)]
 mod tests_text;

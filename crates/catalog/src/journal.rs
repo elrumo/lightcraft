@@ -98,6 +98,7 @@
 //! | 25 | converted on import (this fork, card #1035): the original a photo's file was made from | `Photo.converted_from` (an older build would drop it and import the original again beside its converted photo) |
 //! | 26 | converted in the library (this fork, card #1055): Convert to DNG says what the new file was made of | `Op::Relink.converted_from`, this device's like the op (an older build would drop it and draw the photo by the DNG's tags, a little off) |
 //! | 28 | upstream's formats 14 to 27, merged into this fork under one number above both lines (what each part was in upstream's own numbering is in brackets) | The list below. An older build would drop the fields and refuse the ops |
+//! | 29 | Gradient Map (this fork, card #1134): the photo's tones in a gradient's colours | `DevelopSettings.gradient_map` (an older build would drop it, and its next edit of the photo would sync the photo back without it) |
 //!
 //! What format 28 carries:
 //! - bursts arranged by hand in Assisted Culling (14): `Analysis.rank`;
@@ -133,7 +134,7 @@
 //!   build would misread or silently drop. New fields must deserialize from older data
 //!   (`#[serde(default)]`), so newer builds keep reading every older format.
 //! - **Raise [`SYNC_VERSION`] with it** when the change is an op or a field (what devices and the server send each
-//!   other), not when it is only how a file is written (v13). Then name it in `sync.rs` as `needs_v28` names v28's:
+//!   other), not when it is only how a file is written (v13). Then name it in `sync.rs` as `needs_v28` names v28's (and `needs_v29` the one field of v29):
 //!   that list holds a new field back from an older server, and an older device's edit from taking it out. A new value of
 //!   an enum counts too: an older server refuses the whole push for it (HB-1084).
 //! - **Opening an older format upgrades it**: right after loading, [`Journal::open`] writes a
@@ -216,7 +217,7 @@ const UPSTREAM_DENOISER_FORMAT: u32 = 15;
 const FORK_LAST_FORMAT: u32 = 26;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 28;
+pub const VERSION: u32 = 29;
 
 /// The newest catalog format a sync peer must understand: what a server says it keeps (`format` of
 /// [`crate::sync::proto::Ops`]), which a device compares with its own before it sends changes. It moves with [`VERSION`]
@@ -227,8 +228,8 @@ pub const VERSION: u32 = 28;
 /// too, so it is 22; v23's layer edits too, so it is 23. v24's stand-ins are this device's (a path, like a photo's file), never
 /// sent: it stayed 23; v25's `Photo.converted_from` goes over the protocol, so it is 25. v26's `Op::Relink.converted_from` is in an
 /// op that stays on the device: it stayed 25. v28 brings upstream's formats 14 to 27 (see the format table), whose ops and fields go
-/// over the protocol: 28.
-pub const SYNC_VERSION: u32 = 28;
+/// over the protocol: 28. v29's `DevelopSettings.gradient_map` does too: 29.
+pub const SYNC_VERSION: u32 = 29;
 
 /// How far into `catalog.snap` its header may reach: `"catalog":` comes after the develop defaults (a few KB).
 pub(crate) const HEADER_BYTES: usize = 64 << 10;

@@ -52,6 +52,8 @@ pub enum SettingsGroup {
     Relight,
     Flash,
     DepthMap,
+    /// The photo's tones in a gradient's colours ([`crate::GradientMap`]).
+    GradientMap,
     Film,
     Negative,
     /// Everything in a film-model conversion ([`crate::FilmNegative`]) but its measurement: the film, tone, sliders and
@@ -65,7 +67,7 @@ pub enum SettingsGroup {
 pub const MEASUREMENT_KEYS: [&str; 3] = ["measured", "measure_neutral", "measure_border"];
 
 impl SettingsGroup {
-    pub const ALL: [SettingsGroup; 28] = [
+    pub const ALL: [SettingsGroup; 29] = [
         SettingsGroup::Profile,
         SettingsGroup::Treatment,
         SettingsGroup::WhiteBalance,
@@ -90,6 +92,7 @@ impl SettingsGroup {
         SettingsGroup::Relight,
         SettingsGroup::Flash,
         SettingsGroup::DepthMap,
+        SettingsGroup::GradientMap,
         SettingsGroup::Film,
         SettingsGroup::Negative,
         SettingsGroup::ConvertNegative,
@@ -133,6 +136,7 @@ impl SettingsGroup {
             SettingsGroup::Relight => "Relight",
             SettingsGroup::Flash => "Flash",
             SettingsGroup::DepthMap => "Depth Map",
+            SettingsGroup::GradientMap => "Gradient Map",
             SettingsGroup::Film => "Film Effects",
             SettingsGroup::Negative => "Negative",
             SettingsGroup::ConvertNegative => "Convert Negative",
@@ -168,6 +172,7 @@ impl SettingsGroup {
             SettingsGroup::Relight => &["relight"],
             SettingsGroup::Flash => &["flash"],
             SettingsGroup::DepthMap => &["depth_map"],
+            SettingsGroup::GradientMap => &["gradient_map"],
             SettingsGroup::Film => &["film", "border"],
             SettingsGroup::Negative => &["negative"],
             SettingsGroup::ConvertNegative | SettingsGroup::NegativeMeasurement => &["film_negative"],
@@ -206,6 +211,13 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
         && let Ok(v) = serde_json::to_value(crate::settings::Border::default())
     {
         out.insert("border".into(), v);
+    }
+    // (and no gradient map, likewise)
+    if groups.contains(&SettingsGroup::GradientMap)
+        && !out.contains_key("gradient_map")
+        && let Ok(v) = serde_json::to_value(crate::settings::GradientMap::default())
+    {
+        out.insert("gradient_map".into(), v);
     }
     // (and a border with no colour of its own takes the colour of the photo it lands on back to its style's: a merge keeps a key it is not given)
     if let Some(border) = out.get_mut("border").and_then(Value::as_object_mut) {

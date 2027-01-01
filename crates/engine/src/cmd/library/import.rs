@@ -233,6 +233,8 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         Some(v) => {
             crate::import::OnDeleted::parse(v).ok_or_else(|| bad("library.import", format!("unknown onDeleted `{v}` (restore|skip|fresh)")))?
         }
+        // (a photo deleted in the photo library has no file to come back to: it is imported as new)
+        None if s.photo_library_home => crate::import::OnDeleted::Fresh,
         None => Default::default(),
     };
     let rename_start = match p.get("renameStart").and_then(Value::as_u64) {

@@ -84,7 +84,7 @@ impl DevelopSettings {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
 
-    /// [`Self::to_json`] with the groups left out while they are the default (HDR, Glow, Blur, Smooth, Film, Border, Relight, Depth Map, Colorize, Negative)
+    /// [`Self::to_json`] with the groups left out while they are the default (HDR, Glow, Blur, Smooth, Film, Border, Gradient Map, Relight, Depth Map, Colorize, Negative)
     /// written out, and Remove Hot Pixels stated ([`Self::to_json_for_merge`]): what a value is interpolated from or
     /// compared with needs every leaf, not a missing key.
     pub fn to_json_full(&self) -> Value {
@@ -97,6 +97,7 @@ impl DevelopSettings {
                 ("smooth", serde_json::to_value(self.smooth)),
                 ("film", serde_json::to_value(&self.film)),
                 ("border", serde_json::to_value(&self.border)),
+                ("gradient_map", serde_json::to_value(&self.gradient_map)),
                 ("relight", serde_json::to_value(&self.relight)),
                 ("flash", serde_json::to_value(&self.flash)),
                 ("depth_map", serde_json::to_value(self.depth_map)),
@@ -264,6 +265,8 @@ impl DevelopSettings {
         self.film.caption = self.film.caption.take().map(|c| c.sane());
         // (a border's style id and colour from a file or another device: bounded)
         self.border.sane();
+        // (a gradient map's colours and blend mode id likewise)
+        self.gradient_map.sane();
         self.film_negative = self.film_negative.sanitized();
         // (Deblur's numbers and pictures from a file or another device: bounded)
         self.deblur.iter_mut().for_each(Deblur::sane);
@@ -418,6 +421,8 @@ impl DevelopSettings {
             Section::Film | Section::FilmLayer => self.film = settings::Film::default(),
             // (the style and the colour are not sliders: the whole group starts over)
             Section::Border => self.border = settings::Border::default(),
+            // (nor are the switch, the gradient and its blend mode)
+            Section::GradientMap => self.gradient_map = settings::GradientMap::default(),
             // (the style is not a slider either)
             Section::Blur => self.blur = settings::Blur::default(),
             // the creative profile is not a control: the chosen look goes back to the default one,
@@ -772,6 +777,52 @@ mod tests {
         let mut reset = framed;
         reset.reset_section(Section::Border);
         assert!(reset.border.is_default());
+    }
+
+    /// Card #1134: a gradient map is kept, copied and bounded by the core, which draws nothing of it.
+    #[test]
+    fn a_gradient_map_is_kept_copied_and_bounded_and_leaves_no_trace_when_off() {
+        let plain = DevelopSettings::default();
+        assert!(plain.to_json().get("gradient_map").is_none(), "no gradient map must not change the settings JSON or hash64");
+        // a gradient survives the round trip, with a blend mode only a newer frontend knows
+        let sunset = json!([{"at": 0.0, "color": [0.1, 0.0, 0.3]}, {"at": 0.4, "color": [0.9, 0.3, 0.3]}, {"at": 1.0, "color": [1.0, 0.9, 0.6]}]);
+        let mapped = plain.merged(&json!({"gradient_map": {"enabled": true, "amount": 80, "blend": "linearLight", "stops": sunset}})).unwrap();
+        assert_eq!((mapped.gradient_map.amount, mapped.gradient_map.blend.as_str(), mapped.gradient_map.stops.len()), (80.0, "linearLight", 3));
+        assert_eq!(mapped.gradient_map.stops[1], GradientStop { at: 0.4, color: [0.9, 0.3, 0.3] });
+        assert_ne!(mapped.hash64(), plain.hash64());
+        assert_eq!(DevelopSettings::from_json(&mapped.to_json()).unwrap(), mapped);
+        // the slider is clamped, and a merge that names one setting keeps the others
+        let mut s = mapped.clone();
+        assert!(controls::set(&mut s, "gradientMap.amount", 250.0));
+        assert_eq!((s.gradient_map.amount, s.gradient_map.stops.len()), (100.0, 3));
+        assert_eq!(mapped.merged(&json!({"gradient_map": {"blend": "color"}})).unwrap().gradient_map.stops, mapped.gradient_map.stops);
+        // off is not default: the gradient made stays for when it is turned on again
+        let off = mapped.merged(&json!({"gradient_map": {"enabled": false}})).unwrap();
+        assert_eq!((off.gradient_map.enabled, &off.gradient_map.stops), (false, &mapped.gradient_map.stops));
+        // hostile stops and ids from a file are brought back: in order, in range, at most eight, never fewer than two
+        let hostile = json!([{"at": 9.0, "color": [7.0, -3.0, 0.5]}, {"at": -1e308, "color": [0.2, 0.2, 0.2]}, {}]);
+        let h = plain.merged(&json!({"gradient_map": {"enabled": true, "blend": "../etc passwd", "stops": hostile}})).unwrap().gradient_map;
+        assert_eq!(h.blend, "normal");
+        assert_eq!(h.stops.iter().map(|s| s.at).collect::<Vec<_>>(), [0.0, 0.0, 1.0]);
+        assert_eq!(h.stops[2].color, [1.0, 0.0, 0.5]);
+        let many: Vec<Value> = (0..50).map(|i| json!({"at": f64::from(i) / 50.0, "color": [0.5, 0.5, 0.5]})).collect();
+        assert_eq!(plain.merged(&json!({"gradient_map": {"stops": many}})).unwrap().gradient_map.stops.len(), MAX_GRADIENT_STOPS);
+        for few in [json!([]), json!([{"at": 0.5, "color": [1.0, 0.0, 0.0]}])] {
+            assert_eq!(plain.merged(&json!({"gradient_map": {"stops": few}})).unwrap().gradient_map, GradientMap::default());
+        }
+        let mut bad = GradientMap { stops: vec![GradientStop { at: f64::NAN, color: [f64::INFINITY; 3] }; 2], ..Default::default() };
+        bad.blend = "a".repeat(GRADIENT_BLEND_MAX + 1);
+        bad.sane();
+        assert_eq!((bad.stops, bad.blend.as_str()), (vec![GradientStop::default(); 2], "normal"));
+        // a copy or a preset with the group takes it, no gradient map clears the one it lands on, and other groups leave it
+        let partial = presets::extract_groups(&mapped, &[SettingsGroup::GradientMap]);
+        assert_eq!(plain.merged(&partial).unwrap().gradient_map, mapped.gradient_map);
+        assert!(mapped.merged(&presets::extract_groups(&plain, &[SettingsGroup::GradientMap])).unwrap().gradient_map.is_default());
+        assert_eq!(mapped.merged(&presets::extract_groups(&plain, &[SettingsGroup::Film])).unwrap().gradient_map, mapped.gradient_map);
+        assert!(SettingsGroup::default_copy().contains(&SettingsGroup::GradientMap));
+        let mut reset = mapped;
+        reset.reset_section(Section::GradientMap);
+        assert!(reset.gradient_map.is_default());
     }
 
     #[test]

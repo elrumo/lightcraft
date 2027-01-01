@@ -412,6 +412,36 @@ fn an_edit_of_a_photos_library_picture_follows_it_to_the_other_device() {
     assert_eq!(a.s.icloud_changes(), Default::default());
 }
 
+/// A library whose photos live in the photo library: iCloud carries the edit, and the photo library itself the favourite
+/// and the rating, so the two never argue.
+#[test]
+fn photos_that_live_in_the_photo_library_get_only_their_edit_through_icloud() {
+    let root = temp_dir("photo-home");
+    let mut cloud = Cloud::default();
+    let (mut a, mut b) = (Device::new(&root, "a"), Device::new(&root, "b"));
+    let said = |rating: u8| json!({"photos": [{"asset": "L1", "favorite": false, "rating": rating, "caption": "", "keywords": []}]});
+    let mut ids = Vec::new();
+    for d in [&mut a, &mut b] {
+        d.s.execute("library.preferences", &json!({"photoLibrary": true})).unwrap();
+        ids.push(id_of(&d.open_asset("L1", "CLOUD-1", 1)));
+        d.s.execute("photoLibrary.pull", &said(0)).unwrap();
+    }
+    a.s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    a.s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.7})).unwrap();
+    a.sync(&mut cloud);
+    b.sync(&mut cloud);
+    let p = b.s.catalog.photo(ids[1]).unwrap();
+    assert_eq!((p.develop.light.exposure, p.rating), (0.7, 0), "the rating comes with the photo library");
+    let st = b.s.execute("photoLibrary.state", &json!({})).unwrap();
+    assert_eq!((&st["edits"]["total"], &st["details"]["total"]), (&json!(0), &json!(0)), "a writes its edit there, not b: {st}");
+    assert_eq!(a.s.execute("photoLibrary.state", &json!({})).unwrap()["edits"]["total"], 1);
+    b.s.execute("photoLibrary.pull", &said(4)).unwrap();
+    b.sync(&mut cloud);
+    a.sync(&mut cloud);
+    assert_eq!((a.s.catalog.photo(ids[0]).unwrap().rating, b.s.catalog.photo(ids[1]).unwrap().rating), (4, 4));
+    assert_eq!((a.s.icloud_changes(), b.s.icloud_changes()), (Default::default(), Default::default()), "and they settle");
+}
+
 #[test]
 fn a_photo_only_looked_at_sends_nothing() {
     let root = temp_dir("looked");
@@ -512,6 +542,11 @@ fn status_says_whether_sync_was_ever_chosen() {
     let mut s = Session::new().with_fs();
     s.open_library(root.join("lib"), false).unwrap();
     assert_eq!(s.execute("icloud.status", &json!({})).unwrap(), json!({"on": false, "chosen": false}));
+    // (another library, where it was turned off before it was ever on)
+    let mut never = Session::new().with_fs();
+    never.open_library(root.join("never"), false).unwrap();
+    never.execute("icloud.enable", &json!({"on": false})).unwrap();
+    assert_eq!(never.execute("icloud.status", &json!({})).unwrap(), json!({"on": false, "chosen": true}));
     s.execute("icloud.enable", &json!({"on": true})).unwrap();
     assert_eq!(s.execute("icloud.status", &json!({})).unwrap()["on"], json!(true));
     s.execute("icloud.enable", &json!({"on": false})).unwrap();

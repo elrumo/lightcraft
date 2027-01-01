@@ -881,9 +881,11 @@ impl BrowsedIn {
             .collect();
         for p in &family {
             // Keep Originals Where They Are: a photo browsed in a folder is marked as one whose original stays there and
-            // never goes to a sync server. This one's original is the library's from now on, as a new file's copy is.
-            if p.origin.is_some() {
-                let here = Photo { origin: None, ..(***p).clone() };
+            // never goes to a sync server. This one's original is the library's from now on, as a new file's copy is (or the
+            // photo library's, in a library whose photos live there).
+            let origin = crate::photo_library::two_way::origin(s).map(Box::new);
+            if p.origin != origin {
+                let here = Photo { origin, ..(***p).clone() };
                 ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(here) }]);
             }
             ops.push(Op::SetLocal { id: p.id, local: false });
@@ -1238,6 +1240,8 @@ pub fn commit_batch(
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     // Keep Originals Where They Are: a file added where it is, outside the library, stays there
     let folder_origin = s.new_origin(lightcraft_catalog::OriginKind::Folder, None);
+    // (a library whose photos live in the photo library: it goes there next)
+    let photos_origin = crate::photo_library::two_way::origin(s).filter(|_| !opts.local);
     let library_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
     // Live Photos: each still's photo and its clip, kept once the photos are in
     let mut motions: Vec<(PhotoId, String)> = Vec::new();
@@ -1395,7 +1399,7 @@ pub fn commit_batch(
                 }
                 // a copy is catalogued under its new name
                 let name = Path::new(&stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone());
-                let origin = opts.origin.clone().or_else(|| {
+                let origin = opts.origin.clone().or_else(|| photos_origin.clone()).or_else(|| {
                     let outside = |d: &PathBuf| !crate::import_move::inside(Path::new(&stored), d);
                     folder_origin.clone().filter(|_| stored == path && library_dir.as_ref().is_none_or(outside))
                 });

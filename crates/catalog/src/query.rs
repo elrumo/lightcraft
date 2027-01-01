@@ -110,6 +110,11 @@ pub struct Filter {
     /// How many of [`Filter::people`] a photo must show.
     #[serde(skip_serializing_if = "PeopleMatch::is_any")]
     pub people_match: PeopleMatch,
+    /// What a photo must show, every one of these ("a dog", "two people or more", "no car"). [`Filter::matches`] doesn't
+    /// look at them, as the catalog doesn't know what its photos show: the session, which does, turns them into the photos
+    /// that answer them ([`Filter::only`]) before it asks.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_empty")]
+    pub objects: Vec<crate::ObjectRule>,
     /// A place: photos whose location, city, state / province or country is this name
     /// (case-insensitive), as [`Catalog::places`] lists them.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -490,6 +495,7 @@ impl Filter {
                 v.push(format!("{name} {x}"));
             }
         }
+        v.extend(self.objects.iter().map(|o| o.label().to_lowercase()));
         let people: Vec<&str> = self.people_named().into_iter().map(|(name, _)| name).collect();
         match (people.len(), self.people_match.needs(people.len())) {
             (0, _) => {}

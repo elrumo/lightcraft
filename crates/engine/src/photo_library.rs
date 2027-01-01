@@ -24,6 +24,8 @@
 //! the cache is over [`CACHE_BUDGET`] and the photo's smart preview stands in for it. Opening one whose copy is gone
 //! answers `needsFile`, and the file the app fetches again is relinked (the same goes for a photo another device kept
 //! in its photo library, found here by its content).
+//!
+//! A library can also have its photos live in the photo library altogether ([`two_way`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,6 +39,8 @@ use crate::import::{ImportMode, ImportOptions, OnDeleted, Organize, import_with,
 use crate::sidecar::{SidecarNaming, sidecar_path};
 use crate::{Result, Selection, Session};
 
+pub mod two_way;
+
 /// Longest asset id taken (PhotoKit's are ~40 characters).
 const MAX_ASSET: usize = 512;
 
@@ -49,7 +53,7 @@ pub const CACHE_DIR: &str = "Photos Cache";
 const CACHE_BUDGET: u64 = if cfg!(test) { 1 } else { 2 << 30 };
 
 /// One asset the engine knows.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
     id: u64,
@@ -62,12 +66,32 @@ struct Entry {
     /// edit sent through iCloud names it ([`crate::icloud`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cloud: Option<String>,
+    /// The library added the photo to the photo library ([`two_way`]): its record stays when nothing is developed, so that
+    /// importing the same file again finds it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    filed: bool,
+    /// The person said something about the photo that the photo library has no place for (a label, a title…): its record
+    /// stays although nothing is developed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keep: bool,
+    /// What the photo library and this one last agreed on about the photo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agreed: Option<two_way::Details>,
+    /// The edit the photo library has of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wrote: Option<two_way::Wrote>,
+    /// When the photo library no longer had it (ISO 8601).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gone: Option<String>,
 }
 
 /// Asset id → photo, saved as `photo-library.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PhotoLibraryMap {
     assets: BTreeMap<String, Entry>,
+    /// The frontend's own place in the photo library's history of changes ([`two_way`]), kept with what was read up to there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
     #[serde(skip)]
     dirty: bool,
 }
@@ -129,7 +153,13 @@ fn live<'a>(s: &'a Session, e: &Entry) -> Option<&'a Photo> {
 /// host's decoder made of it (card #1125), or it is a library photo the person converted. A photo only looked at that they
 /// converted is another file, theirs: forgetting it would remove that file.
 fn still_shows(p: &Photo, hash: Option<&str>) -> bool {
-    p.content_hash.as_deref() == hash || hash.is_some_and(|h| p.is_developed_from(h) || (!p.local && is_the_photo_of(p, h)))
+    is_the_file_of(p, hash) || hash.is_some_and(|h| !p.local && is_the_photo_of(p, h))
+}
+
+/// Whether `p` is the very file with the content `hash`, as it is or shown from the DNG the host's decoder made of it: nothing of
+/// it is the person's own, as a DNG they converted it to is. Only such a photo goes when that file does.
+fn is_the_file_of(p: &Photo, hash: Option<&str>) -> bool {
+    p.content_hash.as_deref() == hash || hash.is_some_and(|h| p.is_developed_from(h))
 }
 
 /// Whether the library photo `p` is the one of a picture with the content `hash`: another device may have developed it.
@@ -244,6 +274,9 @@ impl Session {
         ids.sort();
         ids.dedup();
         ids.retain(|id| self.catalog.photo(*id).is_some_and(|p| p.local && p.is_edited()) && self.photo_library.has(*id));
+        ids.extend(self.keep_own_words(&fwd, &inv));
+        ids.sort();
+        ids.dedup();
         if ids.is_empty() {
             return (fwd, inv);
         }
@@ -263,8 +296,9 @@ impl Session {
         let assets: Vec<(String, Entry)> = self.photo_library.assets.iter().map(|(a, e)| (a.clone(), e.clone())).collect();
         for (asset, e) in assets {
             match live(self, &e).map(|p| p.local) {
+                None if self.photo_library_keeps_gone(&e) => {}
                 None => self.photo_library.remove(&asset),
-                Some(true) if self.forgettable(PhotoId(e.id)) => self.forget_opened(&asset, &e),
+                Some(true) if self.forgettable(PhotoId(e.id)) && self.photo_library_settled(&e) => self.forget_opened(&asset, &e),
                 Some(_) => {}
             }
         }
@@ -298,13 +332,17 @@ impl Session {
             Source::File { path } => Some(PathBuf::from(path)),
             Source::Demo { .. } => None,
         });
-        let op = Op::RemovePhoto { id };
-        match self.catalog.apply(op.clone()) {
-            Ok(_) => self.pending_log.push(op),
-            Err(err) => {
-                log::warn!("photo library: forget {asset}: {err}");
-                return;
-            }
+        // (a record that never joined the library is nobody else's business: no sync)
+        let removed = if photo.is_some_and(|p| p.local) {
+            let op = Op::RemovePhoto { id };
+            self.catalog.apply(op.clone()).map(|_| self.pending_log.push(op)).map_err(crate::EngineError::from)
+        } else {
+            let op = self.catalog.delete_photos_permanently_ops(&[id]);
+            self.apply_system(op)
+        };
+        if let Err(err) = removed {
+            log::warn!("photo library: forget {asset}: {err}");
+            return;
         }
         self.media.forget(id);
         self.before.remove(&id);
@@ -315,33 +353,40 @@ impl Session {
         // (its Live Photo motion, if the app handed one over)
         self.detach_motion(id);
         let library = self.library.as_ref().filter(|l| l.on_disk);
-        let (originals, derived) = (library.map(|l| l.originals_dir()), library.map(|l| l.dir.join(crate::cmd::stand_in::DERIVED)));
+        let derived = library.map(|l| l.dir.join(crate::cmd::stand_in::DERIVED));
         if let (Some(dng), Some(derived)) = (dng, derived) {
-            self.remove_own_file(&dng, &[derived]);
+            self.remove_own_file(&dng, &[derived], id);
         }
         if let Some(kept) = kept.filter(|_| e.placed) {
-            let roots: Vec<PathBuf> = originals.into_iter().chain(self.photos_cache_dir()).collect();
-            self.remove_own_file(&kept, &roots);
+            self.remove_own_file(&kept, &self.copies_dirs(), id);
         }
+    }
+
+    /// The folders the engine keeps its own copies of photo-library originals in: the library's `Originals/` and [`CACHE_DIR`].
+    fn copies_dirs(&self) -> Vec<PathBuf> {
+        let originals = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.originals_dir());
+        originals.into_iter().chain(self.photos_cache_dir()).collect()
     }
 
     /// Remove `path`, a file the engine made in one of the library's own folders `roots`, with its sidecars and the folders it
     /// leaves empty. A file outside them, or one another photo is shown from or keeps, stays; so does a sidecar others share.
-    fn remove_own_file(&self, path: &Path, roots: &[PathBuf]) {
-        let Some(root) = roots.iter().find(|r| inside(path, r)) else { return };
+    /// Photo `of` doesn't hold it: its record is gone already, or never counts on the file again. Whether the file is gone.
+    fn remove_own_file(&self, path: &Path, roots: &[PathBuf], of: PhotoId) -> bool {
+        let Some(root) = roots.iter().find(|r| inside(path, r)) else { return false };
         let used = |by: &dyn Fn(&Path) -> bool| {
-            self.catalog.photos().any(|p| {
+            self.catalog.photos().filter(|p| p.id != of).any(|p| {
                 let source = matches!(&p.source, Source::File { path } if by(Path::new(path)));
                 source || p.stand_in_for.as_deref().is_some_and(|raw| by(Path::new(raw)))
             })
         };
         if used(&|other| other == path) {
-            return;
+            return false;
         }
         remove_with_sidecars(path, root, |sc| {
             let stem = sc.with_extension("");
             used(&|other| other.with_extension("") == stem)
         });
+        !path.exists()
     }
 
     /// Build the smart preview of photo `id` kept in the photo library when it has none, so that it can stand in for
@@ -433,6 +478,23 @@ fn user_changed(op: &Op, out: &mut Vec<PhotoId>, depth: usize) {
 }
 
 fn open(s: &mut Session, p: &Value) -> Result<Value> {
+    s.photo_library_back(asset_param(p, "photoLibrary.open")?, true)?;
+    let mut out = open_asset(s, p)?;
+    // (what the photo library says of it, in the same call: the photo never shows another favourite or rating first)
+    if let (Some(id), Some(details)) = (out.get("id").and_then(Value::as_u64), p.get("details").filter(|d| d.is_object()))
+        && s.photo_library_home
+        && s.interaction.is_none()
+    {
+        s.photo_library_said(asset_param(p, "photoLibrary.open")?, details)?;
+        let local = s.catalog.photo(PhotoId(id)).is_some_and(|p| p.local);
+        if let Some(o) = out.as_object_mut() {
+            o.insert("local".into(), json!(local));
+        }
+    }
+    Ok(out)
+}
+
+fn open_asset(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photoLibrary.open";
     let asset = asset_param(p, C)?;
     let cloud = cloud_param(p);
@@ -472,7 +534,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let hash = info.content_hash.clone();
     let existing = hash.as_deref().and_then(|h| s.catalog.photos().find(|p| !p.local && !p.deleted && is_the_photo_of(p, h)).map(|p| p.id));
     if let Some(id) = existing {
-        s.photo_library.insert(asset, Entry { id: id.0, hash, placed: false, cloud });
+        s.photo_library.insert(asset, Entry { id: id.0, hash, placed: false, cloud, ..Default::default() });
         s.save_photo_library();
         // (a photo kept in a photo library, here or by another device: this copy is the one it is edited from)
         if s.catalog.photo(id).is_some_and(|p| needs_copy(p)) {
@@ -524,7 +586,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let hash = s.catalog.photo(id).and_then(|p| p.content_hash.clone());
-    s.photo_library.insert(asset, Entry { id: id.0, hash, placed: true, cloud });
+    s.photo_library.insert(asset, Entry { id: id.0, hash, placed: true, cloud, ..Default::default() });
     s.save_photo_library();
     if inside_staging(s, &src) {
         for sc in &placed.sidecars {
@@ -601,10 +663,15 @@ fn drop_staged(s: &Session, path: &Path) {
     }
 }
 
-/// The assets whose photo is in the library: `{asset: id}`.
-fn added(s: &mut Session, _: &Value) -> Result<Value> {
+/// The assets whose photo is in the library: `{asset: id}` (with `edited`, only the ones developed there).
+fn added(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("known").and_then(Value::as_bool) == Some(true) {
+        return Ok(s.photo_library.assets.iter().map(|(a, e)| (a.clone(), json!(e.id))).collect::<serde_json::Map<_, _>>().into());
+    }
+    let edited = p.get("edited").and_then(Value::as_bool).unwrap_or(false);
+    let listed = |p: &Photo| !p.local && (!edited || p.is_edited());
     let out: serde_json::Map<String, Value> =
-        s.photo_library.assets.iter().filter(|(_, e)| live(s, e).is_some_and(|p| !p.local)).map(|(a, e)| (a.clone(), json!(e.id))).collect();
+        s.photo_library.assets.iter().filter(|(_, e)| live(s, e).is_some_and(listed)).map(|(a, e)| (a.clone(), json!(e.id))).collect();
     Ok(Value::Object(out))
 }
 
@@ -632,7 +699,10 @@ fn attach(s: &mut Session, p: &Value) -> Result<Value> {
     }
     copy_again(s, id, Path::new(path))?;
     let hash = s.catalog.photo(id).and_then(|p| p.content_hash.clone());
-    s.photo_library.insert(&asset, Entry { id: id.0, hash, placed: false, cloud: cloud_param(p) });
+    // (an asset known as this photo already keeps what was agreed on about it)
+    let before = s.photo_library.assets.get(&asset).filter(|e| e.id == id.0).cloned().unwrap_or_default();
+    let cloud = cloud_param(p).or_else(|| before.cloud.clone());
+    s.photo_library.insert(&asset, Entry { id: id.0, hash, cloud, ..before });
     s.save_photo_library();
     Ok(json!({"attached": true}))
 }
@@ -646,7 +716,8 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let entry = s.photo_library.by_photo(id).map(|(a, e)| (a.clone(), e.clone()));
     let edited = s.catalog.photo(id).is_some_and(|p| p.is_edited());
-    if !edited && s.catalog.photo(id).is_some_and(|p| !p.local && !p.deleted) && s.photo_library.by_photo(id).is_some_and(|(_, entry)| entry.placed) {
+    if !edited && s.catalog.photo(id).is_some_and(|p| !p.local && !p.deleted) && entry.as_ref().is_some_and(|(_, e)| e.placed && !e.filed && !e.keep)
+    {
         let op = Op::SetLocal { id, local: true };
         let inv = s.apply_catalog(op.clone())?;
         s.sync_record(&op, &inv);
@@ -660,6 +731,7 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((asset, e)) = entry
         && live(s, &e).is_some_and(|p| p.local)
         && s.forgettable(id)
+        && s.photo_library_settled(&e)
     {
         s.forget_opened(&asset, &e);
         s.save_photo_library();
@@ -678,6 +750,12 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub fn specs() -> Vec<CommandSpec> {
+    let mut all = two_way::specs();
+    all.extend(own_specs());
+    all
+}
+
+fn own_specs() -> Vec<CommandSpec> {
     vec![
         // (not journaled: the paths are this device's, and gone once the photo is opened)
         cmd!(
@@ -685,11 +763,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Open from Photo Library",
             [],
             None,
-            "{asset, path?, cloud?, motion?, contentId?, stillTime?}: the photo-library asset `asset` (its original at `path`; without one, {needsFile: true} unless it is known; `cloud`: its id on the person's other devices, which an edit synced through iCloud carries): shown and edited without joining the library until it is changed, or until an edit another device made to it is taken (`synced`); `motion`, a Live Photo's clip, is kept with it when it has none yet (live.attach); {id, local, known, synced, live}",
+            "{asset, path?, cloud?, motion?, contentId?, stillTime?, details?}: the photo-library asset `asset` (its original at `path`; without one, {needsFile: true} unless it is known; `cloud`: its id on the person's other devices, which an edit synced through iCloud carries): shown and edited without joining the library until it is changed, or until an edit another device made to it is taken (`synced`); `motion`, a Live Photo's clip, is kept with it when it has none yet (live.attach); `details`: what the photo library says of it ({favorite, rating?, caption?, keywords?}, as photoLibrary.pull takes it), in a library whose photos live there; {id, local, known, synced, live}",
             always,
             open
         ),
-        cmd!(query "photoLibrary.added", "Photo Library Photos in the Library", [], None, "{}: {asset: id} of the assets whose photo is in the library", always, added),
+        cmd!(query "photoLibrary.added", "Photo Library Photos in the Library", [], None, "{edited?: bool, known?: bool}: {asset: id} of the assets whose photo is in the library (`edited`: only those developed there; `known`: every asset there is a record of, one only looked at or deleted there not long ago too)", always, added),
         cmd!(
             query "photoLibrary.wanted",
             "Photo Library Original Wanted",

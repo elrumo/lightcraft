@@ -370,13 +370,14 @@ impl Slot {
         }
     }
 
-    /// Whether a server that keeps catalog format `format` can read the change and keep all of it ([`needs_v28`]).
+    /// Whether a server that keeps catalog format `format` can read the change and keep all of it ([`needs_v28`],
+    /// [`needs_v29`]).
     fn readable_at(&self, format: u32, catalog: Option<&Catalog>) -> bool {
-        format >= 28
-            || !match self {
-                Slot::Added(a) => catalog.and_then(|c| c.photo(a.id)).is_some_and(|p| photo_needs_v28(p)),
-                Slot::Change(e) => needs_v28(&e.latest),
-            }
+        let needs = |op: fn(&Op) -> bool, photo: fn(&Photo) -> bool| match self {
+            Slot::Added(a) => catalog.and_then(|c| c.photo(a.id)).is_some_and(|p| photo(p)),
+            Slot::Change(e) => op(&e.latest),
+        };
+        (format >= 28 || !needs(needs_v28, photo_needs_v28)) && (format >= 29 || !needs(needs_v29, photo_needs_v29))
     }
 
     /// The record changes queued after this one need it for: the one it adds, or the album or stack it puts photos in.
@@ -456,6 +457,26 @@ fn photo_needs_v28(p: &Photo) -> bool {
         || p.embedded_lens.as_deref().is_some_and(lens_needs_v28)
         // (its history stays here, [`portable`])
         || std::iter::once(&p.develop).chain(p.versions.iter().map(|v| &v.settings)).chain(p.import_look.iter()).any(|s| settings_wait_for_v28(s))
+}
+
+/// Whether a server of a catalog format before 29 can't keep `op` as it is: it drops a gradient map without a word
+/// (as [`needs_v28`], for what came with format 29).
+fn needs_v29(op: &Op) -> bool {
+    match op {
+        Op::AddPhoto { photo } => photo_needs_v29(photo),
+        Op::SetDevelop { settings, .. } => settings_need_v29(settings),
+        Op::SetVersions { versions, .. } => versions.iter().any(|v| settings_need_v29(&v.settings)),
+        _ => false,
+    }
+}
+
+fn photo_needs_v29(p: &Photo) -> bool {
+    std::iter::once(&p.develop).chain(p.versions.iter().map(|v| &v.settings)).chain(p.import_look.iter()).any(|s| settings_need_v29(s))
+}
+
+/// Settings of format 29, which a device of an older format doesn't know either ([`ServerCore::loses_newer`]).
+fn settings_need_v29(s: &DevelopSettings) -> bool {
+    any_settings(s, |s| !s.gradient_map.is_default())
 }
 
 /// Whether `is` of the settings or of a layer's own.
@@ -1510,10 +1531,18 @@ impl ServerCore {
     }
 
     /// Whether `ops`, from a device whose build knows catalog format `format`, would take out what only a newer build
-    /// knows ([`needs_v28`]): such a device drops the fields it doesn't know when it reads a value, so its own change of
+    /// knows ([`needs_v28`], [`needs_v29`]): such a device drops the fields it doesn't know when it reads a value, so its own change of
     /// that value comes without them.
     pub fn loses_newer(&self, format: u32, ops: &[Op]) -> bool {
         let photo = |id: &PhotoId, has: fn(&Photo) -> bool| self.catalog.photo(*id).is_some_and(|p| has(p));
+        let v29 = |op: &Op| match op {
+            Op::SetDevelop { id, .. } => photo(id, |p| settings_need_v29(&p.develop)),
+            Op::SetVersions { id, .. } => photo(id, |p| p.versions.iter().any(|v| settings_need_v29(&v.settings))),
+            _ => false,
+        };
+        if format < 29 && ops.iter().any(v29) {
+            return true;
+        }
         format < 28
             && ops.iter().any(|op| match op {
                 Op::SetDevelop { id, .. } => photo(id, |p| settings_need_v28(&p.develop)),

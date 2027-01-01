@@ -3,8 +3,8 @@
 //! (falling back to similarity, then translation, then identity when the scene gives too little).
 
 use lightcraft_geom::{Homography, Point};
-use lightcraft_raster::resample::{Filter, fit};
-use lightcraft_raster::{Plane, Rgb32f};
+use lightcraft_raster::resample::{Filter, fit_size, resize_view};
+use lightcraft_raster::{PixelView, Plane, Rgb32f};
 
 use crate::features::{self, Features};
 use crate::ransac::{self, Model};
@@ -50,9 +50,11 @@ pub(crate) fn choose_model(
 
 /// A grey, perceptually encoded work image: `(luminance · gain)^(1/2.2)`, clamped to 0..1, and
 /// the scale from full-resolution pixels to work pixels.
-pub fn work_image(img: &Rgb32f, gain: f32, max_edge: usize) -> (Plane, f64) {
-    let small = if img.width.max(img.height) > max_edge { fit(img, max_edge, max_edge, Filter::Box) } else { img.clone() };
-    let scale = small.width as f64 / img.width as f64;
+pub fn work_image<'a>(img: impl Into<PixelView<'a>>, gain: f32, max_edge: usize) -> (Plane, f64) {
+    let img = img.into();
+    let (w, h) = fit_size(img.width(), img.height(), max_edge, max_edge);
+    let small = resize_view(img, w, h, Filter::Box);
+    let scale = small.width as f64 / img.width() as f64;
     let p = small.map(|c| {
         let y = luma(c) * gain;
         y.clamp(0.0, 1.0).powf(1.0 / 2.2)
@@ -62,9 +64,11 @@ pub fn work_image(img: &Rgb32f, gain: f32, max_edge: usize) -> (Plane, f64) {
 
 /// Median luminance of the (unsaturated, non-black) pixels: a brightness estimate for frames
 /// without EXIF.
-pub fn median_luma(img: &Rgb32f, clip: f32) -> f32 {
-    let step = (img.data.len() / 100_000).max(1);
-    let mut v: Vec<f32> = img.data.iter().step_by(step).filter(|p| p[0].max(p[1]).max(p[2]) < clip * 0.98).map(|c| luma(*c)).collect();
+pub fn median_luma<'a>(img: impl Into<PixelView<'a>>, clip: f32) -> f32 {
+    let img = img.into();
+    let step = (img.len() / 100_000).max(1);
+    let pixels = (0..img.len()).step_by(step).filter_map(|i| img.get(i % img.width(), i / img.width()));
+    let mut v: Vec<f32> = pixels.filter(|p| p[0].max(p[1]).max(p[2]) < clip * 0.98).map(luma).collect();
     if v.is_empty() {
         return clip;
     }
