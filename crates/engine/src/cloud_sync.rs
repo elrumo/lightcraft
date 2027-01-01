@@ -683,12 +683,13 @@ const ORIGIN_FORMAT: u32 = 14;
 const ALBUM_VEIL_FORMAT: u32 = 22;
 
 impl Session {
-    /// Photos added now keep their original where it is: Keep Originals Where They Are is on, and the sync server
+    /// Photos added now keep their original where it is: Keep Originals Where They Are is on (or the library's photos live
+    /// in the photo library), and the sync server
     /// (when signed in) keeps origins. An older server would drop a photo's origin, and this device would upload the
     /// original after its next reload from that server, so such a server gets originals as before.
     pub fn keeps_in_place(&self) -> bool {
         let old_server = self.sync.as_ref().is_some_and(|st| st.signed_in() && st.server_format.is_some_and(|f| f < ORIGIN_FORMAT));
-        self.keep_in_place && !old_server
+        (self.keep_in_place || self.photo_library_home) && !old_server
     }
 
     /// Do files hashed now get the old content hash (HB-532)? While signed in to a server that checks originals only

@@ -170,6 +170,10 @@ pub struct HostState {
     /// (`icloud.useFolder`), whose passes this host runs itself: a CloudKit transport stays out of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icloud: Option<Value>,
+    /// The library's photos live in the system photo library (`library.preferences {photoLibrary}`): the frontend shows
+    /// that, not a library of its own, and keeps the two in step (`photoLibrary.state`).
+    #[serde(default)]
+    pub photo_library: bool,
 }
 
 /// An event, `{"kind": "...", ...}`.

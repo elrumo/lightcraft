@@ -133,6 +133,17 @@ pub fn is_library(dir: &Path) -> bool {
     dir.join(lightcraft_catalog::journal::SNAPSHOT).is_file() || dir.join(lightcraft_catalog::journal::LOG).is_file()
 }
 
+/// Whether the photos of the library in `dir`, which isn't open, live in the system photo library
+/// (`library.preferences {photoLibrary}`, from its `prefs.json`; `false` when that can't be read).
+pub fn photos_in_photo_library(dir: &Path) -> bool {
+    #[derive(Default, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Home {
+        photo_library: bool,
+    }
+    std::fs::read(dir.join("prefs.json")).ok().and_then(|b| serde_json::from_slice::<Home>(&b).ok()).is_some_and(|h| h.photo_library)
+}
+
 /// Whether `path` names one of a library's catalog files (`catalog.snap`, `catalog.log`, `catalog.lock`),
 /// in any letter case. Such a path only names a library when the folder that holds it already is one.
 fn is_catalog_file(path: &Path) -> bool {
@@ -555,6 +566,9 @@ struct PrefsFile {
     /// Keep Originals Where They Are (`library.preferences {keepInPlace}`).
     #[serde(default)]
     keep_in_place: bool,
+    /// The photos live in the system photo library (`library.preferences {photoLibrary}`).
+    #[serde(default)]
+    photo_library: bool,
     /// Send the search vectors to the sync server (`vision.setShare`).
     search_share: bool,
     /// Search on this device only, never through the sync server (`vision.setLocalOnly`).
@@ -1377,6 +1391,7 @@ impl Session {
         self.slide_titles = prefs.slide_titles.sanitized();
         self.forget_local_days = prefs.forget_local_days.unwrap_or(lightcraft_catalog::DEFAULT_FORGET_DAYS);
         self.keep_in_place = prefs.keep_in_place;
+        self.photo_library_home = prefs.photo_library;
         self.vision.share_with_server = prefs.search_share;
         self.vision.local_only = prefs.search_local_only;
         self.vision.text = prefs.search_text;
@@ -2367,6 +2382,7 @@ impl Session {
             thumbs_dir: self.thumbs_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             forget_local_days: Some(self.forget_local_days),
             keep_in_place: self.keep_in_place,
+            photo_library: self.photo_library_home,
             search_share: self.vision.share_with_server,
             search_local_only: self.vision.local_only,
             search_text: self.vision.text,

@@ -272,7 +272,7 @@ impl Session {
     }
 
     /// `id`'s motion as a frontend plays it: `{id, path, duration, stillTime, contentId}`, or `null` when it has none.
-    fn motion_json(&self, id: PhotoId) -> Value {
+    pub(crate) fn motion_json(&self, id: PhotoId) -> Value {
         let (Some(photo), Some(dir)) = (self.catalog.photo(id), self.motion_dir()) else { return Value::Null };
         if !self.live_photos.is_live(photo) {
             return Value::Null;

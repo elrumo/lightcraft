@@ -1012,6 +1012,9 @@ pub struct Session {
     /// where it is (never copied into the library nor uploaded; [`lightcraft_catalog::Photo::origin`]). Persisted in
     /// prefs.json; see [`Session::keeps_in_place`].
     pub keep_in_place: bool,
+    /// The library's photos live in the system photo library (`library.preferences {photoLibrary}`), saved in prefs.json;
+    /// see [`photo_library::two_way`].
+    pub photo_library_home: bool,
     /// Sharing this library with other devices through a server (see [`cloud_sync`]).
     sync: Option<cloud_sync::SyncState>,
     /// Sharing this library's presets, settings and photo-library edits through the host's iCloud (see [`icloud`]):
@@ -1232,6 +1235,7 @@ impl Session {
             thumbs_dir: None,
             forget_local_days: lightcraft_catalog::DEFAULT_FORGET_DAYS,
             keep_in_place: false,
+            photo_library_home: false,
             sync: None,
             icloud: None,
             sync_store: None,
@@ -4090,6 +4094,8 @@ mod tests_panasonic;
 mod tests_path;
 #[cfg(test)]
 mod tests_photo_library;
+#[cfg(test)]
+mod tests_photo_library_home;
 #[cfg(test)]
 mod tests_relight;
 #[cfg(test)]

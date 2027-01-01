@@ -715,6 +715,47 @@ copy of its own:
   before (copied, uploaded).
 - Photos added before it was turned on, and photos copied into the library, are the library's as before.
 
+### A library whose photos live in the photo library
+
+`library.preferences {photoLibrary: true}` (saved with the library, for a native frontend that can read and write the
+system photo library) makes the person's Apple Photos the home of every photo: its originals, albums, favourites,
+ratings, captions and keywords. The library keeps the edits, and with them only the records of photos that have one or
+say something Photos has no place for. Nothing is stored twice. It needs a saved library that is neither signed in to a sync
+server nor keeps its photos in iCloud Drive (each of those is another home for the photos); asking for both is refused
+with the reason.
+
+The engine never touches the photo library. It decides what has to move and keeps what both sides last agreed on; the
+frontend reads and writes (PhotoKit) and says what came of it. The commands:
+
+| Command | What it does |
+|---|---|
+| `photoLibrary.state {limit?}` | What there is to do: photos to add, details to write there, edits to save there, assets never read, each with its `total`; and the frontend's own `token` (its place in Photos' history of changes, kept with the library) |
+| `photoLibrary.outbox {limit?, after?}` | Photos added here (an import, a merge, a tethered shot) that have no asset yet, with what the frontend needs to make one: file, name, motion clip, favourite, rating, caption, keywords, albums |
+| `photoLibrary.filed {id, asset, …}` | The asset was made: the photo is that asset from now on, and the library's own copy goes |
+| `photoLibrary.pull {photos?, gone?, token?}` | What Photos says of these assets, and which its history says were deleted. Answers which photos changed, how many went, and what changed here instead (`push`) |
+| `photoLibrary.pushed {photos}` | Those details were written there |
+| `photoLibrary.wrote {id, look?}` | The edit with this `look` was saved in Photos (none: its edit there was taken off) |
+| `photoLibrary.adopt {id, settings}` | An edit found in the asset's own adjustment data, newer than what this library has |
+
+- **Favourite, rating, caption and keywords** go both ways. A favourite is a photo flagged as a pick. What changed on
+  one side since the last agreement goes to the other, with no undo step; changed on both, Photos' wins, and keywords are
+  merged. Keywords inside keywords go by their own name, as Photos has no hierarchy. A field the frontend can't read (an
+  older system has no rating, caption or keywords) is left out, and stays this library's own.
+- **Edits** are saved in the asset, rendered, with the develop settings in its adjustment data, so Photos shows the
+  edited picture, *Revert* takes it back and another device (or an extension) opens the same edit. `look` names the
+  settings that were written: one changed again since is listed again. An edit another app made in Photos is the
+  frontend's to ask about, never replaced by itself.
+- **Deleted in Photos:** an asset its history says is gone takes its record here with it. An edited photo's goes to
+  Recently Deleted and is kept 30 days, as long as Photos keeps the asset in its own, and comes back with the asset, edit
+  and all. Assets that are only out of sight (the person chose a few photos for the app) are never taken for deleted.
+- **Added here:** the photo is the library's own, in `Originals/`, until Photos has it. One that Photos refuses stays
+  there and is listed again, so nothing is lost in between.
+- **iCloud** ([below](#icloud-apple-devices-without-a-server)) carries the edits and what Photos has no place for (a reject
+  flag, a colour label, a title); everything else reaches the other devices with iCloud Photos. Turned off, the edits are
+  this device's, but for those saved in Photos.
+
+Tests: `crates/engine/src/tests_photo_library_home.rs`.
+
 ### How much space it takes
 
 **Settings ▸ Sync ▸ Storage** shows what this library takes, refreshed while the page is open (**Refresh** asks
