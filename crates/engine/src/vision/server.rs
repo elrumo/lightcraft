@@ -137,6 +137,11 @@ impl Remote {
         self.supported() && self.status.as_ref().is_some_and(|s| s["colors"]["analysed"].as_u64().unwrap_or(0) > 0)
     }
 
+    /// The server can say which photos are like one (an older server can't), and has described some of them.
+    pub fn finds_similar(&self) -> bool {
+        self.supported() && self.status.as_ref().is_some_and(|s| s["similar"].as_bool() == Some(true) && s["indexed"].as_u64().unwrap_or(0) > 0)
+    }
+
     /// The server finds the faces in this user's photos (an admin turned it on).
     pub fn faces_enabled(&self) -> bool {
         self.supported() && self.status.as_ref().is_some_and(|s| s["faces"]["enabled"].as_bool() == Some(true))

@@ -49,6 +49,7 @@ pub(crate) mod portable_bits {
 mod reprocess;
 mod sensitive;
 mod server;
+mod similar;
 use colors::{ColorSpec, ColorWhere, with_colors};
 #[cfg(not(target_arch = "wasm32"))]
 pub use helper::{HelperJob, HelperPart};
@@ -57,6 +58,7 @@ pub use people::{Cluster, FaceRef, clusters_of};
 use sensitive::{ClassSpec, ClassifierProvider};
 pub use sensitive::{SENSITIVE_BYTES, SENSITIVE_DIR, SENSITIVE_LICENSE_NAME, SENSITIVE_LICENSE_URL, SENSITIVE_MIN, SENSITIVE_NOT_INSTALLED};
 pub(crate) use server::Aux;
+pub(crate) use similar::{Alike, Near};
 
 /// A number that is never used twice in this process (temporary file names).
 pub(crate) fn next_id() -> u64 {
@@ -2454,5 +2456,7 @@ mod tests_colors;
 mod tests_people;
 #[cfg(test)]
 mod tests_sensitive;
+#[cfg(test)]
+mod tests_similar;
 #[cfg(test)]
 mod tests_text;

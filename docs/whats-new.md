@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Find Similar Photos goes by what a photo shows
+- *Photo ▸ Find Similar Photos* compared an 8 x 8 picture of each photo's light and dark, so it found the same framing and seldom the
+  same thing. With search by description set up it now compares what the photos show: a dog finds the other dogs, a beach the other
+  beaches. It reads no photo and runs no model, so the answer comes at once, also the first time.
+- On a device that can't run the model the vectors another computer sent it are used, or its sync server answers. The server needs
+  this version for that.
+- The photos are listed most similar first, and stay in that order until the filter is cleared.
+- Without search by description it works as before, by composition and tones.
+- Agents: `library.findSimilar` takes `by` (`auto`, `content`, `looks`), `everywhere` (the whole library, not the view) and `limit`, and says in its answer what it compared and how
+  much of the library.
+
 ### Panoramas keep more of their photos' resolution
 - *Photo Merge ▸ Panorama* takes about half the memory it did, so a computer with little of it makes a larger panorama: ten 24 MP photos
   on an 8 GB computer come out at up to 93 MP instead of 54, and ten 45 MP photos, which were refused, at more than 60.

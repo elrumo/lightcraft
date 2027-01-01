@@ -7,6 +7,8 @@
 //! ```text
 //! GET  /api/search/status            {available, installed, enabled, installing, model, dim, indexed, total, text: {installed, engine, indexed}}
 //! GET  /api/search?q=…&limit=…       {query, ids: [photo id], scores: [f32], indexed, total, colors: [colour names the search was kept to]}
+//! GET  /api/search/similar?id=…&limit=…   {id, described, ids, scores, indexed, total}: the photos like one; `described` is
+//!                                    false while the photo itself has no vector (status has `similar: true`)
 //! GET  /api/index/embeddings/keys    {model, dim, keys: [content hash]} the server already has
 //! POST /api/index/embeddings         records a device computed (see `lightcraft_vision::EmbeddingIndex::export`)
 //! GET  /api/index/text/keys          {engine, keys: [content hash]} whose text the server has read
@@ -1054,6 +1056,8 @@ pub(crate) fn status(st: &State, l: &Mutex<UserLib>, user: &str) -> Resp {
             "dim": dim,
             "indexed": search.done,
             "total": total(search),
+            // (it says which photos are like one: `GET /api/search/similar`)
+            "similar": true,
             // (every photo with a file, also the ones a part can't do or that wait for their original)
             "photos": photos,
             "problem": problem(st, Part::Search, user),
@@ -1178,16 +1182,7 @@ pub(crate) fn search(st: &State, l: &Mutex<UserLib>, user: &str, q: &str) -> Res
         hits = first;
     }
     hits.truncate(limit);
-    // photos by content: every photo (virtual copies too) with a hit's hash
-    let by_key: HashMap<Key, Vec<u64>> = {
-        let mut m: HashMap<Key, Vec<u64>> = HashMap::new();
-        for p in lock(l).core.catalog().photos().filter(|p| p.in_library()) {
-            if let Some(k) = p.content_hash.as_deref().and_then(Key::from_hex) {
-                m.entry(k).or_default().push(p.id.0);
-            }
-        }
-        m
-    };
+    let by_key = by_content(l);
     let (mut ids, mut scores, mut colored) = (Vec::new(), Vec::new(), 0);
     for (i, h) in hits.iter().enumerate() {
         for id in by_key.get(&h.key).into_iter().flatten() {
@@ -1203,6 +1198,52 @@ pub(crate) fn search(st: &State, l: &Mutex<UserLib>, user: &str, q: &str) -> Res
     let colors: Vec<&str> =
         palettes.as_ref().map(|_| wanted.buckets.iter().map(|b| lightcraft_vision::colors::name(*b)).collect()).unwrap_or_default();
     api::json(200, &json!({"query": query, "ids": ids, "scores": scores, "indexed": indexed, "total": total, "colors": colors, "colorHits": colored}))
+}
+
+/// The library's photos by content: every photo (virtual copies too) with a hash.
+fn by_content(l: &Mutex<UserLib>) -> HashMap<Key, Vec<u64>> {
+    let mut m: HashMap<Key, Vec<u64>> = HashMap::new();
+    for p in lock(l).core.catalog().photos().filter(|p| p.in_library()) {
+        if let Some(k) = p.content_hash.as_deref().and_then(Key::from_hex) {
+            m.entry(k).or_default().push(p.id.0);
+        }
+    }
+    m
+}
+
+/// `GET /api/search/similar?id=<photo>&limit=N`: the photos most like one of the user's, best first (itself leads), from
+/// the description vectors there are: no model is run, so it answers with search turned off or its model gone.
+/// `described: false` when this photo has no vector yet.
+pub(crate) fn similar(st: &State, l: &Mutex<UserLib>, user: &str, q: &str) -> Resp {
+    let Some(id) = api::query(q, "id").and_then(|n| n.parse::<u64>().ok()) else {
+        return error(400, "give the photo to find others like as ?id=…");
+    };
+    let limit = api::query(q, "limit").and_then(|n| n.parse::<usize>().ok()).unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let index = match st.vision.index(&st.data, user) {
+        Ok(i) => i,
+        Err(e) => return error(500, e),
+    };
+    let by_key = by_content(l);
+    let Some(key) = by_key.iter().find(|(_, ids)| ids.contains(&id)).map(|(k, _)| *k) else {
+        return error(404, "this library has no such photo, or its file isn't here yet");
+    };
+    let (found, indexed) = {
+        let ix = lock(&index);
+        // (the index keeps photos that were deleted since: more are asked for than are wanted)
+        let hits = ix.vector(&key).map(|v| ix.search(&v, limit.saturating_mul(4)));
+        (hits, by_key.keys().filter(|k| ix.contains(k)).count())
+    };
+    let hits = match found {
+        None => return api::json(200, &json!({"id": id, "described": false, "ids": [], "scores": [], "indexed": indexed, "total": by_key.len()})),
+        Some(Err(e)) => return error(500, e.to_string()),
+        Some(Ok(hits)) => hits,
+    };
+    let mut photos: Vec<(u64, f64)> =
+        hits.iter().flat_map(|h| by_key.get(&h.key).into_iter().flatten().map(|p| (*p, (f64::from(h.score) * 1e4).round() / 1e4))).collect();
+    photos.sort_by_key(|(p, _)| *p != id);
+    photos.truncate(limit);
+    let (ids, scores): (Vec<u64>, Vec<f64>) = photos.into_iter().unzip();
+    api::json(200, &json!({"id": id, "described": true, "ids": ids, "scores": scores, "indexed": indexed, "total": by_key.len()}))
 }
 
 /// `GET /api/index/embeddings/keys`
