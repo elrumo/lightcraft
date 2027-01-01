@@ -39,7 +39,7 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | A. Import (IMP) | 14 | 4 | 1 | 1 | 4/6 (67%) | 5/5 (100%) |
 | B. Library management (LIB) | 23 | 5 | 0 | 1 | 9/9 (100%) | 9/9 (100%) |
 | C. Views & navigation (VIEW) | 15 | 4 | 0 | 0 | 8/9 (89%) | 4/4 (100%) |
-| D. Search & filter (FILT) | 11 | 2 | 0 | 0 | 4/4 (100%) | 4/4 (100%) |
+| D. Search & filter (FILT) | 11 | 3 | 0 | 0 | 4/4 (100%) | 4/4 (100%) |
 | E. Metadata (META) | 5 | 3 | 0 | 0 | 2/2 (100%) | 2/2 (100%) |
 | F. Edit panel — global adjustments (EDIT) | 42 | 14 | 1 | 1 | 26/28 (93%) | 12/16 (75%) |
 | G. Profiles (PROF) | 7 | 2 | 2 | 0 | 3/4 (75%) | 3/3 (100%) |
@@ -63,11 +63,11 @@ every PR would edit and conflict on. A row marked ✅ that is wrong or incomplet
 | Y. Menus | 92 | 4 | 2 | 5 | 46/47 (98%) | 25/25 (100%) |
 | Z. Keyboard shortcuts (desktop) | 77 | 5 | 2 | 1 | 49/52 (94%) | 24/26 (92%) |
 | Lightroom Classic extras | 44 | 27 | 17 | 8 | — | 22/27 (81%) |
-| **Total** | 434 | 124 | 37 | 27 | 191/203 (94%) | 145/170 (85%) |
+| **Total** | 434 | 125 | 37 | 27 | 191/203 (94%) | 145/170 (85%) |
 
-Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.4%** of 595 in-scope rows — P0 97.0% of 203 · P1 92.1% of 170 · P2 64.9% of 201.
+Weighted completion (✅ = 1, 🟡 = ½, 🚫 left out): **83.3%** of 596 in-scope rows — P0 97.0% of 203 · P1 92.1% of 170 · P2 64.9% of 202.
 
-Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md), computed from the `cmd:` references): **236 yes**, 0 no (window 0, os 0, engine-gap 0), 0 partial, 386 unknown of 622 rows.
+Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md), computed from the `cmd:` references): **237 yes**, 0 no (window 0, os 0, engine-gap 0), 0 partial, 386 unknown of 623 rows.
 <!-- /parity:summary -->
 
 ## Top gaps and shortcut notes
