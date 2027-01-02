@@ -4,7 +4,7 @@ use filmcraft_h264enc::{Encoder, EncoderConfig, PacketFormat, Profile, RateContr
 use filmcraft_isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 
 use crate::info::parse_iso6709;
-use crate::yuv::{Color, Frame, Plane, Shoulder, to_working};
+use crate::yuv::{Color, Frame, Plane, Reading, Shoulder, to_working};
 use crate::{Clip, Error, is_video, probe};
 
 use crate::testdata::{H, STEP, W, clip};
@@ -185,8 +185,8 @@ fn frame(w: usize, h: usize, y: u8, c: u8, color: Color) -> Frame {
 #[test]
 fn limited_range_black_and_white_map_to_zero_and_one() {
     let color = Color { full_range: false, primaries: 1, transfer: 1, matrix: 1 };
-    let black = to_working(&frame(8, 8, 16, 128, color), 64, 0, Shoulder::Short).unwrap();
-    let white = to_working(&frame(8, 8, 235, 128, color), 64, 0, Shoulder::Short).unwrap();
+    let black = to_working(&frame(8, 8, 16, 128, color), 64, 0, Reading::Shown(Shoulder::Short)).unwrap();
+    let white = to_working(&frame(8, 8, 235, 128, color), 64, 0, Reading::Shown(Shoulder::Short)).unwrap();
     assert!(black.data.iter().all(|p| p.iter().all(|c| c.abs() < 1e-4)));
     // white is (1, 1, 1) in the working space too (white-preserving primaries conversion)
     assert!(white.data.iter().all(|p| p.iter().all(|c| (c - 1.0).abs() < 1e-3)), "{:?}", white.data[0]);
@@ -195,7 +195,7 @@ fn limited_range_black_and_white_map_to_zero_and_one() {
 #[test]
 fn rotation_turns_the_picture() {
     let color = Color { full_range: true, primaries: 1, transfer: 1, matrix: 1 };
-    let img = to_working(&frame(8, 4, 100, 128, color), 64, 1, Shoulder::Short).unwrap();
+    let img = to_working(&frame(8, 4, 100, 128, color), 64, 1, Reading::Shown(Shoulder::Short)).unwrap();
     assert_eq!((img.width, img.height), (4, 8));
 }
 
@@ -203,13 +203,13 @@ fn rotation_turns_the_picture() {
 fn a_picture_with_short_planes_is_refused() {
     let mut f = frame(8, 8, 100, 128, Color::UNSPECIFIED);
     f.y = Plane::U8(vec![0; 10]);
-    assert!(to_working(&f, 64, 0, Shoulder::Short).is_err());
+    assert!(to_working(&f, 64, 0, Reading::Shown(Shoulder::Short)).is_err());
     let mut g = frame(8, 8, 100, 128, Color::UNSPECIFIED);
     g.width = usize::MAX;
-    assert!(to_working(&g, 64, 0, Shoulder::Short).is_err());
+    assert!(to_working(&g, 64, 0, Reading::Shown(Shoulder::Short)).is_err());
     let mut h = frame(8, 8, 100, 128, Color::UNSPECIFIED);
     h.bit_depth = 31;
-    assert!(to_working(&h, 64, 0, Shoulder::Short).is_err());
+    assert!(to_working(&h, 64, 0, Reading::Shown(Shoulder::Short)).is_err());
 }
 
 /// A camera's 4:2:2 10-bit HEVC gets its pictures from this crate's own decoder: right way up, in the right colours, each at its
@@ -363,4 +363,76 @@ mod encode {
         let info = probe(enc.finish().unwrap().into_inner()).unwrap();
         assert_eq!(info.frames, 1);
     }
+}
+
+/// A log clip is read back to the light of its scene: the grey card where its camera put it, and highlights above white kept, in either range.
+#[test]
+fn a_log_clip_is_read_as_scene_light() {
+    use lightcraft_color::log::LogProfile;
+    let grey = |luma: u8, log| {
+        let clip = Clip::open(crate::testdata::clip_with(4, 2, 0, |_| luma)).unwrap().with_log(log);
+        let img = clip.frame_at(0.1, 64).unwrap();
+        let p = img.get(img.width / 2, img.height / 2);
+        assert!((p[0] - p[1]).abs() < 0.01 * p[1].max(0.01) && (p[2] - p[1]).abs() < 0.01 * p[1].max(0.01), "{p:?} is not grey");
+        p[1]
+    };
+    // (the cameras' white papers: 18 % grey at 351, 420 and 433 of 1023 in C-Log3, S-Log3 and V-Log, in 8-bit luma a quarter of it)
+    for (log, luma) in [(LogProfile::CanonLog3, 88), (LogProfile::SLog3Cine, 105), (LogProfile::VLog, 108)] {
+        let g = grey(luma, Some(log));
+        assert!((g - 0.18).abs() < 0.012, "{}: {g}", log.id());
+        // (shown as the file has it, the card is darker than it was)
+        assert!(grey(luma, None) < 0.16, "{}", log.id());
+        // white of the file is far above the scene's white, and the brightest code further still
+        let (white, top) = (grey(235, Some(log)), grey(250, Some(log)));
+        assert!(white > 4.0 && top > white * 1.2 && top.is_finite(), "{}: {white} {top}", log.id());
+    }
+}
+
+/// A frontend's decoder gives a log clip's signal as recorded; read with the profile it is the scene this crate's own decoder gives.
+#[test]
+fn a_frontends_signal_of_a_log_clip_is_the_same_scene() {
+    use crate::yuv::scene_from_signal;
+    use lightcraft_color::log::LogProfile;
+    for full_range in [true, false] {
+        for (y, u, v) in [(60u8, 128u8, 128u8), (90, 118, 136), (150, 131, 124), (220, 128, 128), (250, 128, 128)] {
+            let mut f = frame(8, 8, y, u, Color { full_range, primaries: 1, transfer: 1, matrix: 1 });
+            f.v = Plane::U8(vec![v; 16]);
+            let scene = to_working(&f, 64, 0, Reading::Scene(LogProfile::CanonLog3)).unwrap();
+            let (off, span, chroma) = if full_range { (0.0, 255.0, 255.0) } else { (16.0, 219.0, 224.0) };
+            let [yn, pb, pr] = [(f32::from(y) - off) / span, (f32::from(u) - 128.0) / chroma, (f32::from(v) - 128.0) / chroma];
+            let signal = [yn + 1.5748 * pr, yn - 0.1873 * pb - 0.4681 * pr, yn + 1.8556 * pb];
+            let read =
+                scene_from_signal(lightcraft_raster::Rgb32f { width: 8, height: 8, data: vec![signal; 64] }, LogProfile::CanonLog3, full_range);
+            for (a, b) in read.get(3, 3).iter().zip(scene.get(3, 3)) {
+                assert!((a - b).abs() < 0.005 * b.abs().max(0.05), "{full_range} {y} {u} {v}: {:?} {:?}", read.get(3, 3), scene.get(3, 3));
+            }
+        }
+    }
+}
+
+/// An 8-bit log clip's colour, whose codes are spread far apart when it is read, doesn't show their steps in a flat place; a real edge of colour stays.
+#[test]
+fn a_log_clips_colour_steps_are_smoothed_and_its_edges_kept() {
+    use lightcraft_color::log::LogProfile;
+    let color = Color { full_range: true, primaries: 1, transfer: 1, matrix: 1 };
+    // (a sky between two codes of Cb, as an encoder's rounding scatters it; then a picture half one colour, half another)
+    let scene = |u: &dyn Fn(usize, usize) -> u8| {
+        let mut f = frame(64, 64, 150, 128, color);
+        f.u = Plane::U8((0..32 * 32).map(|i| u(i % 32, i / 32)).collect());
+        to_working(&f, 64, 0, Reading::Scene(LogProfile::CanonLog3)).unwrap()
+    };
+    let spread = |img: &lightcraft_raster::Rgb32f| {
+        let blue: Vec<f32> = (16..48).flat_map(|y| (16..48).map(move |x| (x, y))).map(|(x, y)| img.get(x, y)[2]).collect();
+        let mean = blue.iter().sum::<f32>() / blue.len() as f32;
+        (blue.iter().map(|b| (b - mean).powi(2)).sum::<f32>() / blue.len() as f32).sqrt() / mean
+    };
+    let sky = spread(&scene(&|x, y| if (x * 7 + y * 13 + x * y) % 5 < 2 { 129 } else { 128 }));
+    let step = {
+        let (a, b) = (scene(&|_, _| 128).get(32, 32)[2], scene(&|_, _| 129).get(32, 32)[2]);
+        (b - a) / a
+    };
+    assert!(sky < step * 0.2, "{sky} of a step of {step}");
+    let edge = scene(&|x, _| if x < 16 { 110 } else { 146 });
+    let (flat, other) = (scene(&|_, _| 110), scene(&|_, _| 146));
+    assert_eq!((edge.get(31, 32), edge.get(32, 32)), (flat.get(31, 32), other.get(32, 32)));
 }

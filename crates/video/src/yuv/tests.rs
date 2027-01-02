@@ -107,7 +107,7 @@ fn the_fast_conversion_is_the_old_one() {
     for (n, (color, depth, tolerance)) in cases.into_iter().enumerate() {
         for (w, h, factor) in [(64, 48, 1), (67, 43, 1), (67, 43, 3), (128, 72, 4)] {
             let f = noise(w, h, depth, color, 7 + n as u32);
-            let (new, old) = (to_working_by(&f, factor, 0, Shoulder::Short).unwrap(), reference(&f, factor));
+            let (new, old) = (to_working_by(&f, factor, 0, Reading::Shown(Shoulder::Short)).unwrap(), reference(&f, factor));
             let d = max_diff(&new, &old);
             assert!(d <= tolerance, "case {n} {w}x{h} by {factor}: differs by {d}");
         }
@@ -124,8 +124,8 @@ fn chroma_as_tall_as_the_luma_is_read_row_by_row() {
             Plane::U16(v) => Plane::U16(v.chunks(half.uv_stride).flat_map(|r| [r, r]).take(h).flatten().copied().collect()),
         };
         let (u, v) = (twice(&half.u), twice(&half.v));
-        let small = to_working_by(&half, factor, 0, Shoulder::Short).unwrap();
-        let full = to_working_by(&Frame { chroma_height: h, u, v, ..half }, factor, 0, Shoulder::Short).unwrap();
+        let small = to_working_by(&half, factor, 0, Reading::Shown(Shoulder::Short)).unwrap();
+        let full = to_working_by(&Frame { chroma_height: h, u, v, ..half }, factor, 0, Reading::Shown(Shoulder::Short)).unwrap();
         assert_eq!(max_diff(&small, &full), 0.0, "{w}x{h} by {factor}");
     }
 }
@@ -150,12 +150,12 @@ fn the_curve_tables_follow_the_curves() {
 fn a_picture_is_reduced_to_within_twice_the_edge_asked() {
     for (w, h, edge) in [(1920, 1080, 512), (3840, 64, 512), (128, 96, 50), (128, 96, 16), (100, 60, 500), (4, 4, 1)] {
         let f = noise(w, h, 8, Color::UNSPECIFIED, 3);
-        let within = to_working_within(&f, edge, 0).unwrap();
+        let within = to_working_within(&f, edge, 0, Reading::Shown(Shoulder::Short)).unwrap();
         let long = within.width.max(within.height);
         assert!(long <= 2 * edge || long == w, "{w}x{h} for {edge}: {}x{}", within.width, within.height);
         assert!(long >= edge || long == w, "{w}x{h} for {edge}: {}x{}", within.width, within.height);
         // `to_working` keeps what it did: at least twice the edge when it can
-        let sharp = to_working(&f, edge, 0, Shoulder::Short).unwrap();
+        let sharp = to_working(&f, edge, 0, Reading::Shown(Shoulder::Short)).unwrap();
         assert!(sharp.width >= within.width && (sharp.width.max(sharp.height) >= 2 * edge || sharp.width == w), "{w}x{h} for {edge}");
     }
 }
@@ -188,6 +188,7 @@ fn a_clips_highlights_roll_off_and_keep_their_detail() {
         assert_eq!(curve_table(sdr, Shoulder::Short), curve_table(sdr, Shoulder::Long));
     }
     let hdr = noise(64, 48, 10, Color { full_range: false, primaries: 9, transfer: 18, matrix: 9 }, 5);
-    let (poster, clip) = (to_working(&hdr, 64, 0, Shoulder::Short).unwrap(), to_working(&hdr, 64, 0, Shoulder::Long).unwrap());
+    let (poster, clip) =
+        (to_working(&hdr, 64, 0, Reading::Shown(Shoulder::Short)).unwrap(), to_working(&hdr, 64, 0, Reading::Shown(Shoulder::Long)).unwrap());
     assert!(max_diff(&poster, &clip) > 0.05);
 }

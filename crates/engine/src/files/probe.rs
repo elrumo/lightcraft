@@ -1,9 +1,11 @@
 use super::load::WbScaleOf;
 use super::load::camera_crop_of;
+use lightcraft_color::log::LogProfile;
+
 use super::preview::{default_crop_of, embedded_preview_size};
 #[cfg(not(target_arch = "wasm32"))]
-use super::{Filter, Rgb32f, SourceInfo, fit};
-use super::{MediaKind, Meta, Orientation, ProbeInfo};
+use super::{Filter, Rgb32f, fit};
+use super::{MediaKind, Meta, Orientation, ProbeInfo, SourceInfo};
 
 pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
     let exposure_time = m.exposure_time.filter(|t| t.is_finite() && *t > 0.0);
@@ -336,6 +338,7 @@ pub fn probe_bytes_in(name: &str, bytes: &[u8], known: &lightcraft_preview::Know
             preview_only: None,
             orientation: Some(raw.orientation),
             duration: None,
+            log: None,
         });
     }
     let Some(fmt) = lightcraft_codecs::sniff(bytes) else { return Err(unrecognized(bytes)) };
@@ -394,6 +397,7 @@ pub fn probe_bytes_in(name: &str, bytes: &[u8], known: &lightcraft_preview::Know
         preview_only: None,
         orientation: Some(o),
         duration: None,
+        log: None,
         default_crop: None,
         camera_crop: None,
         converted_from: None,
@@ -424,23 +428,34 @@ pub fn probe_video<S: lightcraft_video::ByteSource>(name: &str, src: S, size: u6
         meta,
         content_hash,
         duration: Some(v.duration),
+        log: v.log,
         ..Default::default()
     })
 }
 
-/// `path` with a time in the clip after it: a source path that names one picture of a clip rather than its poster frame
-/// (`media::source_ref` makes it for a clip with a poster frame of its own, the loader reads it). A NUL separates them: no
-/// file name has one.
-pub fn at_time(path: &str, seconds: f64) -> String {
-    format!("{path}\0{seconds}")
+/// `path` with what the loader needs to know to read one picture of a clip after it: the time in the clip (`None`: its poster
+/// frame) and the log profile it was recorded with. `media::source_ref` makes it for a clip with a poster frame of its own or a
+/// log profile. NULs separate them: no file name has one.
+pub fn clip_path(path: &str, seconds: Option<f64>, log: Option<LogProfile>) -> String {
+    let time = seconds.map_or_else(String::new, |t| t.to_string());
+    match log {
+        Some(log) => format!("{path}\0{time}\0{}", log.id()),
+        None => format!("{path}\0{time}"),
+    }
 }
 
-/// A source path split into the file and the time in it, if it has one ([`at_time`]).
-pub fn split_time(path: &str) -> (&str, Option<f64>) {
-    match path.split_once('\0') {
-        Some((file, t)) => (file, t.parse::<f64>().ok().filter(|t| t.is_finite() && *t >= 0.0)),
-        None => (path, None),
-    }
+/// A source path split into the file, the time in it and its log profile, those it has ([`clip_path`]).
+pub fn split_clip_path(path: &str) -> (&str, Option<f64>, Option<LogProfile>) {
+    let mut parts = path.split('\0');
+    let file = parts.next().unwrap_or(path);
+    let time = parts.next().and_then(|t| t.parse::<f64>().ok()).filter(|t| t.is_finite() && *t >= 0.0);
+    (file, time, parts.next().and_then(LogProfile::from_id))
+}
+
+/// How a clip read with a log profile is developed: its picture is the scene's light, as a raw's is, with no camera illuminant known
+/// (white balance is relative to how it was shot, as for every clip). Anything but a log clip's is a finished picture's.
+pub(crate) fn clip_info(log: Option<LogProfile>) -> SourceInfo {
+    SourceInfo { raw: log.is_some(), relative_wb: log.is_some(), ..SourceInfo::default() }
 }
 
 /// Is `path` a video clip (MP4 / MOV)? Reads 12 bytes.
@@ -483,22 +498,22 @@ pub(super) fn probe_video_path(path: &str, known: &lightcraft_preview::KnownHash
 
 /// A video clip's poster frame as a source image (display orientation, at most about twice `max_edge` before the fit).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn load_video(path: &str, max_edge: usize, time: Option<f64>) -> Result<(Rgb32f, SourceInfo), String> {
-    let clip = lightcraft_video::Clip::open_path(std::path::Path::new(path)).map_err(|e| e.to_string())?;
+pub(crate) fn load_video(path: &str, max_edge: usize, time: Option<f64>, log: Option<LogProfile>) -> Result<(Rgb32f, SourceInfo), String> {
+    let clip = lightcraft_video::Clip::open_path(std::path::Path::new(path)).map_err(|e| e.to_string())?.with_log(log);
     let img = match time {
         Some(t) => clip.frame_at(t, max_edge),
         None => clip.poster(max_edge),
     }
     .map_err(|e| e.to_string())?;
     let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
-    Ok((img, SourceInfo::default()))
+    Ok((img, clip_info(log)))
 }
 
 /// A video clip's poster frame as [`load_video`] gives it, and its time in the clip in seconds (where a frontend that decodes
 /// clips itself takes the same picture).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn load_video_poster(path: &str, max_edge: usize) -> Result<(Rgb32f, f64), String> {
-    let clip = lightcraft_video::Clip::open_path(std::path::Path::new(path)).map_err(|e| e.to_string())?;
+pub(crate) fn load_video_poster(path: &str, max_edge: usize, log: Option<LogProfile>) -> Result<(Rgb32f, f64), String> {
+    let clip = lightcraft_video::Clip::open_path(std::path::Path::new(path)).map_err(|e| e.to_string())?.with_log(log);
     let (img, seconds) = clip.poster_timed(max_edge).map_err(|e| e.to_string())?;
     let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
     Ok((img, seconds))

@@ -226,11 +226,24 @@ pub fn content_key(p: &Photo) -> String {
         (None, Source::Demo { scene }) => format!("demo:{scene}"),
         (None, Source::File { path }) => format!("file:{path}:{}", p.file_size),
     };
-    // a clip's poster frame is part of its pixels: a new one is a new picture for every cache
-    match clip_cover(p) {
+    // a clip's poster frame is part of its pixels, and so is the log profile they are read with: a new one is a new picture
+    // for every cache
+    let key = match clip_cover(p) {
         Some(t) => format!("{key}@{t:.3}"),
         None => key,
+    };
+    match clip_log(p) {
+        Some(log) => format!("{key}#{}", log.id()),
+        None => key,
     }
+}
+
+/// The log profile a video clip is read with, when it has one ([`lightcraft_develop::VideoEdit::log`]).
+pub fn clip_log(p: &Photo) -> Option<lightcraft_color::log::LogProfile> {
+    if p.kind != MediaKind::Video {
+        return None;
+    }
+    p.develop.video.and_then(|v| v.log)
 }
 
 /// The poster frame a video clip was given (seconds), when it was given one.
@@ -290,6 +303,7 @@ fn header_info(p: &Photo) -> SourceInfo {
             ..Default::default()
         }
     } else {
-        SourceInfo::default()
+        // (a clip with a log profile is the scene's light, as a raw is)
+        crate::files::clip_info(clip_log(p))
     }
 }

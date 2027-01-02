@@ -13,6 +13,11 @@ use serde_json::{Value, json};
 
 use crate::Session;
 
+mod clip;
+
+pub(crate) use clip::for_source;
+pub use clip::{CLIP_GRADE_GROUP, is_for_clips};
+
 /// File extension of LightCraft preset files.
 pub const LCPRESET_EXT: &str = "lcpreset";
 /// The `format` tag of a `.lcpreset` file.
@@ -1106,6 +1111,7 @@ pub fn builtin() -> Vec<Preset> {
         ),
     ];
     list.extend(film_effects());
+    list.extend(clip::grades());
     list.extend(clip_film());
     list
 }

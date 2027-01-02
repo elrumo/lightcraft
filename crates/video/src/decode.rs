@@ -1,10 +1,12 @@
 //! Opening a clip and decoding single pictures from it.
 
-use filmcraft_isobmff::{ByteSource, CodecConfig, ColorInfo, Mp4File, Track};
+use filmcraft_isobmff::{ByteSource, CodecConfig, Mp4File, Track};
 use lightcraft_raster::Rgb32f;
 
-use crate::info::{VideoInfo, info_of, video_track};
-use crate::yuv::{self, Color, Frame};
+use lightcraft_color::log::LogProfile;
+
+use crate::info::{VideoInfo, color_of, info_of, video_track};
+use crate::yuv::{self, Color, Frame, Reading, Shoulder};
 use crate::{Error, Result, guarded, host, timed};
 
 /// The largest compressed picture read from a file.
@@ -24,6 +26,8 @@ pub struct Clip<S> {
     track: usize,
     info: VideoInfo,
     color: Color,
+    /// The log profile its pictures are read with ([`Clip::with_log`]).
+    log: Option<LogProfile>,
     /// The file it was opened from ([`Clip::open_path`]): what a frontend's decoder is given.
     path: Option<std::path::PathBuf>,
 }
@@ -32,22 +36,34 @@ impl<S: ByteSource> Clip<S> {
     /// Read the header from `src`; pictures are fetched only when asked for.
     pub fn open(src: S) -> Result<Clip<S>> {
         let mp4 = guarded("reading the header", || Ok(filmcraft_isobmff::open(&src)?))?;
-        let info = info_of(&mp4)?;
+        let info = info_of(&src, &mp4)?;
         let (track, t) = video_track(&mp4).ok_or_else(|| Error::Malformed("no video track".into()))?;
-        let color = match t.video().and_then(|v| v.color.as_ref()) {
-            Some(ColorInfo::Nclx { primaries, transfer, matrix, full_range }) => {
-                Color { full_range: *full_range, primaries: *primaries, transfer: *transfer, matrix: *matrix }
-            }
-            Some(ColorInfo::Nclc { primaries, transfer, matrix }) => {
-                Color { full_range: false, primaries: *primaries, transfer: *transfer, matrix: *matrix }
-            }
-            _ => Color::UNSPECIFIED,
-        };
-        Ok(Clip { src, mp4, track, info, color, path: None })
+        let color = color_of(t);
+        Ok(Clip { src, mp4, track, info, color, log: None, path: None })
     }
 
     pub fn info(&self) -> &VideoInfo {
         &self.info
+    }
+
+    /// This clip with its pictures read as recorded with the log profile `log`: they come back as the light of the scene (linear
+    /// Rec.2020, 0.18 a grey card, highlights above 1), as a raw's do, to be toned for a screen by the develop stages. `None`: as the file says.
+    #[must_use]
+    pub fn with_log(self, log: Option<LogProfile>) -> Self {
+        Clip { log, ..self }
+    }
+
+    fn reading(&self, shoulder: Shoulder) -> Reading {
+        self.log.map_or(Reading::Shown(shoulder), Reading::Scene)
+    }
+
+    /// A frontend's decoder's picture, read with the clip's log profile when it has one.
+    fn host_picture(&self, path: &std::path::Path, seconds: f64, edge: usize) -> std::result::Result<Rgb32f, String> {
+        let picture = host::picture(host::HostAsk { path, seconds, edge, signal: self.log.is_some() })?;
+        Ok(match self.log {
+            Some(profile) => yuv::scene_from_signal(picture, profile, self.color.full_range),
+            None => picture,
+        })
     }
 
     pub(crate) fn mp4(&self) -> &Mp4File {
@@ -80,7 +96,7 @@ impl<S: ByteSource> Clip<S> {
             let mut best: Option<(f32, (Rgb32f, f64))> = None;
             for key in self.poster_keys()? {
                 let at = self.shown_from(key)?;
-                let Ok(img) = host::picture(path, at + INTO, self.host_edge(max_edge)) else { continue };
+                let Ok(img) = self.host_picture(path, at + INTO, self.host_edge(max_edge)) else { continue };
                 let luma = host::mean_luma(&img);
                 if best.as_ref().is_none_or(|(l, _)| luma > *l) {
                     best = Some((luma, (img, at)));
@@ -126,7 +142,10 @@ impl<S: ByteSource> Clip<S> {
             }
             let (_, frame) = best.ok_or_else(|| Error::Malformed("the clip has no pictures".into()))?;
             let seconds = if t.timescale > 0 { (frame.pts as f64 / f64::from(t.timescale)).max(0.0) } else { 0.0 };
-            Ok((timed("poster: to_working", || yuv::to_working_within(&frame, max_edge, self.info.rotation))?, seconds))
+            Ok((
+                timed("poster: to_working", || yuv::to_working_within(&frame, max_edge, self.info.rotation, self.reading(Shoulder::Short)))?,
+                seconds,
+            ))
         })
     }
 
@@ -140,7 +159,7 @@ impl<S: ByteSource> Clip<S> {
         let Some(path) = self.host_path(&why) else { return Err(why) };
         guarded("asking for a picture", || {
             let at = self.shown_from(self.sample_at(seconds)?)?;
-            host::picture(path, at + INTO, self.host_edge(max_edge)).map_err(|_| why.clone())
+            self.host_picture(path, at + INTO, self.host_edge(max_edge)).map_err(|_| why.clone())
         })
     }
 
@@ -165,7 +184,7 @@ impl<S: ByteSource> Clip<S> {
             let i = self.sample_at(seconds)?;
             let want = t.samples.get(i).map(|s| s.pts).ok_or_else(|| Error::Malformed("the clip has no pictures".into()))?;
             let frame = self.decode(t.sync_sample_before(i), i, Some(want))?;
-            yuv::to_working(&Frame { color: frame.color.or(self.color), ..frame }, max_edge, self.info.rotation, yuv::Shoulder::Short)
+            yuv::to_working(&Frame { color: frame.color.or(self.color), ..frame }, max_edge, self.info.rotation, self.reading(Shoulder::Short))
         })
     }
 
@@ -192,7 +211,7 @@ impl<S: ByteSource> Clip<S> {
             times.dedup();
             // ponytail: a seek a picture; a frontend that exports such clips itself reads them in one pass
             for t in times.into_iter().filter(|t| *t >= start - 0.001 && *t < end) {
-                let picture = host::picture(path, t + INTO, self.host_edge(max_edge)).map_err(|_| why.clone())?;
+                let picture = self.host_picture(path, t + INTO, self.host_edge(max_edge)).map_err(|_| why.clone())?;
                 if !f(t, picture)? {
                     break;
                 }
@@ -221,7 +240,7 @@ impl<S: ByteSource> Clip<S> {
                         return Ok(false);
                     }
                     let frame = Frame { color: frame.color.or(self.color), ..frame };
-                    if !f(seconds, yuv::to_working(&frame, max_edge, self.info.rotation, yuv::Shoulder::Long)?)? {
+                    if !f(seconds, yuv::to_working(&frame, max_edge, self.info.rotation, self.reading(Shoulder::Long))?)? {
                         return Ok(false);
                     }
                 }

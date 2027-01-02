@@ -1,7 +1,6 @@
 //! Clips this engine's decoders can't read (HB-1004: a camera's 4:2:2 10-bit H.264, ProRes), shown and exported with the pictures of a
 //! frontend's decoder, and refused with a reason that names the format without one.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use lightcraft_raster::Rgb32f;
@@ -37,11 +36,11 @@ fn a_clip_only_the_frontend_decodes_is_shown_and_exported() {
 
     // a frontend's decoder: a mid grey, for this clip only (the decoder is the process's)
     let mine = dir.clone();
-    crate::files::set_host_clip_decoder(Some(Arc::new(move |path: &Path, _seconds: f64, edge: usize| {
-        if !path.starts_with(&mine) {
+    crate::files::set_host_clip_decoder(Some(Arc::new(move |ask: &crate::files::HostClipAsk<'_>| {
+        if !ask.path.starts_with(&mine) {
             return Err("not this test's".to_string());
         }
-        let (width, height) = (edge, edge * 3 / 4);
+        let (width, height) = (ask.edge, ask.edge * 3 / 4);
         Ok(Rgb32f { width, height, data: vec![[0.2; 3]; width * height] })
     })));
     let thumb = s.thumb_job(id, 128).unwrap().run().rendered;

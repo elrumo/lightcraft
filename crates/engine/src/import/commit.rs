@@ -1,4 +1,4 @@
-use super::defaults::{apply_default_crop, apply_import_defaults_with, keeps_whole_sensor};
+use super::defaults::{apply_default_crop, apply_default_log, apply_import_defaults_with, keeps_whole_sensor};
 use super::files::copy_into;
 use super::job::{
     CopyOutput, Made, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp,
@@ -1229,7 +1229,7 @@ pub fn commit_batch(
                 if let Some(c) = camera_crop {
                     ((p.width, p.height), p.embedded_lens) = (c.whole, c.lens.map(Box::new));
                 }
-                let default_crop = info.default_crop;
+                let (default_crop, log) = (info.default_crop, info.log);
                 // (the photo kept its own profile: a preset's or its sidecar's is made for another camera)
                 let mut kept_own_profile = false;
                 let file = FileFacts {
@@ -1244,6 +1244,7 @@ pub fn commit_batch(
                 };
                 let after_defaults = |p: &mut Photo| {
                     apply_default_crop(p, default_crop);
+                    apply_default_log(p, log);
                     if let Some(c) = camera_crop {
                         apply_default_crop(p, Some(c.frame));
                     }

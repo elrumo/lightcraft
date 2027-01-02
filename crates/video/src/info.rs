@@ -2,7 +2,10 @@
 
 use filmcraft_isobmff::{AvcConfig, ByteSource, CodecConfig, ColorInfo, Mp4File, Track, TrackKind};
 
-use crate::{Error, Result, guarded};
+use lightcraft_color::log::LogProfile;
+
+use crate::yuv::Color;
+use crate::{Error, Result, guarded, logtag};
 
 /// The facts about a clip the library keeps. Sizes are as displayed (after the rotation).
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +37,8 @@ pub struct VideoInfo {
     pub gps: Option<(f64, f64)>,
     pub make: Option<String>,
     pub model: Option<String>,
+    /// The log profile the file says it was recorded with (most cameras' files don't say; `None`: an ordinary picture, or not said).
+    pub log: Option<LogProfile>,
     /// Why this build's own decoders can't decode the picture (a codec or format that is not built in); `None` when they can. A
     /// frontend's decoder ([`crate::set_host_decoder`]) may still give its pictures.
     pub unsupported: Option<String>,
@@ -58,8 +63,8 @@ pub fn is_video(head: &[u8]) -> bool {
 /// Read a clip's header from `src`.
 pub fn probe<S: ByteSource>(src: S) -> Result<VideoInfo> {
     guarded("reading the header", || {
-        let mp4 = filmcraft_isobmff::open(src)?;
-        info_of(&mp4)
+        let mp4 = filmcraft_isobmff::open(&src)?;
+        info_of(&src, &mp4)
     })
 }
 
@@ -75,7 +80,20 @@ pub(crate) fn video_track(mp4: &Mp4File) -> Option<(usize, &Track)> {
     mp4.tracks.iter().enumerate().find(|(_, t)| t.kind == TrackKind::Video && t.enabled && !t.samples.is_empty())
 }
 
-pub(crate) fn info_of(mp4: &Mp4File) -> Result<VideoInfo> {
+/// How the container says the track's samples are to be read.
+pub(crate) fn color_of(track: &Track) -> Color {
+    match track.video().and_then(|v| v.color.as_ref()) {
+        Some(ColorInfo::Nclx { primaries, transfer, matrix, full_range }) => {
+            Color { full_range: *full_range, primaries: *primaries, transfer: *transfer, matrix: *matrix }
+        }
+        Some(ColorInfo::Nclc { primaries, transfer, matrix }) => {
+            Color { full_range: false, primaries: *primaries, transfer: *transfer, matrix: *matrix }
+        }
+        _ => Color::UNSPECIFIED,
+    }
+}
+
+pub(crate) fn info_of<S: ByteSource>(src: &S, mp4: &Mp4File) -> Result<VideoInfo> {
     let (_, t) = video_track(mp4).ok_or_else(|| Error::Malformed("no video track".into()))?;
     let rotation = t.display_rotation().unwrap_or(0);
     let (mut w, mut h) = (t.width, t.height);
@@ -94,11 +112,7 @@ pub(crate) fn info_of(mp4: &Mp4File) -> Result<VideoInfo> {
     let duration = [movie_secs, track_secs].into_iter().find(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
     let fps = if track_secs > 0.0 { t.samples.len() as f64 / track_secs } else { 0.0 };
     let meta = &mp4.metadata;
-    let color = t.video().and_then(|v| v.color.as_ref());
-    let transfer = match color {
-        Some(ColorInfo::Nclx { transfer, .. } | ColorInfo::Nclc { transfer, .. }) => *transfer,
-        _ => 2,
-    };
+    let color = color_of(t);
     let format = t.codec().map_or_else(|| "unknown".to_string(), format_of);
     let (codec, bit_depth, own) = match t.codec() {
         Some(CodecConfig::Avc(c)) => ("h264", avc_depth(c), cfg!(feature = "h264") && matches!(c.profile, 66 | 77 | 88 | 100)),
@@ -117,6 +131,7 @@ pub(crate) fn info_of(mp4: &Mp4File) -> Result<VideoInfo> {
     };
     let unsupported = (!own).then(|| format!("{format} video is not supported yet"));
     let text = |k: &[&str]| k.iter().find_map(|k| meta.get(k)).map(str::to_string);
+    let make = text(&["com.apple.quicktime.make", "©mak"]);
     Ok(VideoInfo {
         duration,
         width: w,
@@ -126,12 +141,13 @@ pub(crate) fn info_of(mp4: &Mp4File) -> Result<VideoInfo> {
         codec,
         format,
         bit_depth,
-        hdr: matches!(transfer, 16 | 18),
+        hdr: matches!(color.transfer, 16 | 18),
         has_audio: mp4.tracks.iter().any(|a| a.kind == TrackKind::Audio && !a.samples.is_empty()),
         frames: t.samples.len(),
         created: text(&["com.apple.quicktime.creationdate"]),
         gps: text(&["com.apple.quicktime.location.ISO6709", "©xyz"]).and_then(|s| parse_iso6709(&s)),
-        make: text(&["com.apple.quicktime.make", "©mak"]),
+        log: logtag::profile_of(src, mp4, color, make.as_deref()),
+        make,
         model: text(&["com.apple.quicktime.model", "©mod"]),
         unsupported,
     })

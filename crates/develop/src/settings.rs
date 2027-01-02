@@ -3,6 +3,7 @@
 //! exception is `process`: missing means the fork rendering in use when versioning was restored
 //! (V5); malformed explicit numbers fall back to V1. Every saved setting records its process.
 
+use lightcraft_color::log::LogProfile;
 use lightcraft_geom::{CropGeometry, Homography, Orientation, Point};
 use serde::{Deserialize, Serialize};
 
@@ -397,7 +398,7 @@ impl Default for DevelopSettings {
 }
 
 /// What a video clip is edited with beyond its pictures: the part of it that is kept, the frame that stands for it, whether its sound is kept
-/// and how loud, how fast it plays and at what frame rate.
+/// and how loud, how fast it plays and at what frame rate, and the log profile it was recorded with.
 /// Seconds into the clip as recorded; a missing end or start is the clip's own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -439,6 +440,11 @@ pub struct VideoEdit {
     /// noise reduction). Apart from the develop settings' noise reduction, which works within each picture.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub denoise: Option<f64>,
+    /// The log profile the clip was recorded with (`None`: none, an ordinary picture). Its pictures are then read back to the light of
+    /// the scene and developed like a raw's, where exposure, white balance and highlights work on what the camera saw. Part of how
+    /// the clip is decoded, as `cover` is: a new one is a new picture for every cache.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lightcraft_color::log::lenient")]
+    pub log: Option<LogProfile>,
 }
 
 impl VideoEdit {
@@ -462,6 +468,7 @@ impl VideoEdit {
             && !self.motion_blur
             && self.stabilize.is_none()
             && self.denoise.is_none()
+            && self.log.is_none()
     }
 
     /// How fast the clip plays: its speed, else 1 (a stored value out of range is held to it).

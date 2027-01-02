@@ -808,11 +808,12 @@ pub fn encode_pair_of(
 }
 
 /// [`encode_pair`] for a video clip: both previews show its poster frame, decoded from the file in place (the frontend's decode of
-/// the same frame when a developer is set: [`set_host_developer`]).
+/// the same frame when a developer is set: [`set_host_developer`]). It is the picture as recorded, without the log profile the clip may
+/// have: a preview is the file's, and the profile a photo's edit, which a device that shows the preview applies ([`crate::media::clip_log`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn encode_pair_video(path: &str, mini_edge: usize) -> Result<(Vec<u8>, Vec<u8>), String> {
     use lightcraft_raster::resample::{Filter, fit};
-    let (img, seconds) = crate::files::load_video_poster(path, crate::media::SourceLevel::Preview.max_edge())?;
+    let (img, seconds) = crate::files::load_video_poster(path, crate::media::SourceLevel::Preview.max_edge(), None)?;
     let img = host_poster(path, &img, seconds).unwrap_or(img);
     let smart = encode(&img, None)?;
     let small = if img.width.max(img.height) > mini_edge { fit(&img, mini_edge, mini_edge, Filter::Mitchell) } else { img };

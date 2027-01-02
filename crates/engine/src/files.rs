@@ -35,18 +35,19 @@ pub use preview::{
     EmbeddedJpeg, PreviewRead, embedded_jpeg, embedded_preview_srgb, fs_preview_loader, load_embedded_preview, preview_window,
     set_host_preview_decoder,
 };
+pub(crate) use probe::clip_info;
 pub(crate) use probe::embedded_packet;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use probe::load_video_poster;
 #[cfg(not(target_arch = "wasm32"))]
 pub use probe::probe_video_at;
-pub use probe::{at_time, embedded_lens, is_video_file, probe_bytes, probe_bytes_in, probe_video, split_time};
+pub use probe::{clip_path, embedded_lens, is_video_file, probe_bytes, probe_bytes_in, probe_video, split_clip_path};
 #[cfg(test)]
 use probe::{meta_of, preview_reason};
 
 /// Have a native frontend decode the clips this engine's decoders can't (4:2:2 H.264, ProRes, AV1…) with the platform's own: their
 /// thumbnails, loupe, previews, `video.frame` and `video.export` then work as any clip's (docs/video.md, *A frontend's decoder*).
-pub use lightcraft_video::{HostDecoder as HostClipDecoder, set_host_decoder as set_host_clip_decoder};
+pub use lightcraft_video::{HostAsk as HostClipAsk, HostDecoder as HostClipDecoder, set_host_decoder as set_host_clip_decoder};
 
 /// Sensor clip level (normalised) for highlight reconstruction.
 const HIGHLIGHT_CLIP: f32 = 0.99;

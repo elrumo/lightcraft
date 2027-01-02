@@ -61,7 +61,7 @@ pub use convert::{
     Convert, Converted, DEFAULT_QUALITY, HeicEncoder, PhotoFormat, PhotosTo, RawTo, Unconverted, WhyKept, photo_formats, set_heic_encoder,
 };
 pub use defaults::{
-    CameraDefault, DEFAULT_COLOR_NOISE_REDUCTION, ImportDefaults, apply_default_crop, apply_import_defaults, apply_import_look,
+    CameraDefault, DEFAULT_COLOR_NOISE_REDUCTION, ImportDefaults, apply_default_crop, apply_default_log, apply_import_defaults, apply_import_look,
     apply_plain_look as apply_default_look, has_import_look, import_defaults,
 };
 #[cfg(test)]

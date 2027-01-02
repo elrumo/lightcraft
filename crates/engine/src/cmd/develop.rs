@@ -569,19 +569,12 @@ fn settle_wb(d: &mut DevelopSettings, info: &lightcraft_pipeline::SourceInfo) {
     }
 }
 
-/// A preset's clip edits (`video`: a clip film preset's frame rate) are a clip's: a photo it lands on leaves them out.
-fn clip_edits_on_clips_only(settings: &mut Value, clip: bool) {
-    if !clip && let Some(o) = settings.as_object_mut() {
-        o.remove("video");
-    }
-}
-
-/// `preset` as it goes on photo `id`: its clip edits on a clip only, Lightroom's Kelvin and shadow tint read on this
+/// `preset` as it goes on photo `id`: as its clip variant on a clip and without clip edits on a photo
+/// ([`crate::presets::for_source`]), Lightroom's Kelvin and shadow tint read on this
 /// body's own scale, and a Lightroom crop on this photo's stored image.
 fn preset_for_photo(s: &Session, id: PhotoId, preset: &Preset) -> Preset {
-    let mut preset = preset.clone();
+    let mut preset = crate::presets::for_source(preset, s.catalog.photo(id).is_some_and(|p| p.is_video()));
     if let Some(photo) = s.catalog.photo(id) {
-        clip_edits_on_clips_only(&mut preset.settings, photo.is_video());
         crate::crs::lightroom_white_to_dial(&mut preset.settings, &photo.meta.camera);
         crate::crs::lightroom_shadow_tint_to_slider(&mut preset.settings, &photo.meta.camera);
     }
@@ -821,7 +814,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 .filter_map(|(id, _d)| {
                     // back to the photo's import defaults when a default preset gave it its look
                     let look = s.catalog.photo(id).and_then(|p| p.import_look.clone());
-                    let fresh = match look {
+                    let mut fresh = match look {
                         Some(l) => (*l).clone(),
                         None => {
                             // the photo's built-in defaults (raws: capture sharpening and colour noise
@@ -842,6 +835,10 @@ pub fn specs() -> Vec<CommandSpec> {
                             fresh
                         }
                     };
+                    // (how a log clip's file is read is no edit of its look: without its profile it would come back flat and grey)
+                    if let Some(log) = s.catalog.photo(id).and_then(|p| crate::media::clip_log(p)) {
+                        fresh.video = Some(lightcraft_develop::VideoEdit { log: Some(log), ..fresh.video.unwrap_or_default() });
+                    }
                     // a fresh start renders with the current process (a section or slider reset doesn't change it)
                     s.develop_op(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset")
                 })

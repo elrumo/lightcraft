@@ -20,7 +20,8 @@ use super::{Histogram, Rendered};
 pub struct ClipThumbAsk<'a> {
     /// The clip's file (it may not be on this device: a synced clip shows its preview).
     pub original: Option<&'a str>,
-    /// The frame: scene-linear Rec. 2020, upright, uncropped, as this engine develops it.
+    /// The frame: linear Rec. 2020, upright, uncropped, as this engine develops it: the picture as shown, or for a clip with a log profile
+    /// (`develop.video.log`) the light of the scene, highlights above 1.
     pub picture: &'a Rgb32f,
     /// Where it is in the clip, in seconds of presentation time (`None`: not known, the frame of a clip whose original is
     /// not here, from its preview).
@@ -110,7 +111,7 @@ impl RenderJob {
         #[cfg(not(target_arch = "wasm32"))]
         if cover.is_none()
             && let super::Source::File { path } = &self.origin
-            && let Ok((img, t)) = crate::files::load_video_poster(path, self.level.max_edge())
+            && let Ok((img, t)) = crate::files::load_video_poster(path, self.level.max_edge(), self.settings.video.as_ref().and_then(|v| v.log))
         {
             return Some((img, Some(t)));
         }
